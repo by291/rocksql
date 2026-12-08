@@ -28,9 +28,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "optimizer/cost_model.hpp"
@@ -125,7 +125,7 @@ struct ConflictRule {
 
 struct HyperLeaf {
   std::unique_ptr<LogicalPlanNode> node;
-  std::unordered_set<ColumnBinding> bindings;
+  ankerl::unordered_dense::set<ColumnBinding> bindings;
   CostEstimate est;
   LogicalColumnStatMap stat_map;
   double row_width_bytes = 64.0;
@@ -150,7 +150,7 @@ struct InnerEcGroup {
   NodeSet member_leaves = 0;
   EquivalenceClassSet ec_set;
   std::vector<EcOriginalEdge> original_edges;
-  std::unordered_map<ColumnBinding, size_t> binding_to_leaf;
+  ankerl::unordered_dense::map<ColumnBinding, size_t> binding_to_leaf;
 };
 
 struct HyperEdge {
@@ -217,7 +217,7 @@ using OptimizeBarrierFn = std::function<std::unique_ptr<LogicalPlanNode>(
 
 struct JoinHypergraph {
   std::vector<HyperLeaf> leaves;
-  std::unordered_map<ColumnBinding, size_t> binding_to_leaf;
+  ankerl::unordered_dense::map<ColumnBinding, size_t> binding_to_leaf;
   std::vector<HyperEdge> edges;
   std::vector<InnerEcGroup> ec_groups;
 

@@ -43,10 +43,10 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "optimizer/cost_model.hpp"
 #include "optimizer/join_hypergraph.hpp"
@@ -415,7 +415,7 @@ struct DpPlanEntry {
   // RF-propagating `HASH_JOIN` pipelines (matching `TraceProbeColumnToScan` in
   // `physical_optimizer.cpp`), mapped to their remaining reducible scan cost.
   // Cleared to empty on `MERGE_JOIN`, `INLJ`, `NESTED_LOOP`, and `FULL` joins.
-  std::unordered_map<size_t, double> rf_traceable_leaves;
+  ankerl::unordered_dense::map<size_t, double> rf_traceable_leaves;
   // Expected Runtime Filter pruning savings credited on this `HASH_JOIN` so
   // Stage 3 (`SelectIndexesInPlan`) honors `PREFER_HASH_WITH_RF`.
   double rf_expected_savings = 0.0;
@@ -490,9 +490,9 @@ LogicalColumnStatMap CollectVisibleStats(const JoinHypergraph& hg,
   return stats;
 }
 
-std::unordered_set<ColumnBinding> CollectVisibleBindings(
+ankerl::unordered_dense::set<ColumnBinding> CollectVisibleBindings(
     const JoinHypergraph& hg, NodeSet visible_leaves) {
-  std::unordered_set<ColumnBinding> out;
+  ankerl::unordered_dense::set<ColumnBinding> out;
   NodeSet m = visible_leaves;
   while (m != 0) {
     const size_t lid = MinBitIndex(m);
@@ -526,15 +526,15 @@ void ExtractMergeJoinKeys(
       continue;
     }
 
-    std::unordered_set<ColumnBinding> l_refs;
-    std::unordered_set<ColumnBinding> r_refs;
+    ankerl::unordered_dense::set<ColumnBinding> l_refs;
+    ankerl::unordered_dense::set<ColumnBinding> r_refs;
     CollectReferencedBindings(bin.left.get(), &l_refs);
     CollectReferencedBindings(bin.right.get(), &r_refs);
     if (l_refs.empty() || r_refs.empty()) {
       continue;
     }
 
-    auto mask_of = [&](const std::unordered_set<ColumnBinding>& refs,
+    auto mask_of = [&](const ankerl::unordered_dense::set<ColumnBinding>& refs,
                        NodeSet* out_m) -> bool {
       NodeSet acc = 0;
       for (const ColumnBinding& b : refs) {
@@ -666,7 +666,7 @@ RfBenefitResult EstimateRuntimeFilterBenefit(
   }
 
   auto side_mask_of = [&](const BoundExpr* e, NodeSet* out_m) -> bool {
-    std::unordered_set<ColumnBinding> refs;
+    ankerl::unordered_dense::set<ColumnBinding> refs;
     CollectReferencedBindings(e, &refs);
     if (refs.empty()) {
       return false;
@@ -780,7 +780,7 @@ struct HypergraphDpSolver {
   // globally lowest-cost plan for `mask`, followed by up to
   // `kMaxParetoPlansPerSubset - 1` strictly distinct non-dominated ordered
   // plans whose cost is cheaper than sorting `dp[mask][0]`.
-  std::unordered_map<NodeSet, std::vector<size_t>> dp;
+  ankerl::unordered_dense::map<NodeSet, std::vector<size_t>> dp;
 
   uint32_t csg_cmp_count = 0;
   uint64_t subset_visit_count = 0;
@@ -2375,7 +2375,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
       if (orig_child_bindings != new_child_bindings &&
           orig_child_bindings.size() == sub.bindings.size() &&
           new_child_bindings.size() == sub.bindings.size()) {
-        std::unordered_map<ColumnBinding, size_t> orig_pos;
+        ankerl::unordered_dense::map<ColumnBinding, size_t> orig_pos;
         orig_pos.reserve(orig_child_bindings.size());
         for (size_t i = 0; i < orig_child_bindings.size(); ++i) {
           orig_pos.emplace(orig_child_bindings[i], i);

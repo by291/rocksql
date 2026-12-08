@@ -14,8 +14,9 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "common/status.hpp"
@@ -26,7 +27,7 @@
 
 namespace rocksql::planner_detail {
 
-using SlotMap = std::unordered_map<ColumnBinding, uint32_t>;
+using SlotMap = ankerl::unordered_dense::map<ColumnBinding, uint32_t>;
 
 // Immutable lowering environment threaded recursively through physical
 // optimization and expression slot resolution so nested `BoundSubqueryExpr`

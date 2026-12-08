@@ -18,8 +18,9 @@
 
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
@@ -63,7 +64,7 @@ struct ColumnStatSource {
 
 // Position-independent logical column statistics lookup keyed by
 // `ColumnBinding` (used by logical optimizer passes before physical lowering).
-using LogicalColumnStatMap = std::unordered_map<ColumnBinding, ColumnStatSource>;
+using LogicalColumnStatMap = ankerl::unordered_dense::map<ColumnBinding, ColumnStatSource>;
 
 // Per-join metadata passed into `EstimateJoinStep*` and
 // `EstimateLogicalJoinBaseline` to support MVCC-safe FK-PK join cardinality
@@ -91,8 +92,8 @@ struct PhysicalCteStats {
 // Strictly separated physical CTE and recursive working-table stats maps so
 // materialized recursive CTEs sharing `cte_id` never collide.
 struct PhysicalCteStatsMap {
-  std::unordered_map<uint64_t, PhysicalCteStats> cte_producers;
-  std::unordered_map<uint64_t, PhysicalCteStats> work_table_producers;
+  ankerl::unordered_dense::map<uint64_t, PhysicalCteStats> cte_producers;
+  ankerl::unordered_dense::map<uint64_t, PhysicalCteStats> work_table_producers;
 };
 
 class CostModel {

@@ -39,10 +39,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
@@ -167,11 +167,11 @@ std::unique_ptr<BoundExpr> LiftExprForOuterDepth(const BoundExpr& expr,
 
 std::unique_ptr<BoundExpr> SubstituteSubqueryOuterBindings(
     std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
-    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping);
+    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>& mapping);
 
 void SubstituteSelectOuterBindings(
     BoundSelect* sel, uint32_t target_depth,
-    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping) {
+    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>& mapping) {
   if (sel == nullptr) {
     return;
   }
@@ -186,7 +186,7 @@ void SubstituteSelectOuterBindings(
 
 std::unique_ptr<BoundExpr> SubstituteSubqueryOuterBindings(
     std::unique_ptr<BoundExpr> expr, uint32_t target_depth,
-    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping) {
+    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>& mapping) {
   TransformBoundExpr(
       expr, [target_depth, &mapping](std::unique_ptr<BoundExpr>& slot) {
         if (slot->kind == BoundExprKind::OUTER_COLUMN_REF) {
@@ -222,7 +222,7 @@ namespace optimizer_detail {
 
 std::unique_ptr<BoundExpr> SubstituteColumnBindings(
     std::unique_ptr<BoundExpr> expr,
-    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping) {
+    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>& mapping) {
   TransformBoundExpr(expr, [&mapping](std::unique_ptr<BoundExpr>& slot) {
     if (slot->kind == BoundExprKind::COLUMN_REF) {
       const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
@@ -263,9 +263,9 @@ namespace {
 // referenced by `expr` using stable `ColumnBinding` identity.
 std::pair<bool, bool> ClassifySides(
     const BoundExpr* expr,
-    const std::unordered_set<ColumnBinding>& left_bindings,
-    const std::unordered_set<ColumnBinding>& right_bindings) {
-  std::unordered_set<ColumnBinding> refs;
+    const ankerl::unordered_dense::set<ColumnBinding>& left_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>& right_bindings) {
+  ankerl::unordered_dense::set<ColumnBinding> refs;
   CollectReferencedBindings(expr, &refs);
 
   bool uses_left = false;
@@ -292,7 +292,7 @@ bool ProjectionContainsVolatile(const LogicalProjection& proj) noexcept {
 // Forward to `optimizer_detail::IsCongruentForSqlEquality`.
 bool IsCongruentForSqlEquality(
     const BoundExpr* expr,
-    const std::unordered_set<ColumnBinding>& non_exact_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& non_exact_bindings) noexcept {
   return optimizer_detail::IsCongruentForSqlEquality(expr, non_exact_bindings);
 }
 
@@ -708,9 +708,9 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
                                     changed);
   }
 
-  const std::unordered_set<ColumnBinding> left_bindings(
+  const ankerl::unordered_dense::set<ColumnBinding> left_bindings(
       join->children[0]->bindings.begin(), join->children[0]->bindings.end());
-  const std::unordered_set<ColumnBinding> right_bindings(
+  const ankerl::unordered_dense::set<ColumnBinding> right_bindings(
       join->children[1]->bindings.begin(), join->children[1]->bindings.end());
   const bool had_on_cond = (join->condition != nullptr);
   const JoinType prev_join_type = join->join_type;
@@ -822,7 +822,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
       const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
                             optimizer_detail::ExprHasSubquery(p.get()) ||
                             optimizer_detail::MayRaiseRuntimeError(p.get());
-      std::unordered_set<ColumnBinding> refs;
+      ankerl::unordered_dense::set<ColumnBinding> refs;
       CollectReferencedBindings(p.get(), &refs);
       const bool uses_mark =
           (join->join_type == JoinType::MARK && mark_b.IsValid() &&
@@ -967,7 +967,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           MarkChanged(changed);
         }
 
-        std::unordered_map<ColumnBinding, const BoundExpr*> proj_map;
+        ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> proj_map;
         proj_map.reserve(proj.bindings.size());
         for (size_t i = 0;
              i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
@@ -1028,7 +1028,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         // Cross-boundary derived table (`AGGREGATE`/`UNION`/`SET_OP`/
         // `DISTINCT`/`CTE_ANCHOR`): single left-to-right pass preserving exact
         // fault, volatility, and subquery guard order.
-        const std::unordered_set<ColumnBinding> sub_binding_set(
+        const ankerl::unordered_dense::set<ColumnBinding> sub_binding_set(
             sub->bindings.begin(), sub->bindings.end());
         bool saw_unsafe = has_above_guard;
 
@@ -1047,7 +1047,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
             continue;
           }
 
-          std::unordered_set<ColumnBinding> refs;
+          ankerl::unordered_dense::set<ColumnBinding> refs;
           CollectReferencedBindings(p.get(), &refs);
           bool all_local = !refs.empty();
           for (const ColumnBinding& b : refs) {
@@ -1080,7 +1080,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       // inside correlated subqueries appearing in `to_forward`).
       std::vector<std::unique_ptr<BoundExpr>> inner_col_refs;
       inner_col_refs.reserve(inner_bindings.size());
-      std::unordered_map<ColumnBinding, const BoundExpr*> sub_map;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> sub_map;
       sub_map.reserve(sub->bindings.size());
 
       for (size_t i = 0; i < sub->bindings.size(); ++i) {
@@ -1125,7 +1125,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       // Single left-to-right pass: push only pure, fault-free, non-volatile,
       // subquery-free, SQL-equality-congruent conjuncts below `LogicalDistinct`
       // and never push later predicates past an earlier unsafe guard.
-      std::unordered_set<ColumnBinding> non_exact_cols;
+      ankerl::unordered_dense::set<ColumnBinding> non_exact_cols;
       for (size_t i = 0; i < node->bindings.size() && i < node->schema.size();
            ++i) {
         if (!IsExactFdType(node->schema[i].type)) {
@@ -1179,7 +1179,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       //   2. the conjunct is non-volatile and contains no subqueries, AND
       //   3. every column referenced by the conjunct is a direct column ref in
       //      `partition_by` (and at least one column is referenced).
-      std::unordered_set<ColumnBinding> part_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> part_bindings;
       for (const auto& p : win.partition_by) {
         if (p != nullptr && p->kind == BoundExprKind::COLUMN_REF) {
           const auto& ref = static_cast<const BoundColumnRefExpr&>(*p);
@@ -1197,7 +1197,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                         !optimizer_detail::ExprHasVolatile(pred.get()) &&
                         !optimizer_detail::ExprHasSubquery(pred.get());
         if (can_push) {
-          std::unordered_set<ColumnBinding> refs;
+          ankerl::unordered_dense::set<ColumnBinding> refs;
           VisitBoundExpr(*pred, [&](const BoundExpr& n) {
             if (n.kind == BoundExprKind::COLUMN_REF) {
               refs.insert(static_cast<const BoundColumnRefExpr&>(n).binding);
@@ -1242,8 +1242,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       // Identical partition-boundary rule to `LogicalWindow`: only non-volatile
       // subquery-free predicates referencing strictly `partition_by` columns
       // (and SQL-equality-congruent for non-exact types) may push below.
-      std::unordered_set<ColumnBinding> part_bindings;
-      std::unordered_set<ColumnBinding> non_exact_part;
+      ankerl::unordered_dense::set<ColumnBinding> part_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> non_exact_part;
       for (const auto& p : ptn.partition_by) {
         if (p != nullptr && p->kind == BoundExprKind::COLUMN_REF) {
           const auto& ref = static_cast<const BoundColumnRefExpr&>(*p);
@@ -1264,7 +1264,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                         !optimizer_detail::ExprHasVolatile(pred.get()) &&
                         !optimizer_detail::ExprHasSubquery(pred.get());
         if (can_push) {
-          std::unordered_set<ColumnBinding> refs;
+          ankerl::unordered_dense::set<ColumnBinding> refs;
           VisitBoundExpr(*pred, [&](const BoundExpr& n) {
             if (n.kind == BoundExprKind::COLUMN_REF) {
               refs.insert(static_cast<const BoundColumnRefExpr&>(n).binding);
@@ -1318,7 +1318,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       // grouping set. A column omitted by any grouping set (e.g. `()` in
       // `ROLLUP`) receives NULL-padded summary rows and MUST NOT have filters
       // pushed below `LogicalAggregate`.
-      std::unordered_set<size_t> common_gb_indices;
+      ankerl::unordered_dense::set<size_t> common_gb_indices;
       if (agg.grouping_sets.empty()) {
         for (size_t i = 0; i < agg.group_by.size(); ++i) {
           common_gb_indices.insert(i);
@@ -1327,7 +1327,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         common_gb_indices.insert(agg.grouping_sets[0].begin(),
                                  agg.grouping_sets[0].end());
         for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
-          std::unordered_set<size_t> cur(agg.grouping_sets[s].begin(),
+          ankerl::unordered_dense::set<size_t> cur(agg.grouping_sets[s].begin(),
                                          agg.grouping_sets[s].end());
           for (auto it = common_gb_indices.begin();
                it != common_gb_indices.end();) {
@@ -1343,8 +1343,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       // Map eligible common `group_by` output bindings -> child expressions,
       // tracking non-exact types (`FLOAT8`, `INTERVAL`, `JSONB`) separately so
       // representation-sensitive predicates stay above `LogicalAggregate`.
-      std::unordered_map<ColumnBinding, const BoundExpr*> gb_map;
-      std::unordered_set<ColumnBinding> non_exact_gb;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> gb_map;
+      ankerl::unordered_dense::set<ColumnBinding> non_exact_gb;
 
       for (size_t idx : common_gb_indices) {
         if (idx >= agg.group_by.size() || idx >= agg.bindings.size()) {
@@ -1383,7 +1383,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         //   4. SQL-equality congruent over any non-exact grouping columns.
         bool can_push = !saw_unsafe && !p_unsafe && !gb_map.empty();
         if (can_push) {
-          std::unordered_set<ColumnBinding> refs;
+          ankerl::unordered_dense::set<ColumnBinding> refs;
           CollectReferencedBindings(pred.get(), &refs);
           if (refs.empty()) {
             can_push = false;
@@ -1450,9 +1450,9 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                                          std::move(incoming_preds), changed);
       }
 
-      const std::unordered_set<ColumnBinding> left_bindings(
+      const ankerl::unordered_dense::set<ColumnBinding> left_bindings(
           dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> right_bindings(
+      const ankerl::unordered_dense::set<ColumnBinding> right_bindings(
           dj.children[1]->bindings.begin(), dj.children[1]->bindings.end());
 
       std::vector<std::unique_ptr<BoundExpr>> left_push;
@@ -1465,7 +1465,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
                               optimizer_detail::ExprHasSubquery(p.get()) ||
                               optimizer_detail::MayRaiseRuntimeError(p.get());
-        std::unordered_set<ColumnBinding> refs;
+        ankerl::unordered_dense::set<ColumnBinding> refs;
         CollectReferencedBindings(p.get(), &refs);
         const bool uses_mark =
             (dj.join_type == JoinType::MARK && dj.mark_binding.IsValid() &&
@@ -1597,8 +1597,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                                                  : nullptr,
                                 &site_info[s].raw_conjs);
 
-            std::unordered_map<ColumnBinding, const BoundExpr*> scan_to_prod;
-            const std::unordered_set<ColumnBinding> scan_binding_set(
+            ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> scan_to_prod;
+            const ankerl::unordered_dense::set<ColumnBinding> scan_binding_set(
                 sites[s].scan->bindings.begin(), sites[s].scan->bindings.end());
             scan_to_prod.reserve(prod_refs.size());
             for (size_t i = 0; i < prod_refs.size(); ++i) {
@@ -1624,7 +1624,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                 continue;
               }
 
-              std::unordered_set<ColumnBinding> refs;
+              ankerl::unordered_dense::set<ColumnBinding> refs;
               CollectReferencedBindings(c, &refs);
               bool all_scan_cols = !refs.empty();
               for (const ColumnBinding& b : refs) {
@@ -1689,7 +1689,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           if (!hoisted_preds.empty()) {
             MarkChanged(changed);
             for (size_t s = 0; s < sites.size(); ++s) {
-              std::unordered_set<size_t> remove_indices;
+              ankerl::unordered_dense::set<size_t> remove_indices;
               for (size_t k = 0; k < site_info[s].remapped_safe.size(); ++k) {
                 const BoundExpr* rem = site_info[s].remapped_safe[k].get();
                 for (const auto& h : hoisted_preds) {
@@ -1758,7 +1758,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                                          std::move(incoming_preds), changed);
       }
 
-      const std::unordered_set<ColumnBinding> out_binding_set(
+      const ankerl::unordered_dense::set<ColumnBinding> out_binding_set(
           node->bindings.begin(), node->bindings.end());
       std::vector<std::unique_ptr<BoundExpr>> pushable;
       std::vector<std::unique_ptr<BoundExpr>> keep_above;
@@ -1780,7 +1780,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           continue;
         }
 
-        std::unordered_set<ColumnBinding> refs;
+        ankerl::unordered_dense::set<ColumnBinding> refs;
         CollectReferencedBindings(p.get(), &refs);
         bool all_local = !refs.empty();
         for (const ColumnBinding& b : refs) {
@@ -1805,7 +1805,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         if (!pushable.empty()) {
           std::vector<std::unique_ptr<BoundExpr>> ch_refs;
           ch_refs.reserve(ch->bindings.size());
-          std::unordered_map<ColumnBinding, const BoundExpr*> remap;
+          ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
           remap.reserve(node->bindings.size());
           for (size_t i = 0; i < node->bindings.size(); ++i) {
             ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
@@ -1867,9 +1867,9 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
                                          std::move(incoming_preds), changed);
       }
 
-      const std::unordered_set<ColumnBinding> out_binding_set(
+      const ankerl::unordered_dense::set<ColumnBinding> out_binding_set(
           node->bindings.begin(), node->bindings.end());
-      std::unordered_set<ColumnBinding> non_exact_cols;
+      ankerl::unordered_dense::set<ColumnBinding> non_exact_cols;
       for (size_t i = 0; i < node->bindings.size() && i < node->schema.size();
            ++i) {
         if (!IsExactFdType(node->schema[i].type)) {
@@ -1891,7 +1891,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         bool can_push = !saw_unsafe && !p_unsafe &&
                         IsCongruentForSqlEquality(p.get(), non_exact_cols);
         if (can_push) {
-          std::unordered_set<ColumnBinding> refs;
+          ankerl::unordered_dense::set<ColumnBinding> refs;
           CollectReferencedBindings(p.get(), &refs);
           if (refs.empty()) {
             can_push = false;
@@ -1924,7 +1924,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         if (!pushable.empty()) {
           std::vector<std::unique_ptr<BoundExpr>> ch_refs;
           ch_refs.reserve(ch->bindings.size());
-          std::unordered_map<ColumnBinding, const BoundExpr*> remap;
+          ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
           remap.reserve(node->bindings.size());
           for (size_t i = 0; i < node->bindings.size(); ++i) {
             ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
@@ -1977,7 +1977,7 @@ namespace optimizer_detail {
 
 bool IsCongruentForSqlEquality(
     const BoundExpr* expr,
-    const std::unordered_set<ColumnBinding>& non_exact_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& non_exact_bindings) noexcept {
   if (expr == nullptr || non_exact_bindings.empty()) {
     return true;
   }

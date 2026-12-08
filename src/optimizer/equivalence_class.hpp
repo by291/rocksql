@@ -36,8 +36,9 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "common/type.hpp"
@@ -59,7 +60,7 @@ struct EcRangeBound {
 struct EquivalenceClass {
   LogicalType member_type{TypeId::INVALID};
   std::vector<ColumnBinding> members;
-  std::unordered_map<ColumnBinding, std::string> member_names;
+  ankerl::unordered_dense::map<ColumnBinding, std::string> member_names;
   std::vector<Value> constants;
   std::optional<EcRangeBound> lower_bound;  // tightest `col > C` or `col >= C`
   std::optional<EcRangeBound> upper_bound;  // tightest `col < C` or `col <= C`
@@ -133,7 +134,7 @@ class EquivalenceClassSet {
   void MergeUpperBound(size_t root_id, const EcRangeBound& bound);
   void CheckClassContradiction(size_t root_id);
 
-  std::unordered_map<ColumnBinding, size_t> binding_to_id_;
+  ankerl::unordered_dense::map<ColumnBinding, size_t> binding_to_id_;
   mutable std::vector<size_t> parent_;
   std::vector<EquivalenceClass> classes_;
 };

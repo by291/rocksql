@@ -18,10 +18,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
@@ -40,7 +40,7 @@ void FilterExtendedStatsForTable(const TableCatalogEntry& table,
     stats->extended_stats.clear();
     return;
   }
-  std::unordered_set<uint32_t> visible_ids;
+  ankerl::unordered_dense::set<uint32_t> visible_ids;
   visible_ids.reserve(table.extended_stats.size());
   for (const ExtendedStatDef& def : table.extended_stats) {
     visible_ids.insert(def.stat_id);
@@ -239,7 +239,7 @@ struct McvClause {
 
 bool EvalMcvAtomOnTuple(
     const McvAtom& atom,
-    const std::unordered_map<uint32_t, size_t>& cid_to_slot,
+    const ankerl::unordered_dense::map<uint32_t, size_t>& cid_to_slot,
     const std::vector<Value>& tuple_vals) {
   const auto it = cid_to_slot.find(atom.col_id);
   if (it == cid_to_slot.end() || it->second >= tuple_vals.size()) {
@@ -283,7 +283,7 @@ bool EvalMcvAtomOnTuple(
 
 bool EvalMcvClauseOnTuple(
     const McvClause& clause,
-    const std::unordered_map<uint32_t, size_t>& cid_to_slot,
+    const ankerl::unordered_dense::map<uint32_t, size_t>& cid_to_slot,
     const std::vector<Value>& tuple_vals) {
   for (const McvAtom& atom : clause.or_atoms) {
     if (EvalMcvAtomOnTuple(atom, cid_to_slot, tuple_vals)) {
@@ -299,7 +299,7 @@ bool EvalMcvClauseOnTuple(
 double EvaluateMcvSelectivity(const ExtendedStatData& ext,
                               const std::vector<const McvClause*>& clauses,
                               double simple_sel) {
-  std::unordered_map<uint32_t, size_t> cid_to_slot;
+  ankerl::unordered_dense::map<uint32_t, size_t> cid_to_slot;
   cid_to_slot.reserve(ext.col_ids.size());
   for (size_t i = 0; i < ext.col_ids.size(); ++i) {
     cid_to_slot.emplace(ext.col_ids[i], i);
@@ -410,7 +410,7 @@ double EstimateSingleScanMultiColGroup(
   // Check for contradictory constant equalities on the same `col_id` inside
   // `items` (e.g. `a = 1 AND a = 2`).
   {
-    std::unordered_map<uint32_t, const Value*> eq_seen;
+    ankerl::unordered_dense::map<uint32_t, const Value*> eq_seen;
     for (const TableClauseItem& it : items) {
       if (it.is_equality && it.col_ids.size() == 1 && it.eq_const.has_value()) {
         const uint32_t cid = it.col_ids[0];
@@ -428,7 +428,7 @@ double EstimateSingleScanMultiColGroup(
   // ---------------------------------------------------------------------------
   if (sel_cfg.enable_extended_stats && tbl_stats != nullptr &&
       !tbl_stats->extended_stats.empty()) {
-    std::unordered_set<uint32_t> used_mcv_stat_ids;
+    ankerl::unordered_dense::set<uint32_t> used_mcv_stat_ids;
 
     while (true) {
       const ExtendedStatData* best_ext = nullptr;
@@ -441,12 +441,12 @@ double EstimateSingleScanMultiColGroup(
         if (ext.mcv.empty() || used_mcv_stat_ids.contains(ext.stat_id)) {
           continue;
         }
-        std::unordered_set<uint32_t> ext_cids(ext.col_ids.begin(),
+        ankerl::unordered_dense::set<uint32_t> ext_cids(ext.col_ids.begin(),
                                               ext.col_ids.end());
 
         std::vector<size_t> matched_items;
         std::vector<size_t> matched_priors;
-        std::unordered_set<uint32_t> covered_cols;
+        ankerl::unordered_dense::set<uint32_t> covered_cols;
 
         for (size_t i = 0; i < n_items; ++i) {
           if (item_consumed[i] || items[i].mcv_clauses.empty() ||
@@ -548,9 +548,9 @@ double EstimateSingleScanMultiColGroup(
     // Any equality-constrained column (unpaid, prior pinned, or MCV-consumed)
     // can serve as a determinant `A`; only unpaid equalities can be reduced as
     // dependent `b`.
-    std::unordered_set<uint32_t> all_eq_cols;
-    std::unordered_map<uint32_t, std::vector<size_t>> unpaid_eq_items;
-    std::unordered_map<uint32_t, double> unpaid_eq_sel;
+    ankerl::unordered_dense::set<uint32_t> all_eq_cols;
+    ankerl::unordered_dense::map<uint32_t, std::vector<size_t>> unpaid_eq_items;
+    ankerl::unordered_dense::map<uint32_t, double> unpaid_eq_sel;
 
     for (size_t i = 0; i < n_items; ++i) {
       if (items[i].is_equality && items[i].col_ids.size() == 1) {
@@ -615,15 +615,15 @@ double EstimateSingleScanMultiColGroup(
                   return a.dep < b.dep;
                 });
 
-      std::unordered_map<uint32_t, std::vector<uint32_t>> dep_edges;
-      std::unordered_set<uint32_t> reduced_deps;
-      std::unordered_set<uint32_t> dep_roots;
+      ankerl::unordered_dense::map<uint32_t, std::vector<uint32_t>> dep_edges;
+      ankerl::unordered_dense::set<uint32_t> reduced_deps;
+      ankerl::unordered_dense::set<uint32_t> dep_roots;
 
       auto would_create_cycle = [&](const std::vector<uint32_t>& det,
                                     uint32_t dep) -> bool {
         // Adding `det -> dep` creates a cycle iff `dep` can already reach any
         // `d in det` following `dep -> det` reverse edges (`dep_edges`).
-        std::unordered_set<uint32_t> visited;
+        ankerl::unordered_dense::set<uint32_t> visited;
         std::vector<uint32_t> stack(det.begin(), det.end());
         while (!stack.empty()) {
           const uint32_t cur = stack.back();
@@ -691,7 +691,7 @@ double EstimateSingleScanMultiColGroup(
   // ---------------------------------------------------------------------------
   // Stage 3: Exponential Backoff Fallback (Unconsumed Per-Column Factors)
   // ---------------------------------------------------------------------------
-  std::unordered_map<uint32_t, double> unpaid_by_col;
+  ankerl::unordered_dense::map<uint32_t, double> unpaid_by_col;
   std::vector<double> multi_col_unpaid;
   for (size_t i = 0; i < n_items; ++i) {
     if (item_consumed[i]) {
@@ -731,7 +731,7 @@ double EstimateSingleScanMultiColGroup(
       if (sel_cfg.enable_extended_stats && tbl_stats != nullptr &&
           !tbl_stats->extended_stats.empty() && n_priors >= 2) {
         // 1. Greedy prior-only MCV cover.
-        std::unordered_set<uint32_t> prior_mcv_used;
+        ankerl::unordered_dense::set<uint32_t> prior_mcv_used;
         while (true) {
           const ExtendedStatData* best_ext = nullptr;
           std::vector<size_t> best_priors;
@@ -740,7 +740,7 @@ double EstimateSingleScanMultiColGroup(
                 prior_mcv_used.contains(ext.stat_id)) {
               continue;
             }
-            std::unordered_set<uint32_t> ext_cids(ext.col_ids.begin(),
+            ankerl::unordered_dense::set<uint32_t> ext_cids(ext.col_ids.begin(),
                                                   ext.col_ids.end());
             std::vector<size_t> covered;
             for (size_t p = 0; p < n_priors; ++p) {
@@ -767,14 +767,14 @@ double EstimateSingleScanMultiColGroup(
 
         // 2. Prior-only functional dependency cover (both dependent and root
         //    determinant priors are already paid in the upstream scan).
-        std::unordered_map<uint32_t, size_t> unconsumed_prior_by_col;
+        ankerl::unordered_dense::map<uint32_t, size_t> unconsumed_prior_by_col;
         for (size_t p = 0; p < n_priors; ++p) {
           if (!prior_consumed[p]) {
             unconsumed_prior_by_col.emplace(priors[p].col_id, p);
           }
         }
         if (unconsumed_prior_by_col.size() >= 2) {
-          std::unordered_set<uint32_t> prior_eq_cols;
+          ankerl::unordered_dense::set<uint32_t> prior_eq_cols;
           for (size_t p = 0; p < n_priors; ++p) {
             prior_eq_cols.insert(priors[p].col_id);
           }
@@ -929,7 +929,7 @@ bool TryExtractMcvClauseT(const typename Traits::Expr::Expr* expr,
     }
     uint64_t common_scan = 0;
     uint32_t common_tid = 0;
-    std::unordered_set<uint32_t> cid_set;
+    ankerl::unordered_dense::set<uint32_t> cid_set;
     McvClause combined;
 
     // Flatten nested OR branches up to 128 atoms.
@@ -1006,7 +1006,7 @@ bool TryExtractSingleScanExprColsT(const typename Traits::Expr::Expr* expr,
   uint64_t scan_id = 0;
   uint32_t tid = 0;
   bool valid = true;
-  std::unordered_set<uint32_t> cids;
+  ankerl::unordered_dense::set<uint32_t> cids;
 
   ET::Visit(*expr, [&](const typename ET::Expr& e) {
     if (!valid || e.kind != ET::Kind::COLUMN_REF) {
@@ -1149,7 +1149,7 @@ double EstimateAndConjunctsSelectivityT(
     std::vector<McvClause> raw_mcv_clauses;
   };
 
-  std::unordered_map<typename Traits::Key, RangeGroupAccum> intervals;
+  ankerl::unordered_dense::map<typename Traits::Key, RangeGroupAccum> intervals;
   std::vector<const typename ET::Expr*> non_range_conjuncts;
   non_range_conjuncts.reserve(conjuncts.size());
 
@@ -1191,10 +1191,10 @@ double EstimateAndConjunctsSelectivityT(
     uint32_t table_id = 0;
     const TableStats* tbl_stats = nullptr;
     std::vector<TableClauseItem> items;
-    std::unordered_set<uint32_t> constrained_col_ids;
+    ankerl::unordered_dense::set<uint32_t> constrained_col_ids;
   };
 
-  std::unordered_map<uint64_t, ScanGroup> scan_groups;
+  ankerl::unordered_dense::map<uint64_t, ScanGroup> scan_groups;
   double ungrouped_sel = 1.0;
 
   auto get_or_create_group = [&](uint64_t scan_id, uint32_t tid,
@@ -1299,7 +1299,7 @@ double EstimateAndConjunctsSelectivityT(
   double grouped_sel = 1.0;
   for (const auto& [scan_id, sg] : scan_groups) {
     std::vector<PinnedPriorItem> priors;
-    std::unordered_set<uint32_t> seen_prior_cids;
+    ankerl::unordered_dense::set<uint32_t> seen_prior_cids;
 
     Traits::ForEachSource(col_sources, [&](const ColumnStatSource& src) {
       if (src.scan_instance_id != scan_id || src.table_id != sg.table_id ||
@@ -1635,6 +1635,5 @@ double EstimateAndConjunctsSelectivityLogical(
   return EstimateAndConjunctsSelectivityT<LogicalColLookup>(
       conjuncts, col_sources, sel_cfg);
 }
-
 
 }  // namespace rocksql::optimizer_detail

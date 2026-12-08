@@ -61,10 +61,10 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/type.hpp"
@@ -93,7 +93,7 @@ struct CteDomainInfo {
   std::vector<ColumnSchema> d_schema;
 };
 
-using CteDomainMap = std::unordered_map<uint64_t, CteDomainInfo>;
+using CteDomainMap = ankerl::unordered_dense::map<uint64_t, CteDomainInfo>;
 
 struct PushedPlan {
   std::unique_ptr<LogicalPlanNode> plan;
@@ -122,7 +122,7 @@ struct PushedPlan {
 // Uncorrelated subtrees are always pushable (via `CROSS JOIN D`).
 [[nodiscard]] bool CanPushDependentJoin(
     const LogicalPlanNode* node,
-    const std::unordered_set<uint64_t>& widened_ctes) {
+    const ankerl::unordered_dense::set<uint64_t>& widened_ctes) {
   if (node == nullptr) {
     return false;
   }
@@ -233,7 +233,7 @@ struct PushedPlan {
         return false;
       }
       if (prod_corr) {
-        std::unordered_set<uint64_t> next_widened = widened_ctes;
+        ankerl::unordered_dense::set<uint64_t> next_widened = widened_ctes;
         next_widened.insert(anc.cte_id);
         return CanPushDependentJoin(anc.children[1].get(), next_widened);
       }
@@ -1311,7 +1311,7 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
       RewriteOuterRefsInExprImpl(expr_clone, /*target_depth=*/1,
                                  /*corr_map=*/nullptr,
                                  /*decrement_deeper=*/true);
-      std::unordered_map<ColumnBinding, const BoundExpr*> sub_map;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> sub_map;
       sub_map.emplace(exposed_b, expr_clone.get());
       if (dj->condition != nullptr) {
         dj->condition = optimizer_detail::SubstituteColumnBindings(
@@ -1425,14 +1425,14 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
     }
 
     // Collect `base` bindings referenced in `pulled_pred`.
-    std::unordered_set<ColumnBinding> base_binding_set(base->bindings.begin(),
+    ankerl::unordered_dense::set<ColumnBinding> base_binding_set(base->bindings.begin(),
                                                        base->bindings.end());
-    std::unordered_map<ColumnBinding, ColumnSchema> base_schema_map;
+    ankerl::unordered_dense::map<ColumnBinding, ColumnSchema> base_schema_map;
     for (size_t i = 0; i < base->bindings.size(); ++i) {
       base_schema_map.emplace(base->bindings[i], base->schema[i]);
     }
 
-    std::unordered_set<ColumnBinding> pulled_refs;
+    ankerl::unordered_dense::set<ColumnBinding> pulled_refs;
     CollectReferencedBindings(pulled_pred.get(), &pulled_refs);
 
     std::vector<ColumnBinding> needed_base_cols;
@@ -1448,7 +1448,7 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
     const std::vector<ColumnBinding> orig_t2_bindings =
         dj->children[1]->bindings;
 
-    std::unordered_map<ColumnBinding, ColumnRefTemplate> inner_remap;
+    ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate> inner_remap;
     bool added_extra_cols = false;
 
     std::unique_ptr<LogicalPlanNode> right_below;
@@ -1459,7 +1459,7 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
       new_exprs.reserve(proj_node->expressions.size() + needed_base_cols.size());
 
       // Check which `needed_base_cols` are already directly exposed by `proj`.
-      std::unordered_map<ColumnBinding, size_t> direct_exposed_pos;
+      ankerl::unordered_dense::map<ColumnBinding, size_t> direct_exposed_pos;
       for (size_t i = 0; i < proj_node->expressions.size(); ++i) {
         RewriteOuterRefsInExprImpl(proj_node->expressions[i], /*target_depth=*/1,
                                    /*corr_map=*/nullptr,
@@ -1573,7 +1573,7 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
     return true;
   }
 
-  std::unordered_set<ColumnBinding> t1_set(t1->bindings.begin(),
+  ankerl::unordered_dense::set<ColumnBinding> t1_set(t1->bindings.begin(),
                                            t1->bindings.end());
   for (const ColumnBinding& b : corr) {
     if (!t1_set.contains(b)) {
@@ -1651,7 +1651,7 @@ std::unique_ptr<LogicalPlanNode> UnnestDependentJoin(
   }
 
   // Verify every depth-1 correlation binding exists in `T1->bindings`.
-  std::unordered_map<ColumnBinding, size_t> t1_pos;
+  ankerl::unordered_dense::map<ColumnBinding, size_t> t1_pos;
   t1_pos.reserve(dj->children[0]->bindings.size());
   for (size_t i = 0; i < dj->children[0]->bindings.size(); ++i) {
     t1_pos.emplace(dj->children[0]->bindings[i], i);
@@ -1795,7 +1795,7 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
 
     if (dj->join_type != JoinType::RIGHT && dj->join_type != JoinType::FULL &&
         !dj->children.empty() && dj->children[0] != nullptr) {
-      std::unordered_set<ColumnBinding> left_bindings(
+      ankerl::unordered_dense::set<ColumnBinding> left_bindings(
           dj->children[0]->bindings.begin(), dj->children[0]->bindings.end());
 
       std::vector<std::unique_ptr<BoundExpr>> conjs;
@@ -1810,7 +1810,7 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
         }
         if (!ContainsSubqueryExpr(c.get()) &&
             !ExprHasOuterRefAtMinDepth(c.get(), /*min_depth=*/1)) {
-          std::unordered_set<ColumnBinding> refs;
+          ankerl::unordered_dense::set<ColumnBinding> refs;
           CollectReferencedBindings(c.get(), &refs);
           if (!refs.empty() &&
               std::all_of(refs.begin(), refs.end(), [&](const ColumnBinding& b) {
@@ -2033,7 +2033,7 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
         sub.sub_kind == SubqueryKind::EXISTS) {
       return false;
     }
-    std::unordered_set<ColumnBinding> test_refs;
+    ankerl::unordered_dense::set<ColumnBinding> test_refs;
     CollectReferencedBindings(sub.test_expr.get(), &test_refs);
     if (test_refs.empty() &&
         !ExprHasOuterRefAtMinDepth(sub.test_expr.get(), /*min_depth=*/1)) {
@@ -2669,7 +2669,7 @@ bool IsConstOneIntExpr(const BoundExpr* expr) noexcept {
 // Clones `expr` while substituting any `BoundColumnRefExpr` present in `subst`.
 std::unique_ptr<BoundExpr> SubstituteProjectionBindings(
     const BoundExpr* expr,
-    const std::unordered_map<ColumnBinding, const BoundExpr*>& subst) {
+    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>& subst) {
   if (expr == nullptr) {
     return nullptr;
   }
@@ -2786,7 +2786,7 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
 
   // 4. Optional `InnerProjection` immediately below `LogicalSort`.
   const LogicalProjection* inner_proj = nullptr;
-  std::unordered_map<ColumnBinding, const BoundExpr*> inner_subst;
+  ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> inner_subst;
   if (cur->kind == LogicalPlanKind::PROJECTION) {
     inner_proj = static_cast<const LogicalProjection*>(cur);
     if (inner_proj->children.empty() || inner_proj->children[0] == nullptr) {
@@ -2831,14 +2831,14 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
     return std::nullopt;
   }
 
-  std::unordered_set<ColumnBinding> base_rhs_bindings(
+  ankerl::unordered_dense::set<ColumnBinding> base_rhs_bindings(
       base_rhs->bindings.begin(), base_rhs->bindings.end());
 
   auto expr_uses_only_base_rhs = [&](const BoundExpr* expr) -> bool {
     if (expr == nullptr || ExprHasOuterRefAtMinDepth(expr, 1)) {
       return false;
     }
-    std::unordered_set<ColumnBinding> refs;
+    ankerl::unordered_dense::set<ColumnBinding> refs;
     CollectReferencedBindings(expr, &refs);
     for (const ColumnBinding& b : refs) {
       if (!base_rhs_bindings.contains(b)) {

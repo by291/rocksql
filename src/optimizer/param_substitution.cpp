@@ -32,9 +32,10 @@
 #include <memory>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
@@ -242,7 +243,7 @@ Status SubstituteInCheckConstraints(std::vector<BoundCheckConstraint>& checks,
 // -----------------------------------------------------------------------------
 
 using TableByIdMap =
-    std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>;
+    ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableCatalogEntry>>;
 
 void RecordTable(const std::shared_ptr<const TableCatalogEntry>& tbl,
                  TableByIdMap* out) {

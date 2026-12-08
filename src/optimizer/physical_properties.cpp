@@ -13,10 +13,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "optimizer/optimizer.hpp"
 #include "optimizer/outer_join_simplify.hpp"
@@ -530,7 +530,7 @@ OrderSpec MapRequiredOrderThroughProjection(const LogicalProjection& proj,
     return {};
   }
 
-  std::unordered_map<ColumnBinding, size_t> out_pos;
+  ankerl::unordered_dense::map<ColumnBinding, size_t> out_pos;
   out_pos.reserve(proj.bindings.size());
   for (size_t i = 0; i < proj.bindings.size(); ++i) {
     if (proj.bindings[i].IsValid()) {
@@ -584,7 +584,7 @@ OrderSpec MapRequiredOrderThroughSubquery(const LogicalSubquery& sub,
   const auto& child_bindings = sub.children[0]->bindings;
   const size_t n = std::min(sub.bindings.size(), child_bindings.size());
 
-  std::unordered_map<ColumnBinding, ColumnBinding> sub_to_child;
+  ankerl::unordered_dense::map<ColumnBinding, ColumnBinding> sub_to_child;
   sub_to_child.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     if (sub.bindings[i].IsValid() && child_bindings[i].IsValid()) {
@@ -615,7 +615,7 @@ OrderSpec MapRequiredOrderThroughInljOuter(
   }
 
   const auto& outer_bindings = inlj.children[0]->bindings;
-  std::unordered_set<ColumnBinding> outer_set(outer_bindings.begin(),
+  ankerl::unordered_dense::set<ColumnBinding> outer_set(outer_bindings.begin(),
                                               outer_bindings.end());
 
   for (const OrderKey& req : required.keys) {
@@ -641,10 +641,10 @@ PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get) {
   const size_t n =
       std::min(get.projected_col_indices.size(), get.bindings.size());
 
-  std::unordered_map<uint32_t, ColumnBinding> col_to_binding;
+  ankerl::unordered_dense::map<uint32_t, ColumnBinding> col_to_binding;
   col_to_binding.reserve(n);
 
-  std::unordered_set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
+  ankerl::unordered_dense::set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
                                           table.pk_col_indices.end());
 
   for (size_t i = 0; i < n; ++i) {
@@ -693,9 +693,9 @@ PhysicalProperties DeriveMultiIndexScanProperties(
   const size_t n =
       std::min(scan.projected_col_indices.size(), scan.bindings.size());
 
-  std::unordered_map<uint32_t, ColumnBinding> col_to_binding;
+  ankerl::unordered_dense::map<uint32_t, ColumnBinding> col_to_binding;
   col_to_binding.reserve(n);
-  std::unordered_set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
+  ankerl::unordered_dense::set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
                                           table.pk_col_indices.end());
 
   for (size_t i = 0; i < n; ++i) {
@@ -739,10 +739,10 @@ PhysicalProperties DeriveIndexScanProperties(
   PhysicalProperties props;
   const size_t n = std::min(projected_col_indices.size(), bindings.size());
 
-  std::unordered_map<uint32_t, ColumnBinding> col_to_binding;
+  ankerl::unordered_dense::map<uint32_t, ColumnBinding> col_to_binding;
   col_to_binding.reserve(n);
 
-  std::unordered_set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
+  ankerl::unordered_dense::set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
                                           table.pk_col_indices.end());
 
   for (size_t i = 0; i < n; ++i) {
@@ -855,7 +855,7 @@ PhysicalProperties DeriveIndexScanProperties(
       }
     }
 
-    std::unordered_set<uint32_t> seen_cols;
+    ankerl::unordered_dense::set<uint32_t> seen_cols;
     key_cols.reserve(index_key_count + table.pk_col_indices.size());
     for (const IndexColumnDef& kc : idx.key_columns) {
       key_cols.push_back(KeyColMeta{kc.col_idx, kc.is_desc});
@@ -992,13 +992,13 @@ PhysicalProperties PropagateFilterProperties(
 
     // 2. 3VL null-rejection: any single column whose NULL value guarantees `c`
     //    cannot evaluate to `TRUE` is provably non-NULL after this filter.
-    std::unordered_set<ColumnBinding> refs;
+    ankerl::unordered_dense::set<ColumnBinding> refs;
     CollectReferencedBindings(c, &refs);
     for (const ColumnBinding& b : refs) {
       if (!b.IsValid() || props.non_null_bindings.contains(b)) {
         continue;
       }
-      const std::unordered_set<ColumnBinding> single_target{b};
+      const ankerl::unordered_dense::set<ColumnBinding> single_target{b};
       if (RejectsNulls(*c, single_target)) {
         props.non_null_bindings.insert(b);
       }
@@ -1019,7 +1019,7 @@ PhysicalProperties PropagateProjectionProperties(
     ColumnBinding out_binding;
     LogicalType type{TypeId::INVALID};
   };
-  std::unordered_map<ColumnBinding, std::vector<OutputMapping>> child_to_outs;
+  ankerl::unordered_dense::map<ColumnBinding, std::vector<OutputMapping>> child_to_outs;
 
   for (size_t i = 0; i < n; ++i) {
     const ColumnBinding out_b = proj.bindings[i];
@@ -1118,7 +1118,7 @@ PhysicalProperties PropagateSubqueryProperties(
   const auto& child_bindings = sub.children[0]->bindings;
   const size_t n = std::min(sub.bindings.size(), child_bindings.size());
 
-  std::unordered_map<ColumnBinding, ColumnBinding> child_to_sub;
+  ankerl::unordered_dense::map<ColumnBinding, ColumnBinding> child_to_sub;
   child_to_sub.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     if (child_bindings[i].IsValid() && sub.bindings[i].IsValid()) {
@@ -1447,7 +1447,7 @@ OrderSpec BuildGroupByRequiredOrder(const LogicalAggregate& agg,
   };
   std::vector<GbEntry> entries;
   entries.reserve(agg.group_by.size());
-  std::unordered_set<ColumnBinding> const_out_bindings;
+  ankerl::unordered_dense::set<ColumnBinding> const_out_bindings;
 
   for (size_t i = 0; i < agg.group_by.size(); ++i) {
     const BoundExpr* expr = agg.group_by[i].get();
@@ -1588,7 +1588,7 @@ PhysicalProperties PropagateStreamAggProperties(
   // matched `group_by` output bindings, preserving exact direction and NULL
   // ordering. Stop at the first non-constant child order key not represented
   // in `group_by` (trailing non-group keys collapse inside each group).
-  std::unordered_set<ColumnBinding> emitted;
+  ankerl::unordered_dense::set<ColumnBinding> emitted;
   for (const OrderKey& ck : child_props.order.keys) {
     if (IsBindingConstantInProps(child_props, ck.binding)) {
       continue;

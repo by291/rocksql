@@ -4,7 +4,7 @@
 //
 // Implements Pass 6 (`PruneColumnsInPlan` + `FinalizeCoveringFlags`):
 //   1. `PruneColumnsInPlan`: walks the logical plan top-down tracking the set
-//      of `needed_bindings` (`std::unordered_set<ColumnBinding>`) at each
+//      of `needed_bindings` (`ankerl::unordered_dense::set<ColumnBinding>`) at each
 //      operator boundary, compacting scan outputs (`LogicalGet`,
 //      `LogicalVirtualScan`, `LogicalIndexScan`) and derived
 //      `LogicalSubquery(LogicalProjection)` boundaries directly by binding
@@ -33,10 +33,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
@@ -46,7 +46,7 @@ namespace rocksql {
 namespace {
 
 using CteNeededColsMap =
-    std::unordered_map<uint64_t, std::unordered_set<size_t>>;
+    ankerl::unordered_dense::map<uint64_t, ankerl::unordered_dense::set<size_t>>;
 
 using optimizer_detail::SubtreeHasSubqueryExpr;
 
@@ -179,7 +179,7 @@ struct ColumnPruner {
   CteNeededColsMap cte_needed;
 
   void PruneSubtree(LogicalPlanNode* node,
-                    const std::unordered_set<ColumnBinding>& needed_bindings,
+                    const ankerl::unordered_dense::set<ColumnBinding>& needed_bindings,
                     bool preserve_all) {
   if (node == nullptr) {
     return;
@@ -269,12 +269,12 @@ struct ColumnPruner {
         cte_needed[anc.cte_id];
         PruneSubtree(anc.children[1].get(), needed_bindings, preserve_all);
 
-        std::unordered_set<size_t> used_pos = std::move(cte_needed[anc.cte_id]);
+        ankerl::unordered_dense::set<size_t> used_pos = std::move(cte_needed[anc.cte_id]);
         cte_needed.erase(anc.cte_id);
 
         const std::vector<ColumnBinding> orig_prod_bindings =
             anc.children[0]->bindings;
-        std::unordered_set<ColumnBinding> prod_needed;
+        ankerl::unordered_dense::set<ColumnBinding> prod_needed;
         for (size_t pos : used_pos) {
           if (pos < orig_prod_bindings.size()) {
             prod_needed.insert(orig_prod_bindings[pos]);
@@ -289,7 +289,7 @@ struct ColumnPruner {
 
         // Compute surviving original producer column indices and shrink every
         // matching `LogicalCteScan(cte_id)` in `consumer` in lockstep.
-        const std::unordered_set<ColumnBinding> surviving_set(
+        const ankerl::unordered_dense::set<ColumnBinding> surviving_set(
             anc.children[0]->bindings.begin(), anc.children[0]->bindings.end());
         std::vector<size_t> kept_indices;
         kept_indices.reserve(anc.children[0]->bindings.size());
@@ -320,7 +320,7 @@ struct ColumnPruner {
       }
 
       if (anc.children[0] != nullptr) {
-        std::unordered_set<ColumnBinding> prod_all(
+        ankerl::unordered_dense::set<ColumnBinding> prod_all(
             anc.children[0]->bindings.begin(), anc.children[0]->bindings.end());
         PruneSubtree(anc.children[0].get(), prod_all, /*preserve_all=*/false);
       }
@@ -337,7 +337,7 @@ struct ColumnPruner {
     case LogicalPlanKind::RECURSIVE_UNION: {
       for (auto& ch : node->children) {
         if (ch != nullptr) {
-          std::unordered_set<ColumnBinding> all_bindings(ch->bindings.begin(),
+          ankerl::unordered_dense::set<ColumnBinding> all_bindings(ch->bindings.begin(),
                                                          ch->bindings.end());
           PruneSubtree(ch.get(), all_bindings, /*preserve_all=*/false);
         }
@@ -358,7 +358,7 @@ struct ColumnPruner {
         return;
       }
 
-      std::unordered_set<ColumnBinding> child_needed = needed_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed = needed_bindings;
       CollectReferencedBindings(filter.predicate.get(), &child_needed);
       PruneSubtree(filter.children[0].get(), child_needed,
                    /*preserve_all=*/false);
@@ -374,19 +374,19 @@ struct ColumnPruner {
         return;
       }
 
-      const std::unordered_set<ColumnBinding> left_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> left_avail(
           join.children[0]->bindings.begin(), join.children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> right_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> right_avail(
           join.children[1]->bindings.begin(), join.children[1]->bindings.end());
       const bool is_semi_anti_mark =
           (join.join_type == JoinType::SEMI ||
            join.join_type == JoinType::ANTI ||
            join.join_type == JoinType::MARK);
 
-      std::unordered_set<ColumnBinding> left_needed;
-      std::unordered_set<ColumnBinding> right_needed;
+      ankerl::unordered_dense::set<ColumnBinding> left_needed;
+      ankerl::unordered_dense::set<ColumnBinding> right_needed;
 
-      auto add_bindings = [&](const std::unordered_set<ColumnBinding>& refs) {
+      auto add_bindings = [&](const ankerl::unordered_dense::set<ColumnBinding>& refs) {
         for (const ColumnBinding& b : refs) {
           if (left_avail.contains(b)) {
             left_needed.insert(b);
@@ -405,7 +405,7 @@ struct ColumnPruner {
         add_bindings(needed_bindings);
       }
 
-      std::unordered_set<ColumnBinding> cond_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> cond_bindings;
       CollectReferencedBindings(join.condition.get(), &cond_bindings);
       CollectReferencedBindings(join.mark_test_expr.get(), &cond_bindings);
       add_bindings(cond_bindings);
@@ -432,18 +432,18 @@ struct ColumnPruner {
         return;
       }
 
-      const std::unordered_set<ColumnBinding> left_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> left_avail(
           dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> right_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> right_avail(
           dj.children[1]->bindings.begin(), dj.children[1]->bindings.end());
       const bool is_semi_anti_mark =
           (dj.join_type == JoinType::SEMI || dj.join_type == JoinType::ANTI ||
            dj.join_type == JoinType::MARK);
 
-      std::unordered_set<ColumnBinding> left_needed;
-      std::unordered_set<ColumnBinding> right_needed;
+      ankerl::unordered_dense::set<ColumnBinding> left_needed;
+      ankerl::unordered_dense::set<ColumnBinding> right_needed;
 
-      auto add_bindings = [&](const std::unordered_set<ColumnBinding>& refs) {
+      auto add_bindings = [&](const ankerl::unordered_dense::set<ColumnBinding>& refs) {
         for (const ColumnBinding& b : refs) {
           if (left_avail.contains(b)) {
             left_needed.insert(b);
@@ -467,7 +467,7 @@ struct ColumnPruner {
           left_needed.insert(cb);
         }
       }
-      std::unordered_set<ColumnBinding> cond_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> cond_bindings;
       CollectReferencedBindings(dj.condition.get(), &cond_bindings);
       CollectReferencedBindings(dj.mark_test_expr.get(), &cond_bindings);
       add_bindings(cond_bindings);
@@ -492,17 +492,17 @@ struct ColumnPruner {
         return;
       }
 
-      const std::unordered_set<ColumnBinding> outer_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> outer_avail(
           inlj.children[0]->bindings.begin(), inlj.children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> inner_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> inner_avail(
           inlj.children[1]->bindings.begin(), inlj.children[1]->bindings.end());
       const bool is_semi_anti = (inlj.join_type == JoinType::SEMI ||
                                  inlj.join_type == JoinType::ANTI);
 
-      std::unordered_set<ColumnBinding> outer_needed;
-      std::unordered_set<ColumnBinding> inner_needed;
+      ankerl::unordered_dense::set<ColumnBinding> outer_needed;
+      ankerl::unordered_dense::set<ColumnBinding> inner_needed;
 
-      auto add_bindings = [&](const std::unordered_set<ColumnBinding>& refs) {
+      auto add_bindings = [&](const ankerl::unordered_dense::set<ColumnBinding>& refs) {
         for (const ColumnBinding& b : refs) {
           if (outer_avail.contains(b)) {
             outer_needed.insert(b);
@@ -524,7 +524,7 @@ struct ColumnPruner {
       // Retain every outer binding referenced by the inner index lookup spec,
       // plus every binding referenced by `inner_residual_filter` or
       // `residual_condition`.
-      std::unordered_set<ColumnBinding> expr_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> expr_bindings;
       if (inlj.children[1]->kind == LogicalPlanKind::INDEX_SCAN) {
         const auto& inner_scan =
             static_cast<const LogicalIndexScan&>(*inlj.children[1]);
@@ -604,7 +604,7 @@ struct ColumnPruner {
         }
       }
 
-      std::unordered_set<ColumnBinding> child_needed;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed;
       for (const auto& expr : proj.expressions) {
         CollectReferencedBindings(expr.get(), &child_needed);
       }
@@ -638,7 +638,7 @@ struct ColumnPruner {
           new_sub_schema.reserve(needed_bindings.size());
           new_sub_bindings.reserve(needed_bindings.size());
 
-          std::unordered_set<ColumnBinding> child_needed;
+          ankerl::unordered_dense::set<ColumnBinding> child_needed;
           for (size_t i = 0; i < prev_width; ++i) {
             if (!needed_bindings.contains(sub.bindings[i])) {
               continue;
@@ -668,7 +668,7 @@ struct ColumnPruner {
       // Blocking/non-projection boundary (`DISTINCT`, `LIMIT`, `AGGREGATE`,
       // `SORT`, `UNION`, etc.): preserve all subquery output columns while
       // still pruning unused underlying table columns inside the subquery.
-      std::unordered_set<ColumnBinding> all_child_bindings(
+      ankerl::unordered_dense::set<ColumnBinding> all_child_bindings(
           sub.children[0]->bindings.begin(), sub.children[0]->bindings.end());
       PruneSubtree(sub.children[0].get(), all_child_bindings, preserve_all);
       return;
@@ -680,7 +680,7 @@ struct ColumnPruner {
         return;
       }
 
-      std::unordered_set<ColumnBinding> child_needed;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed;
       for (const auto& gb : agg.group_by) {
         CollectReferencedBindings(gb.get(), &child_needed);
       }
@@ -698,7 +698,7 @@ struct ColumnPruner {
         return;
       }
 
-      std::unordered_set<ColumnBinding> child_needed = needed_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed = needed_bindings;
       for (const auto& p : win.partition_by) {
         CollectReferencedBindings(p.get(), &child_needed);
       }
@@ -736,7 +736,7 @@ struct ColumnPruner {
         return;
       }
 
-      std::unordered_set<ColumnBinding> child_needed = needed_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed = needed_bindings;
       for (const auto& p : ptn.partition_by) {
         CollectReferencedBindings(p.get(), &child_needed);
       }
@@ -763,7 +763,7 @@ struct ColumnPruner {
         return;
       }
 
-      std::unordered_set<ColumnBinding> child_needed = needed_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed = needed_bindings;
       for (const auto& ob : sort.order_by) {
         CollectReferencedBindings(ob.expr.get(), &child_needed);
       }
@@ -790,7 +790,7 @@ struct ColumnPruner {
       }
 
       // Distinct deduplicates across ALL columns of its child schema.
-      std::unordered_set<ColumnBinding> all_child_bindings(
+      ankerl::unordered_dense::set<ColumnBinding> all_child_bindings(
           node->children[0]->bindings.begin(),
           node->children[0]->bindings.end());
       PruneSubtree(node->children[0].get(), all_child_bindings, preserve_all);
@@ -815,7 +815,7 @@ struct ColumnPruner {
       // Retain every target table's PK / `_rowid` bindings alongside upstream
       // needed bindings so `PhysicalLockRows` always receives the row-lock key
       // columns even when they are absent from the `SELECT` target list.
-      std::unordered_set<ColumnBinding> child_needed = needed_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed = needed_bindings;
       for (const LogicalRowLockTarget& lt : lr.logical_targets) {
         for (const ColumnBinding& pk_b : lt.pk_col_bindings) {
           child_needed.insert(pk_b);
@@ -833,7 +833,7 @@ struct ColumnPruner {
       // the column-alignment `LogicalProjection` for `INSERT ... SELECT`), but
       // unused columns inside deeper source scans can be pruned cleanly.
       if (!node->children.empty() && node->children[0] != nullptr) {
-        std::unordered_set<ColumnBinding> child_needed(
+        ankerl::unordered_dense::set<ColumnBinding> child_needed(
             node->children[0]->bindings.begin(),
             node->children[0]->bindings.end());
         PruneSubtree(node->children[0].get(), child_needed,
@@ -871,7 +871,7 @@ struct ColumnPruner {
           return;
         }
 
-        std::unordered_set<ColumnBinding> child_needed;
+        ankerl::unordered_dense::set<ColumnBinding> child_needed;
         for (uint32_t pk_col : del.table->pk_col_indices) {
           child_needed.insert(ColumnBinding{del.table_index, pk_col});
         }
@@ -918,7 +918,7 @@ struct ColumnPruner {
               ? static_cast<const LogicalUpdate&>(*node).has_returning
               : static_cast<const LogicalDelete&>(*node).has_returning;
 
-      std::unordered_set<ColumnBinding> child_needed;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed;
       if (tbl != nullptr) {
         for (uint32_t c = 0; c < static_cast<uint32_t>(tbl->columns.size());
              ++c) {
@@ -947,7 +947,7 @@ struct ColumnPruner {
         const size_t total = tbl->columns.size();
         const size_t user_cols =
             (tbl->has_hidden_rowid && total > 0) ? (total - 1) : total;
-        std::unordered_set<ColumnBinding> surviving_child(
+        ankerl::unordered_dense::set<ColumnBinding> surviving_child(
             node->children[0]->bindings.begin(),
             node->children[0]->bindings.end());
 
@@ -980,7 +980,7 @@ void PruneColumnsInPlan(LogicalPlanNode* root, const CatalogView& catalog) {
     return;
   }
 
-  std::unordered_set<ColumnBinding> root_needed(root->bindings.begin(),
+  ankerl::unordered_dense::set<ColumnBinding> root_needed(root->bindings.begin(),
                                                 root->bindings.end());
   ColumnPruner pruner{catalog, {}};
   pruner.PruneSubtree(root, root_needed, /*preserve_all=*/false);

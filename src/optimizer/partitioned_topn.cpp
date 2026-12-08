@@ -33,9 +33,10 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
@@ -120,7 +121,7 @@ struct RankBoundMatch {
 // in `rank_bindings` and `C` is a non-NULL integer constant.
 std::optional<RankBoundMatch> MatchRankUpperBound(
     const BoundExpr* conjunct,
-    const std::unordered_set<ColumnBinding>& rank_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& rank_bindings) noexcept {
   if (conjunct == nullptr || conjunct->kind != BoundExprKind::BINARY) {
     return std::nullopt;
   }
@@ -205,7 +206,7 @@ std::optional<PartitionedTopNFunc> ToPartitionedTopNFunc(
 // `{win.table_index, 0}` upward into the `LogicalFilter`'s binding space.
 struct LocatedWindow {
   std::unique_ptr<LogicalPlanNode>* win_slot = nullptr;
-  std::unordered_set<ColumnBinding> mapped_rank_bindings;
+  ankerl::unordered_dense::set<ColumnBinding> mapped_rank_bindings;
 };
 
 std::optional<LocatedWindow> LocateEligibleWindow(
@@ -246,7 +247,7 @@ std::optional<LocatedWindow> LocateEligibleWindow(
       }
 
       // Map `{win.table_index, 0}` upward through all traversed layers.
-      std::unordered_set<ColumnBinding> cur_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> cur_bindings;
       cur_bindings.insert(ColumnBinding{win.table_index, 0});
 
       for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
@@ -254,7 +255,7 @@ std::optional<LocatedWindow> LocateEligibleWindow(
         if (layer->kind == LogicalPlanKind::SUBQUERY) {
           const auto& sub = static_cast<const LogicalSubquery&>(*layer);
           const auto& child_b = sub.children[0]->bindings;
-          std::unordered_set<ColumnBinding> next;
+          ankerl::unordered_dense::set<ColumnBinding> next;
           const size_t n = std::min(sub.bindings.size(), child_b.size());
           for (size_t i = 0; i < n; ++i) {
             if (cur_bindings.contains(child_b[i])) {
@@ -264,7 +265,7 @@ std::optional<LocatedWindow> LocateEligibleWindow(
           cur_bindings = std::move(next);
         } else if (layer->kind == LogicalPlanKind::PROJECTION) {
           const auto& proj = static_cast<const LogicalProjection&>(*layer);
-          std::unordered_set<ColumnBinding> next;
+          ankerl::unordered_dense::set<ColumnBinding> next;
           const size_t n =
               std::min(proj.bindings.size(), proj.expressions.size());
           for (size_t i = 0; i < n; ++i) {

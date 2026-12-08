@@ -19,10 +19,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/optimizer.hpp"
@@ -406,7 +406,7 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
           std::max(1.0, static_cast<double>(r_cs->ndv) -
                             static_cast<double>(r_cs->mcv.size()));
 
-      std::unordered_map<std::string, double> r_mcv_map;
+      ankerl::unordered_dense::map<std::string, double> r_mcv_map;
       r_mcv_map.reserve(r_cs->mcv.size());
       for (const McvEntry& er : r_cs->mcv) {
         r_mcv_map.emplace(EncodeCanonicalAsc(er.value), er.freq);
@@ -462,7 +462,6 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
 
   return std::clamp(((1.0 - l_nf) * (1.0 - r_nf)) / ndv_max, 0.0, 1.0);
 }
-
 
 std::vector<ColumnStatSource> BuildScanColumnSources(
     const TableCatalogEntry& table,
@@ -598,7 +597,7 @@ double EstimateEquiJoinPairsSelectivity(
   if (catalog) {
     // Memoize `CatalogView::GetTableById` per call so multi-column FKs look up
     // each child table at most once.
-    std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
+    ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
         table_cache;
     auto get_table = [&](uint32_t tid) -> const TableCatalogEntry* {
       auto [it, inserted] = table_cache.try_emplace(tid, nullptr);
@@ -854,7 +853,6 @@ void ClearPinnedConstantsLogical(LogicalColumnStatMap* col_sources) noexcept {
   }
 }
 
-
 namespace {
 
 // Shared core for multi-column `GROUP BY` and `DISTINCT` cardinality estimation
@@ -1048,7 +1046,7 @@ double EstimateMultiColDistinctRowsLogical(
 
   std::vector<const ColumnStatSource*> sources;
   sources.reserve(exprs.size());
-  std::unordered_set<ColumnBinding> seen_bindings;
+  ankerl::unordered_dense::set<ColumnBinding> seen_bindings;
   size_t unknown_count = 0;
 
   for (const BoundExpr* expr : exprs) {
@@ -1084,7 +1082,7 @@ double EstimateMultiColDistinctRowsPhysicalT(
 
   std::vector<const ColumnStatSource*> sources;
   sources.reserve(exprs.size());
-  std::unordered_set<uint32_t> seen_slots;
+  ankerl::unordered_dense::set<uint32_t> seen_slots;
   size_t unknown_count = 0;
 
   for (const ExprT* expr : exprs) {
@@ -1136,7 +1134,7 @@ std::optional<double> EstimateDistinctNodeRowsLogical(
 
   std::vector<const ColumnStatSource*> sources;
   sources.reserve(bindings.size());
-  std::unordered_set<ColumnBinding> seen;
+  ankerl::unordered_dense::set<ColumnBinding> seen;
 
   for (const ColumnBinding& b : bindings) {
     if (!seen.insert(b).second) {
@@ -1322,7 +1320,7 @@ void PopulateUnnestConstElementsStats(const std::vector<Value>& elems,
 
   size_t null_count = 0;
   uint64_t total_width = 0;
-  std::unordered_set<std::string> distinct_keys;
+  ankerl::unordered_dense::set<std::string> distinct_keys;
   distinct_keys.reserve(n);
   const Value* min_v = nullptr;
   const Value* max_v = nullptr;
@@ -1700,6 +1698,5 @@ double EstimateSetOpRows(
   const double raw = is_intersect ? (std::min(l, r) * 0.5) : (l * 0.5);
   return SafeClampRows(raw, cap);
 }
-
 
 }  // namespace rocksql::optimizer_detail

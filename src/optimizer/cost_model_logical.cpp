@@ -15,10 +15,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
@@ -261,9 +261,9 @@ bool LogicalJoinHasEquiKey(const LogicalJoin& join) {
     return false;
   }
 
-  const std::unordered_set<ColumnBinding> left_bindings(
+  const ankerl::unordered_dense::set<ColumnBinding> left_bindings(
       join.children[0]->bindings.begin(), join.children[0]->bindings.end());
-  const std::unordered_set<ColumnBinding> right_bindings(
+  const ankerl::unordered_dense::set<ColumnBinding> right_bindings(
       join.children[1]->bindings.begin(), join.children[1]->bindings.end());
 
   if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
@@ -278,13 +278,13 @@ bool LogicalJoinHasEquiKey(const LogicalJoin& join) {
           bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
         continue;
       }
-      std::unordered_set<ColumnBinding> lset;
-      std::unordered_set<ColumnBinding> rset;
+      ankerl::unordered_dense::set<ColumnBinding> lset;
+      ankerl::unordered_dense::set<ColumnBinding> rset;
       CollectReferencedBindings(bin.left.get(), &lset);
       CollectReferencedBindings(bin.right.get(), &rset);
 
-      auto all_in = [](const std::unordered_set<ColumnBinding>& refs,
-                       const std::unordered_set<ColumnBinding>& side) {
+      auto all_in = [](const ankerl::unordered_dense::set<ColumnBinding>& refs,
+                       const ankerl::unordered_dense::set<ColumnBinding>& side) {
         return !refs.empty() &&
                std::all_of(refs.begin(), refs.end(),
                            [&](const ColumnBinding& b) {
@@ -1064,7 +1064,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
             proj->children[0]->kind == LogicalPlanKind::SORT) {
           const auto* inner_sort =
               static_cast<const LogicalSort*>(proj->children[0].get());
-          std::unordered_set<ColumnBinding> sort_binding_set(
+          ankerl::unordered_dense::set<ColumnBinding> sort_binding_set(
               inner_sort->bindings.begin(), inner_sort->bindings.end());
           bool all_strip_refs = true;
           for (const auto& e : proj->expressions) {
@@ -1172,7 +1172,6 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
   return CostEstimate{1.0, 1.0};
 }
 
-
 // -----------------------------------------------------------------------------
 // Position-Independent Logical Column-Binding Cost Estimation
 // -----------------------------------------------------------------------------
@@ -1208,7 +1207,6 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
   default_ctx.catalog = catalog;
   return ResolveLogicalColumnStatMap(node, default_ctx);
 }
-
 
 CostEstimate CostModel::EstimateLogicalJoinStep(
     JoinType join_type, const CostEstimate& left_est,
@@ -1828,7 +1826,6 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
   }
   return false;
 }
-
 
 CostEstimate CostModel::EstimateBoundedLimitCost(
     const CostEstimate& child_est, double fetch_rows) noexcept {

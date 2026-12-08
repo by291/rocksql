@@ -10,9 +10,10 @@
 #include <cstdint>
 #include <optional>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/cost_model.hpp"
@@ -103,7 +104,7 @@ struct RawCandidate {
 };
 
 struct ScopeContext {
-  std::unordered_map<uint64_t, const TableCatalogEntry*> base_tables;
+  ankerl::unordered_dense::map<uint64_t, const TableCatalogEntry*> base_tables;
   size_t base_table_count = 0;
 };
 

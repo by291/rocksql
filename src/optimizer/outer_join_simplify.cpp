@@ -14,10 +14,10 @@
 
 #include <algorithm>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
@@ -90,7 +90,7 @@ bool SubqueryHasSimplificationBarrier(const LogicalPlanNode* node) noexcept {
 // Checks whether ANY predicate in `preds` rejects NULLs on `side_bindings`.
 bool AnyPredicateRejectsNulls(
     const std::vector<std::unique_ptr<BoundExpr>>& preds,
-    const std::unordered_set<ColumnBinding>& side_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& side_bindings) noexcept {
   if (side_bindings.empty()) {
     return false;
   }
@@ -107,13 +107,13 @@ bool AnyPredicateRejectsNulls(
 // preserved side of a `LEFT` / `RIGHT` / `SEMI` / `ANTI` join).
 std::vector<std::unique_ptr<BoundExpr>> FilterContextBySide(
     const std::vector<std::unique_ptr<BoundExpr>>& preds,
-    const std::unordered_set<ColumnBinding>& allowed_bindings) {
+    const ankerl::unordered_dense::set<ColumnBinding>& allowed_bindings) {
   std::vector<std::unique_ptr<BoundExpr>> out;
   for (const auto& p : preds) {
     if (p == nullptr) {
       continue;
     }
-    std::unordered_set<ColumnBinding> refs;
+    ankerl::unordered_dense::set<ColumnBinding> refs;
     CollectReferencedBindings(p.get(), &refs);
     if (refs.empty()) {
       continue;
@@ -166,7 +166,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
       // (`b.x + 1 > 0` -> rejects NULLs) and non-strict expressions
       // (`COALESCE(b.x, 0) > 0` -> does NOT reject NULLs) are analyzed
       // accurately against the underlying join bindings.
-      std::unordered_map<ColumnBinding, const BoundExpr*> proj_map;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> proj_map;
       proj_map.reserve(proj.bindings.size());
       for (size_t i = 0;
            i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
@@ -181,7 +181,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
         if (p == nullptr) {
           continue;
         }
-        std::unordered_set<ColumnBinding> refs;
+        ankerl::unordered_dense::set<ColumnBinding> refs;
         CollectReferencedBindings(p.get(), &refs);
         const bool all_mapped =
             !refs.empty() &&
@@ -217,7 +217,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
 
       // Map outer subquery output bindings 1:1 onto `inner->bindings`.
       std::vector<std::unique_ptr<BoundExpr>> inner_col_refs;
-      std::unordered_map<ColumnBinding, const BoundExpr*> sub_map;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> sub_map;
       const size_t n = std::min(node->bindings.size(), inner->bindings.size());
       inner_col_refs.reserve(n);
       sub_map.reserve(n);
@@ -232,7 +232,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
         if (p == nullptr) {
           continue;
         }
-        std::unordered_set<ColumnBinding> refs;
+        ankerl::unordered_dense::set<ColumnBinding> refs;
         CollectReferencedBindings(p.get(), &refs);
         const bool all_mapped =
             !refs.empty() &&
@@ -261,9 +261,9 @@ void SimplifyRecursive(LogicalPlanNode* node,
         return;
       }
 
-      const std::unordered_set<ColumnBinding> left_bindings(
+      const ankerl::unordered_dense::set<ColumnBinding> left_bindings(
           join.children[0]->bindings.begin(), join.children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> right_bindings(
+      const ankerl::unordered_dense::set<ColumnBinding> right_bindings(
           join.children[1]->bindings.begin(), join.children[1]->bindings.end());
 
       const bool rejects_left =
@@ -361,7 +361,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
       auto& dj = static_cast<LogicalDependentJoin&>(*node);
       if (dj.children.size() >= 2 && dj.children[0] != nullptr &&
           dj.children[1] != nullptr) {
-        const std::unordered_set<ColumnBinding> left_bindings(
+        const ankerl::unordered_dense::set<ColumnBinding> left_bindings(
             dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
         auto left_ctx = FilterContextBySide(above_preds, left_bindings);
         SimplifyRecursive(dj.children[0].get(), std::move(left_ctx), changed);
@@ -419,7 +419,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
 
 bool IsGuaranteedNullWhenNull(
     const BoundExpr& expr,
-    const std::unordered_set<ColumnBinding>& target_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& target_bindings) noexcept {
   if (target_bindings.empty()) {
     return false;
   }
@@ -493,7 +493,7 @@ bool IsGuaranteedNullWhenNull(
 
 bool RejectsNulls(
     const BoundExpr& expr,
-    const std::unordered_set<ColumnBinding>& target_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& target_bindings) noexcept {
   if (target_bindings.empty()) {
     return false;
   }

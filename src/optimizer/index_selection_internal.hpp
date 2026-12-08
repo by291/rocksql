@@ -12,8 +12,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <unordered_set>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
@@ -71,7 +72,7 @@ struct InljInnerSnapshot {
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> TrySelectInljForJoin(
     LogicalJoin& join_owner, const std::optional<InljInnerSnapshot>& left_snap,
     const std::optional<InljInnerSnapshot>& right_snap,
-    const std::unordered_set<ColumnBinding>* parent_needed_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>* parent_needed_bindings,
     bool preserve_all_columns, bool is_semi_anti_mark,
     const OptimizerContext& ctx);
 

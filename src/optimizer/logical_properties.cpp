@@ -21,10 +21,10 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
@@ -81,7 +81,7 @@ bool IsPureConstantExpr(const BoundExpr* expr) noexcept {
   if (!IsPureLocalFdExpr(expr)) {
     return false;
   }
-  std::unordered_set<ColumnBinding> refs;
+  ankerl::unordered_dense::set<ColumnBinding> refs;
   CollectReferencedBindings(expr, &refs);
   return refs.empty();
 }
@@ -103,7 +103,7 @@ bool IsConstFalseOrNull(const BoundExpr* expr) noexcept {
 // into SQL `NULL` (it either succeeds non-NULL or raises an error).
 bool IsNonNullExpr(
     const BoundExpr* expr,
-    const std::unordered_set<ColumnBinding>& child_non_null) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& child_non_null) noexcept {
   if (expr == nullptr) {
     return false;
   }
@@ -155,9 +155,9 @@ const BoundColumnRefExpr* AsDirectColRef(const BoundExpr* expr) noexcept {
 }
 
 // Collects every constant binding (`{} -> {b}`) currently recorded in `fds`.
-std::unordered_set<ColumnBinding> CollectConstantBindings(
+ankerl::unordered_dense::set<ColumnBinding> CollectConstantBindings(
     const std::vector<FunctionalDependency>& fds) {
-  std::unordered_set<ColumnBinding> out;
+  ankerl::unordered_dense::set<ColumnBinding> out;
   for (const FunctionalDependency& fd : fds) {
     if (fd.determinant.empty()) {
       for (const ColumnBinding& b : fd.dependents) {
@@ -173,7 +173,7 @@ std::unordered_set<ColumnBinding> CollectConstantBindings(
 // determinants, and enforces `kMaxFunctionalDeps`.
 void NormalizeFunctionalDeps(
     std::vector<FunctionalDependency>* fds,
-    const std::unordered_set<ColumnBinding>& allowed) {
+    const ankerl::unordered_dense::set<ColumnBinding>& allowed) {
   std::vector<FunctionalDependency> cleaned;
   cleaned.reserve(fds->size());
 
@@ -243,8 +243,8 @@ void NormalizeFunctionalDeps(
 //      `props->max_one_row = true` and is NOT stored as an empty key.
 //   4. Removes subsumed keys and caps at `kMaxUniqueKeys`.
 void NormalizeUniqueKeys(LogicalProperties* props,
-                         const std::unordered_set<ColumnBinding>& allowed) {
-  const std::unordered_set<ColumnBinding> const_bindings =
+                         const ankerl::unordered_dense::set<ColumnBinding>& allowed) {
+  const ankerl::unordered_dense::set<ColumnBinding> const_bindings =
       CollectConstantBindings(props->functional_dependencies);
 
   std::vector<UniqueKey> candidates;
@@ -347,7 +347,7 @@ void NormalizeUniqueKeys(LogicalProperties* props,
 // Enforces all global output-scope & emptiness invariants on `props`.
 void FinalizeProperties(LogicalProperties* props,
                         const std::vector<ColumnBinding>& output_bindings) {
-  const std::unordered_set<ColumnBinding> allowed(output_bindings.begin(),
+  const ankerl::unordered_dense::set<ColumnBinding> allowed(output_bindings.begin(),
                                                   output_bindings.end());
 
   // Enforce output-scope invariant on `column_stats` and `non_null_bindings`.
@@ -385,7 +385,7 @@ void FinalizeProperties(LogicalProperties* props,
 // -----------------------------------------------------------------------------
 
 void ExtractNonNullsFromPredicate(
-    const BoundExpr* pred, std::unordered_set<ColumnBinding>* non_nulls) {
+    const BoundExpr* pred, ankerl::unordered_dense::set<ColumnBinding>* non_nulls) {
   if (pred == nullptr) {
     return;
   }
@@ -397,13 +397,13 @@ void ExtractNonNullsFromPredicate(
         ExprHasVolatile(conj)) {
       continue;
     }
-    std::unordered_set<ColumnBinding> refs;
+    ankerl::unordered_dense::set<ColumnBinding> refs;
     CollectReferencedBindings(conj, &refs);
     for (const ColumnBinding& b : refs) {
       if (non_nulls->contains(b)) {
         continue;
       }
-      const std::unordered_set<ColumnBinding> singleton{b};
+      const ankerl::unordered_dense::set<ColumnBinding> singleton{b};
       if (RejectsNulls(*conj, singleton)) {
         non_nulls->insert(b);
       }
@@ -519,7 +519,7 @@ void AppendKeyDerivedFds(const LogicalProperties& src,
 // under `join_cond`.
 bool MatchesAtMostOneRow(
     const LogicalProperties& side_props,
-    const std::unordered_set<ColumnBinding>& other_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>& other_bindings,
     const BoundExpr* join_cond) {
   if (side_props.max_one_row) {
     return true;
@@ -531,14 +531,14 @@ bool MatchesAtMostOneRow(
   std::vector<const BoundExpr*> conjuncts;
   CollectAndConjunctViews(join_cond, &conjuncts);
 
-  std::unordered_set<ColumnBinding> matched_by_eq;
-  std::unordered_set<ColumnBinding> matched_by_ndf;
+  ankerl::unordered_dense::set<ColumnBinding> matched_by_eq;
+  ankerl::unordered_dense::set<ColumnBinding> matched_by_ndf;
 
   auto is_valid_other_rhs = [&](const BoundExpr* rhs) -> bool {
     if (!IsPureLocalFdExpr(rhs)) {
       return false;
     }
-    std::unordered_set<ColumnBinding> refs;
+    ankerl::unordered_dense::set<ColumnBinding> refs;
     CollectReferencedBindings(rhs, &refs);
     for (const ColumnBinding& b : refs) {
       if (!other_bindings.contains(b)) {
@@ -650,7 +650,7 @@ void PopulateBaseTableConstraints(
     uint64_t table_index, const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
     uint64_t snapshot_read_ts, LogicalProperties* props) {
-  std::unordered_set<uint32_t> projected_set(projected_col_indices.begin(),
+  ankerl::unordered_dense::set<uint32_t> projected_set(projected_col_indices.begin(),
                                              projected_col_indices.end());
 
   for (uint32_t col_idx : projected_col_indices) {
@@ -761,7 +761,7 @@ double EstimateLimitRowsLocal(double child_rows, const BoundExpr* limit_expr,
 class ScopedCteEntry {
  public:
   ScopedCteEntry(
-      std::unordered_map<uint64_t, CteProducerProperties>* map,
+      ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map,
       uint64_t cte_id, CteProducerProperties entry)
       : map_(map), cte_id_(cte_id) {
     if (const auto it = map_->find(cte_id_); it != map_->end()) {
@@ -784,7 +784,7 @@ class ScopedCteEntry {
   ScopedCteEntry& operator=(const ScopedCteEntry&) = delete;
 
  private:
-  std::unordered_map<uint64_t, CteProducerProperties>* map_;
+  ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map_;
   uint64_t cte_id_;
   std::optional<CteProducerProperties> prev_;
 };
@@ -855,7 +855,7 @@ bool LogicalProperties::IsConstant(ColumnBinding b) const noexcept {
 }
 
 bool LogicalProperties::HasUniqueKeySubsetOf(
-    const std::unordered_set<ColumnBinding>& cols,
+    const ankerl::unordered_dense::set<ColumnBinding>& cols,
     bool require_strict) const noexcept {
   if (max_one_row) {
     return true;
@@ -877,10 +877,10 @@ bool LogicalProperties::HasUniqueKeySubsetOf(
   return false;
 }
 
-std::unordered_set<ColumnBinding> LogicalProperties::Closure(
-    const std::unordered_set<ColumnBinding>& seed,
+ankerl::unordered_dense::set<ColumnBinding> LogicalProperties::Closure(
+    const ankerl::unordered_dense::set<ColumnBinding>& seed,
     const std::vector<ColumnBinding>& output_bindings) const {
-  std::unordered_set<ColumnBinding> closure = seed;
+  ankerl::unordered_dense::set<ColumnBinding> closure = seed;
   if (max_one_row) {
     closure.insert(output_bindings.begin(), output_bindings.end());
     return closure;
@@ -924,7 +924,7 @@ std::unordered_set<ColumnBinding> LogicalProperties::Closure(
 }
 
 bool LogicalProperties::Determines(
-    const std::unordered_set<ColumnBinding>& lhs, ColumnBinding rhs,
+    const ankerl::unordered_dense::set<ColumnBinding>& lhs, ColumnBinding rhs,
     const std::vector<ColumnBinding>& output_bindings) const {
   if (lhs.contains(rhs) || max_one_row) {
     return true;
@@ -942,7 +942,7 @@ LogicalProperties RemapLogicalPropertiesByPosition(
   out.max_one_row = prod_props.max_one_row;
 
   const size_t n = std::min(prod_bindings.size(), target_bindings.size());
-  std::unordered_map<ColumnBinding, ColumnBinding> remap;
+  ankerl::unordered_dense::map<ColumnBinding, ColumnBinding> remap;
   remap.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     remap.emplace(prod_bindings[i], target_bindings[i]);
@@ -1023,22 +1023,27 @@ LogicalPropertyDeriver::LogicalPropertyDeriver(
 }
 
 void LogicalPropertyDeriver::Clear() noexcept {
-  cache_.clear();
+  cache_index_.clear();
+  cache_storage_.clear();
   cache_hits_ = 0;
   cache_misses_ = 0;
 }
 
 const LogicalProperties& LogicalPropertyDeriver::Derive(
     const LogicalPlanNode& node) {
-  if (const auto it = cache_.find(&node); it != cache_.end()) {
+  if (const auto it = cache_index_.find(&node); it != cache_index_.end()) {
     ++cache_hits_;
-    return it->second;
+    return cache_storage_[it->second];
   }
+
   ++cache_misses_;
   LogicalProperties computed = ComputeNode(node);
   FinalizeProperties(&computed, node.bindings);
-  auto [it, _] = cache_.emplace(&node, std::move(computed));
-  return it->second;
+
+  const size_t slot = cache_storage_.size();
+  cache_storage_.push_back(std::move(computed));
+  cache_index_.emplace(&node, slot);
+  return cache_storage_[slot];
 }
 
 LogicalProperties LogicalPropertyDeriver::ComputeNode(
@@ -1329,7 +1334,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         // Assign fresh per-consumer `scan_instance_id`s for every non-zero
         // producer scan instance so CTE self-joins (`c c1 JOIN c c2`) remain
         // strictly isolated while columns from the same CTE scan stay grouped.
-        std::unordered_map<uint64_t, uint64_t> id_remap;
+        ankerl::unordered_dense::map<uint64_t, uint64_t> id_remap;
         for (auto& [_, src] : remapped.column_stats) {
           if (src.scan_instance_id == 0) {
             continue;
@@ -1476,10 +1481,10 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       const size_t n = std::min(proj.expressions.size(), proj.bindings.size());
       // Track direct pass-through mappings (first output alias per child
       // binding) and all injective output aliases for unique-key preservation.
-      std::unordered_map<ColumnBinding, ColumnBinding> direct_map;
-      std::unordered_map<ColumnBinding, std::vector<ColumnBinding>>
+      ankerl::unordered_dense::map<ColumnBinding, ColumnBinding> direct_map;
+      ankerl::unordered_dense::map<ColumnBinding, std::vector<ColumnBinding>>
           all_injective;
-      std::unordered_map<ColumnBinding, std::vector<ColumnBinding>> all_direct;
+      ankerl::unordered_dense::map<ColumnBinding, std::vector<ColumnBinding>> all_direct;
 
       for (size_t i = 0; i < n; ++i) {
         const BoundExpr* e = proj.expressions[i].get();
@@ -1574,7 +1579,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       //    `o.cust_id` and `c.cname` without projecting `c.id`) survive!
       for (const FunctionalDependency& fd : child.functional_dependencies) {
         FunctionalDependency mapped;
-        std::unordered_set<ColumnBinding> det_set;
+        ankerl::unordered_dense::set<ColumnBinding> det_set;
         det_set.reserve(fd.determinant.size());
         bool det_ok = true;
         for (const ColumnBinding& b : fd.determinant) {
@@ -1589,7 +1594,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         if (!det_ok) {
           continue;
         }
-        const std::unordered_set<ColumnBinding> closure =
+        const ankerl::unordered_dense::set<ColumnBinding> closure =
             child.Closure(det_set, proj.children[0]->bindings);
         for (const ColumnBinding& b : closure) {
           if (det_set.contains(b)) {
@@ -1620,7 +1625,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
 
       // 3. Pure local constants (`{} -> {out_b}`) and deterministic computed
       //    expressions over exact-equality projected inputs (`{refs} -> {out_b}`).
-      std::unordered_map<ColumnBinding, LogicalType> child_types;
+      ankerl::unordered_dense::map<ColumnBinding, LogicalType> child_types;
       const size_t cn = std::min(proj.children[0]->bindings.size(),
                                  proj.children[0]->schema.size());
       child_types.reserve(cn);
@@ -1636,7 +1641,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
             !IsPureLocalFdExpr(e)) {
           continue;
         }
-        std::unordered_set<ColumnBinding> refs;
+        ankerl::unordered_dense::set<ColumnBinding> refs;
         CollectReferencedBindings(e, &refs);
         if (refs.empty()) {
           out.functional_dependencies.push_back(
@@ -1689,9 +1694,9 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       const LogicalProperties left = Derive(*join.children[0]);
       const LogicalProperties right = Derive(*join.children[1]);
 
-      const std::unordered_set<ColumnBinding> left_bindings(
+      const ankerl::unordered_dense::set<ColumnBinding> left_bindings(
           join.children[0]->bindings.begin(), join.children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> right_bindings(
+      const ankerl::unordered_dense::set<ColumnBinding> right_bindings(
           join.children[1]->bindings.begin(), join.children[1]->bindings.end());
 
       const bool cond_false = IsConstFalseOrNull(join.condition.get());
@@ -2207,7 +2212,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
 
       // Compute the intersection of active `group_by` indices across all
       // grouping sets (columns omitted by any set get NULL-padded).
-      std::unordered_set<size_t> common_gb_indices;
+      ankerl::unordered_dense::set<size_t> common_gb_indices;
       if (agg.grouping_sets.empty()) {
         for (size_t i = 0; i < agg.group_by.size(); ++i) {
           common_gb_indices.insert(i);
@@ -2216,7 +2221,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         common_gb_indices.insert(agg.grouping_sets[0].begin(),
                                  agg.grouping_sets[0].end());
         for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
-          std::unordered_set<size_t> cur(agg.grouping_sets[s].begin(),
+          ankerl::unordered_dense::set<size_t> cur(agg.grouping_sets[s].begin(),
                                          agg.grouping_sets[s].end());
           for (auto it = common_gb_indices.begin();
                it != common_gb_indices.end();) {
@@ -2425,7 +2430,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         return out;
       }
 
-      const std::unordered_set<ColumnBinding> all_cols(
+      const ankerl::unordered_dense::set<ColumnBinding> all_cols(
           dist.bindings.begin(), dist.bindings.end());
       if (!out.max_one_row &&
           !out.HasUniqueKeySubsetOf(all_cols, /*require_strict=*/true)) {

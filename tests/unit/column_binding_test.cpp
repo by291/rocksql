@@ -19,7 +19,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <ankerl/unordered_dense.h>
 #include <vector>
 
 #include "binder/binder.hpp"
@@ -126,7 +126,7 @@ TEST(ColumnBindingTest, AllocatorAndHash) {
   EXPECT_LT(b1, b2);
   EXPECT_LT(b2, b3);
 
-  std::unordered_set<ColumnBinding> seen;
+  ankerl::unordered_dense::set<ColumnBinding> seen;
   EXPECT_TRUE(seen.insert(b1).second);
   EXPECT_FALSE(seen.insert(ColumnBinding{t1, 0}).second);
   EXPECT_TRUE(seen.insert(b2).second);
@@ -293,7 +293,7 @@ TEST(ColumnBindingTest, BinderSelfJoinedCteGetsDistinctTableIndices) {
   const auto& ic2_inner_t =
       static_cast<const BoundBaseTableRef&>(*ic2.subquery->from_ref);
 
-  std::unordered_set<uint64_t> indices{
+  ankerl::unordered_dense::set<uint64_t> indices{
       ic1.table_index,
       ic2.table_index,
       ic1_inner_t.table_index,
@@ -436,15 +436,16 @@ void AssertLogicalPlanBindingsInvariant(const LogicalPlanNode& node) {
   }
 
   auto make_set = [](const std::vector<ColumnBinding>& vec) {
-    return std::unordered_set<ColumnBinding>(vec.begin(), vec.end());
+    return ankerl::unordered_dense::set<ColumnBinding>(vec.begin(), vec.end());
   };
 
   auto check_expr = [&](const BoundExpr* expr,
-                        const std::unordered_set<ColumnBinding>& available) {
+                        const ankerl::unordered_dense::set<ColumnBinding>&
+                            available) {
     if (expr == nullptr) {
       return;
     }
-    std::unordered_set<ColumnBinding> refs;
+    ankerl::unordered_dense::set<ColumnBinding> refs;
     CollectReferencedBindings(expr, &refs);
     for (const ColumnBinding& b : refs) {
       EXPECT_TRUE(b.IsValid());

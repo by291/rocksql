@@ -30,10 +30,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "optimizer/cost_model.hpp"
@@ -94,7 +95,7 @@ struct LogicalProperties {
 
   LogicalColumnStatMap column_stats;
   std::vector<UniqueKey> unique_keys;
-  std::unordered_set<ColumnBinding> non_null_bindings;
+  ankerl::unordered_dense::set<ColumnBinding> non_null_bindings;
   std::vector<FunctionalDependency> functional_dependencies;
 
   [[nodiscard]] bool IsNonNull(ColumnBinding b) const noexcept;
@@ -104,19 +105,19 @@ struct LogicalProperties {
   // `unique_keys` (with `!K.nulls_distinct` when `require_strict == true`)
   // satisfies `K.columns ⊆ cols`.
   [[nodiscard]] bool HasUniqueKeySubsetOf(
-      const std::unordered_set<ColumnBinding>& cols,
+      const ankerl::unordered_dense::set<ColumnBinding>& cols,
       bool require_strict = true) const noexcept;
 
   // Computes the Armstrong attribute closure of `seed` over `output_bindings`
   // using `max_one_row`, strict `unique_keys`, and `functional_dependencies`.
-  [[nodiscard]] std::unordered_set<ColumnBinding> Closure(
-      const std::unordered_set<ColumnBinding>& seed,
+  [[nodiscard]] ankerl::unordered_dense::set<ColumnBinding> Closure(
+      const ankerl::unordered_dense::set<ColumnBinding>& seed,
       const std::vector<ColumnBinding>& output_bindings) const;
 
   // Returns `true` iff `lhs` functionally determines `rhs` across all output
   // rows (under `IS NOT DISTINCT FROM` equality).
   [[nodiscard]] bool Determines(
-      const std::unordered_set<ColumnBinding>& lhs, ColumnBinding rhs,
+      const ankerl::unordered_dense::set<ColumnBinding>& lhs, ColumnBinding rhs,
       const std::vector<ColumnBinding>& output_bindings) const;
 };
 
@@ -133,8 +134,8 @@ struct CteProducerProperties {
 // `LogicalRecursiveUnion(id)`) never collides between its working-table scans
 // and outer CTE scans.
 struct CteLogicalPropertiesMap {
-  std::unordered_map<uint64_t, CteProducerProperties> cte_producers;
-  std::unordered_map<uint64_t, CteProducerProperties> work_table_producers;
+  ankerl::unordered_dense::map<uint64_t, CteProducerProperties> cte_producers;
+  ankerl::unordered_dense::map<uint64_t, CteProducerProperties> work_table_producers;
 };
 
 // Returns `true` iff values of `type` that compare equal under
@@ -179,7 +180,11 @@ class LogicalPropertyDeriver {
   uint64_t snapshot_read_ts_ = std::numeric_limits<uint64_t>::max();
   CteLogicalPropertiesMap active_ctes_;
   SelectivityConfig sel_cfg_{};
-  std::unordered_map<const LogicalPlanNode*, LogicalProperties> cache_;
+  // Stable-address storage (`std::deque`) indexed by a flat hash map so
+  // `Derive()` returns valid `const LogicalProperties&` references even when
+  // nested recursive `Derive()` calls insert new entries.
+  std::deque<LogicalProperties> cache_storage_;
+  ankerl::unordered_dense::map<const LogicalPlanNode*, size_t> cache_index_;
   uint64_t next_cte_scan_remap_id_ = 0;
   uint64_t cache_hits_ = 0;
   uint64_t cache_misses_ = 0;

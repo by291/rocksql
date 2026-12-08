@@ -14,8 +14,9 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
@@ -31,7 +32,7 @@ struct ColumnRefTemplate {
   std::string name;
 };
 
-using OuterBindingMap = std::unordered_map<ColumnBinding, ColumnRefTemplate>;
+using OuterBindingMap = ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>;
 
 // Negates a SQL comparison operator for De Morgan's law on `ALL`:
 //   `x op ALL (S)`  <=>  `NOT (x neg_op ANY (S))`
@@ -155,7 +156,7 @@ void DecrementOuterDepthsInPlan(LogicalPlanNode* node, uint32_t min_depth);
 
 void RewriteLocalColumnRefs(
     std::unique_ptr<BoundExpr>& expr,
-    const std::unordered_map<ColumnBinding, ColumnRefTemplate>& local_map);
+    const ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>& local_map);
 
 [[nodiscard]] std::optional<int64_t> ExtractConstantNonNegativeLimit(
     const BoundExpr* expr) noexcept;

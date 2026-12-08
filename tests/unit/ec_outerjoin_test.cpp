@@ -8,7 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
-#include <unordered_set>
+#include <ankerl/unordered_dense.h>
 #include <vector>
 
 #include "binder/binder.hpp"
@@ -38,7 +38,7 @@ std::filesystem::path FreshEcDir(const char* name) {
 struct BoundWhereContext {
   std::unique_ptr<LogicalPlanNode> plan;
   const BoundExpr* where_pred = nullptr;
-  std::unordered_set<ColumnBinding> right_bindings;
+  ankerl::unordered_dense::set<ColumnBinding> right_bindings;
 };
 
 BoundWhereContext BindWhereOverLeftJoin(const Catalog& catalog,

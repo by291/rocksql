@@ -12,9 +12,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "optimizer/expr_properties.hpp"
 #include "planner/physical_expr.hpp"
@@ -573,7 +574,7 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
       };
       // Deterministic scan order for composite RF emission.
       std::vector<PhysicalPlanNode*> scan_order;
-      std::unordered_map<PhysicalPlanNode*, std::vector<ScanCompositeEntry>>
+      ankerl::unordered_dense::map<PhysicalPlanNode*, std::vector<ScanCompositeEntry>>
           scan_keys;
 
       const size_t n_keys =

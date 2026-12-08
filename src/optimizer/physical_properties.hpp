@@ -26,8 +26,9 @@
 #include <cstddef>
 #include <limits>
 #include <optional>
-#include <unordered_set>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
@@ -68,8 +69,8 @@ struct OrderSpec {
 struct PhysicalProperties {
   OrderSpec order;
   EquivalenceClassSet eq_classes;
-  std::unordered_set<ColumnBinding> constant_bindings;
-  std::unordered_set<ColumnBinding> non_null_bindings;
+  ankerl::unordered_dense::set<ColumnBinding> constant_bindings;
+  ankerl::unordered_dense::set<ColumnBinding> non_null_bindings;
 };
 
 // -----------------------------------------------------------------------------

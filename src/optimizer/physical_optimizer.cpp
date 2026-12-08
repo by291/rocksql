@@ -20,10 +20,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
@@ -144,9 +144,7 @@ double ComputeEffectiveOrderedCost(
       .cost;
 }
 
-
 namespace {
-
 
 // Lowers a `LogicalIndexScan` (optionally wrapped by `enclosing_filter`),
 // flipping `scan_direction` and/or single-column `unique_nulls_first` when
@@ -432,7 +430,6 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   return best_plan;
 }
 
-
 }  // namespace
 
 // Validates that a unary logical operator has exactly 1 non-null child and
@@ -450,7 +447,6 @@ Result<LoweredPlan> LowerSingleChild(const LogicalPlanNode& logical,
   return LowerLogicalNode(*logical.children[0], required_order,
                           enclosing_limit_rows, lctx);
 }
-
 
 // Returns true iff `node` contains a nested `LogicalJoin` anywhere below it.
 bool SubtreeContainsJoin(const LogicalPlanNode* node) noexcept {
@@ -508,7 +504,6 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
     }
   }
 }
-
 
 // -----------------------------------------------------------------------------
 // Recursive Logical -> Physical Lowering Dispatch
@@ -1643,7 +1638,7 @@ Result<LoweredPlan> LowerLogicalNode(
               proj->children[0]->kind == LogicalPlanKind::SORT) {
             const auto* inner_sort =
                 static_cast<const LogicalSort*>(proj->children[0].get());
-            std::unordered_set<ColumnBinding> sort_binding_set(
+            ankerl::unordered_dense::set<ColumnBinding> sort_binding_set(
                 inner_sort->bindings.begin(), inner_sort->bindings.end());
             bool all_strip_refs = true;
             for (const auto& e : proj->expressions) {
@@ -2188,7 +2183,7 @@ Result<LoweredPlan> LowerLogicalNode(
                  logical.children[0] != nullptr) {
         const LogicalProperties& child_lp =
             lctx.opt_ctx.logical_props->Derive(*logical.children[0]);
-        const std::unordered_set<ColumnBinding> all_cols(
+        const ankerl::unordered_dense::set<ColumnBinding> all_cols(
             logical.bindings.begin(), logical.bindings.end());
         if (child_lp.max_one_row ||
             child_lp.HasUniqueKeySubsetOf(all_cols, /*require_strict=*/true)) {
@@ -2207,7 +2202,6 @@ Result<LoweredPlan> LowerLogicalNode(
 
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
-
 
 }  // namespace physical_opt_detail
 

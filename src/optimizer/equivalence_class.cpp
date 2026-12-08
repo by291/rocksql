@@ -24,10 +24,10 @@
 
 #include <algorithm>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
@@ -141,7 +141,7 @@ void CollectTopFilterConstraints(const LogicalPlanNode* node,
   }
 }
 
-using CteProducerMap = std::unordered_map<uint64_t, const LogicalPlanNode*>;
+using CteProducerMap = ankerl::unordered_dense::map<uint64_t, const LogicalPlanNode*>;
 
 // Checks whether `node`'s top-level `LogicalFilter` chain already enforces an
 // equality or range bound that implies `(is_lower ? >= / > : <= / <) target`.
@@ -333,9 +333,9 @@ bool InnerRegionHasUnsafePredicates(const LogicalPlanNode* node) noexcept {
 // Computes the intersection of `group_by` indices active in every grouping set
 // of `agg` (used by `SubtreeAlreadyGuarantees*` to verify pushed grouping-key
 // filters).
-std::unordered_set<size_t> CommonAggregateGroupByIndices(
+ankerl::unordered_dense::set<size_t> CommonAggregateGroupByIndices(
     const LogicalAggregate& agg) {
-  std::unordered_set<size_t> common;
+  ankerl::unordered_dense::set<size_t> common;
   if (agg.grouping_sets.empty()) {
     for (size_t i = 0; i < agg.group_by.size(); ++i) {
       common.insert(i);
@@ -344,7 +344,7 @@ std::unordered_set<size_t> CommonAggregateGroupByIndices(
   }
   common.insert(agg.grouping_sets[0].begin(), agg.grouping_sets[0].end());
   for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
-    std::unordered_set<size_t> cur(agg.grouping_sets[s].begin(),
+    ankerl::unordered_dense::set<size_t> cur(agg.grouping_sets[s].begin(),
                                    agg.grouping_sets[s].end());
     for (auto it = common.begin(); it != common.end();) {
       if (!cur.contains(*it)) {
@@ -424,7 +424,7 @@ bool SubtreeAlreadyHasExprConjunct(
       }
       std::vector<std::unique_ptr<BoundExpr>> prod_refs;
       prod_refs.reserve(prod.bindings.size());
-      std::unordered_map<ColumnBinding, const BoundExpr*> remap;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
       remap.reserve(scan.bindings.size());
       for (size_t i = 0; i < scan.bindings.size(); ++i) {
         prod_refs.push_back(std::make_unique<BoundColumnRefExpr>(
@@ -448,7 +448,7 @@ bool SubtreeAlreadyHasExprConjunct(
       }
       std::vector<std::unique_ptr<BoundExpr>> inner_refs;
       inner_refs.reserve(child.bindings.size());
-      std::unordered_map<ColumnBinding, const BoundExpr*> sub_map;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> sub_map;
       sub_map.reserve(node->bindings.size());
       for (size_t i = 0; i < node->bindings.size(); ++i) {
         inner_refs.push_back(std::make_unique<BoundColumnRefExpr>(
@@ -466,7 +466,7 @@ bool SubtreeAlreadyHasExprConjunct(
       if (proj.children.empty() || proj.children[0] == nullptr) {
         return false;
       }
-      std::unordered_map<ColumnBinding, const BoundExpr*> proj_map;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> proj_map;
       proj_map.reserve(proj.bindings.size());
       for (size_t i = 0;
            i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
@@ -498,7 +498,7 @@ bool SubtreeAlreadyHasExprConjunct(
         }
         std::vector<std::unique_ptr<BoundExpr>> ch_refs;
         ch_refs.reserve(ch->bindings.size());
-        std::unordered_map<ColumnBinding, const BoundExpr*> remap;
+        ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
         remap.reserve(node->bindings.size());
         for (size_t i = 0; i < node->bindings.size(); ++i) {
           ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
@@ -529,7 +529,7 @@ bool SubtreeAlreadyHasExprConjunct(
         }
         std::vector<std::unique_ptr<BoundExpr>> ch_refs;
         ch_refs.reserve(ch->bindings.size());
-        std::unordered_map<ColumnBinding, const BoundExpr*> remap;
+        ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
         remap.reserve(so.bindings.size());
         for (size_t i = 0; i < so.bindings.size(); ++i) {
           ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
@@ -554,14 +554,14 @@ bool SubtreeAlreadyHasExprConjunct(
         return false;
       }
       const auto common_gb = CommonAggregateGroupByIndices(agg);
-      std::unordered_map<ColumnBinding, const BoundExpr*> gb_map;
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> gb_map;
       for (size_t idx : common_gb) {
         if (idx < agg.bindings.size() && idx < agg.group_by.size() &&
             agg.group_by[idx] != nullptr) {
           gb_map.emplace(agg.bindings[idx], agg.group_by[idx].get());
         }
       }
-      std::unordered_set<ColumnBinding> refs;
+      ankerl::unordered_dense::set<ColumnBinding> refs;
       CollectReferencedBindings(&target, &refs);
       if (refs.empty()) {
         return false;
@@ -1146,7 +1146,7 @@ struct GuaranteedConstant {
   std::string name;
   Value value;
 };
-using ConstantBindingMap = std::unordered_map<ColumnBinding, GuaranteedConstant>;
+using ConstantBindingMap = ankerl::unordered_dense::map<ColumnBinding, GuaranteedConstant>;
 
 void ExportConstantsFromEc(const EquivalenceClassSet& ec,
                            ConstantBindingMap* out) {
@@ -1193,7 +1193,7 @@ struct GuaranteedBounds {
   std::optional<EcRangeBound> upper;
 };
 using RangeBoundBindingMap =
-    std::unordered_map<ColumnBinding, GuaranteedBounds>;
+    ankerl::unordered_dense::map<ColumnBinding, GuaranteedBounds>;
 
 void MergeGuaranteedBoundInto(RangeBoundBindingMap* out, ColumnBinding b,
                               LogicalType type, const std::string& name,

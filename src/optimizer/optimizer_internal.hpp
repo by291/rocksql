@@ -20,9 +20,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
@@ -133,7 +133,7 @@ struct PlanFeatures {
 // `IS [NOT] DISTINCT FROM`, `IS [NOT] NULL`, and boolean `AND`/`OR`/`NOT`).
 [[nodiscard]] bool IsCongruentForSqlEquality(
     const BoundExpr* expr,
-    const std::unordered_set<ColumnBinding>& non_exact_bindings) noexcept;
+    const ankerl::unordered_dense::set<ColumnBinding>& non_exact_bindings) noexcept;
 
 // Position-independent `ColumnBinding` substitution replacing every local
 // `BoundColumnRefExpr` matching `mapping` (and depth-1 `BoundOuterColRefExpr`
@@ -141,7 +141,7 @@ struct PlanFeatures {
 // the mapped expression.
 [[nodiscard]] std::unique_ptr<BoundExpr> SubstituteColumnBindings(
     std::unique_ptr<BoundExpr> expr,
-    const std::unordered_map<ColumnBinding, const BoundExpr*>& mapping);
+    const ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*>& mapping);
 
 // -----------------------------------------------------------------------------
 // Secondary Index Covering Helpers
@@ -170,7 +170,7 @@ struct PlanFeatures {
 // ordering multi-way joins over selective anchors and indexed FK/PK tables.
 [[nodiscard]] std::optional<double> EstimateBestInljJoinCost(
     JoinType join_type, const CostEstimate& outer_est,
-    const std::unordered_set<ColumnBinding>& outer_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>& outer_bindings,
     const LogicalPlanNode& inner_node, const BoundExpr* join_condition,
     double estimated_out_rows, const OptimizerContext& ctx);
 

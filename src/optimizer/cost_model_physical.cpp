@@ -15,9 +15,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "optimizer/optimizer.hpp"
 #include "optimizer/selectivity_estimator.hpp"
@@ -67,7 +68,7 @@ bool HasUnsafePhysicalRangeJoinExpr(const PhysicalRangeJoinNode& rj) {
 std::vector<ColumnStatSource> ProjectHashAggColumnSources(
     const PhysicalHashAggNode& agg,
     const std::vector<ColumnStatSource>& child_srcs) {
-  std::unordered_set<size_t> common_gb_indices;
+  ankerl::unordered_dense::set<size_t> common_gb_indices;
   if (agg.grouping_sets.empty()) {
     for (size_t i = 0; i < agg.group_by.size(); ++i) {
       common_gb_indices.insert(i);
@@ -76,7 +77,7 @@ std::vector<ColumnStatSource> ProjectHashAggColumnSources(
     common_gb_indices.insert(agg.grouping_sets[0].begin(),
                              agg.grouping_sets[0].end());
     for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
-      std::unordered_set<size_t> cur(agg.grouping_sets[s].begin(),
+      ankerl::unordered_dense::set<size_t> cur(agg.grouping_sets[s].begin(),
                                      agg.grouping_sets[s].end());
       for (auto it = common_gb_indices.begin();
            it != common_gb_indices.end();) {
@@ -219,7 +220,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         if (const auto it = cte_stats->cte_producers.find(cs.cte_id);
             it != cte_stats->cte_producers.end()) {
           auto srcs = it->second.col_sources;
-          std::unordered_map<uint64_t, uint64_t> id_remap;
+          ankerl::unordered_dense::map<uint64_t, uint64_t> id_remap;
           for (ColumnStatSource& s : srcs) {
             if (s.scan_instance_id == 0) {
               continue;
@@ -1598,13 +1599,11 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
   return CostEstimate{1.0, 1.0};
 }
 
-
 std::vector<ColumnStatSource> CostModel::ResolvePhysicalColumnSources(
     const PhysicalPlanNode& node, const OptimizerContext& ctx) {
   return ResolvePhysicalColumnSourcesRoot(node, ctx.catalog,
                                           ctx.physical_cte_stats);
 }
-
 
 bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
                                                  const OptimizerContext* ctx) {
@@ -1735,6 +1734,5 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
   }
   return false;
 }
-
 
 }  // namespace rocksql

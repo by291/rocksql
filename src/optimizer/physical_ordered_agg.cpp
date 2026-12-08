@@ -15,10 +15,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
@@ -179,9 +179,9 @@ bool HasUnsafeAggParallelExpr(const LogicalAggregate& agg) {
 // Returns `false` if any column ref cannot be mapped cleanly to `table`.
 bool RemapExprToBaseTableCols(
     BoundExpr* expr,
-    const std::unordered_map<ColumnBinding, uint32_t>& leaf_binding_to_col,
+    const ankerl::unordered_dense::map<ColumnBinding, uint32_t>& leaf_binding_to_col,
     uint64_t base_table_index, const TableCatalogEntry& table,
-    std::unordered_set<uint32_t>* out_cols) {
+    ankerl::unordered_dense::set<uint32_t>* out_cols) {
   if (expr == nullptr) {
     return true;
   }
@@ -210,7 +210,7 @@ bool RemapExprToBaseTableCols(
 // `{base_table_index, table_col_idx}` binding space).
 void CollectBaseTableColsFromExpr(const BoundExpr* expr,
                                   uint64_t base_table_index,
-                                  std::unordered_set<uint32_t>* out_cols) {
+                                  ankerl::unordered_dense::set<uint32_t>* out_cols) {
   if (expr == nullptr || out_cols == nullptr) {
     return;
   }
@@ -392,7 +392,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
 
   // Build leaf binding -> base-table column index map and locate
   // `target_table_col_idx`.
-  std::unordered_map<ColumnBinding, uint32_t> leaf_binding_to_col;
+  ankerl::unordered_dense::map<ColumnBinding, uint32_t> leaf_binding_to_col;
   const size_t leaf_n = std::min(cur->bindings.size(), leaf_proj_cols->size());
   leaf_binding_to_col.reserve(leaf_n);
   for (size_t i = 0; i < leaf_n; ++i) {
@@ -411,7 +411,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   // absorbed single-range predicates when Pass 5 already produced a
   // `LogicalIndexScan`.
   std::vector<std::unique_ptr<BoundExpr>> unified_conjuncts;
-  std::unordered_set<uint32_t> needed_cols;
+  ankerl::unordered_dense::set<uint32_t> needed_cols;
   needed_cols.insert(target_table_col_idx);
 
   auto make_base_col_ref = [&](uint32_t col_idx) {
@@ -622,7 +622,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     // Narrow projected columns strictly to `target_table_col_idx` plus any
     // columns referenced by `cand->residual_predicate`, then recompute
     // `is_covering` so secondary covering indexes avoid base-table lookups!
-    std::unordered_set<uint32_t> final_col_set;
+    ankerl::unordered_dense::set<uint32_t> final_col_set;
     final_col_set.insert(target_table_col_idx);
     if (cand->residual_predicate != nullptr) {
       CollectBaseTableColsFromExpr(cand->residual_predicate.get(),
@@ -721,7 +721,6 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   return std::optional<LoweredPlan>{
       LoweredPlan{std::move(best_node), PhysicalProperties{}}};
 }
-
 
 }  // namespace
 
@@ -1273,6 +1272,5 @@ Result<LoweredPlan> OptimizeDistinctNode(
   }
   return LoweredPlan{std::move(hash_dist), PhysicalProperties{}};
 }
-
 
 }  // namespace rocksql::physical_opt_detail

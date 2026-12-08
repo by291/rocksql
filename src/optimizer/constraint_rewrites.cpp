@@ -29,10 +29,10 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/aggregate_function.hpp"
@@ -47,7 +47,7 @@
 namespace rocksql {
 namespace {
 
-using BindingSet = std::unordered_set<ColumnBinding>;
+using BindingSet = ankerl::unordered_dense::set<ColumnBinding>;
 
 // Maps an eliminated parent key binding (`r_bind`) to its replacement child FK
 // column reference (`c_bind`, type, name) for upward expression substitution.
@@ -57,7 +57,7 @@ struct BindingReplacement {
   std::string col_name;
 };
 using BindingReplacementMap =
-    std::unordered_map<ColumnBinding, BindingReplacement>;
+    ankerl::unordered_dense::map<ColumnBinding, BindingReplacement>;
 
 // -----------------------------------------------------------------------------
 // Shared Expression Safety, Substitution & Binding Collection Helpers
@@ -93,7 +93,7 @@ void ApplyBindingReplacementsToNode(LogicalPlanNode* node,
 
   std::vector<std::unique_ptr<BoundExpr>> ref_holders;
   ref_holders.reserve(replacements.size());
-  std::unordered_map<ColumnBinding, const BoundExpr*> sub_map;
+  ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> sub_map;
   sub_map.reserve(replacements.size());
 
   for (const auto& [old_b, rep] : replacements) {
@@ -117,7 +117,7 @@ void CollectCteConsumerNeededPositions(const LogicalPlanNode* node,
                                        uint64_t target_cte_id,
                                        const BindingSet& needed_above,
                                        bool preserve_all,
-                                       std::unordered_set<size_t>* out_cols) {
+                                       ankerl::unordered_dense::set<size_t>* out_cols) {
   if (node == nullptr) {
     return;
   }
@@ -454,7 +454,7 @@ struct UnfilteredParentScan {
   const TableCatalogEntry* table = nullptr;
   // Maps output `ColumnBinding` of `R` -> parent `ColumnDef::col_id`, strictly
   // for direct `BoundColumnRefExpr` passthrough columns (no casts/expressions).
-  std::unordered_map<ColumnBinding, uint32_t> binding_to_col_id;
+  ankerl::unordered_dense::map<ColumnBinding, uint32_t> binding_to_col_id;
 };
 
 // Verifies that `node` is an unfiltered, pure, fault-free base-table scan
@@ -806,7 +806,7 @@ std::unique_ptr<LogicalPlanNode> TryEliminateFkInnerJoin(
 
       // Verify exact 1:1 correspondence between `pairs` and `(fk.col_ids,
       // fk.ref_col_ids)`, plus `IsNonNull(c_bind)` for every FK column.
-      std::unordered_map<ColumnBinding, const EquiPair*> r_to_pair;
+      ankerl::unordered_dense::map<ColumnBinding, const EquiPair*> r_to_pair;
       BindingSet matched_r_cols;
       bool fk_matched = true;
 
@@ -1183,7 +1183,7 @@ bool TryExtractHomogeneousInOr(const BoundExpr* expr, ColumnBinding* out_col,
 }
 
 struct ScanFactBase {
-  std::unordered_map<ColumnBinding, ValueDomain> cols;
+  ankerl::unordered_dense::map<ColumnBinding, ValueDomain> cols;
   std::vector<PairColRel> pair_rels;
   std::vector<const BoundExpr*> general_or_conjuncts;
 
@@ -2174,7 +2174,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       auto& anc = static_cast<LogicalCteAnchor&>(*node);
       if (anc.children.size() >= 2 && anc.children[0] != nullptr &&
           anc.children[1] != nullptr) {
-        std::unordered_set<size_t> prod_needed_pos;
+        ankerl::unordered_dense::set<size_t> prod_needed_pos;
         const bool body_has_subq = SubtreeHasSubqueryExpr(anc.children[1].get());
         CollectCteConsumerNeededPositions(anc.children[1].get(), anc.cte_id,
                                           needed_above,

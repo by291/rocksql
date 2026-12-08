@@ -10,10 +10,10 @@
 #include <memory>
 #include <optional>
 #include <queue>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
@@ -70,7 +70,7 @@ size_t CountRegionLeaves(const LogicalPlanNode* node) noexcept {
 // `NOT NULL` behind outer joins).
 bool AnyConjunctRejectsNulls(
     const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
-    const std::unordered_set<ColumnBinding>& target_bindings) {
+    const ankerl::unordered_dense::set<ColumnBinding>& target_bindings) {
   if (target_bindings.empty()) {
     return false;
   }
@@ -82,9 +82,9 @@ bool AnyConjunctRejectsNulls(
   return false;
 }
 
-std::unordered_set<ColumnBinding> CollectBindingsForMask(
+ankerl::unordered_dense::set<ColumnBinding> CollectBindingsForMask(
     const std::vector<HyperLeaf>& leaves, NodeSet mask) {
-  std::unordered_set<ColumnBinding> out;
+  ankerl::unordered_dense::set<ColumnBinding> out;
   for (size_t i = 0; i < leaves.size(); ++i) {
     if ((mask & SingleBit(i)) != 0) {
       out.insert(leaves[i].bindings.begin(), leaves[i].bindings.end());
@@ -98,7 +98,7 @@ std::unordered_set<ColumnBinding> CollectBindingsForMask(
 // `InnerEcGroup` transitive equality clique).
 bool TryExtractDirectSameTypeEquality(
     const BoundExpr& expr,
-    const std::unordered_map<ColumnBinding, size_t>& binding_to_leaf,
+    const ankerl::unordered_dense::map<ColumnBinding, size_t>& binding_to_leaf,
     const BoundColumnRefExpr** out_lhs, const BoundColumnRefExpr** out_rhs,
     size_t* out_leaf_a, size_t* out_leaf_b) noexcept {
   if (expr.kind != BoundExprKind::BINARY) {
@@ -133,7 +133,7 @@ bool TryExtractDirectSameTypeEquality(
 
 bool IsEquiJoinConjunct(
     const BoundExpr& expr,
-    const std::unordered_map<ColumnBinding, size_t>& binding_to_leaf,
+    const ankerl::unordered_dense::map<ColumnBinding, size_t>& binding_to_leaf,
     NodeSet s1, NodeSet s2, bool* out_is_null_safe) noexcept {
   if (expr.kind != BoundExprKind::BINARY) {
     return false;
@@ -149,15 +149,15 @@ bool IsEquiJoinConjunct(
     return false;
   }
 
-  std::unordered_set<ColumnBinding> lb;
-  std::unordered_set<ColumnBinding> rb;
+  ankerl::unordered_dense::set<ColumnBinding> lb;
+  ankerl::unordered_dense::set<ColumnBinding> rb;
   CollectReferencedBindings(bin.left.get(), &lb);
   CollectReferencedBindings(bin.right.get(), &rb);
   if (lb.empty() || rb.empty()) {
     return false;
   }
 
-  auto side_mask = [&](const std::unordered_set<ColumnBinding>& bs,
+  auto side_mask = [&](const ankerl::unordered_dense::set<ColumnBinding>& bs,
                        NodeSet* out_m) -> bool {
     NodeSet m = 0;
     for (const ColumnBinding& b : bs) {
@@ -300,7 +300,7 @@ struct HypergraphBuilder {
               MayRaiseRuntimeError(pred.get())) {
             edge.has_unsafe_expr = true;
           }
-          std::unordered_set<ColumnBinding> refs;
+          ankerl::unordered_dense::set<ColumnBinding> refs;
           CollectReferencedBindings(pred.get(), &refs);
           NodeSet pred_mask = 0;
           bool pred_unmapped = false;
@@ -573,7 +573,7 @@ struct HypergraphBuilder {
       }
     }
 
-    std::unordered_map<size_t, std::vector<size_t>> comps;
+    ankerl::unordered_dense::map<size_t, std::vector<size_t>> comps;
     for (size_t i = 0; i < pure_edges.size(); ++i) {
       comps[find(i)].push_back(pure_edges[i]);
     }
@@ -658,7 +658,7 @@ struct HypergraphBuilder {
         if (cls == nullptr || cls->members.size() < 2) {
           continue;
         }
-        std::unordered_map<size_t, std::vector<ColumnBinding>> by_leaf;
+        ankerl::unordered_dense::map<size_t, std::vector<ColumnBinding>> by_leaf;
         for (const ColumnBinding& b : cls->members) {
           if (const auto it = grp.binding_to_leaf.find(b);
               it != grp.binding_to_leaf.end()) {
@@ -700,7 +700,7 @@ struct HypergraphBuilder {
         if (pred == nullptr) {
           continue;
         }
-        std::unordered_set<ColumnBinding> refs;
+        ankerl::unordered_dense::set<ColumnBinding> refs;
         CollectReferencedBindings(pred.get(), &refs);
         NodeSet p_mask = 0;
         bool unmapped = false;

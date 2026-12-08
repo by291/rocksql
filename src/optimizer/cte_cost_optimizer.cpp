@@ -37,9 +37,10 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
@@ -60,7 +61,7 @@ constexpr double kCteInlineCostThreshold = 0.95;
 // top-down recursion through nested `LogicalCteAnchor`s.
 class ScopedCteEntry {
  public:
-  ScopedCteEntry(std::unordered_map<uint64_t, CteProducerProperties>* map,
+  ScopedCteEntry(ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map,
                  uint64_t cte_id, CteProducerProperties props)
       : map_(map), cte_id_(cte_id) {
     auto it = map_->find(cte_id_);
@@ -84,7 +85,7 @@ class ScopedCteEntry {
   ScopedCteEntry& operator=(const ScopedCteEntry&) = delete;
 
  private:
-  std::unordered_map<uint64_t, CteProducerProperties>* map_;
+  ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map_;
   uint64_t cte_id_;
   std::optional<CteProducerProperties> prev_;
 };
@@ -693,8 +694,8 @@ class LogicalPlanCloner {
   uint64_t inline_cte_id_ = 0;
   const LogicalPlanNode* inline_producer_ = nullptr;
   std::vector<std::unique_ptr<BoundColumnRefExpr>> owned_refs_;
-  std::unordered_map<ColumnBinding, const BoundExpr*> expr_remap_;
-  std::unordered_map<uint64_t, uint64_t> cte_id_remap_;
+  ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> expr_remap_;
+  ankerl::unordered_dense::map<uint64_t, uint64_t> cte_id_remap_;
 };
 
 // =============================================================================
@@ -707,7 +708,7 @@ bool IsDeterministicUniqueSort(const LogicalSort& sort,
       sort.children[0] == nullptr || deriver == nullptr) {
     return false;
   }
-  std::unordered_set<ColumnBinding> sort_key_bindings;
+  ankerl::unordered_dense::set<ColumnBinding> sort_key_bindings;
   sort_key_bindings.reserve(sort.order_by.size());
   for (const BoundOrderByItem& item : sort.order_by) {
     if (item.expr != nullptr &&

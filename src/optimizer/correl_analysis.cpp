@@ -12,9 +12,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/type.hpp"
@@ -89,7 +90,7 @@ namespace {
 
 void CollectOrderedOuterBindingsAtDepthImpl(
     const LogicalPlanNode* node, uint32_t target_depth,
-    std::unordered_set<ColumnBinding>* seen,
+    ankerl::unordered_dense::set<ColumnBinding>* seen,
     std::vector<ColumnBinding>* ordered) {
   if (node == nullptr) {
     return;
@@ -119,7 +120,7 @@ void CollectOrderedOuterBindingsAtDepthImpl(
 
 std::vector<ColumnBinding> CollectOrderedOuterBindingsAtDepth(
     const LogicalPlanNode* node, uint32_t target_depth) {
-  std::unordered_set<ColumnBinding> seen;
+  ankerl::unordered_dense::set<ColumnBinding> seen;
   std::vector<ColumnBinding> ordered;
   CollectOrderedOuterBindingsAtDepthImpl(node, target_depth, &seen, &ordered);
   return ordered;
@@ -315,7 +316,7 @@ void DecrementOuterDepthsInPlan(LogicalPlanNode* node, uint32_t min_depth) {
 
 void RewriteLocalColumnRefs(
     std::unique_ptr<BoundExpr>& expr,
-    const std::unordered_map<ColumnBinding, ColumnRefTemplate>& local_map) {
+    const ankerl::unordered_dense::map<ColumnBinding, ColumnRefTemplate>& local_map) {
   if (expr == nullptr || local_map.empty()) {
     return;
   }

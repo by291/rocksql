@@ -48,10 +48,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
@@ -73,7 +73,7 @@ constexpr double kMinCostImprovementRatio = 0.95;
 // top-down recursion through `LogicalCteAnchor` and `LogicalRecursiveUnion`.
 class ScopedCteEntry {
  public:
-  ScopedCteEntry(std::unordered_map<uint64_t, CteProducerProperties>* map,
+  ScopedCteEntry(ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map,
                  uint64_t cte_id, CteProducerProperties props)
       : map_(map), cte_id_(cte_id) {
     auto it = map_->find(cte_id_);
@@ -97,7 +97,7 @@ class ScopedCteEntry {
   ScopedCteEntry& operator=(const ScopedCteEntry&) = delete;
 
  private:
-  std::unordered_map<uint64_t, CteProducerProperties>* map_;
+  ankerl::unordered_dense::map<uint64_t, CteProducerProperties>* map_;
   uint64_t cte_id_;
   std::optional<CteProducerProperties> prev_;
 };
@@ -129,7 +129,7 @@ bool ExprReferencesBinding(const BoundExpr* expr, ColumnBinding b) noexcept {
 }
 
 bool AllBindingsInSet(const BoundExpr* expr,
-                      const std::unordered_set<ColumnBinding>& allowed) {
+                      const ankerl::unordered_dense::set<ColumnBinding>& allowed) {
   if (expr == nullptr) {
     return true;
   }
@@ -147,7 +147,7 @@ bool AllBindingsInSet(const BoundExpr* expr,
 // ignores unmatched NULL-padded LHS rows).
 bool IsNullWhenAllBindingsNull(
     const BoundExpr* expr,
-    const std::unordered_set<ColumnBinding>& f_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& f_bindings) noexcept {
   if (expr == nullptr) {
     return false;
   }
@@ -216,7 +216,7 @@ bool IsNullWhenAllBindingsNull(
 // `FILTER (WHERE ...)` on a `LEFT JOIN` nullable RHS).
 bool IsNotTrueWhenAllBindingsNull(
     const BoundExpr* expr,
-    const std::unordered_set<ColumnBinding>& f_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& f_bindings) noexcept {
   if (expr == nullptr) {
     return false;
   }
@@ -281,7 +281,7 @@ struct AggDecompPlan {
 
 std::optional<AggDecompPlan> ClassifyAggregate(
     const BoundAggExpr* agg_expr, bool is_nullable_rhs, bool all_f_rows_survive,
-    const std::unordered_set<ColumnBinding>& f_bindings) {
+    const ankerl::unordered_dense::set<ColumnBinding>& f_bindings) {
   if (agg_expr == nullptr || agg_expr->func == nullptr ||
       agg_expr->is_distinct) {
     return std::nullopt;
@@ -418,7 +418,7 @@ BuiltCandidate BuildCandidateTree(
     std::unique_ptr<LogicalPlanNode> f_child,
     std::unique_ptr<LogicalPlanNode> d_child, size_t f_side,
     const std::vector<ColumnBinding>& partial_gb_bindings,
-    const std::unordered_map<ColumnBinding, size_t>& f_binding_to_idx,
+    const ankerl::unordered_dense::map<ColumnBinding, size_t>& f_binding_to_idx,
     const std::vector<std::unique_ptr<BoundExpr>>& work_group_by,
     const std::vector<std::unique_ptr<BoundAggExpr>>& work_aggs,
     const std::vector<AggDecompPlan>& decomps) {
@@ -440,7 +440,7 @@ BuiltCandidate BuildCandidateTree(
 
   std::vector<std::unique_ptr<BoundColumnRefExpr>> owned_partial_refs;
   owned_partial_refs.reserve(partial_gb_bindings.size());
-  std::unordered_map<ColumnBinding, const BoundExpr*> f_to_partial;
+  ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> f_to_partial;
 
   for (size_t i = 0; i < partial_gb_bindings.size(); ++i) {
     const ColumnBinding orig_b = partial_gb_bindings[i];
@@ -757,7 +757,7 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
     if (proj->children.size() == 1 && proj->children[0] != nullptr &&
         proj->children[0]->kind == LogicalPlanKind::JOIN) {
       auto* j = static_cast<LogicalJoin*>(proj->children[0].get());
-      std::unordered_set<ColumnBinding> join_bindings(j->bindings.begin(),
+      ankerl::unordered_dense::set<ColumnBinding> join_bindings(j->bindings.begin(),
                                                       j->bindings.end());
       bool all_direct_col_refs =
           (proj->expressions.size() == proj->bindings.size());
@@ -786,7 +786,7 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
 
   // 3. Build working copies of `group_by` and `aggregates` (unwrapping any
   //    transparent `LogicalProjection` cleanly without mutating `agg`).
-  std::unordered_map<ColumnBinding, const BoundExpr*> proj_map;
+  ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> proj_map;
   if (transparent_proj != nullptr) {
     for (size_t i = 0; i < transparent_proj->bindings.size(); ++i) {
       proj_map.emplace(transparent_proj->bindings[i],
@@ -847,7 +847,7 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
   const double orig_cost = CostModel::EstimateLogicalPlan(*agg_node, eval_ctx).cost;
 
   // Collect bindings referenced by `join->condition` and `work_group_by`.
-  std::unordered_set<ColumnBinding> required_by_join_or_gb;
+  ankerl::unordered_dense::set<ColumnBinding> required_by_join_or_gb;
   CollectReferencedBindings(join->condition.get(), &required_by_join_or_gb);
   for (const auto& gb : work_group_by) {
     CollectReferencedBindings(gb.get(), &required_by_join_or_gb);
@@ -857,7 +857,7 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
     size_t side = 0;
     double cost = 0.0;
     std::vector<ColumnBinding> partial_gb_bindings;
-    std::unordered_map<ColumnBinding, size_t> f_binding_to_idx;
+    ankerl::unordered_dense::map<ColumnBinding, size_t> f_binding_to_idx;
     std::vector<AggDecompPlan> decomps;
   };
   std::optional<SidePlan> best_side;
@@ -873,9 +873,9 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
       continue;
     }
 
-    std::unordered_set<ColumnBinding> f_bindings(f_ref.bindings.begin(),
+    ankerl::unordered_dense::set<ColumnBinding> f_bindings(f_ref.bindings.begin(),
                                                  f_ref.bindings.end());
-    std::unordered_map<ColumnBinding, size_t> f_binding_to_idx;
+    ankerl::unordered_dense::map<ColumnBinding, size_t> f_binding_to_idx;
     f_binding_to_idx.reserve(f_ref.bindings.size());
     for (size_t i = 0; i < f_ref.bindings.size(); ++i) {
       f_binding_to_idx.emplace(f_ref.bindings[i], i);
@@ -896,7 +896,7 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
 
     // Skip immediately if `partial_group_by` already contains a strict unique
     // key of `F` (zero grouping reduction possible).
-    std::unordered_set<ColumnBinding> pgb_set(partial_gb_bindings.begin(),
+    ankerl::unordered_dense::set<ColumnBinding> pgb_set(partial_gb_bindings.begin(),
                                               partial_gb_bindings.end());
     if (f_props.HasUniqueKeySubsetOf(pgb_set, /*require_strict=*/true)) {
       continue;
@@ -921,7 +921,7 @@ std::unique_ptr<LogicalPlanNode> TryEagerAggregation(
         if (!fd_types_ok) {
           break;
         }
-        std::unordered_set<ColumnBinding> single_non_exact{b};
+        ankerl::unordered_dense::set<ColumnBinding> single_non_exact{b};
         if (!optimizer_detail::IsCongruentForSqlEquality(
                 join->condition.get(), single_non_exact)) {
           fd_types_ok = false;

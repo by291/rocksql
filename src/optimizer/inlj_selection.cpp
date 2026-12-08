@@ -18,9 +18,10 @@
 #include <limits>
 #include <optional>
 #include <set>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
@@ -50,10 +51,9 @@ bool ExprHasVolatileOrFault(const BoundExpr* expr) noexcept {
                  optimizer_detail::kExprPropParam);
 }
 
-
 bool IsValidInljBoundExpr(
     const BoundExpr& expr,
-    const std::unordered_set<ColumnBinding>& outer_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>& outer_bindings,
     uint64_t inner_table_index, bool* out_uses_outer) noexcept {
   bool valid = true;
   bool uses_outer = false;
@@ -119,7 +119,7 @@ struct InljExtractedPred {
 
 std::optional<InljExtractedPred> TryExtractInljPredicate(
     const BoundExpr& expr, const InljInnerSnapshot& inner,
-    const std::unordered_set<ColumnBinding>& outer_bindings) {
+    const ankerl::unordered_dense::set<ColumnBinding>& outer_bindings) {
   if (expr.kind != BoundExprKind::BINARY || inner.table == nullptr) {
     return std::nullopt;
   }
@@ -224,7 +224,7 @@ struct InljCandidateResult {
 std::optional<InljCandidateResult> BuildBestInljCandidate(
     JoinType effective_jt, bool output_outer_first,
     const CostEstimate& outer_est,
-    const std::unordered_set<ColumnBinding>& outer_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>& outer_bindings,
     const InljInnerSnapshot& inner, const BoundExpr* join_condition,
     const std::set<uint32_t>& parent_needed_inner_cols,
     const OptimizerContext& ctx,
@@ -323,7 +323,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     }
     if (!any_outer_key) {
       // Also check non-exact matched expressions directly inside `ext.range`.
-      std::unordered_set<ColumnBinding> range_refs;
+      ankerl::unordered_dense::set<ColumnBinding> range_refs;
       for (const auto& e : ext.range.eq_prefix_exprs) {
         CollectReferencedBindings(e.get(), &range_refs);
       }
@@ -356,7 +356,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
       if (ext.consumed[i]) {
         continue;
       }
-      std::unordered_set<ColumnBinding> refs;
+      ankerl::unordered_dense::set<ColumnBinding> refs;
       CollectReferencedBindings(tagged[i].expr, &refs);
 
       bool refs_outer = false;
@@ -500,9 +500,9 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
     combined_stats.emplace(b, src);
   }
 
-  const std::unordered_set<ColumnBinding> left_bindings(
+  const ankerl::unordered_dense::set<ColumnBinding> left_bindings(
       join.children[0]->bindings.begin(), join.children[0]->bindings.end());
-  const std::unordered_set<ColumnBinding> right_bindings(
+  const ankerl::unordered_dense::set<ColumnBinding> right_bindings(
       join.children[1]->bindings.begin(), join.children[1]->bindings.end());
 
   bool has_equi = false;
@@ -518,12 +518,12 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
       if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
         continue;
       }
-      std::unordered_set<ColumnBinding> lset;
-      std::unordered_set<ColumnBinding> rset;
+      ankerl::unordered_dense::set<ColumnBinding> lset;
+      ankerl::unordered_dense::set<ColumnBinding> rset;
       CollectReferencedBindings(bin.left.get(), &lset);
       CollectReferencedBindings(bin.right.get(), &rset);
-      auto all_in = [](const std::unordered_set<ColumnBinding>& refs,
-                       const std::unordered_set<ColumnBinding>& side) {
+      auto all_in = [](const ankerl::unordered_dense::set<ColumnBinding>& refs,
+                       const ankerl::unordered_dense::set<ColumnBinding>& side) {
         return !refs.empty() &&
                std::all_of(refs.begin(), refs.end(),
                            [&](const ColumnBinding& b) {
@@ -607,11 +607,10 @@ std::optional<InljInnerSnapshot> TrySnapshotInljInner(
   return snap;
 }
 
-
 std::unique_ptr<LogicalPlanNode> TrySelectInljForJoin(
     LogicalJoin& join_owner, const std::optional<InljInnerSnapshot>& left_snap,
     const std::optional<InljInnerSnapshot>& right_snap,
-    const std::unordered_set<ColumnBinding>* parent_needed_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>* parent_needed_bindings,
     bool preserve_all_columns, bool is_semi_anti_mark,
     const OptimizerContext& ctx) {
   const JoinType jt = join_owner.join_type;
@@ -663,7 +662,7 @@ std::unique_ptr<LogicalPlanNode> TrySelectInljForJoin(
   const bool prefer_inlj =
       join_owner.order_hint == LogicalJoin::JoinOrderHint::PREFER_INLJ;
   if (right_snap.has_value() && (!prefer_inlj || jt != JoinType::RIGHT)) {
-    const std::unordered_set<ColumnBinding> outer_bindings(
+    const ankerl::unordered_dense::set<ColumnBinding> outer_bindings(
         join_owner.children[0]->bindings.begin(),
         join_owner.children[0]->bindings.end());
     const std::set<uint32_t> needed_inner_cols =
@@ -683,7 +682,7 @@ std::unique_ptr<LogicalPlanNode> TrySelectInljForJoin(
   if (left_snap.has_value() && (!prefer_inlj || jt == JoinType::RIGHT)) {
     const JoinType flipped_jt =
         (jt == JoinType::RIGHT) ? JoinType::LEFT : jt;
-    const std::unordered_set<ColumnBinding> outer_bindings(
+    const ankerl::unordered_dense::set<ColumnBinding> outer_bindings(
         join_owner.children[1]->bindings.begin(),
         join_owner.children[1]->bindings.end());
     const std::set<uint32_t> needed_inner_cols =
@@ -721,7 +720,7 @@ std::unique_ptr<LogicalPlanNode> TrySelectInljForJoin(
 
 std::optional<double> EstimateBestInljJoinCostImpl(
     JoinType join_type, const CostEstimate& outer_est,
-    const std::unordered_set<ColumnBinding>& outer_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>& outer_bindings,
     const LogicalPlanNode& inner_node, const BoundExpr* join_condition,
     double estimated_out_rows, const OptimizerContext& ctx) {
   if (!ctx.config.toggles.enable_inlj || !ctx.config.toggles.enable_nestloop ||
@@ -757,14 +756,13 @@ std::optional<double> EstimateBestInljJoinCostImpl(
   return cand->estimated_cost;
 }
 
-
 }  // namespace index_selection_detail
 
 namespace optimizer_detail {
 
 std::optional<double> EstimateBestInljJoinCost(
     JoinType join_type, const CostEstimate& outer_est,
-    const std::unordered_set<ColumnBinding>& outer_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>& outer_bindings,
     const LogicalPlanNode& inner_node, const BoundExpr* join_condition,
     double estimated_out_rows, const OptimizerContext& ctx) {
   return index_selection_detail::EstimateBestInljJoinCostImpl(

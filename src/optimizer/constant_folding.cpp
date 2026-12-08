@@ -29,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include <ankerl/unordered_dense.h>
+
 #include "binder/bound_expr_visitor.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "common/jsonb_utils.hpp"
@@ -43,7 +45,7 @@ namespace rocksql {
 // =============================================================================
 
 void CollectReferencedBindings(const BoundExpr* expr,
-                               std::unordered_set<ColumnBinding>* out_bindings) {
+                               ankerl::unordered_dense::set<ColumnBinding>* out_bindings) {
   if (expr == nullptr || out_bindings == nullptr) {
     return;
   }

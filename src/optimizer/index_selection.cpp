@@ -34,9 +34,10 @@
 #include <limits>
 #include <optional>
 #include <set>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/text_utils.hpp"
@@ -60,7 +61,7 @@ namespace optimizer_detail {
 bool AreColumnsCoveredBySecondaryIndex(
     const TableCatalogEntry& table, const IndexCatalogEntry& index,
     const std::vector<uint32_t>& table_col_indices) {
-  std::unordered_set<uint32_t> covered_cols;
+  ankerl::unordered_dense::set<uint32_t> covered_cols;
   covered_cols.reserve(index.key_columns.size() + table.pk_col_indices.size());
 
   for (const IndexColumnDef& kc : index.key_columns) {
@@ -648,7 +649,7 @@ void FinalizeCandidateEval(
     eval->no_extra_lookup = true;
   } else {
     std::set<uint32_t> needed_cols = parent_needed_table_cols;
-    std::unordered_set<ColumnBinding> residual_bindings;
+    ankerl::unordered_dense::set<ColumnBinding> residual_bindings;
     for (size_t i = 0; i < conjuncts.size(); ++i) {
       if (!eval->consumed[i]) {
         CollectReferencedBindings(conjuncts[i].get(), &residual_bindings);
@@ -756,7 +757,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     return std::nullopt;
   }
 
-  std::unordered_set<size_t> active_or_set(or_conjunct_indices.begin(),
+  ankerl::unordered_dense::set<size_t> active_or_set(or_conjunct_indices.begin(),
                                            or_conjunct_indices.end());
 
   // Collect base (non-expanded) conjunct indices for merging into every branch.
@@ -944,7 +945,7 @@ bool IsBetterCostedCandidate(const IndexCandidateEval& a,
 }
 
 std::set<uint32_t> MapBindingsToTableCols(
-    const std::unordered_set<ColumnBinding>& bindings, const LogicalGet& get) {
+    const ankerl::unordered_dense::set<ColumnBinding>& bindings, const LogicalGet& get) {
   std::set<uint32_t> out;
   for (const ColumnBinding& b : bindings) {
     if (b.table_index == get.table_index) {
@@ -956,7 +957,7 @@ std::set<uint32_t> MapBindingsToTableCols(
 
 std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     std::unique_ptr<LogicalFilter> filter_owner,
-    const std::unordered_set<ColumnBinding>* parent_needed_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>* parent_needed_bindings,
     bool preserve_all_columns, const OptimizerContext& ctx) {
   if (!ctx.config.toggles.enable_indexscan) {
     return filter_owner;
@@ -1176,7 +1177,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
       if (!parent_needed_table_cols.empty()) {
         return false;
       }
-      std::unordered_set<ColumnBinding> residual_bindings;
+      ankerl::unordered_dense::set<ColumnBinding> residual_bindings;
       for (size_t ci = 0; ci < conjuncts.size(); ++ci) {
         if (ci >= consumed.size() || !consumed[ci]) {
           CollectReferencedBindings(conjuncts[ci].get(), &residual_bindings);
@@ -1573,14 +1574,13 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   return filter_owner;
 }
 
-
 // Recursively selects the cheapest access path (`LogicalIndexScan` vs
 // `LogicalGet`) for `Filter(Get)` subtrees while propagating
 // `parent_needed_bindings` down to accurately evaluate covering-index
 // eligibility.
 std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
     std::unique_ptr<LogicalPlanNode> node,
-    const std::unordered_set<ColumnBinding>* parent_needed_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>* parent_needed_bindings,
     bool preserve_all_columns, const OptimizerContext& ctx) {
   if (node == nullptr) {
     return nullptr;
@@ -1589,7 +1589,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
   switch (node->kind) {
     case LogicalPlanKind::PROJECTION: {
       auto& proj = static_cast<LogicalProjection&>(*node);
-      std::unordered_set<ColumnBinding> needed;
+      ankerl::unordered_dense::set<ColumnBinding> needed;
       for (const auto& expr : proj.expressions) {
         CollectReferencedBindings(expr.get(), &needed);
       }
@@ -1605,7 +1605,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       if (!sub.children.empty() && sub.children[0] != nullptr) {
         if (parent_needed_bindings != nullptr &&
             sub.bindings.size() == sub.children[0]->bindings.size()) {
-          std::unordered_set<ColumnBinding> inner_needed;
+          ankerl::unordered_dense::set<ColumnBinding> inner_needed;
           for (size_t i = 0; i < sub.bindings.size(); ++i) {
             if (parent_needed_bindings->contains(sub.bindings[i])) {
               inner_needed.insert(sub.children[0]->bindings[i]);
@@ -1624,7 +1624,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::AGGREGATE: {
       auto& agg = static_cast<LogicalAggregate&>(*node);
-      std::unordered_set<ColumnBinding> needed;
+      ankerl::unordered_dense::set<ColumnBinding> needed;
       for (const auto& gb : agg.group_by) {
         CollectReferencedBindings(gb.get(), &needed);
       }
@@ -1640,7 +1640,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::SORT: {
       auto& sort = static_cast<LogicalSort&>(*node);
-      std::unordered_set<ColumnBinding> needed;
+      ankerl::unordered_dense::set<ColumnBinding> needed;
       if (parent_needed_bindings != nullptr) {
         needed = *parent_needed_bindings;
       }
@@ -1658,7 +1658,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::WINDOW: {
       auto& win = static_cast<LogicalWindow&>(*node);
-      std::unordered_set<ColumnBinding> needed;
+      ankerl::unordered_dense::set<ColumnBinding> needed;
       if (parent_needed_bindings != nullptr) {
         needed = *parent_needed_bindings;
       }
@@ -1682,7 +1682,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::PARTITIONED_TOP_N: {
       auto& ptn = static_cast<LogicalPartitionedTopN&>(*node);
-      std::unordered_set<ColumnBinding> needed;
+      ankerl::unordered_dense::set<ColumnBinding> needed;
       if (parent_needed_bindings != nullptr) {
         needed = *parent_needed_bindings;
       }
@@ -1712,7 +1712,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::DISTINCT: {
       if (!node->children.empty() && node->children[0] != nullptr) {
-        std::unordered_set<ColumnBinding> all_bindings(
+        ankerl::unordered_dense::set<ColumnBinding> all_bindings(
             node->children[0]->bindings.begin(),
             node->children[0]->bindings.end());
         node->children[0] = SelectIndexesInSubtree(
@@ -1724,7 +1724,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 
     case LogicalPlanKind::LOCK_ROWS: {
       auto& lr = static_cast<LogicalLockRows&>(*node);
-      std::unordered_set<ColumnBinding> needed;
+      ankerl::unordered_dense::set<ColumnBinding> needed;
       if (parent_needed_bindings != nullptr) {
         needed = *parent_needed_bindings;
       }
@@ -1751,20 +1751,20 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
 
       const JoinType jt = join_owner->join_type;
-      const std::unordered_set<ColumnBinding> left_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> left_avail(
           join_owner->children[0]->bindings.begin(),
           join_owner->children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> right_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> right_avail(
           join_owner->children[1]->bindings.begin(),
           join_owner->children[1]->bindings.end());
       const bool is_semi_anti_mark =
           (jt == JoinType::SEMI || jt == JoinType::ANTI ||
            jt == JoinType::MARK);
 
-      std::unordered_set<ColumnBinding> left_needed;
-      std::unordered_set<ColumnBinding> right_needed;
+      ankerl::unordered_dense::set<ColumnBinding> left_needed;
+      ankerl::unordered_dense::set<ColumnBinding> right_needed;
 
-      auto split_refs = [&](const std::unordered_set<ColumnBinding>& refs) {
+      auto split_refs = [&](const ankerl::unordered_dense::set<ColumnBinding>& refs) {
         for (const ColumnBinding& b : refs) {
           if (left_avail.contains(b)) {
             left_needed.insert(b);
@@ -1777,7 +1777,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       if (parent_needed_bindings != nullptr) {
         split_refs(*parent_needed_bindings);
       }
-      std::unordered_set<ColumnBinding> cond_refs;
+      ankerl::unordered_dense::set<ColumnBinding> cond_refs;
       CollectReferencedBindings(join_owner->condition.get(), &cond_refs);
       CollectReferencedBindings(join_owner->mark_test_expr.get(), &cond_refs);
       split_refs(cond_refs);
@@ -1832,14 +1832,14 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
         return node;
       }
 
-      const std::unordered_set<ColumnBinding> left_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> left_avail(
           dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> right_avail(
+      const ankerl::unordered_dense::set<ColumnBinding> right_avail(
           dj.children[1]->bindings.begin(), dj.children[1]->bindings.end());
 
-      std::unordered_set<ColumnBinding> left_needed;
-      std::unordered_set<ColumnBinding> right_needed;
-      auto split_refs = [&](const std::unordered_set<ColumnBinding>& refs) {
+      ankerl::unordered_dense::set<ColumnBinding> left_needed;
+      ankerl::unordered_dense::set<ColumnBinding> right_needed;
+      auto split_refs = [&](const ankerl::unordered_dense::set<ColumnBinding>& refs) {
         for (const ColumnBinding& b : refs) {
           if (left_avail.contains(b)) {
             left_needed.insert(b);
@@ -1857,7 +1857,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           left_needed.insert(cb);
         }
       }
-      std::unordered_set<ColumnBinding> cond_refs;
+      ankerl::unordered_dense::set<ColumnBinding> cond_refs;
       CollectReferencedBindings(dj.condition.get(), &cond_refs);
       CollectReferencedBindings(dj.mark_test_expr.get(), &cond_refs);
       split_refs(cond_refs);
@@ -1928,7 +1928,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               ? static_cast<const LogicalUpdate&>(*node).table_index
               : static_cast<const LogicalDelete&>(*node).table_index;
 
-      std::unordered_set<ColumnBinding> child_needed;
+      ankerl::unordered_dense::set<ColumnBinding> child_needed;
       if (tbl != nullptr) {
         for (uint32_t c = 0; c < static_cast<uint32_t>(tbl->columns.size());
              ++c) {
@@ -1963,7 +1963,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       }
 
       if (filter_owner->children[0]->kind != LogicalPlanKind::GET) {
-        std::unordered_set<ColumnBinding> child_needed;
+        ankerl::unordered_dense::set<ColumnBinding> child_needed;
         if (parent_needed_bindings != nullptr) {
           child_needed = *parent_needed_bindings;
         }
@@ -1992,7 +1992,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       // Recurse into `INSERT ... SELECT`'s source plan so selective predicates
       // on source tables use `IndexScan` without forcing full-width scans.
       if (!node->children.empty() && node->children[0] != nullptr) {
-        std::unordered_set<ColumnBinding> child_all(
+        ankerl::unordered_dense::set<ColumnBinding> child_all(
             node->children[0]->bindings.begin(),
             node->children[0]->bindings.end());
         node->children[0] = SelectIndexesInSubtree(
@@ -2016,7 +2016,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       auto& anc = static_cast<LogicalCteAnchor&>(*node);
       if (anc.children.size() >= 2) {
         if (anc.children[0] != nullptr) {
-          std::unordered_set<ColumnBinding> prod_all(
+          ankerl::unordered_dense::set<ColumnBinding> prod_all(
               anc.children[0]->bindings.begin(),
               anc.children[0]->bindings.end());
           anc.children[0] = SelectIndexesInSubtree(
@@ -2057,7 +2057,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
       for (size_t idx = 0; idx < node->children.size(); ++idx) {
         auto& ch = node->children[idx];
         if (ch != nullptr) {
-          std::unordered_set<ColumnBinding> all_bindings(ch->bindings.begin(),
+          ankerl::unordered_dense::set<ColumnBinding> all_bindings(ch->bindings.begin(),
                                                          ch->bindings.end());
           ch = SelectIndexesInSubtree(std::move(ch), &all_bindings, false,
                                       branch_ctx);
@@ -2092,7 +2092,6 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 }
 
 }  // namespace
-
 
 std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx) {

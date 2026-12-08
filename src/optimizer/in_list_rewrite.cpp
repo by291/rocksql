@@ -45,9 +45,10 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/expr_properties.hpp"
@@ -79,7 +80,7 @@ bool IsUnsafeConjunct(const BoundExpr* expr) noexcept {
 //   - References >= 1 binding in `child_bindings` and 0 outside bindings
 bool IsEligibleLhs(
     const BoundExpr* lhs,
-    const std::unordered_set<ColumnBinding>& child_bindings) noexcept {
+    const ankerl::unordered_dense::set<ColumnBinding>& child_bindings) noexcept {
   if (lhs == nullptr || lhs->return_type.id == TypeId::INVALID ||
       lhs->return_type.id == TypeId::SQL_NULL) {
     return false;
@@ -89,7 +90,7 @@ bool IsEligibleLhs(
     return false;
   }
 
-  std::unordered_set<ColumnBinding> refs;
+  ankerl::unordered_dense::set<ColumnBinding> refs;
   CollectReferencedBindings(lhs, &refs);
   if (refs.empty()) {
     return false;
@@ -346,7 +347,7 @@ bool CanIndexAbsorbInList(
   // Collect all table columns pinned by a non-NULL equality conjunct
   // (`col = const|param`) in the same `LogicalFilter` so composite index
   // prefixes (`WHERE prefix = 1 AND target IN (...)`) are recognized.
-  std::unordered_set<uint32_t> eq_cols;
+  ankerl::unordered_dense::set<uint32_t> eq_cols;
   auto is_non_null_scalar = [](const BoundExpr* e) noexcept {
     if (e == nullptr) {
       return false;
@@ -428,7 +429,7 @@ bool CanIndexAbsorbInList(
 
 std::optional<MatchedInOr> TryMatchLargeInOr(
     const BoundExpr* conj,
-    const std::unordered_set<ColumnBinding>& child_bindings,
+    const ankerl::unordered_dense::set<ColumnBinding>& child_bindings,
     size_t threshold) {
   if (conj == nullptr || conj->kind != BoundExprKind::BOOL ||
       static_cast<const BoundBoolExpr&>(*conj).op != BoolOp::OR) {
@@ -442,7 +443,7 @@ std::optional<MatchedInOr> TryMatchLargeInOr(
   }
 
   const BoundExpr* common_lhs = nullptr;
-  std::unordered_set<std::string> seen_encoded;
+  ankerl::unordered_dense::set<std::string> seen_encoded;
   seen_encoded.reserve(disjuncts.size());
   std::vector<Value> dedup_vals;
   dedup_vals.reserve(disjuncts.size());
@@ -535,7 +536,7 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
   std::vector<std::unique_ptr<BoundExpr>> conjuncts;
   FlattenAndConjuncts(std::move(filter->predicate), &conjuncts);
 
-  const std::unordered_set<ColumnBinding> child_bindings(
+  const ankerl::unordered_dense::set<ColumnBinding> child_bindings(
       filter->children[0]->bindings.begin(),
       filter->children[0]->bindings.end());
 
@@ -625,7 +626,7 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
          first_cst->value.Type() == first_lhs->return_type)) {
       size_t run_end = i;
       bool saw_null = false;
-      std::unordered_set<std::string> seen_encoded;
+      ankerl::unordered_dense::set<std::string> seen_encoded;
       std::vector<Value> dedup_vals;
 
       while (run_end < first_unsafe) {

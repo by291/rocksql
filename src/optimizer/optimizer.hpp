@@ -17,8 +17,9 @@
 #include <limits>
 #include <memory>
 #include <span>
-#include <unordered_set>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
@@ -38,7 +39,7 @@ namespace rocksql {
 // local `BoundColumnRefExpr::binding` and `BoundSubqueryExpr::outer_col_bindings`
 // for correlated subqueries).
 void CollectReferencedBindings(const BoundExpr* expr,
-                               std::unordered_set<ColumnBinding>* out_bindings);
+                               ankerl::unordered_dense::set<ColumnBinding>* out_bindings);
 
 // Flattens top-level `BoolOp::AND` trees into a flat list of conjuncts.
 void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,

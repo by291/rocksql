@@ -16,10 +16,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
@@ -65,7 +65,7 @@ JoinType FlipOuterJoinType(JoinType jt) noexcept {
 // Returns true iff `expr` references at least one binding and all referenced
 // bindings belong exclusively to `allowed_slots`.
 bool ExprUsesOnlyBindings(const BoundExpr* expr, const SlotMap& allowed_slots) {
-  std::unordered_set<ColumnBinding> refs;
+  ankerl::unordered_dense::set<ColumnBinding> refs;
   CollectReferencedBindings(expr, &refs);
   if (refs.empty()) {
     return false;
@@ -1348,6 +1348,5 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   AnnotateNodeCost(hj_node.get(), lctx);
   return LoweredPlan{std::move(hj_node), PhysicalProperties{}};
 }
-
 
 }  // namespace rocksql::physical_opt_detail
