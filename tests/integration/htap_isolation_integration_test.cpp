@@ -298,11 +298,20 @@ TEST(HtapIsolationIntegrationTest,
   EXPECT_EQ(olap_ops_done.load(std::memory_order_relaxed), 20);
   const CooperativeSchedulerStats sched_stats = db->scheduler()->GetStats();
   // Background `AUTO-ANALYZE` (`auto_analyze_interval_ms = 50`) may still be
-  // executing a periodic `L2_OLAP` pass within `olap_max_cores`.
+  // executing a periodic `L2_OLAP` pass within `olap_max_cores` (briefly
+  // holding its `StatsAnalyzer` query pool until the ~1 ms tick finishes).
   EXPECT_LE(sched_stats.active_compute_threads, sched_stats.compute_cores);
   EXPECT_EQ(sched_stats.active_l1_threads, 0u);
   EXPECT_LE(sched_stats.active_l2_threads, sched_stats.olap_max_cores);
   EXPECT_GT(sched_stats.demotions_l0_to_l1, 0u);
+  {
+    const auto idle_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (db->memory_pool()->QueryCurrentBytes() != 0u &&
+           std::chrono::steady_clock::now() < idle_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // Verify exact keyless insert + sequence integrity after the concurrent run.

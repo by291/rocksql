@@ -513,14 +513,23 @@ uint64_t RootMemoryPool::ComputeArbitratedBudget(
   const uint64_t non_spill_pressure =
       SaturatingAddVal(SaturatingAddVal(non_spill, txn_write), col_cache);
 
+  const uint64_t oltp_used = oltp_bytes_.load(std::memory_order_relaxed);
   const uint64_t spill =
-      SaturatingAddVal(olap_bytes_.load(std::memory_order_relaxed),
-                       oltp_bytes_.load(std::memory_order_relaxed));
+      SaturatingAddVal(olap_bytes_.load(std::memory_order_relaxed), oltp_used);
   const uint32_t active_n = std::max<uint32_t>(
       1u, active_spillable_groups_.load(std::memory_order_relaxed));
 
+  // `STANDARD` reservations compete against `olap_cap` on unified
+  // `total_tracked_bytes_`, so live `OLTP_SHIELDED` bytes reduce the headroom
+  // available to `STANDARD` spillable operators. Subtracting `oltp_used` lets
+  // `STANDARD` operators spill proactively instead of pushing
+  // `total_tracked_bytes_` over `olap_cap` and tripping non-spillable OOMs.
+  const uint64_t pool_pressure =
+      (cls == MemoryClass::STANDARD)
+          ? SaturatingAddVal(non_spill_pressure, oltp_used)
+          : non_spill_pressure;
   const uint64_t pool =
-      (eff_cap > non_spill_pressure) ? (eff_cap - non_spill_pressure) : 0u;
+      (eff_cap > pool_pressure) ? (eff_cap - pool_pressure) : 0u;
 
   if (active_n == 1u) {
     return std::clamp<uint64_t>(pool, eff_floor, work_mem_bytes);

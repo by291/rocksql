@@ -284,15 +284,17 @@ TEST_F(SortDistinctSpillTest,
   EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 3. Stability check: sort by constant/low-cardinality key `grp` ONLY and
-  // verify arrival order (`id` ascending from PK scan) is preserved identically
-  // across multi-pass external merges.
+  // verify deterministic arrival order (`id` ascending from serial PK scan) is
+  // preserved identically across multi-pass external merges.
   const std::string stability_sql =
       "SELECT id, grp FROM sort_t ORDER BY grp ASC NULLS LAST";
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 0").ok());
   ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
   const QueryResult stable_mem = ExecSingle(sess.get(), stability_sql);
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
   const QueryResult stable_spill = ExecSingle(sess.get(), stability_sql);
   ExpectExactRows(stable_spill.rows, stable_mem.rows);
+  ASSERT_TRUE(sess->Execute("RESET max_parallel_workers_per_gather").ok());
 
   // 4. EXPLAIN ANALYZE reports memory + spill + runs metrics.
   const QueryResult explain =

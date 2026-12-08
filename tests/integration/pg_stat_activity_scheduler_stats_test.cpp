@@ -665,6 +665,7 @@ TEST(PgStatActivityAndSchedulerStatsTest,
     // Saturate the remaining 3 compute cores temporarily with blocking L0 tasks
     // while 1 L2 task yields for a queued L0 task so `l0_waiting_count_ > 0`.
     std::atomic<int> blockers_entered{0};
+    std::atomic<int> blockers_exited{0};
     std::atomic<bool> release_blockers{false};
 
     for (int i = 0; i < 3; ++i) {
@@ -675,6 +676,7 @@ TEST(PgStatActivityAndSchedulerStatsTest,
                       while (!release_blockers.load(std::memory_order_acquire)) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                       }
+                      blockers_exited.fetch_add(1, std::memory_order_release);
                     }),
                 CooperativeScheduler::SubmitStatus::ACCEPTED);
     }
@@ -746,6 +748,13 @@ TEST(PgStatActivityAndSchedulerStatsTest,
       ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5),
                               [&]() { return l2_done; }));
     }
+    const auto exit_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (blockers_exited.load(std::memory_order_acquire) < 3 &&
+           std::chrono::steady_clock::now() < exit_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(blockers_exited.load(std::memory_order_acquire), 3);
     synthetic_activity.EndStatementExecution();
   }
 
