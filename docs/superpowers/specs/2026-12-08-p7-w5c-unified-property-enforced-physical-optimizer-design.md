@@ -1,7 +1,7 @@
 # Phase 7 Wave 5c Design Spec: Unified Property-Enforced Physical Optimizer & Pure Logical IR
 
 - **Date**: 2026-12-08
-- **Status**: Ready for Approval (Builder-Reviewed — all 10 findings integrated)
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R5` (part 3 — consolidate fragmented physical search engines & remove logical IR physical hints), `R12` (part 2 — unified property-enforced HTAP physical optimizer)
 - **Predecessor**: [Wave 5b](2026-12-08-p7-w5b-unified-cost-model-and-storage-access-path-design.md) (`Completed`, `92fb355`)
@@ -377,3 +377,22 @@ Add **Rule `2z`** to `scripts/check_layer_deps.py`:
    - **Gate 2**: `cmake --build --preset default -j8` (`0` warnings) + `ctest --preset default -LE e2e --output-on-failure -j4` (100% PASS) + `ctest --preset default -L e2e --output-on-failure` (100% PASS).
    - **Gate 3**: `cmake --build --preset asan-ubsan -j8` (`0` warnings) + `ctest --preset asan-ubsan -L "frontend_opt|engine_unit" --output-on-failure -j4` (0 ASan/UBSan errors, 0 leaks).
    - **Gate 4**: `cmake --build --preset tsan -j8` (`0` warnings) + `ctest --preset tsan -L "frontend_opt|execution" --output-on-failure -j4` (0 data races).
+
+---
+
+## 5. Verification Summary
+
+- **Implementation Commits** (`main`):
+  - `e6030ff`: `feat(optimizer): add pure filter index evaluator, native RF savings, and order probe cache`
+  - `63505e3`: `feat(optimizer): unify leaf access-path and five-way join search in PhysicalOptimizer`
+  - `ec2fd08`: `refactor(optimizer): switch Optimizer and DPhyp to pure logical output`
+  - `c81743f`: `refactor(planner): remove physical scan/join kinds and hints from LogicalPlanNode`
+  - `a1295a8`: `chore(scripts): enforce pure logical IR and retired physical pass firewall in Rule 2z`
+  - `462907a`: `fix(optimizer): harden limit RF costing, DP leaf cardinality, and probed stream order`
+  - `9e2b1ed`: `fix(optimizer): preserve build-outer RF discount and derive unique-key filter max_one_row`
+  - `356de10`: `test(e2e): align CBO join and PSP wide-range checks with unified physical optimizer`
+- **Fresh Sequential Verification Gates (after final code edit)**:
+  - **Gate 1 (`scripts/check_layer_deps.py`)**: PASS (`173` headers, `200` TUs, Rules `2a`–`2z` all OK, `0` module SCCs).
+  - **Gate 2 (`default` build + full tests)**: `0` warnings across all `244` targets; `ctest --preset default -LE e2e -j4` **907/907 PASS** (`unit 617`, `integration 270`, `slt 20`); `ctest --preset default -L e2e` **1/1 (`100/100` pytest) PASS**.
+  - **Gate 3 (`asan-ubsan`)**: `0` warnings across all `244` targets; `ctest --preset asan-ubsan -L "frontend_opt|engine_unit" -j4` **268/268 PASS** (`0` ASan/UBSan errors, `0` leaks).
+  - **Gate 4 (`tsan`)**: `0` warnings across all `244` targets; `ctest --preset tsan -L "frontend_opt|execution" -j4` **148/148 PASS** (`0` data races).
