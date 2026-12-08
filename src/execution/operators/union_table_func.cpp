@@ -187,6 +187,8 @@ UnionState::BranchBuffer::BranchBuffer(
           ctx, CanSpillUnionContext(ctx) ? ctx->config.work_mem_bytes : 0u,
           CanSpillUnionContext(ctx) && ctx->config.work_mem_bytes > 0u,
           std::move(group))),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       layout(std::move(types)) {}
 
 UnionState::BranchBuffer::~BranchBuffer() noexcept { Cleanup(); }
@@ -259,7 +261,8 @@ Status UnionState::SpillBranchToDisk(BranchBuffer* buf) {
         "UNION spill requested without configured spill directory");
   }
 
-  buf->spill_file.Configure(std::move(dir), "union", codec, engine);
+  buf->spill_file.Configure(std::move(dir), "union", codec, engine,
+                            &buf->spill_scratch_pool);
 
   if (buf->in_mem_tuples != nullptr) {
     const uint64_t n = buf->in_mem_tuples->RowCount();

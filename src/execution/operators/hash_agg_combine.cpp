@@ -811,6 +811,7 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
                 ps->Cleanup();
                 return st;
               }
+              pf.ReleaseWriteBuffer();
               part_spill_bytes[p] += pf.TotalDiskBytes();
               part_spill_uncomp[p] += pf.TotalUncompressedBytes();
               ++part_spill_runs[p];
@@ -864,13 +865,25 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
         state_->partitioned_results.push_back(
             std::move(part_states[p]->active_results));
       }
+      if (!part_pending[p].empty()) {
+        state_->spilled = true;
+        state_->tracker.RecordSpill(part_spill_uncomp[p], part_spill_bytes[p],
+                                    part_spill_runs[p]);
+        for (auto& pp : part_pending[p]) {
+          pp.file.RebindMemPool(&state_->spill_scratch_pool);
+          pp.partial_agg_file.RebindMemPool(&state_->spill_scratch_pool);
+          state_->pending_partitions.push_back(std::move(pp));
+        }
+        part_pending[p].clear();
+      }
       part_states[p]->Cleanup();
-    }
-    if (!part_pending[p].empty()) {
+    } else if (!part_pending[p].empty()) {
       state_->spilled = true;
       state_->tracker.RecordSpill(part_spill_uncomp[p], part_spill_bytes[p],
                                   part_spill_runs[p]);
       for (auto& pp : part_pending[p]) {
+        pp.file.RebindMemPool(&state_->spill_scratch_pool);
+        pp.partial_agg_file.RebindMemPool(&state_->spill_scratch_pool);
         state_->pending_partitions.push_back(std::move(pp));
       }
       part_pending[p].clear();

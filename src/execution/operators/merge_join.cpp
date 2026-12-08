@@ -197,6 +197,8 @@ MergeJoinSource::MergeJoinSource(
                                 : kDefaultWorkMemBytes,
           ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                  : kDefaultWorkMemBytes) > 0)),
+      spill_scratch_pool_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                           /*is_spillable=*/false)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
@@ -338,7 +340,8 @@ Status MergeJoinSource::LoadRightGroup() {
         // `group_spill_file_` and reclaim `TupleDataCollection` memory!
         group_spill_file_.Configure(spill_dir_, "merge_join_grp",
                                     SpillCompressionForExec(exec_ctx_),
-                                    SpillEngineForExec(exec_ctx_));
+                                    SpillEngineForExec(exec_ctx_),
+                                    &spill_scratch_pool_);
         spill_rec_buf_.reserve(right_layout_.row_width() + 64);
 
         const uint64_t buffered = right_group_tuples_->RowCount();

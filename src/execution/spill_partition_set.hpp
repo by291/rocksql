@@ -102,6 +102,7 @@ inline void InitSpillPartitionFiles(
     if (Status st = part.Flush(); !st.ok()) {
       return st;
     }
+    part.ReleaseWriteBuffer();
     if (tracker != nullptr) {
       tracker->RecordSpill(part.TotalUncompressedBytes(), part.TotalDiskBytes(),
                            /*runs=*/1);

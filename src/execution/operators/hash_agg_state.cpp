@@ -137,7 +137,7 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
         &dt->spill_partitions, state->spill_dir,
         fmt::format("hashagg_dist_a{}", agg_idx), /*depth=*/0,
         HashAggState::kNumPartitions, SpillCompressionForExec(state->exec_ctx),
-        SpillEngineForExec(state->exec_ctx));
+        SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
     dt->spilled = true;
   };
 
@@ -257,7 +257,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
             &child_parts, state->spill_dir, fmt::format("hashagg_dist_a{}", j),
             part.depth + 1, HashAggState::kNumPartitions,
             SpillCompressionForExec(state->exec_ctx),
-            SpillEngineForExec(state->exec_ctx));
+            SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
         part_frozen = true;
       };
 
@@ -660,7 +660,7 @@ void EnsurePartialAggPartitions(HashAggState* state) {
       &state->partial_agg_partitions, state->spill_dir, "hashagg_pagg",
       /*depth=*/0, HashAggState::kNumPartitions,
       SpillCompressionForExec(state->exec_ctx),
-      SpillEngineForExec(state->exec_ctx));
+      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
 }
 
 void EnsureGlobalPartialAggFile(HashAggState* state) {
@@ -671,7 +671,7 @@ void EnsureGlobalPartialAggFile(HashAggState* state) {
   state->partial_agg_partitions.emplace_back(
       state->spill_dir, "hashagg_pagg_global",
       SpillCompressionForExec(state->exec_ctx),
-      SpillEngineForExec(state->exec_ctx));
+      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
 }
 
 // Serializes the single ungrouped global group (`src->groups[0]`) into
@@ -778,7 +778,7 @@ void EnsureSinkPartitions(HashAggState* state) {
   InitSpillPartitionFiles(
       &state->sink_partitions, state->spill_dir, "hashagg", /*depth=*/0,
       HashAggState::kNumPartitions, SpillCompressionForExec(state->exec_ctx),
-      SpillEngineForExec(state->exec_ctx));
+      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
 }
 
 // Streams all records from `src` into `dst`, then unlinks `src` immediately.
@@ -978,6 +978,8 @@ HashAggState::HashAggState(const ExecContext* ctx,
                ? work_mem_override
                : ((ctx != nullptr) ? ctx->config.work_mem_bytes
                                    : kDefaultWorkMemBytes)) > 0)),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),

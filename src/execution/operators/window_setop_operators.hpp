@@ -79,6 +79,7 @@ struct SetOpState {
   }
 
   OperatorMemoryPool tracker;
+  OperatorMemoryPool spill_scratch_pool;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;

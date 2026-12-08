@@ -549,6 +549,10 @@ class TrackedByteBuffer {
   // the freed byte delta back to `pool_`.
   void ShrinkToFit(size_t max_keep = 0) noexcept;
 
+  // Rebinds this buffer to `new_pool`, transferring any already-allocated
+  // capacity between pools without inflating `QueryPeakBytes()`.
+  void RebindPool(OperatorMemoryPool* new_pool) noexcept;
+
   // Frees the backing buffer and releases all tracked capacity to `pool_`.
   void Reset() noexcept;
 

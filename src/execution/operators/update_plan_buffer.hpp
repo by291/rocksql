@@ -144,6 +144,7 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   void SyncTracker() noexcept;
 
   OperatorMemoryPool tracker_;
+  OperatorMemoryPool spill_scratch_pool_;
   const TableCatalogEntry* table_ = nullptr;
   Transaction* txn_ = nullptr;
   bool modifies_pk_ = false;

@@ -905,6 +905,8 @@ class SpillableRowStream {
                                   : kDefaultWorkMemBytes,
             ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                    : kDefaultWorkMemBytes) > 0)),
+        spill_scratch_pool_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                             /*is_spillable=*/false)),
         spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
                                          : std::string{}),
         codec_((exec_ctx != nullptr) ? exec_ctx->config.spill_compression
@@ -999,7 +1001,8 @@ class SpillableRowStream {
     std::string dir = spill_dir_.empty()
                           ? std::filesystem::temp_directory_path().string()
                           : spill_dir_;
-    stream_.Configure(std::move(dir), "alter_pk_rewrite", codec_, spill_engine_);
+    stream_.Configure(std::move(dir), "alter_pk_rewrite", codec_, spill_engine_,
+                      &spill_scratch_pool_);
     spilled_ = true;
 
     for (const auto& [pk, row] : mem_rows_) {
@@ -1051,9 +1054,10 @@ class SpillableRowStream {
     }
   }
 
-  // Declare `tracker_` strictly BEFORE `mem_rows_` so cleanup always runs
-  // while `tracker_` is alive.
+  // Declare `tracker_` and `spill_scratch_pool_` strictly BEFORE `mem_rows_`
+  // and `stream_` so cleanup always runs while both pools are alive.
   OperatorMemoryPool tracker_;
+  OperatorMemoryPool spill_scratch_pool_;
   std::string spill_dir_;
   SpillCompressionCodec codec_ = SpillCompressionCodec::LZ4;
   SpillEngine* spill_engine_ = nullptr;

@@ -35,11 +35,15 @@
 #include "execution/olap_plan_classifier.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/dml_target_pk_set.hpp"
+#include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "execution/operators/sort_topn_operators.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/stats/stats_analyzer.hpp"
 #include "execution/tuple_utils.hpp"
+#include "function/aggregate_function.hpp"
+#include "function/function_registry.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/physical_plan.hpp"
 #include "runtime/data_chunk.hpp"
@@ -1023,6 +1027,259 @@ TEST(MemoryBlindSpotsUnit, SpillStreamScratchBuffersTrackedAndZeroLeak) {
     EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
   }
   EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+  EXPECT_EQ(dir.CountSpillFiles(), 0u);
+}
+
+TEST(MemoryBlindSpotsUnit,
+     SpillingSortHashJoinAndHashAggTrackSpillScratchAndZeroLeak) {
+  ScopedUnitTempDir dir("op_spill_scratch_pools");
+  const std::vector<LogicalType> kv_types = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+  };
+
+  auto make_kv_chunk = [&](int32_t start_id, size_t count, char fill_ch) {
+    DataChunk chunk;
+    chunk.Initialize(kv_types, count);
+    const std::string pad(120, fill_ch);
+    for (size_t i = 0; i < count; ++i) {
+      chunk.data(0).SetInt4(i, start_id + static_cast<int32_t>(i));
+      chunk.data(1).SetText(i, pad + "_" + std::to_string(start_id + i));
+    }
+    chunk.SetCardinality(count);
+    return chunk;
+  };
+
+  // 1. Spilling `Sort`: `SortState::spill_scratch_pool` tracks `SpillStream`
+  //    buffers in `RootMemoryPool` while open without inflating `tracker`, and
+  //    drains cleanly to 0 on completion/cleanup.
+  {
+    RootMemoryPool root(/*max_query_memory_bytes=*/16 * kMiB,
+                        /*oltp_shield_bytes=*/0);
+    SpillEngine engine(dir.Path());
+    {
+      ExecContext ctx;
+      ctx.services.memory_pool = &root;
+      ctx.services.spill_engine = &engine;
+      ctx.config.work_mem_bytes = kMinWorkMemBytes;
+      ctx.config.spill_dir = dir.Path();
+      ctx.state.query_memory_pool =
+          std::make_shared<QueryMemoryPool>(&root, MemoryClass::STANDARD);
+
+      auto state = std::make_shared<SortState>(&ctx);
+      std::vector<PhysicalOrderByItem> order_by;
+      order_by.push_back(PhysicalOrderByItem{
+          std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+          /*is_desc=*/false,
+          /*nulls_first=*/false});
+      auto sink =
+          std::make_unique<SortSink>(state, std::move(order_by), kv_types, &ctx);
+
+      for (int32_t base = 2000; base >= 0; base -= 500) {
+        DataChunk in = make_kv_chunk(base, 500, 'S');
+        ASSERT_TRUE(sink->Consume(in).ok());
+      }
+      ASSERT_TRUE(sink->Finalize().ok());
+      ASSERT_FALSE(state->runs.empty());
+      EXPECT_GE(state->spill_scratch_pool.UsedBytes(),
+                SpillStream::kIoBufferBytes);
+      EXPECT_GE(root.NonSpillableBytes(), state->spill_scratch_pool.UsedBytes());
+      EXPECT_GT(root.QueryCurrentBytes(), 0u);
+
+      auto source = std::make_unique<SortSource>(state, kv_types);
+      DataChunk out;
+      out.Initialize(kv_types, kStandardVectorSize);
+      uint64_t emitted = 0;
+      int32_t prev_k = -1;
+      while (true) {
+        auto res = source->GetData(&out);
+        ASSERT_TRUE(res.ok()) << res.status().message();
+        if (res.value() == SourceResult::FINISHED) {
+          break;
+        }
+        for (size_t r = 0; r < out.size(); ++r) {
+          const int32_t k = out.data(0).GetInt4(r);
+          EXPECT_GT(k, prev_k);
+          prev_k = k;
+        }
+        emitted += out.size();
+      }
+      EXPECT_EQ(emitted, 2500u);
+      source->Close();
+      sink.reset();
+      state.reset();
+    }
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  }
+
+  // 2. Spilling `HashJoin`: `HashJoinState::spill_scratch_pool` tracks the 16
+  //    partition `SpillStream` buffers independently of `tracker` (preventing
+  //    false `ShouldSpill()` self-triggering under tight `work_mem`), and
+  //    drains cleanly to 0 on completion/cleanup.
+  {
+    RootMemoryPool root(/*max_query_memory_bytes=*/16 * kMiB,
+                        /*oltp_shield_bytes=*/0);
+    SpillEngine engine(dir.Path());
+    {
+      ExecContext ctx;
+      ctx.services.memory_pool = &root;
+      ctx.services.spill_engine = &engine;
+      ctx.config.work_mem_bytes = kMinWorkMemBytes;
+      ctx.config.spill_dir = dir.Path();
+      ctx.state.query_memory_pool =
+          std::make_shared<QueryMemoryPool>(&root, MemoryClass::STANDARD);
+
+      auto state = std::make_shared<HashJoinState>(&ctx);
+      state->join_type = JoinType::INNER;
+      state->output_build_first = true;
+      state->build_types = kv_types;
+      state->probe_types = kv_types;
+      state->output_types = {
+          LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT},
+          LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}};
+
+      std::vector<std::unique_ptr<PhysicalExpr>> b_keys;
+      b_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          0u, LogicalType{TypeId::INT4}));
+      auto b_sink =
+          std::make_unique<HashJoinBuildSink>(state, std::move(b_keys), &ctx);
+
+      for (int32_t base = 0; base < 2048; base += 512) {
+        DataChunk in = make_kv_chunk(base, 512, 'B');
+        ASSERT_TRUE(b_sink->Consume(in).ok());
+      }
+      // Before `Finalize()`, open spill partition `SpillStream`s hold active
+      // `write_buf_` scratch tracked in `spill_scratch_pool` (separate from
+      // `state->tracker` so `ShouldSpill()` is never self-triggered).
+      ASSERT_TRUE(state->spilled);
+      EXPECT_GE(state->spill_scratch_pool.UsedBytes(),
+                SpillStream::kIoBufferBytes);
+      EXPECT_GE(root.NonSpillableBytes(), state->spill_scratch_pool.UsedBytes());
+      EXPECT_GT(root.QueryCurrentBytes(), 0u);
+
+      ASSERT_TRUE(b_sink->Finalize().ok());
+      EXPECT_EQ(state->spill_scratch_pool.UsedBytes(), 0u);
+      EXPECT_GE(state->spill_scratch_pool.PeakBytes(),
+                SpillStream::kIoBufferBytes);
+      EXPECT_EQ(state->tracker.UsedBytes(), 0u);
+
+      std::vector<std::unique_ptr<PhysicalExpr>> p_keys;
+      p_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          0u, LogicalType{TypeId::INT4}));
+      auto probe_op = std::make_unique<HashJoinProbeOp>(
+          state, std::move(p_keys), /*residual=*/nullptr, &ctx);
+
+      DataChunk out;
+      out.Initialize(state->output_types, kStandardVectorSize);
+      uint64_t joined_rows = 0;
+      for (int32_t base = 0; base < 2048; base += 512) {
+        DataChunk probe_in = make_kv_chunk(base, 512, 'P');
+        while (true) {
+          auto res = probe_op->Execute(probe_in, &out);
+          ASSERT_TRUE(res.ok()) << res.status().message();
+          joined_rows += out.size();
+          if (res.value() == OperatorResult::NEED_MORE_INPUT) {
+            break;
+          }
+        }
+      }
+      while (true) {
+        auto res = probe_op->Drain(&out);
+        ASSERT_TRUE(res.ok()) << res.status().message();
+        joined_rows += out.size();
+        if (res.value() == OperatorResult::FINISHED) {
+          break;
+        }
+      }
+      EXPECT_EQ(joined_rows, 2048u);
+      probe_op->Close();
+      b_sink.reset();
+      state.reset();
+    }
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  }
+
+  // 3. Spilling `HashAgg`: `HashAggState::spill_scratch_pool` tracks
+  //    `SpillStream` partition scratch buffers in `RootMemoryPool` while
+  //    spilled & open and drains cleanly to 0 on completion/cleanup.
+  {
+    RootMemoryPool root(/*max_query_memory_bytes=*/16 * kMiB,
+                        /*oltp_shield_bytes=*/0);
+    SpillEngine engine(dir.Path());
+    const AggregateFunction* count_fn =
+        FunctionRegistry::Instance().LookupAggregate("count");
+    ASSERT_NE(count_fn, nullptr);
+    {
+      ExecContext ctx;
+      ctx.services.memory_pool = &root;
+      ctx.services.spill_engine = &engine;
+      ctx.config.work_mem_bytes = kMinWorkMemBytes;
+      ctx.config.spill_dir = dir.Path();
+      ctx.state.query_memory_pool =
+          std::make_shared<QueryMemoryPool>(&root, MemoryClass::STANDARD);
+
+      auto state = std::make_shared<HashAggState>(&ctx);
+      state->output_types = {
+          LogicalType{TypeId::INT4},
+          LogicalType{TypeId::TEXT},
+          LogicalType{TypeId::INT8},
+      };
+
+      std::vector<std::unique_ptr<PhysicalExpr>> group_by;
+      group_by.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          0u, LogicalType{TypeId::INT4}));
+      group_by.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::TEXT}));
+      std::vector<PhysicalAggSpec> aggs;
+      PhysicalAggSpec cnt_spec;
+      cnt_spec.func = count_fn;
+      cnt_spec.return_type = LogicalType{TypeId::INT8};
+      cnt_spec.is_star = true;
+      aggs.push_back(std::move(cnt_spec));
+
+      auto sink = std::make_unique<HashAggSink>(
+          state, std::move(group_by), std::move(aggs), &ctx);
+      for (int32_t base = 0; base < 2048; base += 512) {
+        DataChunk in = make_kv_chunk(base, 512, 'A');
+        ASSERT_TRUE(sink->Consume(in).ok());
+      }
+      // During spilled partitioning (`Consume`), active `SpillStream`s bill
+      // their `write_buf_` scratch into `spill_scratch_pool` / `RootMemoryPool`.
+      ASSERT_TRUE(state->spilled);
+      EXPECT_GE(state->spill_scratch_pool.UsedBytes(),
+                SpillStream::kIoBufferBytes);
+      EXPECT_GE(root.NonSpillableBytes(), state->spill_scratch_pool.UsedBytes());
+      EXPECT_GT(root.QueryCurrentBytes(), 0u);
+
+      // `Finalize()` flushes and drops idle partition `write_buf_`s to 0.
+      ASSERT_TRUE(sink->Finalize().ok());
+      EXPECT_EQ(state->spill_scratch_pool.UsedBytes(), 0u);
+      EXPECT_GE(state->spill_scratch_pool.PeakBytes(),
+                SpillStream::kIoBufferBytes);
+
+      auto source =
+          std::make_unique<HashAggSource>(state, state->output_types);
+      DataChunk out;
+      out.Initialize(state->output_types, kStandardVectorSize);
+      uint64_t group_rows = 0;
+      while (true) {
+        auto res = source->GetData(&out);
+        ASSERT_TRUE(res.ok()) << res.status().message();
+        if (res.value() == SourceResult::FINISHED) {
+          break;
+        }
+        group_rows += out.size();
+      }
+      EXPECT_EQ(group_rows, 2048u);
+      source->Close();
+      sink.reset();
+      state.reset();
+    }
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  }
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 }
 

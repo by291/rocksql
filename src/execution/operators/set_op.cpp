@@ -165,6 +165,8 @@ SetOpState::SetOpState(SetOpKind set_op,
           ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -296,7 +298,8 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
                               "setop_r", /*depth=*/0,
                               SetOpState::kNumPartitions,
                               SpillCompressionForExec(state_->exec_ctx),
-                              SpillEngineForExec(state_->exec_ctx));
+                              SpillEngineForExec(state_->exec_ctx),
+                              &state_->spill_scratch_pool);
     }
 
     std::vector<Vector> spill_vecs;
@@ -345,7 +348,8 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
     InitSpillPartitionFiles(&state_->left_partitions, state_->spill_dir,
                             "setop_l", /*depth=*/0, SetOpState::kNumPartitions,
                             SpillCompressionForExec(state_->exec_ctx),
-                            SpillEngineForExec(state_->exec_ctx));
+                            SpillEngineForExec(state_->exec_ctx),
+                            &state_->spill_scratch_pool);
     state_->spilled = true;
     return SpillResidentLeftToPartitions(
         state_.get(), &state_->left_partitions, seed0, &jsonb_scratch,
@@ -449,6 +453,7 @@ Status SetOpSink::Finalize() {
           state_->Cleanup();
           return st;
         }
+        part.ReleaseWriteBuffer();
         state_->tracker.RecordSpill(part.TotalUncompressedBytes(),
                                     part.TotalDiskBytes(), /*runs=*/1);
       }
@@ -497,6 +502,7 @@ Status SetOpSink::Finalize() {
           state_->Cleanup();
           return st;
         }
+        rf.ReleaseWriteBuffer();
         state_->tracker.RecordSpill(rf.TotalUncompressedBytes(),
                                     rf.TotalDiskBytes(), /*runs=*/1);
       } else {
@@ -568,10 +574,10 @@ Status SetOpSource::LoadNextPartition() {
       SpillEngine* engine = SpillEngineForExec(state_->exec_ctx);
       InitSpillPartitionFiles(&child_left, state_->spill_dir, "setop_l",
                               part.depth + 1, SetOpState::kNumPartitions,
-                              compress, engine);
+                              compress, engine, &state_->spill_scratch_pool);
       InitSpillPartitionFiles(&child_right, state_->spill_dir, "setop_r",
                               part.depth + 1, SetOpState::kNumPartitions,
-                              compress, engine);
+                              compress, engine, &state_->spill_scratch_pool);
       re_partitioned = true;
       return SpillResidentLeftToPartitions(
           state_.get(), &child_left, seed, &jsonb_scratch, &spill_buf);
@@ -742,6 +748,7 @@ Status SetOpSource::LoadNextPartition() {
         if (Status st = child_left[p].Flush(); !st.ok()) {
           return st;
         }
+        child_left[p].ReleaseWriteBuffer();
         state_->tracker.RecordSpill(child_left[p].TotalUncompressedBytes(),
                                     child_left[p].TotalDiskBytes(), /*runs=*/1);
 
@@ -749,6 +756,7 @@ Status SetOpSource::LoadNextPartition() {
           if (Status st = child_right[p].Flush(); !st.ok()) {
             return st;
           }
+          child_right[p].ReleaseWriteBuffer();
           state_->tracker.RecordSpill(child_right[p].TotalUncompressedBytes(),
                                       child_right[p].TotalDiskBytes(),
                                       /*runs=*/1);

@@ -52,6 +52,8 @@ DmlReturningState::DmlReturningState(std::vector<LogicalType> types,
     : tracker(MakeOperatorPool(
           ctx, CanSpillContext(ctx) ? ctx->config.work_mem_bytes : 0u,
           CanSpillContext(ctx) && ctx->config.work_mem_bytes > 0u)),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       output_types(std::move(types)),
       layout(output_types),
       exec_ctx(ctx),
@@ -136,7 +138,8 @@ Status DmlReturningState::SpillResidentToDisk() {
         "DML RETURNING spill requested without configured spill directory");
   }
 
-  spill_file.Configure(std::move(dir), "dml_ret", codec, engine);
+  spill_file.Configure(std::move(dir), "dml_ret", codec, engine,
+                       &spill_scratch_pool);
 
   // Serialize every resident chunk in strict FIFO order to `SpillStream`.
   for (const DataChunk& c : chunks) {

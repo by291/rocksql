@@ -966,6 +966,7 @@ Status HashAggSink::Finalize() {
             state_->Cleanup();
             return st;
           }
+          state_->sink_partitions[p].ReleaseWriteBuffer();
           state_->tracker.RecordSpill(
               state_->sink_partitions[p].TotalUncompressedBytes(),
               state_->sink_partitions[p].TotalDiskBytes(), /*runs=*/1);
@@ -982,6 +983,7 @@ Status HashAggSink::Finalize() {
             state_->Cleanup();
             return st;
           }
+          state_->partial_agg_partitions[p].ReleaseWriteBuffer();
           state_->tracker.RecordSpill(
               state_->partial_agg_partitions[p].TotalUncompressedBytes(),
               state_->partial_agg_partitions[p].TotalDiskBytes(), /*runs=*/1);

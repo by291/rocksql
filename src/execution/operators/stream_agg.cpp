@@ -76,6 +76,8 @@ PhysicalStreamAgg::PhysicalStreamAgg(
                                 : kDefaultWorkMemBytes,
           ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                  : kDefaultWorkMemBytes) > 0)),
+      spill_scratch_pool_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                           /*is_spillable=*/false)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
@@ -339,7 +341,8 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
         &dt->spill_partitions, spill_dir_,
         fmt::format("streamagg_dist_g{}_a{}", group_seq_, agg_idx),
         /*depth=*/0, StreamAggDistinctTracker::kNumPartitions,
-        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_));
+        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
+        &spill_scratch_pool_);
     dt->spilled = true;
   }
 
@@ -368,7 +371,8 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
         &dt->spill_partitions, spill_dir_,
         fmt::format("streamagg_dist_g{}_a{}", group_seq_, agg_idx),
         /*depth=*/0, StreamAggDistinctTracker::kNumPartitions,
-        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_));
+        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
+        &spill_scratch_pool_);
     dt->spilled = true;
   }
 
@@ -481,7 +485,7 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
                 fmt::format("streamagg_dist_g{}_a{}", group_seq_, j),
                 next_depth, StreamAggDistinctTracker::kNumPartitions,
                 SpillCompressionForExec(exec_ctx_),
-                SpillEngineForExec(exec_ctx_));
+                SpillEngineForExec(exec_ctx_), &spill_scratch_pool_);
             resplit_active = true;
           }
 

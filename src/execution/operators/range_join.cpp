@@ -99,6 +99,8 @@ RangeJoinState::RangeJoinState(const ExecContext* ctx,
           ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -256,7 +258,8 @@ Status RangeJoinState::FlushResidentBuildBlock() {
   if (!spilled) {
     build_spill_file.Configure(spill_dir, "range_join_build",
                                SpillCompressionForExec(exec_ctx),
-                               SpillEngineForExec(exec_ctx));
+                               SpillEngineForExec(exec_ctx),
+                               &spill_scratch_pool);
     spilled = true;
   }
 

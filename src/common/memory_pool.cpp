@@ -1321,6 +1321,24 @@ void TrackedByteBuffer::ShrinkToFit(size_t max_keep) noexcept {
   }
 }
 
+void TrackedByteBuffer::RebindPool(OperatorMemoryPool* new_pool) noexcept {
+  if (pool_ == new_pool) {
+    return;
+  }
+
+  if (capacity_ > 0) {
+    const uint64_t bytes = static_cast<uint64_t>(capacity_);
+    if (pool_ != nullptr && new_pool != nullptr) {
+      pool_->TransferTo(*new_pool, bytes);
+    } else if (new_pool != nullptr) {
+      new_pool->Reserve(bytes);
+    } else if (pool_ != nullptr) {
+      pool_->Release(bytes);
+    }
+  }
+  pool_ = new_pool;
+}
+
 void TrackedByteBuffer::Reset() noexcept {
   if (capacity_ > 0 && pool_ != nullptr) {
     pool_->Release(static_cast<uint64_t>(capacity_));

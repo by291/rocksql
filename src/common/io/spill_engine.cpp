@@ -1440,8 +1440,7 @@ SpillStream::SpillStream(std::string spill_dir, std::string file_prefix,
       codec_(codec),
       engine_(engine),
       mem_pool_(mem_pool),
-      write_buf_(mem_pool),
-      compress_scratch_(mem_pool) {}
+      write_buf_(mem_pool) {}
 
 SpillStream::SpillStream(std::string spill_dir, std::string file_prefix,
                          bool enable_compression, SpillEngine* engine,
@@ -1466,8 +1465,7 @@ SpillStream::SpillStream(SpillStream&& other) noexcept
           std::exchange(other.logical_uncompressed_bytes_, 0)),
       record_count_(std::exchange(other.record_count_, 0)),
       write_buf_(std::move(other.write_buf_)),
-      write_buf_len_(std::exchange(other.write_buf_len_, 0)),
-      compress_scratch_(std::move(other.compress_scratch_)) {}
+      write_buf_len_(std::exchange(other.write_buf_len_, 0)) {}
 
 SpillStream& SpillStream::operator=(SpillStream&& other) noexcept {
   if (this == &other) {
@@ -1488,7 +1486,6 @@ SpillStream& SpillStream::operator=(SpillStream&& other) noexcept {
   record_count_ = std::exchange(other.record_count_, 0);
   write_buf_ = std::move(other.write_buf_);
   write_buf_len_ = std::exchange(other.write_buf_len_, 0);
-  compress_scratch_ = std::move(other.compress_scratch_);
   return *this;
 }
 
@@ -1502,7 +1499,6 @@ void SpillStream::Configure(std::string spill_dir, std::string file_prefix,
   engine_ = engine;
   mem_pool_ = mem_pool;
   write_buf_ = TrackedByteBuffer(mem_pool_);
-  compress_scratch_ = TrackedByteBuffer(mem_pool_);
 }
 
 void SpillStream::Configure(std::string spill_dir, std::string file_prefix,
@@ -1533,13 +1529,11 @@ Status SpillStream::WriteFramedBlock(const uint8_t* raw_data, size_t raw_len) {
   const uint8_t* payload_ptr = raw_data;
   size_t stored_len = raw_len;
 
-  // Keep `compress_scratch_` bounded to `<= kIoBufferBytes` by using a scoped
-  // `TrackedByteBuffer` (`force = true`) for oversized frames.
-  TrackedByteBuffer oversized_comp_buf(mem_pool_);
-  TrackedByteBuffer* comp_buf =
-      (raw_len > kIoBufferBytes) ? &oversized_comp_buf : &compress_scratch_;
+  // Use a scoped `TrackedByteBuffer` (`force = true`) so idle `SpillStream`s
+  // retain zero compression scratch between framed writes.
+  TrackedByteBuffer comp_buf(mem_pool_);
   if (Status comp_st = CompressBlockBestEffort(
-          raw_data, raw_len, codec_, comp_buf, /*force_mem=*/true, &flags,
+          raw_data, raw_len, codec_, &comp_buf, /*force_mem=*/true, &flags,
           &payload_ptr, &stored_len);
       !comp_st.ok()) {
     return comp_st;
@@ -1613,19 +1607,12 @@ Status SpillStream::AppendRecord(std::string_view payload) {
     }
   }
 
-  if (write_buf_.capacity() < kIoBufferBytes) {
-    if (Status res_st = write_buf_.Reserve(kIoBufferBytes, /*force=*/true);
-        !res_st.ok()) {
-      return res_st;
-    }
-  }
-
   uint8_t header[4];
   binary_codec::EncodeU32Le(static_cast<uint32_t>(payload.size()), header);
 
   const size_t rec_size = sizeof(header) + payload.size();
   if (rec_size > kIoBufferBytes) {
-    if (Status st = Flush(); !st.ok()) {
+    if (Status st = FlushBufferedBlock(); !st.ok()) {
       return st;
     }
 
@@ -1649,8 +1636,15 @@ Status SpillStream::AppendRecord(std::string_view payload) {
     return Status::Ok();
   }
 
+  if (write_buf_.capacity() < kIoBufferBytes) {
+    if (Status res_st = write_buf_.Reserve(kIoBufferBytes, /*force=*/true);
+        !res_st.ok()) {
+      return res_st;
+    }
+  }
+
   if (write_buf_len_ + rec_size > kIoBufferBytes) {
-    if (Status st = Flush(); !st.ok()) {
+    if (Status st = FlushBufferedBlock(); !st.ok()) {
       return st;
     }
   }
@@ -1666,7 +1660,7 @@ Status SpillStream::AppendRecord(std::string_view payload) {
   return Status::Ok();
 }
 
-Status SpillStream::Flush() {
+Status SpillStream::FlushBufferedBlock() {
   if (write_buf_len_ == 0) {
     return Status::Ok();
   }
@@ -1678,6 +1672,14 @@ Status SpillStream::Flush() {
 
   write_buf_len_ = 0;
   return Status::Ok();
+}
+
+Status SpillStream::Flush() { return FlushBufferedBlock(); }
+
+void SpillStream::ReleaseWriteBuffer() noexcept {
+  if (write_buf_len_ == 0u) {
+    write_buf_.Reset();
+  }
 }
 
 SpillStream::Reader SpillStream::NewReader() {
@@ -1726,6 +1728,11 @@ SpillStream::Reader SpillStream::NewRangeReader(uint64_t start_offset,
   io_detail::PreadBufInit(&reader.reader_, fd_, start_offset, end_offset);
   reader.Advance();
   return reader;
+}
+
+void SpillStream::RebindMemPool(OperatorMemoryPool* new_pool) noexcept {
+  mem_pool_ = new_pool;
+  write_buf_.RebindPool(new_pool);
 }
 
 void SpillStream::Reader::Reset() noexcept {
@@ -1907,7 +1914,6 @@ void SpillStream::Reset() noexcept {
   record_count_ = 0;
   write_buf_.Reset();
   write_buf_len_ = 0;
-  compress_scratch_.Reset();
 }
 
 }  // namespace rocksql

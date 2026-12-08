@@ -76,6 +76,7 @@ struct CteMaterializeState {
   }
 
   OperatorMemoryPool tracker;
+  OperatorMemoryPool spill_scratch_pool;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -206,6 +207,7 @@ struct WorkingTableState {
   std::optional<OperatorMemoryPool> owned_tracker;
   OperatorMemoryPool* tracker = nullptr;
   bool owns_tracker = true;
+  OperatorMemoryPool spill_scratch_pool;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -297,6 +299,7 @@ class RecursiveUnionSource final : public PhysicalSource {
   void ReportTelemetry() noexcept;
 
   OperatorMemoryPool tracker_;
+  OperatorMemoryPool spill_scratch_pool_;
   uint64_t cte_id_ = 0;
   bool union_all_ = true;
   std::vector<LogicalType> output_types_;

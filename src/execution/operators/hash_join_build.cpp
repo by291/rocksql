@@ -66,6 +66,8 @@ HashJoinState::HashJoinState(const ExecContext* ctx,
                ? work_mem_override
                : ((ctx != nullptr) ? ctx->config.work_mem_bytes
                                    : kDefaultWorkMemBytes)) > 0)),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -338,10 +340,11 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
 
   InitSpillPartitionFiles(&state_->build_partitions, state_->spill_dir, "hj_b",
                           /*depth=*/0, HashJoinState::kNumPartitions, compress,
-                          engine);
+                          engine, &state_->spill_scratch_pool);
   if (state_->build_outer) {
     state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                          compress, engine);
+                                          compress, engine,
+                                          &state_->spill_scratch_pool);
   }
 
   const RowLayout& build_layout = state_->build_layout;
@@ -632,6 +635,7 @@ Status HashJoinBuildSink::Finalize() {
         state_->Cleanup();
         return st;
       }
+      state_->null_key_build_file.ReleaseWriteBuffer();
       state_->tracker.RecordSpill(
           state_->null_key_build_file.TotalUncompressedBytes(),
           state_->null_key_build_file.TotalDiskBytes(), /*runs=*/1);
@@ -773,9 +777,11 @@ Status HashJoinState::CombineBuildStates(
     const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx);
     SpillEngine* engine = SpillEngineForExec(exec_ctx);
     InitSpillPartitionFiles(&build_partitions, spill_dir, "hj_b", /*depth=*/0,
-                            kNumPartitions, compress, engine);
+                            kNumPartitions, compress, engine,
+                            &spill_scratch_pool);
     if (build_outer) {
-      null_key_build_file.Configure(spill_dir, "hj_b_null", compress, engine);
+      null_key_build_file.Configure(spill_dir, "hj_b_null", compress, engine,
+                                    &spill_scratch_pool);
     }
 
     if (track_spilled_rf && spilled_rf_states.empty()) {
@@ -1191,10 +1197,11 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
             InitSpillPartitionFiles(&src->build_partitions, state_->spill_dir,
                                     "hj_b", /*depth=*/0,
                                     HashJoinState::kNumPartitions, compress,
-                                    engine);
+                                    engine, &src->spill_scratch_pool);
             if (state_->build_outer) {
               src->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                                 compress, engine);
+                                                 compress, engine,
+                                                 &src->spill_scratch_pool);
             }
             if (want_rf && src->spilled_rf_states.empty()) {
               src->spilled_rf_states.reserve(state_->rf_builds.size());
@@ -1266,12 +1273,14 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     if (state_->build_partitions.empty()) {
       InitSpillPartitionFiles(&state_->build_partitions, state_->spill_dir,
                               "hj_b", /*depth=*/0,
-                              HashJoinState::kNumPartitions, compress, engine);
+                              HashJoinState::kNumPartitions, compress, engine,
+                              &state_->spill_scratch_pool);
     }
     if (state_->build_outer &&
         state_->null_key_build_file.RecordCount() == 0) {
       state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                            compress, engine);
+                                            compress, engine,
+                                            &state_->spill_scratch_pool);
     }
 
     // Phase 2: Concurrently concatenate worker partition files `p in [0..15]`

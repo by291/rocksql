@@ -327,6 +327,8 @@ SortState::SortState(const ExecContext* ctx,
           ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -344,7 +346,8 @@ SpillStream& SortState::ActiveSpillFile() {
   if (spill_files.empty()) {
     spill_files.emplace_back(spill_dir, "sort_runs",
                              SpillCompressionForExec(exec_ctx),
-                             SpillEngineForExec(exec_ctx));
+                             SpillEngineForExec(exec_ctx),
+                             &spill_scratch_pool);
   }
   return spill_files[0];
 }
@@ -544,7 +547,8 @@ Status SortSink::CompactRunsIfNeeded() {
     // immediately closes and unlinks the superseded temp file.
     SpillStream replacement(state_->spill_dir, "sort_compact",
                             SpillCompressionForExec(exec_ctx_),
-                            SpillEngineForExec(exec_ctx_));
+                            SpillEngineForExec(exec_ctx_),
+                            &state_->spill_scratch_pool);
     std::vector<SortState::SortRun> next_runs;
     next_runs.reserve((state_->runs.size() + SortState::kMaxMergeFanIn - 1) /
                       SortState::kMaxMergeFanIn);
@@ -773,6 +777,10 @@ Status SortSink::Finalize() {
     return st;
   }
 
+  for (SpillStream& sf : state_->spill_files) {
+    sf.ReleaseWriteBuffer();
+  }
+
   state_->merge_cursors.clear();
   state_->merge_cursors.reserve(state_->runs.size());
   state_->merge_heap.clear();
@@ -872,6 +880,7 @@ Status SortSink::CombineTypedWorkers(std::span<SortSink*> worker_sinks) {
 
     const size_t file_offset = state_->spill_files.size();
     for (SpillStream& sf : w->state_->spill_files) {
+      sf.RebindMemPool(&state_->spill_scratch_pool);
       state_->spill_files.push_back(std::move(sf));
     }
     w->state_->spill_files.clear();
@@ -1110,6 +1119,7 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
       if (!w->state_->runs.empty()) {
         const size_t file_offset = state_->spill_files.size();
         for (SpillStream& sf : w->state_->spill_files) {
+          sf.RebindMemPool(&state_->spill_scratch_pool);
           state_->spill_files.push_back(std::move(sf));
         }
         w->state_->spill_files.clear();

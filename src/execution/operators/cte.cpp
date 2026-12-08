@@ -42,6 +42,8 @@ CteMaterializeState::CteMaterializeState(std::vector<LogicalType> types,
           ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
           ((ctx != nullptr) ? ctx->config.work_mem_bytes
                             : kDefaultWorkMemBytes) > 0)),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -58,7 +60,7 @@ Status CteMaterializeState::SpillResidentToDisk() {
   }
 
   spill_file.Configure(spill_dir, "cte_mat", SpillCompressionForExec(exec_ctx),
-                       SpillEngineForExec(exec_ctx));
+                       SpillEngineForExec(exec_ctx), &spill_scratch_pool);
 
   const uint64_t resident_rows =
       (in_mem_tuples != nullptr) ? in_mem_tuples->RowCount() : 0;
@@ -702,12 +704,36 @@ std::unique_ptr<PhysicalSource> CteScanSource::CreateWorkerSource(
 // WorkingTableState
 // =============================================================================
 
+namespace {
+
+[[nodiscard]] OperatorMemoryPool MakeWorkingTableScratchPool(
+    const ExecContext* ctx, const OperatorMemoryPool* external_tracker) noexcept {
+  if (ctx != nullptr) {
+    return MakeOperatorPool(ctx, /*work_mem_bytes=*/0, /*is_spillable=*/false);
+  }
+  if (external_tracker != nullptr &&
+      external_tracker->QueryPool() != nullptr) {
+    return OperatorMemoryPool(external_tracker->QueryPool(),
+                              /*work_mem_bytes=*/0, /*is_spillable=*/false);
+  }
+  if (external_tracker != nullptr) {
+    return OperatorMemoryPool(external_tracker->Root(), /*work_mem_bytes=*/0,
+                              /*is_spillable=*/false,
+                              external_tracker->MemClass());
+  }
+  return MakeOperatorPool(nullptr, /*work_mem_bytes=*/0,
+                          /*is_spillable=*/false);
+}
+
+}  // namespace
+
 WorkingTableState::WorkingTableState(std::vector<LogicalType> types,
                                      const ExecContext* ctx,
                                      detail::PipelineTelemetryTable* tel,
                                      const PhysicalPlanNode* node,
                                      OperatorMemoryPool* external_tracker)
-    : telemetry(tel),
+    : spill_scratch_pool(MakeWorkingTableScratchPool(ctx, external_tracker)),
+      telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
       spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
@@ -741,7 +767,7 @@ Status WorkingTableState::SpillResidentToDisk() {
   }
 
   spill_file.Configure(spill_dir, "cte_wt", SpillCompressionForExec(exec_ctx),
-                       SpillEngineForExec(exec_ctx));
+                       SpillEngineForExec(exec_ctx), &spill_scratch_pool);
 
   const uint64_t resident_rows =
       (in_mem_tuples != nullptr) ? in_mem_tuples->RowCount() : 0;
@@ -1042,6 +1068,8 @@ RecursiveUnionSource::RecursiveUnionSource(
                                 : kDefaultWorkMemBytes,
           ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                  : kDefaultWorkMemBytes) > 0)),
+      spill_scratch_pool_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                           /*is_spillable=*/false)),
       cte_id_(cte_id),
       union_all_(union_all),
       output_types_(std::move(output_types)),
@@ -1118,9 +1146,11 @@ Status RecursiveUnionSource::SpillSeenSetToDisk() {
   cand_partitions_.resize(kNumPartitions);
   for (size_t p = 0; p < kNumPartitions; ++p) {
     seen_partitions_[p].Configure(
-        spill_dir_, "rec_seen_" + std::to_string(p), compress, engine);
+        spill_dir_, "rec_seen_" + std::to_string(p), compress, engine,
+        &spill_scratch_pool_);
     cand_partitions_[p].Configure(
-        spill_dir_, "rec_cand_" + std::to_string(p), compress, engine);
+        spill_dir_, "rec_cand_" + std::to_string(p), compress, engine,
+        &spill_scratch_pool_);
   }
 
   const uint64_t seen_rows =
@@ -1339,12 +1369,12 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
           spill_dir_,
           "rec_subseen_d" + std::to_string(next_depth) + "_" +
               std::to_string(s),
-          compress, engine);
+          compress, engine, &spill_scratch_pool_);
       sub_cand[s].Configure(
           spill_dir_,
           "rec_subcand_d" + std::to_string(next_depth) + "_" +
               std::to_string(s),
-          compress, engine);
+          compress, engine, &spill_scratch_pool_);
     }
 
     RowLayout::RowBuffer row_buf;
@@ -1481,7 +1511,7 @@ Status RecursiveUnionSource::DedupSpilledIteration() {
     // records in `seen_partitions_[p]`.
     cand_partitions_[p].Reset();
     cand_partitions_[p].Configure(spill_dir_, "rec_cand_" + std::to_string(p),
-                                  compress, engine);
+                                  compress, engine, &spill_scratch_pool_);
 
     if (seen_partitions_[p].RecordCount() > 0) {
       if (Status st = seen_partitions_[p].Flush(); !st.ok()) {

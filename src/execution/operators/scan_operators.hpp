@@ -1014,6 +1014,7 @@ struct UnionState {
     // Declared FIRST so C++ reverse member destruction frees `in_mem_tuples`
     // and `spill_file` strictly before `~OperatorMemoryPool()`.
     OperatorMemoryPool tracker;
+    OperatorMemoryPool spill_scratch_pool;
     RowLayout layout;
     std::unique_ptr<TupleDataCollection> in_mem_tuples;
     SpillStream spill_file;

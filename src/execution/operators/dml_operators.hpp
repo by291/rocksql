@@ -66,6 +66,7 @@ struct DmlReturningState {
   // `spill_staging_chunk`, and `spill_file` strictly before
   // `~OperatorMemoryPool()`.
   OperatorMemoryPool tracker;
+  OperatorMemoryPool spill_scratch_pool;
   std::vector<LogicalType> output_types;
   RowLayout layout;
   const ExecContext* exec_ctx = nullptr;

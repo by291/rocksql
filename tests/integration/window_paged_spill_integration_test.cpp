@@ -5,8 +5,10 @@
 // End-to-end embedded SQL integration tests for paged window spill:
 //   1. `ConcurrentSessionsCooperativeMemoryArbitration`:
 //      4 concurrent `Session`s running heavy `Sort`, `HashAgg`, and `HashJoin`
-//      under tight `DbConfig::max_query_memory_bytes = 1 MiB` (below the 2 MiB
-//      aggregate `4 x 512 KiB` session `work_mem`), verifying exact results,
+//      under tight `DbConfig::max_query_memory_bytes = 12 MiB` (below the
+//      14 MiB aggregate `4 x 3.5 MiB` session `work_mem`, leaving headroom under
+//      unified `OlapCapBytes() = 9 MiB` for concurrent 16-way `SpillStream`
+//      scratch buffers and `QueryResultSink`), verifying exact results,
 //      cooperative spilling without starvation, and `QueryCurrentBytes() == 0`
 //      + `ActiveSpillableGroups() == 0`.
 //   2. `SuspendedPortalChunkMaterializationWireAndEofCleanup`:
@@ -37,6 +39,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
 #include "common/value.hpp"
 #include "server/database.hpp"
@@ -126,11 +129,13 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
 
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
-  // Tight 1 MiB unified global ceiling (`< 4 x 512 KiB = 2 MiB` aggregate
-  // requested `work_mem`), leaving room under unified `total_tracked_bytes_`
-  // enforcement for concurrent spillable stages + `q_agg`'s ~108 KiB
+  // Tight 12 MiB unified global ceiling (`< 4 x 3.5 MiB = 14 MiB` aggregate
+  // requested `work_mem`; `OlapCapBytes() = 9 MiB`), leaving room under unified
+  // `total_tracked_bytes_` enforcement for concurrent 16-way `SpillStream`
+  // scratch buffers (`<= 1 MiB` per active spilling sink) plus
   // non-spillable `QueryResultSink` output.
-  cfg.max_query_memory_bytes = 1024ULL * 1024ULL;
+  cfg.max_query_memory_bytes = 12ULL * 1024ULL * 1024ULL;
+  cfg.max_parallel_workers_per_gather = 0;
 
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -154,27 +159,33 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
                     .ok());
     ASSERT_TRUE(seed->Execute(
                         "INSERT INTO arb_a "
-                        "SELECT g, g % 400, (g * 7) % 97, repeat('A', 220) || g::TEXT "
-                        "FROM generate_series(1, 2500) AS g")
+                        "SELECT g, g % 1800, (g * 7) % 97, repeat('A', 600) || g::TEXT "
+                        "FROM generate_series(1, 4500) AS g")
                     .ok());
     ASSERT_TRUE(seed->Execute(
                         "INSERT INTO arb_b "
-                        "SELECT g, g % 400, (g * 13) % 89, repeat('B', 220) || g::TEXT "
-                        "FROM generate_series(1, 1500) AS g")
+                        "SELECT g, g % 1800, (g * 13) % 89, repeat('B', 600) || g::TEXT "
+                        "FROM generate_series(1, 2500) AS g")
                     .ok());
+    ASSERT_TRUE(seed->Execute("ANALYZE arb_a").ok());
+    ASSERT_TRUE(seed->Execute("ANALYZE arb_b").ok());
   }
 
   // Capture exact single-session reference outputs for 4 distinct heavy queries.
+  // Keep projected result sets compact (`<= ~43 KiB`) while operator working sets
+  // exceed fair-share `work_mem` so cooperative spilling + 16-way `SpillStream`
+  // scratch arbitration is exercised on every workload.
   const std::string q_sort =
-      "SELECT id, k, v FROM arb_a ORDER BY pad DESC, id ASC LIMIT 200";
+      "SELECT id, k, v FROM arb_a ORDER BY pad DESC, id ASC LIMIT 1200";
   const std::string q_agg =
-      "SELECT k, COUNT(*), SUM(v), MAX(pad) FROM arb_a GROUP BY k ORDER BY k";
+      "SELECT k, COUNT(*), SUM(v), LENGTH(MAX(pad)) "
+      "FROM arb_a GROUP BY k ORDER BY k";
   const std::string q_join =
-      "SELECT a.k, COUNT(*), SUM(a.v + b.v) "
+      "SELECT a.k, COUNT(*), SUM(a.v + b.v), LENGTH(MAX(a.pad || b.pad)) "
       "FROM arb_a a JOIN arb_b b ON a.k = b.k "
       "GROUP BY a.k ORDER BY a.k";
   const std::string q_dist =
-      "SELECT DISTINCT k, v FROM arb_a ORDER BY k, v LIMIT 250";
+      "SELECT COUNT(*) FROM (SELECT DISTINCT k, pad FROM arb_a) d";
 
   std::vector<std::vector<Value>> exp_sort;
   std::vector<std::vector<Value>> exp_agg;
@@ -182,7 +193,7 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
   std::vector<std::vector<Value>> exp_dist;
   {
     auto ref = db->CreateSession();
-    ASSERT_TRUE(ref->Execute("SET work_mem = '512KB'").ok());
+    ASSERT_TRUE(ref->Execute("SET work_mem = '3584KB'").ok());
     exp_sort = ExecRows(ref.get(), q_sort);
     exp_agg = ExecRows(ref.get(), q_agg);
     exp_join = ExecRows(ref.get(), q_join);
@@ -190,9 +201,11 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
   }
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
+  const uint64_t spill_before =
+      db->spill_engine()->GetStats().total_spilled_bytes_raw;
 
   // Launch 4 concurrent sessions executing heavy Sort / HashAgg / HashJoin /
-  // Distinct concurrently under the shared 1 MiB ceiling.
+  // Distinct concurrently under the shared 12 MiB ceiling.
   const std::vector<std::pair<std::string, const std::vector<std::vector<Value>>*>>
       workloads = {
           {q_sort, &exp_sort},
@@ -215,7 +228,7 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
         }
       };
       auto sess = db->CreateSession();
-      auto set_res = sess->Execute("SET work_mem = '512KB'");
+      auto set_res = sess->Execute("SET work_mem = '3584KB'");
       if (!set_res.ok()) {
         record_err("SET work_mem failed: " + set_res.status().message());
         ++failures;
@@ -226,9 +239,20 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
         const auto& [sql, expected] = workloads[(tid + iter) % workloads.size()];
         auto res = sess->Execute(sql);
         if (!res.ok() || res.value().empty()) {
+          std::string tier_diag;
+          for (const auto& ts : db->memory_pool()->SnapshotTiers()) {
+            tier_diag += " ";
+            tier_diag += ts.name;
+            tier_diag += "=" + std::to_string(ts.used_bytes) +
+                         "(peak=" + std::to_string(ts.peak_bytes) +
+                         ",lim=" + std::to_string(ts.limit_bytes) + ")";
+          }
           record_err("SQL failed (" + sql + "): " +
                      (res.ok() ? std::string("empty result")
-                               : res.status().message()));
+                               : res.status().message()) +
+                     " [" + tier_diag + " groups=" +
+                     std::to_string(db->memory_pool()->ActiveSpillableGroups()) +
+                     "]");
           ++failures;
           return;
         }
@@ -248,6 +272,7 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
   }
 
   EXPECT_EQ(failures.load(), 0) << first_error;
+  EXPECT_GT(db->spill_engine()->GetStats().total_spilled_bytes_raw, spill_before);
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }

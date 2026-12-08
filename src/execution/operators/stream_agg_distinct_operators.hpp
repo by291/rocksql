@@ -131,6 +131,7 @@ class PhysicalStreamAgg final : public PhysicalOperator {
 
   // Declared FIRST for safe RAII destruction ordering.
   OperatorMemoryPool tracker_;
+  OperatorMemoryPool spill_scratch_pool_;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;

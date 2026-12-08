@@ -52,7 +52,7 @@ void HashJoinState::EnsureProbePartitionsInitialized() {
 
   InitSpillPartitionFiles(&probe_partitions, spill_dir, "hj_p", /*depth=*/0,
                           kNumPartitions, SpillCompressionForExec(exec_ctx),
-                          SpillEngineForExec(exec_ctx));
+                          SpillEngineForExec(exec_ctx), &spill_scratch_pool);
 }
 
 Status HashJoinState::PrepareSpilledPairs() {
@@ -307,10 +307,10 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               SpillEngine* engine = SpillEngineForExec(exec_ctx);
               InitSpillPartitionFiles(&child_builds, spill_dir, "hj_b",
                                       active_pair_depth + 1, kNumPartitions,
-                                      compress, engine);
+                                      compress, engine, &spill_scratch_pool);
               InitSpillPartitionFiles(&child_probes, spill_dir, "hj_p",
                                       active_pair_depth + 1, kNumPartitions,
-                                      compress, engine);
+                                      compress, engine, &spill_scratch_pool);
 
               // 1. Re-partition already-loaded build rows.
               for (uint64_t r_id = 0; r_id < build_tuples->RowCount(); ++r_id) {
@@ -437,6 +437,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                     Cleanup();
                     return st;
                   }
+                  child_builds[c].ReleaseWriteBuffer();
                   tracker.RecordSpill(
                       child_builds[c].TotalUncompressedBytes(),
                       child_builds[c].TotalDiskBytes(), /*runs=*/1);
@@ -446,6 +447,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                     Cleanup();
                     return st;
                   }
+                  child_probes[c].ReleaseWriteBuffer();
                   tracker.RecordSpill(
                       child_probes[c].TotalUncompressedBytes(),
                       child_probes[c].TotalDiskBytes(), /*runs=*/1);
@@ -1051,9 +1053,14 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
         {
           std::lock_guard<std::mutex> lk(parent_->parallel_drain_mu);
           if (!parent_->pending_pairs.empty()) {
-            local_state_->pending_pairs.push_back(
-                std::move(parent_->pending_pairs.back()));
+            HashJoinState::PendingPair claimed =
+                std::move(parent_->pending_pairs.back());
             parent_->pending_pairs.pop_back();
+            claimed.build_file.RebindMemPool(
+                &local_state_->spill_scratch_pool);
+            claimed.probe_file.RebindMemPool(
+                &local_state_->spill_scratch_pool);
+            local_state_->pending_pairs.push_back(std::move(claimed));
             claimed_pair = true;
           }
         }
@@ -1090,9 +1097,12 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
       if (local_state_->pending_pairs.size() > 1) {
         std::lock_guard<std::mutex> lk(parent_->parallel_drain_mu);
         while (local_state_->pending_pairs.size() > 1) {
-          parent_->pending_pairs.push_back(
-              std::move(local_state_->pending_pairs.back()));
+          HashJoinState::PendingPair surplus =
+              std::move(local_state_->pending_pairs.back());
           local_state_->pending_pairs.pop_back();
+          surplus.build_file.RebindMemPool(&parent_->spill_scratch_pool);
+          surplus.probe_file.RebindMemPool(&parent_->spill_scratch_pool);
+          parent_->pending_pairs.push_back(std::move(surplus));
         }
       }
 

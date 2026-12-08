@@ -105,6 +105,8 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
     : tracker_(MakeOperatorPool(
           exec_ctx, (txn != nullptr) ? txn->spill_config().spill_bytes : 0u,
           (txn != nullptr && txn->spill_config().spill_bytes > 0u))),
+      spill_scratch_pool_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                           /*is_spillable=*/false)),
       table_(table),
       txn_(txn),
       modifies_pk_(modifies_pk),
@@ -123,7 +125,7 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
   const uint64_t tid = txn_->txn_id();
   SpillEngine* engine = SpillEngineForExec(exec_ctx);
   plans_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_plans", tid),
-                         spill_compression, engine);
+                         spill_compression, engine, &spill_scratch_pool_);
   vacated_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_vacated", tid),
                            engine);
   target_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_targets", tid),

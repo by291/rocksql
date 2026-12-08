@@ -404,6 +404,7 @@ struct HashJoinState {
       HashJoinProbeLocalState* local);
 
   OperatorMemoryPool tracker;
+  OperatorMemoryPool spill_scratch_pool;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -1112,6 +1113,7 @@ class MergeJoinSource final : public PhysicalSource {
   void ReportTelemetry() noexcept;
 
   OperatorMemoryPool tracker_;
+  OperatorMemoryPool spill_scratch_pool_;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
@@ -1219,6 +1221,7 @@ struct RangeJoinState {
   void Cleanup() noexcept;
 
   OperatorMemoryPool tracker;
+  OperatorMemoryPool spill_scratch_pool;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;

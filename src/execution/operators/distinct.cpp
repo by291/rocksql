@@ -72,6 +72,8 @@ DistinctState::DistinctState(const ExecContext* ctx,
                ? work_mem_override
                : ((ctx != nullptr) ? ctx->config.work_mem_bytes
                                    : kDefaultWorkMemBytes)) > 0)),
+      spill_scratch_pool(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                          /*is_spillable=*/false)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -129,7 +131,8 @@ Status DistinctSink::TransitionToSpill(std::string* jsonb_scratch,
   for (size_t p = 0; p < DistinctState::kNumPartitions; ++p) {
     state_->sink_partitions.emplace_back(
         state_->spill_dir, fmt::format("distinct_d0_p{}", p),
-        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_));
+        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
+        &state_->spill_scratch_pool);
   }
 
   const RowLayout& layout = state_->layout;
@@ -284,6 +287,7 @@ Status DistinctSink::Finalize() {
     if (Status st = part.Flush(); !st.ok()) {
       return st;
     }
+    part.ReleaseWriteBuffer();
 
     state_->tracker.RecordSpill(part.TotalUncompressedBytes(),
                                 part.TotalDiskBytes(), /*runs=*/1);
@@ -604,7 +608,8 @@ Status LoadSingleDistinctPartition(
               state->spill_dir,
               fmt::format("distinct_d{}_p{}", part.depth + 1, c),
               SpillCompressionForExec(state->exec_ctx),
-              SpillEngineForExec(state->exec_ctx));
+              SpillEngineForExec(state->exec_ctx),
+              &state->spill_scratch_pool);
         }
 
         // 1. Spill all already-buffered unique rows from `state->tuples`.
@@ -677,6 +682,7 @@ Status LoadSingleDistinctPartition(
           if (Status st = child.Flush(); !st.ok()) {
             return st;
           }
+          child.ReleaseWriteBuffer();
           state->tracker.RecordSpill(child.TotalUncompressedBytes(),
                                      child.TotalDiskBytes(), /*runs=*/1);
           out_children->push_back(DistinctState::PendingPartition{
@@ -939,6 +945,7 @@ class DistinctWorkerSource final : public PhysicalSource {
         part = std::move(global_->pending_partitions.back());
         global_->pending_partitions.pop_back();
       }
+      part.file.RebindMemPool(&worker_state_->spill_scratch_pool);
 
       std::vector<DistinctState::PendingPartition> local_children;
       if (Status st = LoadSingleDistinctPartition(
@@ -953,6 +960,7 @@ class DistinctWorkerSource final : public PhysicalSource {
       if (!local_children.empty()) {
         std::lock_guard<std::mutex> lk(global_->part_mu);
         for (auto& c : local_children) {
+          c.file.RebindMemPool(&global_->state->spill_scratch_pool);
           global_->pending_partitions.push_back(std::move(c));
         }
       }

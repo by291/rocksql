@@ -437,6 +437,10 @@ class SpillStream {
   [[nodiscard]] Status AppendRecord(std::string_view payload);
   [[nodiscard]] Status Flush();
 
+  // Releases `write_buf_` if no buffered bytes remain (`write_buf_len_ == 0`),
+  // dropping idle write scratch on streams transitioning to read-only.
+  void ReleaseWriteBuffer() noexcept;
+
   [[nodiscard]] size_t RecordCount() const noexcept { return record_count_; }
 
   // Actual on-disk bytes written across all flushed frames (compressed + 9B
@@ -474,9 +478,14 @@ class SpillStream {
   [[nodiscard]] Reader NewRangeReader(uint64_t start_offset,
                                       uint64_t end_offset);
 
+  // Rebinds this stream and its scratch buffers to `new_pool`, transferring
+  // any live scratch buffer capacity via `TrackedByteBuffer::RebindPool()`.
+  void RebindMemPool(OperatorMemoryPool* new_pool) noexcept;
+
   void Reset() noexcept;
 
  private:
+  [[nodiscard]] Status FlushBufferedBlock();
   [[nodiscard]] Status WriteFramedBlock(const uint8_t* raw_data,
                                         size_t raw_len);
 
@@ -492,7 +501,6 @@ class SpillStream {
   size_t record_count_ = 0;
   TrackedByteBuffer write_buf_;
   size_t write_buf_len_ = 0;
-  TrackedByteBuffer compress_scratch_;
 };
 
 }  // namespace rocksql

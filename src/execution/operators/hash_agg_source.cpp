@@ -101,10 +101,11 @@ Status LoadSingleHashAggPartition(
     SpillEngine* engine = SpillEngineForExec(state->exec_ctx);
     InitSpillPartitionFiles(&child_partitions, state->spill_dir, "hashagg",
                             part.depth + 1, HashAggState::kNumPartitions,
-                            compress, engine);
+                            compress, engine, &state->spill_scratch_pool);
     InitSpillPartitionFiles(&child_partial_partitions, state->spill_dir,
                             "hashagg_pagg", part.depth + 1,
-                            HashAggState::kNumPartitions, compress, engine);
+                            HashAggState::kNumPartitions, compress, engine,
+                            &state->spill_scratch_pool);
     part_frozen = true;
   };
 
@@ -505,6 +506,7 @@ Status LoadSingleHashAggPartition(
         if (Status st = child_partitions[c].Flush(); !st.ok()) {
           return st;
         }
+        child_partitions[c].ReleaseWriteBuffer();
         state->tracker.RecordSpill(
             child_partitions[c].TotalUncompressedBytes(),
             child_partitions[c].TotalDiskBytes(), /*runs=*/1);
@@ -518,6 +520,7 @@ Status LoadSingleHashAggPartition(
         if (Status st = child_partial_partitions[c].Flush(); !st.ok()) {
           return st;
         }
+        child_partial_partitions[c].ReleaseWriteBuffer();
         state->tracker.RecordSpill(
             child_partial_partitions[c].TotalUncompressedBytes(),
             child_partial_partitions[c].TotalDiskBytes(), /*runs=*/1);
@@ -819,6 +822,8 @@ class HashAggWorkerSource final : public PhysicalSource {
         part = std::move(global_->pending_partitions.back());
         global_->pending_partitions.pop_back();
       }
+      part.file.RebindMemPool(&worker_state_->spill_scratch_pool);
+      part.partial_agg_file.RebindMemPool(&worker_state_->spill_scratch_pool);
 
       std::vector<HashAggState::PendingPartition> local_children;
       if (Status st = LoadSingleHashAggPartition(
@@ -834,6 +839,9 @@ class HashAggWorkerSource final : public PhysicalSource {
       if (!local_children.empty()) {
         std::lock_guard<std::mutex> lk(global_->part_mu);
         for (auto& c : local_children) {
+          c.file.RebindMemPool(&global_->state->spill_scratch_pool);
+          c.partial_agg_file.RebindMemPool(
+              &global_->state->spill_scratch_pool);
           global_->pending_partitions.push_back(std::move(c));
         }
       }
