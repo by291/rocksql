@@ -451,9 +451,11 @@ if(BUILD_TESTING)
   # ===========================================================================
   # Three-Tier Testing Architecture
   # ===========================================================================
-  # Tier 1a (unit):        `rocksql_unit_tests` (32 sources) — sandbox-safe C++
-  #                        subsystem tests (no TCP socket binding).
-  # Tier 1b (integration): `rocksql_integration_tests` (17 sources) — sandbox-safe
+  # Tier 1a (unit):        5 layer-linked C++ subsystem unit test binaries
+  #                        (`rocksql_storage_txn_tests`, `rocksql_execution_tests`,
+  #                        `rocksql_frontend_opt_tests`, `rocksql_server_wire_tests`,
+  #                        `rocksql_engine_unit_tests`) — sandbox-safe (no TCP bind).
+  # Tier 1b (integration): `rocksql_integration_tests` (65 sources) — sandbox-safe
   #                        embedded Database/Session end-to-end tests.
   # Tier 2  (slt):         `sqllogictest_suite` — zero-recompile `.test` runner
   #                        auto-discovering `tests/sqllogictest/suites/*.test`.
@@ -462,22 +464,19 @@ if(BUILD_TESTING)
   #
   # All C++ GoogleTest binaries use `DISCOVERY_MODE PRE_TEST` + `LABELS` so:
   # - `ctest -R <TestName>` preserves fine-grained per-test filtering.
+  # - `ctest -L <subsystem>` runs a single unit tier (`storage_txn`, `execution`,
+  #   `frontend_opt`, `server_wire`, `engine_unit`).
   # - `ctest -LE e2e` runs all sandbox-safe C++ and SLT suites without TCP bind.
   # - `ctest -L e2e` runs the live TCP Python E2E suite against rocksql-server.
   include(GoogleTest)
 
   # ---------------------------------------------------------------------------
-  # Tier 1a: Consolidated Unit Tests (`rocksql_unit_tests`)
+  # Tier 1a-1: Common / Storage / Txn / Catalog Unit Tests
+  #            (links strictly `rocksql_catalog` — zero parser/exec/server)
   # ---------------------------------------------------------------------------
-  add_executable(rocksql_unit_tests
-    tests/unit/test_env_init.cpp
+  add_executable(rocksql_storage_txn_tests
     tests/unit/common_test.cpp
     tests/unit/common_utils_test.cpp
-    tests/unit/session_activity_test.cpp
-    tests/unit/logging_cli_test.cpp
-    tests/unit/types_codec_test.cpp
-    tests/unit/expressions_test.cpp
-    tests/unit/function_registry_test.cpp
     tests/unit/storage_codec_test.cpp
     tests/unit/index_codec_range_test.cpp
     tests/unit/commit_watermark_tracker_test.cpp
@@ -486,81 +485,180 @@ if(BUILD_TESTING)
     tests/unit/txn_mvcc_test.cpp
     tests/unit/lock_manager_test.cpp
     tests/unit/ssi_manager_test.cpp
-    tests/unit/mvcc_gc_test.cpp
-    tests/unit/catalog_test.cpp
     tests/unit/catalog_index_test.cpp
     tests/unit/catalog_sequence_test.cpp
     tests/unit/catalog_fk_overlay_test.cpp
     tests/unit/schema_view_overlay_test.cpp
-    tests/unit/virtual_catalog_test.cpp
-    tests/unit/parser_test.cpp
-    tests/unit/column_binding_test.cpp
-    tests/unit/expr_bounds_limit_test.cpp
-    tests/unit/agg_table_registry_test.cpp
-    tests/unit/planner_subquery_plan_test.cpp
-    tests/unit/physical_expr_test.cpp
-    tests/unit/binder_planner_test.cpp
-    tests/unit/dml_index_parser_binder_test.cpp
-    tests/unit/analytics_parser_binder_test.cpp
-    tests/unit/params_binding_test.cpp
-    tests/unit/stats_analyze_test.cpp
-    tests/unit/planner_explain_test.cpp
-    tests/unit/optimizer_test.cpp
-    tests/unit/optimizer_context_rewrite_loop_test.cpp
-    tests/unit/logical_properties_test.cpp
-    tests/unit/optimizer_rewrites_test.cpp
-    tests/unit/constraint_rewrites_test.cpp
-    tests/unit/extended_stats_test.cpp
-    tests/unit/cost_model_fk_test.cpp
-    tests/unit/physical_opt_stream_agg_test.cpp
-    tests/unit/dphyp_pareto_join_order_test.cpp
-    tests/unit/eager_agg_partitioned_topn_test.cpp
-    tests/unit/cte_cost_multi_index_test.cpp
-    tests/unit/adaptive_query_exec_test.cpp
-    tests/unit/psp_plan_cache_test.cpp
-    tests/unit/exec_hardening_telemetry_test.cpp
+  )
+  target_link_libraries(rocksql_storage_txn_tests
+    PRIVATE
+      rocksql_catalog
+      GTest::gtest_main
+  )
+  target_include_directories(rocksql_storage_txn_tests SYSTEM PRIVATE
+    $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_compile_options(rocksql_storage_txn_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+  gtest_discover_tests(rocksql_storage_txn_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "unit;storage_txn"
+  )
+
+  # ---------------------------------------------------------------------------
+  # Tier 1a-2: Execution Engine Unit Tests
+  #            (links strictly `rocksql_execution` — zero binder/optimizer/server)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_execution_tests
+    tests/unit/execution_test_env_init.cpp
+    tests/unit/compact_agg_join_test.cpp
+    tests/unit/composite_type_codec_test.cpp
+    tests/unit/extended_types_functions_test.cpp
+    tests/unit/memory_sort_distinct_test.cpp
+    tests/unit/session_activity_test.cpp
+    tests/unit/vector_exec_test.cpp
     tests/unit/storage_exec_bka_test.cpp
     tests/unit/expr_state_engine_test.cpp
     tests/unit/vector_kernels_test.cpp
     tests/unit/hash_join_swisstable_test.cpp
     tests/unit/agg_radix_sort_test.cpp
     tests/unit/native_parallel_exec_test.cpp
-    tests/unit/radix_dag_gather_parallel_test.cpp
-    tests/unit/window_paged_spill_test.cpp
-    tests/unit/range_asof_join_rf_test.cpp
-    tests/unit/htap_isolation_test.cpp
-    tests/unit/oltp_fast_path_test.cpp
-    tests/unit/memory_governance_test.cpp
-    tests/unit/multirange_like_test.cpp
-    tests/unit/inlj_test.cpp
-    tests/unit/streaming_pipeline_test.cpp
-    tests/unit/extended_types_functions_test.cpp
-    tests/unit/memory_sort_distinct_test.cpp
-    tests/unit/compact_agg_join_test.cpp
-    tests/unit/stats_cost_test.cpp
+  )
+  target_link_libraries(rocksql_execution_tests
+    PRIVATE
+      rocksql_execution
+      GTest::gtest_main
+  )
+  target_include_directories(rocksql_execution_tests SYSTEM PRIVATE
+    $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_compile_options(rocksql_execution_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+  gtest_discover_tests(rocksql_execution_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "unit;execution"
+  )
+
+  # ---------------------------------------------------------------------------
+  # Tier 1a-3: Parser / Binder / Planner / Optimizer Unit Tests
+  #            (links `rocksql_optimizer` + `rocksql_execution` — zero ddl/server)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_frontend_opt_tests
+    tests/unit/test_env_init.cpp
+    tests/unit/parser_test.cpp
+    tests/unit/analytics_parser_binder_test.cpp
+    tests/unit/binder_planner_test.cpp
+    tests/unit/catalog_test.cpp
     tests/unit/ec_outerjoin_test.cpp
-    tests/unit/reverse_scan_test.cpp
+    tests/unit/function_registry_test.cpp
+    tests/unit/params_binding_test.cpp
     tests/unit/physical_props_test.cpp
+    tests/unit/planner_explain_test.cpp
+    tests/unit/stats_cost_test.cpp
+    tests/unit/streaming_pipeline_test.cpp
     tests/unit/window_parser_props_test.cpp
-    tests/unit/composite_type_codec_test.cpp
-    tests/unit/vector_exec_test.cpp
+  )
+  target_link_libraries(rocksql_frontend_opt_tests
+    PRIVATE
+      rocksql_optimizer
+      rocksql_execution
+      GTest::gtest_main
+  )
+  target_include_directories(rocksql_frontend_opt_tests SYSTEM PRIVATE
+    $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_compile_options(rocksql_frontend_opt_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+  gtest_discover_tests(rocksql_frontend_opt_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "unit;frontend_opt"
+  )
+
+  # ---------------------------------------------------------------------------
+  # Tier 1a-4: Server, Wire Protocol, Concurrency & HTAP Unit Tests
+  #            (sole unit binary linking `asio::asio`)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_server_wire_tests
+    tests/unit/test_env_init.cpp
+    tests/unit/logging_cli_test.cpp
     tests/unit/mdl_extractor_test.cpp
-    tests/unit/concurrency_mdl_analyze_test.cpp
     tests/unit/pg_wire_test.cpp
     tests/unit/extended_wire_test.cpp
     tests/unit/asio_server_test.cpp
     tests/unit/worker_pool_test.cpp
     tests/unit/temp_block_manager_test.cpp
+    tests/unit/mvcc_gc_test.cpp
+    tests/unit/virtual_catalog_test.cpp
+    tests/unit/stats_analyze_test.cpp
+    tests/unit/types_codec_test.cpp
+    tests/unit/window_paged_spill_test.cpp
+    tests/unit/htap_isolation_test.cpp
+    tests/unit/oltp_fast_path_test.cpp
+    tests/unit/memory_governance_test.cpp
+    tests/unit/concurrency_mdl_analyze_test.cpp
   )
-  target_link_libraries(rocksql_unit_tests PRIVATE rocksql_server asio::asio GTest::gtest_main)
-  target_include_directories(rocksql_unit_tests SYSTEM PRIVATE
+  target_link_libraries(rocksql_server_wire_tests
+    PRIVATE
+      rocksql_server
+      asio::asio
+      GTest::gtest_main
+  )
+  target_include_directories(rocksql_server_wire_tests SYSTEM PRIVATE
     $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
   )
-  target_compile_options(rocksql_unit_tests PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(rocksql_server_wire_tests PRIVATE -Wall -Wextra -Wpedantic)
 
-  gtest_discover_tests(rocksql_unit_tests
+  gtest_discover_tests(rocksql_server_wire_tests
     DISCOVERY_MODE PRE_TEST
-    PROPERTIES LABELS "unit"
+    PROPERTIES LABELS "unit;server_wire"
+  )
+
+  # ---------------------------------------------------------------------------
+  # Tier 1a-5: Embedded-Database Engine Whitebox Unit Tests
+  #            (links `rocksql_server`, zero `asio::asio`)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_engine_unit_tests
+    tests/unit/test_env_init.cpp
+    tests/unit/agg_table_registry_test.cpp
+    tests/unit/column_binding_test.cpp
+    tests/unit/dml_index_parser_binder_test.cpp
+    tests/unit/expr_bounds_limit_test.cpp
+    tests/unit/expressions_test.cpp
+    tests/unit/inlj_test.cpp
+    tests/unit/logical_properties_test.cpp
+    tests/unit/multirange_like_test.cpp
+    tests/unit/optimizer_context_rewrite_loop_test.cpp
+    tests/unit/optimizer_test.cpp
+    tests/unit/physical_expr_test.cpp
+    tests/unit/planner_subquery_plan_test.cpp
+    tests/unit/reverse_scan_test.cpp
+    tests/unit/optimizer_rewrites_test.cpp
+    tests/unit/constraint_rewrites_test.cpp
+    tests/unit/extended_stats_test.cpp
+    tests/unit/cost_model_fk_test.cpp
+    tests/unit/physical_opt_stream_agg_test.cpp
+    tests/unit/dphyp_pareto_join_order_test.cpp
+    tests/unit/cte_cost_multi_index_test.cpp
+    tests/unit/eager_agg_partitioned_topn_test.cpp
+    tests/unit/adaptive_query_exec_test.cpp
+    tests/unit/psp_plan_cache_test.cpp
+    tests/unit/exec_hardening_telemetry_test.cpp
+    tests/unit/radix_dag_gather_parallel_test.cpp
+    tests/unit/range_asof_join_rf_test.cpp
+  )
+  target_link_libraries(rocksql_engine_unit_tests
+    PRIVATE
+      rocksql_server
+      GTest::gtest_main
+  )
+  target_include_directories(rocksql_engine_unit_tests SYSTEM PRIVATE
+    $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_compile_options(rocksql_engine_unit_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+  gtest_discover_tests(rocksql_engine_unit_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "unit;engine_unit"
   )
 
   # ---------------------------------------------------------------------------
