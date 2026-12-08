@@ -825,7 +825,8 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
       std::unique_ptr<PhysicalExpr> residual_condition, const Transaction* txn,
       const ExecContext* exec_ctx = nullptr,
       detail::PipelineTelemetryTable* telemetry = nullptr,
-      const PhysicalPlanNode* inner_plan_node = nullptr);
+      const PhysicalPlanNode* inner_plan_node = nullptr,
+      std::optional<ScanReadOptions> inner_read_opts_override = std::nullopt);
 
   ~IndexNestedLoopProbeOp() override;
 

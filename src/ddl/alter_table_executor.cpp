@@ -658,7 +658,8 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
   std::vector<LogicalType> p_user_types;
   BuildTableTypes(parent, &p_full_types, &p_full_indices, &p_user_types);
 
-  auto p_iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(parent.table_id));
+  auto p_iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(parent.table_id),
+                             kOlapScanReadOptions);
   if (!p_iter) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ALTER TABLE FK check failed to open parent iterator");
@@ -828,7 +829,8 @@ void PopulateNewConstraintFlags(const TableCatalogEntry& old_tbl,
 // `txn` (opens one prefix seek and closes immediately).
 Result<bool> HasAnyLiveRow(const TableCatalogEntry& tbl,
                            const Transaction& txn) {
-  auto iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(tbl.table_id));
+  auto iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(tbl.table_id),
+                             kOlapScanReadOptions);
   if (!iter) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ALTER TABLE failed to open table existence iterator");
@@ -852,7 +854,8 @@ Status StreamValidateTableRows(
   std::vector<LogicalType> user_types;
   BuildTableTypes(tbl, &full_types, &full_indices, &user_types);
 
-  auto iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(tbl.table_id));
+  auto iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(tbl.table_id),
+                             kOlapScanReadOptions);
   if (!iter) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ALTER TABLE failed to open validation scan iterator");
@@ -1130,7 +1133,8 @@ Status StreamRewriteNonPkTable(
   BuildTableTypes(old_tbl, &old_full_types, &old_full_indices, &old_user_types);
 
   {
-    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(old_tbl.table_id));
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(old_tbl.table_id),
+                                kOlapScanReadOptions);
     if (!iter) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "ALTER TABLE failed to open rewrite scan iterator");
@@ -1245,7 +1249,8 @@ Status StreamRewritePkChangingTable(
 
   // --- Stage 1: Transform, spool new rows, and tombstone old PK keys ---
   {
-    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(old_tbl.table_id));
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(old_tbl.table_id),
+                                kOlapScanReadOptions);
     if (!iter) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -1789,7 +1794,8 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
   // Stream base-table rows with bounded duplicate detection via spillable
   // statement write buffer (`HasPendingStatementWrite`), O(1) RAM.
   {
-    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(cur.table_id));
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(cur.table_id),
+                                kOlapScanReadOptions);
     if (!iter) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -2631,7 +2637,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       BuildTableTypes(cur, &old_full_types, &old_full_indices, &old_user_types);
 
       {
-        auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(cur.table_id));
+        auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(cur.table_id),
+                                    kOlapScanReadOptions);
         if (!iter) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,

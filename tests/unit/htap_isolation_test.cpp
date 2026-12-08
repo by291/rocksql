@@ -1495,5 +1495,500 @@ TEST(HtapIsolationTest, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAn
   }
 }
 
+// =============================================================================
+// Cache-Isolation Closure Tests: IndexScan, MultiIndexScan, DDL, FK, AQE-2
+// =============================================================================
+
+TEST(CacheIsolationClosure, WideAndParallelIndexScanBypassBlockCache) {
+  TempDirGuard dir("cache_closure_idx");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.block_cache_bytes = 1ULL * 1024ULL * 1024ULL;  // 1 MiB tight LRU cache
+  cfg.rocksdb_write_buffer_bytes = 8ULL * 1024ULL * 1024ULL;
+  cfg.parallel_query_threads = 4;
+  cfg.max_parallel_workers_per_gather = 4;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto* eng = db->engine();
+  auto sess = db->CreateSession();
+
+  // Disable auto-compaction on cf_data & cf_index so flushing two batches
+  // preserves 2+ SST files for multi-SST parallel IndexScan range morsels.
+  auto* raw_db = RocksEngineTestAccess::Db(eng);
+  ASSERT_TRUE(raw_db
+                  ->SetOptions(RocksEngineTestAccess::CfData(eng),
+                               {{"disable_auto_compactions", "true"}})
+                  .ok());
+  ASSERT_TRUE(raw_db
+                  ->SetOptions(RocksEngineTestAccess::CfIndex(eng),
+                               {{"disable_auto_compactions", "true"}})
+                  .ok());
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE hot_oltp (id INT PRIMARY KEY, payload TEXT)")
+          .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO hot_oltp "
+                      "SELECT g, REPEAT('h', 512) "
+                      "FROM generate_series(1, 40) AS g")
+                  .ok());
+
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE cold_t ("
+                      "id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_cold_k ON cold_t (k)").ok());
+
+  rocksdb::FlushOptions flush_opts;
+  flush_opts.wait = true;
+  auto flush_data_and_idx = [&]() {
+    ASSERT_TRUE(
+        raw_db->Flush(flush_opts, RocksEngineTestAccess::CfData(eng)).ok());
+    ASSERT_TRUE(
+        raw_db->Flush(flush_opts, RocksEngineTestAccess::CfIndex(eng)).ok());
+  };
+
+  // Insert 5,000 rows across 2 flushed batches (~3.2 MiB uncompressed > 1 MiB).
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO cold_t "
+                      "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'c', 120) "
+                      "FROM generate_series(1, 2500) AS g")
+                  .ok());
+  flush_data_and_idx();
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO cold_t "
+                      "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'c', 120) "
+                      "FROM generate_series(2501, 5000) AS g")
+                  .ok());
+  flush_data_and_idx();
+
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE bka_outer (id INT PRIMARY KEY, fk INT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO bka_outer "
+                      "SELECT g, ((g - 1) % 5000) + 1 "
+                      "FROM generate_series(1, 1500) AS g")
+                  .ok());
+  flush_data_and_idx();
+
+  ASSERT_TRUE(sess->Execute("ANALYZE hot_oltp").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE cold_t").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE bka_outer").ok());
+
+  // Warm `hot_oltp` in the 1 MiB BlockCache and verify 0 misses on re-probe.
+  for (int id = 1; id <= 40; ++id) {
+    auto r = sess->Execute("SELECT payload FROM hot_oltp WHERE id = " +
+                           std::to_string(id));
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value()[0].rows.size(), 1u);
+  }
+  {
+    const std::string warm_exp = ExplainText(
+        sess.get(),
+        "SELECT id, payload FROM hot_oltp WHERE id IN (1, 10, 20, 30, 40)",
+        /*analyze=*/true, /*buffers=*/true);
+    EXPECT_NE(warm_exp.find("cache_miss=0 "), std::string::npos) << warm_exp;
+  }
+
+  const uint64_t usage_baseline = eng->GetStorageStats().block_cache_usage_bytes;
+  ASSERT_LT(usage_baseline, 512ULL * 1024ULL);
+
+  auto verify_hot_still_cached = [&](std::string_view label) {
+    const std::string after_exp = ExplainText(
+        sess.get(),
+        "SELECT id, payload FROM hot_oltp WHERE id IN (1, 10, 20, 30, 40)",
+        /*analyze=*/true, /*buffers=*/true);
+    EXPECT_NE(after_exp.find("cache_miss=0 "), std::string::npos)
+        << label << ":\n" << after_exp;
+    const uint64_t usage_now = eng->GetStorageStats().block_cache_usage_bytes;
+    EXPECT_LE(usage_now, usage_baseline + 256ULL * 1024ULL)
+        << label << " usage_now=" << usage_now
+        << " usage_baseline=" << usage_baseline;
+  };
+
+  // 1. Serial covering wide IndexScan (`estimated_rows >= 1000`).
+  ASSERT_TRUE(sess->Execute("SET enable_seqscan = off").ok());
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 0").ok());
+  {
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    const std::string sql =
+        "SELECT SUM(k) FROM cold_t WHERE k >= 1 AND k <= 5000";
+    const std::string plan = ExplainText(sess.get(), sql, /*analyze=*/false);
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+
+    auto res = sess->Execute(sql);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), 12502500);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
+    verify_hot_still_cached("serial covering wide IndexScan");
+  }
+
+  // 2. Serial non-covering wide IndexScan (`ScanRange` + `MultiGet`).
+  {
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    const uint64_t mgets_before =
+        RocksEngineTestAccess::BypassCacheMultiGetCalls(eng);
+    const std::string sql =
+        "SELECT COUNT(*), SUM(LENGTH(pad)) FROM cold_t "
+        "WHERE k >= 1 AND k <= 5000";
+    const std::string plan = ExplainText(sess.get(), sql, /*analyze=*/false);
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+
+    auto res = sess->Execute(sql);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), 5000);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheMultiGetCalls(eng),
+              mgets_before);
+    verify_hot_still_cached("serial non-covering wide IndexScan");
+  }
+
+  // 3. Parallel wide IndexScan (`RANGE_MORSELS` via `ScanRangeNoSsi` + `MultiGet`).
+  ASSERT_TRUE(sess->Execute("RESET max_parallel_workers_per_gather").ok());
+  {
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    const uint64_t mgets_before =
+        RocksEngineTestAccess::BypassCacheMultiGetCalls(eng);
+    const std::string sql =
+        "SELECT COUNT(*), SUM(LENGTH(pad)) FROM cold_t "
+        "WHERE k >= 1 AND k <= 5000";
+    const std::string exp = ExplainText(sess.get(), sql, /*analyze=*/true);
+    EXPECT_NE(exp.find("IndexScan"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("workers="), std::string::npos) << exp;
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheMultiGetCalls(eng),
+              mgets_before);
+    verify_hot_still_cached("parallel non-covering wide IndexScan");
+  }
+
+  // 4. Parallel `IN` point lookup (`300 >= 256` keys -> `is_parallel = true`
+  //    even though `estimated_rows < 1000`!).
+  {
+    std::string in_list;
+    for (int i = 1; i <= 300; ++i) {
+      if (i > 1) {
+        in_list += ", ";
+      }
+      in_list += std::to_string(i * 15);
+    }
+    const std::string sql =
+        "SELECT COUNT(*), SUM(LENGTH(pad)) FROM cold_t WHERE id IN (" +
+        in_list + ")";
+    const uint64_t mgets_before =
+        RocksEngineTestAccess::BypassCacheMultiGetCalls(eng);
+    const std::string exp = ExplainText(sess.get(), sql, /*analyze=*/true);
+    EXPECT_NE(exp.find("IndexScan"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("workers="), std::string::npos) << exp;
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheMultiGetCalls(eng),
+              mgets_before);
+    verify_hot_still_cached("parallel IN point MultiGet");
+  }
+
+  // 5. Cold BKA INLJ (`MultiGet` over 1,500 outer rows joining `cold_t` by PK).
+  ASSERT_TRUE(sess->Execute("SET enable_hashjoin = off").ok());
+  ASSERT_TRUE(sess->Execute("SET enable_mergejoin = off").ok());
+  {
+    const std::string sql =
+        "SELECT COUNT(*), SUM(LENGTH(c.pad)) "
+        "FROM bka_outer o JOIN cold_t c ON o.fk = c.id";
+    const std::string plan = ExplainText(sess.get(), sql, /*analyze=*/false);
+    EXPECT_NE(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
+
+    const uint64_t mgets_before =
+        RocksEngineTestAccess::BypassCacheMultiGetCalls(eng);
+    auto res = sess->Execute(sql);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), 1500);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheMultiGetCalls(eng),
+              mgets_before);
+    verify_hot_still_cached("cold BKA MultiGet");
+  }
+  ASSERT_TRUE(sess->Execute("RESET enable_mergejoin").ok());
+  ASSERT_TRUE(sess->Execute("RESET enable_hashjoin").ok());
+  ASSERT_TRUE(sess->Execute("RESET enable_seqscan").ok());
+
+  // 6. Hot single-row OLTP point lookup must NOT bypass BlockCache.
+  {
+    const uint64_t gets_before =
+        RocksEngineTestAccess::BypassCacheGetCalls(eng);
+    const uint64_t mgets_before =
+        RocksEngineTestAccess::BypassCacheMultiGetCalls(eng);
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    auto r = sess->Execute("SELECT pad FROM cold_t WHERE id = 42");
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value()[0].rows.size(), 1u);
+    EXPECT_EQ(RocksEngineTestAccess::BypassCacheGetCalls(eng), gets_before);
+    EXPECT_EQ(RocksEngineTestAccess::BypassCacheMultiGetCalls(eng),
+              mgets_before);
+    EXPECT_EQ(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
+  }
+
+  // 7. Direct `Transaction::Get(..., kOlapScanReadOptions)` propagates
+  //    `fill_cache = false` to `RocksEngine::GetAtTimestamp`.
+  {
+    auto rtxn = db->txn_manager()->Begin();
+    const std::vector<Value> cold_pk_vals = {Value::MakeInt4(100)};
+    const std::string cold_pk = KeyCodec::EncodeTableLogicalKey(
+        db->catalog()->GetTable("public", "cold_t").value()->table_id,
+        cold_pk_vals);
+    const uint64_t gets_before =
+        RocksEngineTestAccess::BypassCacheGetCalls(eng);
+    auto g_res = rtxn->Get(cold_pk, kOlapScanReadOptions);
+    ASSERT_TRUE(g_res.ok()) << g_res.status().message();
+    EXPECT_TRUE(g_res.value().has_value());
+    EXPECT_EQ(RocksEngineTestAccess::BypassCacheGetCalls(eng), gets_before + 1);
+    db->txn_manager()->Abort(rtxn.get());
+    verify_hot_still_cached("Transaction::Get with kOlapScanReadOptions");
+  }
+}
+
+TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
+  TempDirGuard dir("cache_closure_misc");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.block_cache_bytes = 1ULL * 1024ULL * 1024ULL;  // 1 MiB tight LRU cache
+  cfg.rocksdb_write_buffer_bytes = 8ULL * 1024ULL * 1024ULL;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto* eng = db->engine();
+  auto* raw_db = RocksEngineTestAccess::Db(eng);
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE hot_oltp (id INT PRIMARY KEY, payload TEXT)")
+          .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO hot_oltp "
+                      "SELECT g, REPEAT('h', 512) "
+                      "FROM generate_series(1, 40) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE hot_oltp").ok());
+
+  // 1. MultiIndexScan table (5,000 rows, two secondary indexes -> BITMAP_OR).
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE mi_t ("
+                      "id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, "
+                      "pad TEXT NOT NULL)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_mi_a ON mi_t (a)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_mi_b ON mi_t (b)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO mi_t "
+                      "SELECT g, g % 4, g % 4, "
+                      "       REPEAT(CAST(g AS TEXT) || 'm', 110) "
+                      "FROM generate_series(1, 5000) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE mi_t").ok());
+
+  // 2. DDL target table (`ALTER TABLE ADD UNIQUE` + `TRUNCATE`).
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE ddl_t ("
+                      "id INT PRIMARY KEY, u INT NOT NULL, pad TEXT NOT NULL)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_ddl_u ON ddl_t (u)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO ddl_t "
+                      "SELECT g, g, REPEAT(CAST(g AS TEXT) || 'd', 110) "
+                      "FROM generate_series(1, 3000) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE ddl_t").ok());
+
+  // 3. FK tables: unindexed child vs indexed child.
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE fk_parent_unidx (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE fk_child_unidx ("
+                      "cid INT PRIMARY KEY, "
+                      "pid INT REFERENCES fk_parent_unidx(id) ON DELETE CASCADE, "
+                      "pad TEXT NOT NULL)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO fk_parent_unidx VALUES (1), (2)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO fk_child_unidx "
+                      "SELECT g, 2, REPEAT(CAST(g AS TEXT) || 'f', 110) "
+                      "FROM generate_series(1, 3000) AS g")
+                  .ok());
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE fk_parent_idx (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE fk_child_idx ("
+                      "cid INT PRIMARY KEY, "
+                      "pid INT REFERENCES fk_parent_idx(id) ON DELETE CASCADE, "
+                      "pad TEXT NOT NULL)")
+                  .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE INDEX idx_fk_child_pid ON fk_child_idx (pid)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO fk_parent_idx VALUES (1), (2)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO fk_child_idx "
+                      "SELECT g, 2, REPEAT(CAST(g AS TEXT) || 'f', 110) "
+                      "FROM generate_series(1, 3000) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE fk_parent_unidx").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE fk_parent_idx").ok());
+
+  // 4. AQE-2 tables: tiny analyzed outer (1 row) -> grown to 2,500 rows
+  //    without re-ANALYZE so `inlj_plan_node_->estimated_rows < 1000`, joining
+  //    a 2,000-row inner table (`aqe_inner`, ~1.3 MiB > 1 MiB BlockCache).
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE aqe_outer (id INT PRIMARY KEY, k INT NOT NULL)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE aqe_inner ("
+                      "k INT PRIMARY KEY, payload TEXT NOT NULL)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO aqe_outer VALUES (1, 1)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO aqe_inner "
+                      "SELECT g, REPEAT(CAST(g AS TEXT) || 'a', 130) "
+                      "FROM generate_series(1, 2000) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE aqe_outer").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE aqe_inner").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO aqe_outer "
+                      "SELECT g, ((g - 1) % 2000) + 1 "
+                      "FROM generate_series(2, 2500) AS g")
+                  .ok());
+
+  // Flush all CFs to SSTs so reads exercise RocksDB BlockCache.
+  rocksdb::FlushOptions flush_opts;
+  flush_opts.wait = true;
+  ASSERT_TRUE(
+      raw_db->Flush(flush_opts, RocksEngineTestAccess::CfData(eng)).ok());
+  ASSERT_TRUE(
+      raw_db->Flush(flush_opts, RocksEngineTestAccess::CfIndex(eng)).ok());
+
+  // Warm `hot_oltp` and verify 0 cache misses.
+  for (int id = 1; id <= 40; ++id) {
+    auto r = sess->Execute("SELECT payload FROM hot_oltp WHERE id = " +
+                           std::to_string(id));
+    ASSERT_TRUE(r.ok()) << r.status().message();
+  }
+  {
+    const std::string warm_exp = ExplainText(
+        sess.get(),
+        "SELECT id, payload FROM hot_oltp WHERE id IN (1, 10, 20, 30, 40)",
+        /*analyze=*/true, /*buffers=*/true);
+    EXPECT_NE(warm_exp.find("cache_miss=0 "), std::string::npos) << warm_exp;
+  }
+
+  auto verify_hot_still_cached = [&](std::string_view label) {
+    const std::string after_exp = ExplainText(
+        sess.get(),
+        "SELECT id, payload FROM hot_oltp WHERE id IN (1, 10, 20, 30, 40)",
+        /*analyze=*/true, /*buffers=*/true);
+    EXPECT_NE(after_exp.find("cache_miss=0 "), std::string::npos)
+        << label << ":\n" << after_exp;
+  };
+
+  // A. MultiIndexScan (`BITMAP_OR` over `a = 1 OR b = 2`, ~2500 rows >= 1000).
+  ASSERT_TRUE(sess->Execute("SET enable_seqscan = off").ok());
+  {
+    const std::string sql =
+        "SELECT COUNT(*), SUM(LENGTH(pad)) FROM mi_t WHERE a = 1 OR b = 2";
+    const std::string plan = ExplainText(sess.get(), sql, /*analyze=*/false);
+    EXPECT_NE(plan.find("MultiIndexScan"), std::string::npos) << plan;
+
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    const uint64_t mgets_before =
+        RocksEngineTestAccess::BypassCacheMultiGetCalls(eng);
+    auto res = sess->Execute(sql);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), 2500);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheMultiGetCalls(eng),
+              mgets_before);
+    verify_hot_still_cached("MultiIndexScan");
+  }
+  ASSERT_TRUE(sess->Execute("RESET enable_seqscan").ok());
+
+  // B. DDL scans: `ALTER TABLE ADD UNIQUE` and `TRUNCATE` (table + index).
+  {
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    ASSERT_TRUE(
+        sess->Execute("ALTER TABLE ddl_t ADD CONSTRAINT uq_ddl_u UNIQUE (u)")
+            .ok());
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
+    verify_hot_still_cached("ALTER TABLE ADD UNIQUE");
+  }
+  {
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    ASSERT_TRUE(sess->Execute("TRUNCATE ddl_t").ok());
+    EXPECT_GE(RocksEngineTestAccess::BypassCacheIteratorCalls(eng) -
+                  iters_before,
+              2u);
+    verify_hot_still_cached("TRUNCATE");
+  }
+
+  // C. FkEnforcer: unindexed child full-table scan bypasses cache, whereas
+  //    indexed FK prefix probe keeps `fill_cache = true`.
+  {
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    ASSERT_TRUE(
+        sess->Execute("DELETE FROM fk_parent_unidx WHERE id = 1").ok());
+    EXPECT_GE(RocksEngineTestAccess::BypassCacheIteratorCalls(eng) -
+                  iters_before,
+              1u);
+    verify_hot_still_cached("FkEnforcer unindexed child delete scan");
+  }
+  {
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    ASSERT_TRUE(sess->Execute("DELETE FROM fk_parent_idx WHERE id = 1").ok());
+    EXPECT_EQ(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
+  }
+
+  // D. AQE-2 fallback inner scan (`inlj_plan_node_->estimated_rows < 1000`,
+  //    switched to `HashJoin` built via `PhysicalSeqScan`).
+  ASSERT_TRUE(sess->Execute("SET enable_mergejoin = off").ok());
+  ASSERT_TRUE(sess->Execute("SET enable_aqe = on").ok());
+  {
+    const std::string sql =
+        "WITH o AS MATERIALIZED (SELECT id, k FROM aqe_outer) "
+        "SELECT COUNT(*), SUM(LENGTH(i.payload)) "
+        "FROM o JOIN aqe_inner i ON o.k = i.k";
+    const uint64_t iters_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    const std::string exp = ExplainText(sess.get(), sql, /*analyze=*/true);
+    EXPECT_NE(exp.find("aqe=[inlj-to-hashjoin]"), std::string::npos) << exp;
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
+    verify_hot_still_cached("AQE-2 fallback inner scan");
+  }
+  ASSERT_TRUE(sess->Execute("RESET enable_mergejoin").ok());
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -75,6 +75,30 @@ struct ActiveRuntimeFilter {
 
 namespace scan_detail {
 
+// Estimated row floor at or above which cold analytical scans default to
+// `kOlapScanReadOptions` (`fill_cache = false`, `auto_readahead = true`).
+// Matches `CostModel::kDefaultTableRows` (`1000.0`) so both analyzed large
+// tables and unanalyzed tables protect OLTP hot blocks, while small analyzed
+// tables (`< 1000` rows) and narrow OLTP lookups stay cached.
+inline constexpr double kColdScanCacheBypassRows = 1000.0;
+
+// Selects `kOlapScanReadOptions` vs `kOltpScanReadOptions` from parallelism and
+// optimizer cardinality estimate (`plan_node->estimated_rows`), with an explicit
+// fallback policy when `plan_node == nullptr`.
+[[nodiscard]] inline ScanReadOptions SelectScanReadOptions(
+    const PhysicalPlanNode* plan_node, bool is_parallel = false,
+    bool null_plan_is_cold = true) noexcept {
+  if (is_parallel) {
+    return kOlapScanReadOptions;
+  }
+  if (plan_node == nullptr) {
+    return null_plan_is_cold ? kOlapScanReadOptions : kOltpScanReadOptions;
+  }
+  return (plan_node->estimated_rows >= kColdScanCacheBypassRows)
+             ? kOlapScanReadOptions
+             : kOltpScanReadOptions;
+}
+
 // Resolves `rf_probes` against `exec_ctx->state.runtime_filters`, validating
 // every `probe_col_idx` / `probe_col_indices` against `output_col_count`.
 // Returns `true` iff any active filter is `AlwaysFalse` (caller short-circuits
@@ -115,7 +139,9 @@ class PhysicalSeqScan final : public PhysicalSource {
                   std::unique_ptr<PhysicalExpr> pushed_filter = nullptr,
                   const PhysicalPlanNode* filter_plan_node = nullptr,
                   bool preserve_order = false,
-                  size_t max_batch_rows = 0);
+                  size_t max_batch_rows = 0,
+                  std::optional<ScanReadOptions> read_opts_override =
+                      std::nullopt);
 
   ~PhysicalSeqScan() override;
 
@@ -127,10 +153,11 @@ class PhysicalSeqScan final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
   void PreferCachedReads() noexcept override {
-    // Only keep Block Cache fills enabled when neither a pushed filter nor
-    // Runtime Filter probes can force a full-table scan beneath a small
-    // `LIMIT N`.
-    if (pushed_filter_ == nullptr && rf_probes_.empty()) {
+    // Only keep Block Cache fills enabled when no explicit read-options
+    // override was provided and neither a pushed filter nor Runtime Filter
+    // probes can force a full-table scan beneath a small `LIMIT N`.
+    if (!has_read_opts_override_ && pushed_filter_ == nullptr &&
+        rf_probes_.empty()) {
       read_opts_ = kOltpScanReadOptions;
     }
   }
@@ -349,6 +376,7 @@ class PhysicalSeqScan final : public PhysicalSource {
   // Initialized lazily on the first `GetData()` call so constructor remains
   // infallible and any RocksDB scan error propagates cleanly via `Result`.
   ScanReadOptions read_opts_ = kOltpScanReadOptions;
+  bool has_read_opts_override_ = false;
   std::unique_ptr<TxnIterator> iter_;
   bool initialized_ = false;
 };
@@ -474,7 +502,9 @@ class PhysicalIndexScan final : public PhysicalSource {
                     detail::PipelineTelemetryTable* telemetry = nullptr,
                     const PhysicalPlanNode* plan_node = nullptr,
                     size_t max_batch_rows = 0,
-                    bool preserve_order = false);
+                    bool preserve_order = false,
+                    std::optional<ScanReadOptions> read_opts_override =
+                        std::nullopt);
 
   ~PhysicalIndexScan() override;
 
@@ -651,6 +681,8 @@ class PhysicalIndexScan final : public PhysicalSource {
   bool covering_slots_valid_ = true;
   size_t max_batch_rows_ = 0;
   bool preserve_order_ = false;
+  ScanReadOptions read_opts_ = kOltpScanReadOptions;
+  bool has_read_opts_override_ = false;
   RocksPerfAccum perf_accum_;
 };
 
@@ -727,6 +759,7 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
 
   bool initialized_ = false;
   bool fallback_seq_scan_ = false;
+  ScanReadOptions read_opts_ = kOltpScanReadOptions;
   std::unique_ptr<TxnIterator> fallback_iter_;
   DataChunk fallback_scratch_;
   bool fallback_scratch_init_ = false;

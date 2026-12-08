@@ -367,6 +367,7 @@ struct IndexDecodeContext {
   const std::vector<bool>* idx_is_desc = nullptr;
   std::span<const PhysicalIndexScan::CoveringSlot> covering_slots;
   const Transaction* txn = nullptr;
+  ScanReadOptions read_opts = kOltpScanReadOptions;
 };
 
 // Only track `point_keys_` + `batch_pk_keys_` when combined capacity exceeds
@@ -527,7 +528,7 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
   if (perf_accum != nullptr) {
     perf_accum->RecordMultiGet(key_views.size());
   }
-  auto lookup_res = ctx.txn->MultiGet(key_views);
+  auto lookup_res = ctx.txn->MultiGet(key_views, ctx.read_opts);
   if (!lookup_res.ok()) {
     return lookup_res.status();
   }
@@ -632,7 +633,7 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
   if (perf_accum != nullptr) {
     perf_accum->RecordMultiGet(pk_views.size());
   }
-  auto base_res = ctx.txn->MultiGet(pk_views);
+  auto base_res = ctx.txn->MultiGet(pk_views, ctx.read_opts);
   if (!base_res.ok()) {
     return base_res.status();
   }
@@ -828,7 +829,7 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
       if (perf_accum != nullptr) {
         perf_accum->RecordMultiGet(pk_views.size());
       }
-      auto base_res = ctx.txn->MultiGet(pk_views);
+      auto base_res = ctx.txn->MultiGet(pk_views, ctx.read_opts);
       if (!base_res.ok()) {
         clear_batch_pk_keys();
         on_cancelled();
@@ -924,7 +925,7 @@ PhysicalIndexScan::PhysicalIndexScan(
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node, size_t max_batch_rows,
-    bool preserve_order)
+    bool preserve_order, std::optional<ScanReadOptions> read_opts_override)
     : table_(std::move(table)),
       spec_(std::move(spec)),
       projected_col_indices_(std::move(projected_col_indices)),
@@ -937,7 +938,18 @@ PhysicalIndexScan::PhysicalIndexScan(
       telemetry_(telemetry),
       plan_node_(plan_node),
       max_batch_rows_(max_batch_rows),
-      preserve_order_(preserve_order) {
+      preserve_order_(preserve_order),
+      read_opts_(
+          read_opts_override.has_value()
+              ? *read_opts_override
+              : scan_detail::SelectScanReadOptions(
+                    plan_node, /*is_parallel=*/false,
+                    /*null_plan_is_cold=*/
+                    !(spec_.AllPointLookups() &&
+                      spec_.ranges.size() <
+                          static_cast<size_t>(
+                              scan_detail::kColdScanCacheBypassRows)))),
+      has_read_opts_override_(read_opts_override.has_value()) {
   if (table_ == nullptr) {
     return;
   }
@@ -1175,6 +1187,13 @@ Status PhysicalIndexScan::BatchPointLookup(
     unique_views.emplace_back(k);
   }
 
+  const ScanReadOptions eff_read_opts =
+      (!has_read_opts_override_ &&
+       unique_keys.size() >=
+           static_cast<size_t>(scan_detail::kColdScanCacheBypassRows))
+          ? kOlapScanReadOptions
+          : read_opts_;
+
   const IndexDecodeContext decode_ctx{
       table_.get(),
       spec_.index.has_value() ? &(*spec_.index) : nullptr,
@@ -1186,6 +1205,7 @@ Status PhysicalIndexScan::BatchPointLookup(
       &idx_is_desc_,
       covering_slots_,
       txn_,
+      eff_read_opts,
   };
 
   std::vector<uint32_t> unique_to_inner;
@@ -1650,6 +1670,13 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
   }
   size_t row_count = 0;
 
+  const ScanReadOptions eff_read_opts =
+      (!has_read_opts_override_ &&
+       point_keys_.size() >=
+           static_cast<size_t>(scan_detail::kColdScanCacheBypassRows))
+          ? kOlapScanReadOptions
+          : read_opts_;
+
   // Fetch up to `batch_cap - row_count` point keys per round. Single-key OLTP
   // point lookups (`slice_len == 1`) invoke `Transaction::Get()` directly to
   // bypass `MultiGet` vector/sort allocations; multi-key `IN (...)` / `OR`
@@ -1673,7 +1700,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
       const std::string_view lk = point_keys_[slice_start];
 
       if (!spec_.index.has_value()) {
-        auto row_res = txn_->Get(lk);
+        auto row_res = txn_->Get(lk, eff_read_opts);
         if (!row_res.ok()) {
           return row_res.status();
         }
@@ -1689,7 +1716,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
         continue;
       }
 
-      auto idx_res = txn_->Get(lk);
+      auto idx_res = txn_->Get(lk, eff_read_opts);
       if (!idx_res.ok()) {
         return idx_res.status();
       }
@@ -1720,7 +1747,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
           !st.ok()) {
         return st;
       }
-      auto base_res = txn_->Get(pk_key);
+      auto base_res = txn_->Get(pk_key, eff_read_opts);
       if (!base_res.ok()) {
         return base_res.status();
       }
@@ -1758,6 +1785,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
         &idx_is_desc_,
         covering_slots_,
         txn_,
+        eff_read_opts,
     };
     if (Status st = ExecuteMultiKeyPointBatch(
             decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
@@ -1985,7 +2013,8 @@ Status PhysicalIndexScan::AdvanceToNextValidRange() {
 
   while (range_cursor_ < scan_ranges_.size()) {
     const ScanRange& rng = scan_ranges_[range_cursor_++];
-    iter_ = txn_->ScanRange(rng.start_key, rng.end_key, spec_.scan_direction);
+    iter_ = txn_->ScanRange(rng.start_key, rng.end_key, spec_.scan_direction,
+                            read_opts_);
     if (!iter_) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -2033,6 +2062,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       &idx_is_desc_,
       covering_slots_,
       txn_,
+      read_opts_,
   };
 
   uint64_t batch_rf_filtered = 0;
@@ -2148,6 +2178,10 @@ struct IndexScanGlobalState final : public GlobalSourceState {
   bool short_circuited = false;
   uint32_t effective_workers_cap = 1;
 
+  // Parallel IndexScan workers always bypass shared BlockCache
+  // (`is_parallel == true` -> `kOlapScanReadOptions`).
+  ScanReadOptions read_opts = kOlapScanReadOptions;
+
   // Point-lookup parallel slice state.
   std::vector<std::string> point_keys;
   size_t point_stride = 256;
@@ -2227,6 +2261,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
         &global_->idx_is_desc,
         global_->covering_slots,
         global_->txn,
+        global_->read_opts,
     };
   }
 
@@ -2317,7 +2352,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
       rows_in_range_ = 0;
 
       iter_ = global_->txn->ScanRangeNoSsi(rng.start_key, rng.end_key,
-                                           global_->scan_direction);
+                                           global_->scan_direction,
+                                           global_->read_opts);
       if (!iter_) {
         ReleaseRangeSlot();
         return Status::Error(

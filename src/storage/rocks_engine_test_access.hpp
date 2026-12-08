@@ -13,6 +13,7 @@
 // inside `rocksql_storage`.
 // =============================================================================
 
+#include <cstdint>
 #include <memory>
 
 #include <rocksdb/advanced_cache.h>
@@ -46,6 +47,15 @@ class RocksEngineTestAccess {
 
   [[nodiscard]] static std::shared_ptr<rocksdb::WriteBufferManager>
   WriteBufferManager(const RocksEngine* engine) noexcept;
+
+  [[nodiscard]] static uint64_t BypassCacheGetCalls(
+      const RocksEngine* engine) noexcept;
+
+  [[nodiscard]] static uint64_t BypassCacheMultiGetCalls(
+      const RocksEngine* engine) noexcept;
+
+  [[nodiscard]] static uint64_t BypassCacheIteratorCalls(
+      const RocksEngine* engine) noexcept;
 };
 
 }  // namespace rocksql

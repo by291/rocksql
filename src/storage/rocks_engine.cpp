@@ -617,6 +617,29 @@ RocksEngineTestAccess::WriteBufferManager(const RocksEngine* engine) noexcept {
              : nullptr;
 }
 
+uint64_t RocksEngineTestAccess::BypassCacheGetCalls(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr)
+             ? engine->cache_bypass_get_calls_.load(std::memory_order_relaxed)
+             : 0u;
+}
+
+uint64_t RocksEngineTestAccess::BypassCacheMultiGetCalls(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr)
+             ? engine->cache_bypass_multiget_calls_.load(
+                   std::memory_order_relaxed)
+             : 0u;
+}
+
+uint64_t RocksEngineTestAccess::BypassCacheIteratorCalls(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr)
+             ? engine->cache_bypass_iterator_calls_.load(
+                   std::memory_order_relaxed)
+             : 0u;
+}
+
 // =============================================================================
 // RocksEngine Lifecycle
 // =============================================================================
@@ -1296,18 +1319,23 @@ Status RocksEngine::WriteBatch(StorageWriteBatch* batch, bool sync_wal) {
 Result<bool> RocksEngine::GetAtTimestamp(std::string_view logical_key,
                                          uint64_t read_ts,
                                          std::string* value_out,
-                                         uint64_t* commit_ts_out) const {
+                                         uint64_t* commit_ts_out,
+                                         ScanReadOptions read_opts) const {
   std::string ts_buf;
   rocksdb::EncodeU64Ts(read_ts, &ts_buf);
   const rocksdb::Slice ts_slice(ts_buf);
 
-  rocksdb::ReadOptions read_opts;
-  read_opts.timestamp = &ts_slice;
+  rocksdb::ReadOptions rocks_opts;
+  rocks_opts.timestamp = &ts_slice;
+  rocks_opts.fill_cache = read_opts.fill_cache;
+  if (!read_opts.fill_cache) {
+    cache_bypass_get_calls_.fetch_add(1u, std::memory_order_relaxed);
+  }
 
   rocksdb::PinnableSlice pinnable_val;
   std::string out_ts_buf;
   const rocksdb::Status st = impl_->db->Get(
-      read_opts, impl_->DataCfForKey(logical_key),
+      rocks_opts, impl_->DataCfForKey(logical_key),
       rocksdb::Slice(logical_key.data(), logical_key.size()), &pinnable_val,
       commit_ts_out != nullptr ? &out_ts_buf : nullptr);
 
@@ -1339,7 +1367,8 @@ Result<bool> RocksEngine::GetAtTimestamp(std::string_view logical_key,
 Status RocksEngine::MultiGetAtTimestamp(
     std::span<const std::string_view> sorted_keys, uint64_t read_ts,
     std::vector<std::optional<std::string>>* values_out,
-    std::vector<uint64_t>* commit_ts_out, std::vector<bool>* found_out) const {
+    std::vector<uint64_t>* commit_ts_out, std::vector<bool>* found_out,
+    ScanReadOptions read_opts) const {
   const size_t n = sorted_keys.size();
   if (values_out != nullptr) {
     values_out->assign(n, std::nullopt);
@@ -1358,8 +1387,9 @@ Status RocksEngine::MultiGetAtTimestamp(
   rocksdb::EncodeU64Ts(read_ts, &ts_buf);
   const rocksdb::Slice ts_slice(ts_buf);
 
-  rocksdb::ReadOptions read_opts;
-  read_opts.timestamp = &ts_slice;
+  rocksdb::ReadOptions rocks_opts;
+  rocks_opts.timestamp = &ts_slice;
+  rocks_opts.fill_cache = read_opts.fill_cache;
 
   // Partition `sorted_keys` into contiguous same-CF runs. Because `0x01`
   // (`cf_data`) sorts before `0x02` (`cf_index`) and `0x03` (`cf_meta`),
@@ -1396,7 +1426,10 @@ Status RocksEngine::MultiGetAtTimestamp(
       ts_ptr = ts_outs.data();
     }
 
-    impl_->db->MultiGet(read_opts, cf, run_len, key_slices.data(),
+    if (!read_opts.fill_cache) {
+      cache_bypass_multiget_calls_.fetch_add(1u, std::memory_order_relaxed);
+    }
+    impl_->db->MultiGet(rocks_opts, cf, run_len, key_slices.data(),
                         pinnable_vals.data(), ts_ptr, statuses.data(),
                         /*sorted_input=*/true);
 
@@ -1519,6 +1552,9 @@ std::unique_ptr<StorageIterator> RocksEngine::NewStorageIterator(
     std::string_view cf_key_hint, uint64_t read_ts, std::string_view start_key,
     std::string_view end_key, ScanReadOptions scan_opts,
     ScanDirection direction) const {
+  if (!scan_opts.fill_cache) {
+    cache_bypass_iterator_calls_.fetch_add(1u, std::memory_order_relaxed);
+  }
   rocksdb::ColumnFamilyHandle* cf = impl_->DataCfForKey(cf_key_hint);
   return std::make_unique<RocksStorageIterator>(
       impl_->db.get(), cf, impl_->PrefixLenForCf(cf), read_ts, start_key,

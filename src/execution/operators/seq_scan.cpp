@@ -50,13 +50,6 @@
 namespace rocksql {
 namespace {
 
-// Estimated row floor at or above which `PhysicalSeqScan` defaults to
-// `kOlapScanReadOptions` (`fill_cache = false`, `auto_readahead = true`).
-// Matches `CostModel::kDefaultTableRows` (`1000.0`) so both analyzed large
-// tables and unanalyzed tables protect OLTP hot blocks, while small analyzed
-// tables (`< 1000` rows) and unfiltered small `LIMIT N` probes stay cached.
-constexpr double kColdScanCacheBypassRows = 1000.0;
-
 // Runs the active Runtime Filter cascade over `chunk` (`row_count` rows).
 // Returns the surviving count and sets `*out_sel` to the final selection vector
 // (or `nullptr` if `active_rfs` is empty).
@@ -807,7 +800,7 @@ PhysicalSeqScan::PhysicalSeqScan(
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node, std::unique_ptr<PhysicalExpr> pushed_filter,
     const PhysicalPlanNode* filter_plan_node, bool preserve_order,
-    size_t max_batch_rows)
+    size_t max_batch_rows, std::optional<ScanReadOptions> read_opts_override)
     : table_(std::move(table)),
       projected_col_indices_(std::move(projected_col_indices)),
       txn_(txn),
@@ -819,10 +812,12 @@ PhysicalSeqScan::PhysicalSeqScan(
       filter_plan_node_(filter_plan_node),
       preserve_order_(preserve_order),
       max_batch_rows_(max_batch_rows),
-      read_opts_((plan_node == nullptr ||
-                  plan_node->estimated_rows >= kColdScanCacheBypassRows)
-                     ? kOlapScanReadOptions
-                     : kOltpScanReadOptions) {
+      read_opts_(read_opts_override.has_value()
+                     ? *read_opts_override
+                     : scan_detail::SelectScanReadOptions(
+                           plan_node, /*is_parallel=*/false,
+                           /*null_plan_is_cold=*/true)),
+      has_read_opts_override_(read_opts_override.has_value()) {
   if (table_ != nullptr) {
     full_schema_types_.reserve(table_->columns.size());
     for (const ColumnDef& col : table_->columns) {

@@ -1079,7 +1079,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
 
       {
         const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(tid);
-        auto iter = txn->ScanPrefix(tbl_prefix);
+        auto iter = txn->ScanPrefix(tbl_prefix, kOlapScanReadOptions);
         if (!iter) {
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "TRUNCATE failed to open table scan iterator");
@@ -1106,7 +1106,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       for (const IndexCatalogEntry& idx : tbl.indexes) {
         const std::string idx_prefix =
             KeyCodec::EncodeIndexPrefix(tid, idx.index_id);
-        auto idx_iter = txn->ScanPrefix(idx_prefix);
+        auto idx_iter = txn->ScanPrefix(idx_prefix, kOlapScanReadOptions);
         if (!idx_iter) {
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "TRUNCATE failed to open index scan iterator");

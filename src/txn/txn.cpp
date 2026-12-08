@@ -321,7 +321,7 @@ Status Transaction::RecordReadCommittedConflictTs(
 }
 
 Result<std::optional<std::string>> Transaction::Get(
-    std::string_view logical_key) const {
+    std::string_view logical_key, ScanReadOptions read_opts) const {
   if (engine_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Transaction::Get called with null RocksEngine");
@@ -355,7 +355,8 @@ Result<std::optional<std::string>> Transaction::Get(
   // iterator allocation, leveraging Whole-Key Full Bloom Filters on `cf_data`
   // / `cf_index` with native tombstone suppression).
   std::string value;
-  auto found_res = engine_->GetAtTimestamp(logical_key, read_ts_, &value);
+  auto found_res = engine_->GetAtTimestamp(
+      logical_key, read_ts_, &value, /*commit_ts_out=*/nullptr, read_opts);
   if (!found_res.ok()) {
     return found_res.status();
   }
@@ -366,7 +367,8 @@ Result<std::optional<std::string>> Transaction::Get(
 }
 
 Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
-    std::span<const std::string_view> logical_keys) const {
+    std::span<const std::string_view> logical_keys,
+    ScanReadOptions read_opts) const {
   if (engine_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Transaction::MultiGet called with null RocksEngine");
@@ -440,8 +442,9 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
   }
 
   std::vector<std::optional<std::string>> unique_values;
-  if (Status st = engine_->MultiGetAtTimestamp(unique_keys, read_ts_,
-                                               &unique_values);
+  if (Status st = engine_->MultiGetAtTimestamp(
+          unique_keys, read_ts_, &unique_values,
+          /*commit_ts_out=*/nullptr, /*found_out=*/nullptr, read_opts);
       !st.ok()) {
     return st;
   }
@@ -548,8 +551,8 @@ Result<std::optional<std::string>> Transaction::GetIncludingStatement(
 
 Status Transaction::ForEachPrefixIncludingLatest(
     std::string_view prefix,
-    const std::function<Result<bool>(const LatestMergedEntryView&)>& callback)
-    const {
+    const std::function<Result<bool>(const LatestMergedEntryView&)>& callback,
+    ScanReadOptions read_opts) const {
   if (engine_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -576,8 +579,9 @@ Status Transaction::ForEachPrefixIncludingLatest(
     return local_it.status();
   }
 
-  auto db_iter = engine_->NewStorageIterator(prefix, visible_ts, prefix,
-                                             upper_bound, kOltpScanReadOptions);
+  auto db_iter = engine_->NewStorageIterator(
+      prefix, visible_ts, prefix, upper_bound, read_opts,
+      ScanDirection::FORWARD);
   if (!db_iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

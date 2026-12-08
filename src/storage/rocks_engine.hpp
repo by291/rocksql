@@ -247,18 +247,20 @@ class RocksEngine final : public StorageAccess {
   // --- Native RocksDB UDT Read & Scan APIs (`cf_data` / `cf_index` / `cf_meta`) ---
 
   // Point-reads `logical_key` at MVCC snapshot `read_ts` directly via
-  // `DB::Get` (zero iterator allocation, probing Whole-Key Full Bloom Filters).
-  // Returns `true` if a live version exists at `<= read_ts` (writing its bytes
-  // to `*value_out` when non-null and its decoded commit timestamp to
-  // `*commit_ts_out` when non-null), or `false` if absent/deleted.
+  // `DB::Get` (zero iterator allocation, probing Whole-Key Full Bloom Filters),
+  // applying cache hints from `read_opts`. Returns `true` if a live version
+  // exists at `<= read_ts` (writing its bytes to `*value_out` when non-null
+  // and its decoded commit timestamp to `*commit_ts_out` when non-null), or
+  // `false` if absent/deleted.
   [[nodiscard]] Result<bool> GetAtTimestamp(
       std::string_view logical_key, uint64_t read_ts, std::string* value_out,
-      uint64_t* commit_ts_out = nullptr) const;
+      uint64_t* commit_ts_out = nullptr,
+      ScanReadOptions read_opts = kOltpScanReadOptions) const;
 
   // Batched point-read of `sorted_keys` (caller MUST pass keys in ascending
   // byte order) at MVCC snapshot `read_ts` via native `DB::MultiGet`
   // (`sorted_input = true`), partitioning seamlessly across UDT column
-  // families when mixed.
+  // families when mixed and applying cache hints from `read_opts`.
   //
   // Output pointers are all optional (pass `nullptr` to skip unused work, e.g.
   // `values_out = nullptr` during commit-time conflict validation avoids
@@ -268,7 +270,8 @@ class RocksEngine final : public StorageAccess {
       std::span<const std::string_view> sorted_keys, uint64_t read_ts,
       std::vector<std::optional<std::string>>* values_out,
       std::vector<uint64_t>* commit_ts_out = nullptr,
-      std::vector<bool>* found_out = nullptr) const;
+      std::vector<bool>* found_out = nullptr,
+      ScanReadOptions read_opts = kOltpScanReadOptions) const;
 
   // Probes whether `logical_key` received ANY committed write (`Put` or
   // `Delete`) whose UDT timestamp falls within the closed interval
@@ -325,6 +328,9 @@ class RocksEngine final : public StorageAccess {
   std::atomic<uint64_t> last_ts_low_{0};
   std::atomic<uint64_t> manual_full_compactions_{0};
   std::atomic<uint64_t> targeted_range_compactions_{0};
+  mutable std::atomic<uint64_t> cache_bypass_get_calls_{0};
+  mutable std::atomic<uint64_t> cache_bypass_multiget_calls_{0};
+  mutable std::atomic<uint64_t> cache_bypass_iterator_calls_{0};
   uint64_t data_ts_low_ = 0;
   uint64_t index_ts_low_ = 0;
   uint64_t meta_ts_low_ = 0;

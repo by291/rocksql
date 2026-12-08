@@ -163,7 +163,9 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
       exec_ctx_(exec_ctx),
       rf_probes_(std::move(rf_probes)),
       telemetry_(telemetry),
-      plan_node_(plan_node) {
+      plan_node_(plan_node),
+      read_opts_(scan_detail::SelectScanReadOptions(
+          plan_node, /*is_parallel=*/false, /*null_plan_is_cold=*/true)) {
   if (fallback_predicate_ != nullptr) {
     fallback_exec_.AddExpression(*fallback_predicate_);
   }
@@ -487,7 +489,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
 
       for (const PhysicalIndexScan::ScanRange& rng : scan_ranges) {
         auto iter = txn_->ScanRange(rng.start_key, rng.end_key,
-                                    ScanDirection::FORWARD);
+                                    ScanDirection::FORWARD, read_opts_);
         if (!iter) {
           release_temp();
           return Status::Error(
@@ -933,7 +935,7 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
         if (telemetry_ != nullptr) {
           perf_accum_.RecordMultiGet(pk_views.size());
         }
-        rows_res = txn_->MultiGet(pk_views);
+        rows_res = txn_->MultiGet(pk_views, kOlapScanReadOptions);
       }
       if (!rows_res.ok()) {
         return rows_res.status();
@@ -1175,7 +1177,13 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
         if (telemetry_ != nullptr) {
           perf_accum_.RecordMultiGet(pk_views.size());
         }
-        rows_res = txn_->MultiGet(pk_views);
+        const ScanReadOptions mget_opts =
+            (read_opts_.fill_cache &&
+             merged_pk_keys_.size() <
+                 static_cast<size_t>(scan_detail::kColdScanCacheBypassRows))
+                ? read_opts_
+                : kOlapScanReadOptions;
+        rows_res = txn_->MultiGet(pk_views, mget_opts);
       }
       if (!rows_res.ok()) {
         Close();

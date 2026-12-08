@@ -195,12 +195,27 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
   }
 
   if (!should_switch) {
+    const std::optional<uint64_t> actual_outer_opt =
+        outer_row_count_fn_ ? outer_row_count_fn_() : std::nullopt;
+    const bool cold_inner_read =
+        inlj_plan_node_ == nullptr ||
+        inlj_plan_node_->estimated_rows >=
+            scan_detail::kColdScanCacheBypassRows ||
+        estimated_outer_rows_ >= scan_detail::kColdScanCacheBypassRows ||
+        (actual_outer_opt.has_value() &&
+         static_cast<double>(*actual_outer_opt) >=
+             scan_detail::kColdScanCacheBypassRows) ||
+        (inner_plan_node_ != nullptr &&
+         inner_plan_node_->estimated_rows >=
+             scan_detail::kColdScanCacheBypassRows);
     inlj_op_ = std::make_unique<IndexNestedLoopProbeOp>(
         join_type_, output_outer_first_, outer_types_, inner_types_,
         output_types_, inner_table_, inner_spec_.Clone(), inner_projected_cols_,
         inner_residual_filter_ ? inner_residual_filter_->Clone() : nullptr,
         residual_condition_ ? residual_condition_->Clone() : nullptr, txn_,
-        exec_ctx_, telemetry_, inner_plan_node_);
+        exec_ctx_, telemetry_, inner_plan_node_,
+        cold_inner_read ? std::optional<ScanReadOptions>(kOlapScanReadOptions)
+                        : std::nullopt);
     return Status::Ok();
   }
 
@@ -294,7 +309,9 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
 
   std::unique_ptr<PhysicalSource> build_src = std::make_unique<PhysicalSeqScan>(
       inner_table_, inner_scan_cols, txn_, std::vector<RuntimeFilterProbeSpec>{},
-      active_build_ctx, telemetry_, inlj_plan_node_);
+      active_build_ctx, telemetry_, inlj_plan_node_,
+      /*pushed_filter=*/nullptr, /*filter_plan_node=*/nullptr,
+      /*preserve_order=*/false, /*max_batch_rows=*/0, kOlapScanReadOptions);
   std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
   std::vector<const PhysicalPlanNode*> build_op_plans;
   if (inner_residual_filter_ != nullptr) {

@@ -40,7 +40,8 @@ IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
     std::unique_ptr<PhysicalExpr> inner_residual_filter,
     std::unique_ptr<PhysicalExpr> residual_condition, const Transaction* txn,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* inner_plan_node)
+    const PhysicalPlanNode* inner_plan_node,
+    std::optional<ScanReadOptions> inner_read_opts_override)
     : join_type_(join_type),
       output_outer_first_(output_outer_first),
       outer_types_(std::move(outer_types)),
@@ -51,7 +52,9 @@ IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
       residual_condition_(std::move(residual_condition)),
       inner_scan_(std::move(inner_table), std::move(inner_spec),
                   std::move(inner_projected_cols), txn, exec_ctx,
-                  /*rf_probes=*/{}, telemetry, inner_plan_node),
+                  /*rf_probes=*/{}, telemetry, inner_plan_node,
+                  /*max_batch_rows=*/0, /*preserve_order=*/false,
+                  inner_read_opts_override),
       exec_ctx_(exec_ctx),
       telemetry_(telemetry),
       inner_plan_node_(inner_plan_node),

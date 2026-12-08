@@ -607,6 +607,12 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
             ctx.txn, ctx.exec_ctx, ctx.telemetry, &node, inlj.children[1].get(),
             inlj.cost_spec));
       } else {
+        const bool cold_inner_read =
+            inlj.estimated_rows >= scan_detail::kColdScanCacheBypassRows ||
+            inlj.children[0]->estimated_rows >=
+                scan_detail::kColdScanCacheBypassRows ||
+            inner_scan_node.estimated_rows >=
+                scan_detail::kColdScanCacheBypassRows;
         out.ops.push_back(std::make_unique<IndexNestedLoopProbeOp>(
             inlj.join_type, inlj.output_outer_first,
             ExtractSchemaTypes(inlj.children[0]->schema),
@@ -617,7 +623,10 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
                                        : nullptr,
             inlj.residual_condition ? inlj.residual_condition->Clone()
                                     : nullptr,
-            ctx.txn, ctx.exec_ctx, ctx.telemetry, inlj.children[1].get()));
+            ctx.txn, ctx.exec_ctx, ctx.telemetry, inlj.children[1].get(),
+            cold_inner_read
+                ? std::optional<ScanReadOptions>(kOlapScanReadOptions)
+                : std::nullopt));
       }
       out.op_plans.push_back(&node);
       return out;

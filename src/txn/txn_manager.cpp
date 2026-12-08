@@ -489,9 +489,14 @@ Status TxnManager::StageAndValidateTxnWrites(
   *out = StagedTxnWrites{};
 
   constexpr size_t kValidationChunkSize = 256;
+  constexpr size_t kBulkTxnCacheBypassWrites = 1000;
   constexpr uint64_t kMaxUdtTs = std::numeric_limits<uint64_t>::max();
 
   const uint64_t visible_ts = watermark_->VisibleTs();
+  const ScanReadOptions validation_read_opts =
+      (txn.write_count() >= kBulkTxnCacheBypassWrites)
+          ? kOlapScanReadOptions
+          : kOltpScanReadOptions;
 
   struct ChunkEntry {
     std::string logical_key;
@@ -549,7 +554,7 @@ Status TxnManager::StageAndValidateTxnWrites(
       // `values_out = nullptr` to skip row-payload copies during validation.
       if (Status mg_st = engine_->MultiGetAtTimestamp(
               db_lookup_keys, kMaxUdtTs, /*values_out=*/nullptr, &db_commit_ts,
-              &db_found);
+              &db_found, validation_read_opts);
           !mg_st.ok()) {
         return mg_st;
       }
@@ -602,7 +607,8 @@ Status TxnManager::StageAndValidateTxnWrites(
           // deleting a row live at `conflict_ts`, or inserting and deleting a
           // row inside `[conflict_ts + 1, visible_ts]`).
           auto snap_res = engine_->GetAtTimestamp(
-              item.logical_key, item.conflict_ts, /*value_out=*/nullptr);
+              item.logical_key, item.conflict_ts, /*value_out=*/nullptr,
+              /*commit_ts_out=*/nullptr, validation_read_opts);
           if (!snap_res.ok()) {
             return snap_res.status();
           }

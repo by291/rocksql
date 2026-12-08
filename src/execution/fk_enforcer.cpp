@@ -554,7 +554,8 @@ FkEnforcer::FindParentRowPkIncludingStatement(
           return false;  // Stop immediately on first match.
         }
         return true;
-      });
+      },
+      kOlapScanReadOptions);
   if (!scan_st.ok()) {
     return scan_st;
   }
@@ -745,7 +746,8 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
               matches.push_back(std::move(match));
             }
             return true;
-          });
+          },
+          kOltpScanReadOptions);
       if (!idx_scan_st.ok()) {
         return idx_scan_st;
       }
@@ -785,7 +787,8 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
           matches.push_back(std::move(match));
         }
         return true;
-      });
+      },
+      kOlapScanReadOptions);
   if (!table_scan_st.ok()) {
     return table_scan_st;
   }

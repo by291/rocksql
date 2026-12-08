@@ -303,22 +303,25 @@ class Transaction {
 
   // --- Snapshot Reads ------------------------------------------------------
 
-  // Point-reads `logical_key` from `(RocksDB @ read_ts_) MERGE write_buffer_`.
-  // Tombstones (either in `write_buffer_` or as the newest visible RocksDB
-  // version) are suppressed and return `std::nullopt`.
+  // Point-reads `logical_key` from `(RocksDB @ read_ts_) MERGE write_buffer_`,
+  // applying cache hints from `read_opts`. Tombstones (either in
+  // `write_buffer_` or as the newest visible RocksDB version) are suppressed
+  // and return `std::nullopt`.
   [[nodiscard]] Result<std::optional<std::string>> Get(
-      std::string_view logical_key) const;
+      std::string_view logical_key,
+      ScanReadOptions read_opts = kOltpScanReadOptions) const;
 
   // Batched point-read of `logical_keys` from `(RocksDB @ read_ts_) MERGE
-  // write_buffer_`. Returns a vector aligned 1-to-1 with `logical_keys`
-  // (`out[i]` is `std::nullopt` when `logical_keys[i]` is absent or shadowed
-  // by a tombstone). Preserves identical MVCC, RYOW, and `SERIALIZABLE` SSI
-  // semantics to calling `Get(logical_keys[i])` for every key, while
-  // amortizing RocksDB lookup overhead, exploiting sorted SST block locality,
-  // and probing `cf_data` / `cf_index` Whole-Key Full Bloom Filters via native
-  // `DB::MultiGet`.
+  // write_buffer_`, applying cache hints from `read_opts`. Returns a vector
+  // aligned 1-to-1 with `logical_keys` (`out[i]` is `std::nullopt` when
+  // `logical_keys[i]` is absent or shadowed by a tombstone). Preserves
+  // identical MVCC, RYOW, and `SERIALIZABLE` SSI semantics to calling
+  // `Get(logical_keys[i])` for every key, while amortizing RocksDB lookup
+  // overhead, exploiting sorted SST block locality, and probing `cf_data` /
+  // `cf_index` Whole-Key Full Bloom Filters via native `DB::MultiGet`.
   [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGet(
-      std::span<const std::string_view> logical_keys) const;
+      std::span<const std::string_view> logical_keys,
+      ScanReadOptions read_opts = kOltpScanReadOptions) const;
 
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
   // write_buffer_` for all logical keys in the half-open range
@@ -385,8 +388,8 @@ class Transaction {
   // uncommitted child rows AND post-snapshot committed child rows.
   [[nodiscard]] Status ForEachPrefixIncludingLatest(
       std::string_view prefix,
-      const std::function<Result<bool>(const LatestMergedEntryView&)>& callback)
-      const;
+      const std::function<Result<bool>(const LatestMergedEntryView&)>& callback,
+      ScanReadOptions read_opts = kOltpScanReadOptions) const;
 
   // Returns true iff any transaction committed a table row write, `TRUNCATE`,
   // or destructive table rewrite on `table_id` with `commit_ts > read_ts_`.
