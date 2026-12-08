@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase6_1_htap_isolation.py — Phase 6.1 Live Wire E2E Test
+# tests/e2e/test_htap_isolation.py — Live Wire E2E Test
 # =============================================================================
 #
 # Verifies Phase 6.1 HTAP Isolation Bleed-Stop over live PostgreSQL v3 wire:
@@ -20,7 +20,7 @@ import psycopg
 from conftest import RockSqlServer
 
 
-def test_phase6_1_htap_isolation_live_wire(
+def test_htap_isolation_live_wire(
     server_factory: Callable[..., RockSqlServer],
 ) -> None:
     server = server_factory(

@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_3a_hash_join.py — Phase 5.3a Live Wire E2E
+# tests/e2e/test_hash_join_swisstable.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 5.3a (16B SwissTable SIMD Hash Table & Vectorized HashJoin
@@ -23,7 +23,7 @@ import pytest
 from conftest import RockSqlServer
 
 
-def test_phase5_3a_hash_join_live_wire(server: RockSqlServer) -> None:
+def test_hash_join_swisstable_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Populate multi-batch build (1200 rows) & probe (3100 rows)

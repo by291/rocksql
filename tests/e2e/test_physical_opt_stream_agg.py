@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_physical_opt_stream_agg.py — Phase 4.4a Live Wire E2E
+# tests/e2e/test_physical_opt_stream_agg.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 4.4a end-to-end against live `rocksql-server` over PostgreSQL
@@ -27,7 +27,7 @@ def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
     return "\n".join(row[0] for row in cur.fetchall())
 
 
-def test_phase4_4a_stream_agg_sorted_distinct_and_index_minmax_wire(
+def test_stream_agg_sorted_distinct_and_index_minmax_wire(
     server: RockSqlServer,
 ) -> None:
     with server.connect(autocommit=True) as conn:

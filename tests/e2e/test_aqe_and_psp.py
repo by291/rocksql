@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase4_5b_aqe_and_psp.py — Phase 4.5b Live Wire E2E
+# tests/e2e/test_aqe_and_psp.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 4.5b (Stage-Boundary AQE + Parameter-Sensitive Plan Cache)
@@ -37,7 +37,7 @@ def _explain(
     return "\n".join(row[0] for row in cur.fetchall())
 
 
-def test_phase4_5b_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
+def test_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Verify Phase 4.5b GUCs over wire protocol.

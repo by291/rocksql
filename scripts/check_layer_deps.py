@@ -115,6 +115,37 @@ def module_of(rel_path: str) -> str:
     return parts[0] if len(parts) > 1 else "<root>"
 
 
+def parse_cmake_executable_sources(
+    cmake_path: pathlib.Path, target_name: str
+) -> list[str] | None:
+    """Extract source file paths from a multi-line `add_executable(...)` block.
+
+    Strips `#` line comments before matching so commented-out entries are ignored.
+    Returns `None` if `target_name` is not declared in `cmake_path`, or a list of
+    repository-relative source paths (possibly empty if malformed).
+    """
+    raw_lines = cmake_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    stripped_lines = [line.split("#", 1)[0] for line in raw_lines]
+    cleaned = "\n".join(stripped_lines)
+
+    pattern = re.compile(
+        r"\badd_executable\s*\(\s*" + re.escape(target_name) + r"\b([^)]*)\)",
+        re.DOTALL,
+    )
+    match = pattern.search(cleaned)
+    if not match:
+        return None
+
+    # Filter out CMake keywords (e.g., WIN32, MACOSX_BUNDLE, EXCLUDE_FROM_ALL)
+    # and keep only concrete C/C++ translation unit / header source paths.
+    tokens = match.group(1).split()
+    return [
+        tok.strip('"')
+        for tok in tokens
+        if tok.strip('"').endswith((".cpp", ".cc", ".cxx", ".c", ".hpp", ".h"))
+    ]
+
+
 def main() -> int:
     hpp_files = sorted(SRC_ROOT.rglob("*.hpp"))
     cpp_files = sorted(SRC_ROOT.rglob("*.cpp"))
@@ -995,6 +1026,149 @@ def main() -> int:
         print(
             "  [OK]   execution/, planner/, and rocksql_physical_plan compile "
             "firewall enforced (zero binder/parser/optimizer/logical_plan leaks)"
+        )
+
+    # 2w. Test hygiene & subsystem unit-binary header isolation:
+    #     - Zero `phase\d` (case-insensitive) source filenames under
+    #       `tests/{unit,integration,e2e}/` (source files `.cpp`/`.hpp`/`.py`
+    #       only, skipping `__pycache__`).
+    #     - Zero `phase\d` (case-insensitive) in C++ `TEST(?:_F|_P)?(...)`
+    #       suite or case names across `tests/{unit,integration}/*.cpp`
+    #       (naturally preserves domain terms such as `TwoPhaseAnalyze...`),
+    #       and zero `phase\d` in Python `def`/`class` names under
+    #       `tests/e2e/*.py`.
+    #     - Dynamic `CMakeLists.txt` target header-isolation enforcement across
+    #       all three lower-layer subsystem unit binaries:
+    #         * `rocksql_storage_txn_tests`
+    #         * `rocksql_execution_tests`
+    #         * `rocksql_frontend_opt_tests`
+    phase_num_re = re.compile(r"phase\d", re.IGNORECASE)
+    gtest_decl_re = re.compile(
+        r"\bTEST(?:_F|_P)?\s*\(\s*([^,\s]+)\s*,\s*([^)\s]+)",
+        re.DOTALL,
+    )
+    py_decl_re = re.compile(r"^\s*(?:def|class)\s+([A-Za-z0-9_]+)", re.MULTILINE)
+
+    test_phase_filename_hits: list[str] = []
+    test_phase_ident_hits: list[str] = []
+
+    for subdir in ("unit", "integration", "e2e"):
+        tier_dir = tests_root / subdir
+        if not tier_dir.exists():
+            continue
+
+        for path in sorted(tier_dir.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            if path.suffix not in {".cpp", ".hpp", ".py"}:
+                continue
+
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            if phase_num_re.search(path.name):
+                test_phase_filename_hits.append(rel)
+
+            if subdir in {"unit", "integration"} and path.suffix == ".cpp":
+                text = path.read_text(encoding="utf-8", errors="replace")
+                code = comment_re.sub(
+                    lambda m: "\n" * m.group(0).count("\n"), text
+                )
+                for match in gtest_decl_re.finditer(code):
+                    suite_name, case_name = match.group(1), match.group(2)
+                    if phase_num_re.search(suite_name) or phase_num_re.search(
+                        case_name
+                    ):
+                        test_phase_ident_hits.append(
+                            f"{rel}: {suite_name}.{case_name}"
+                        )
+            elif subdir == "e2e" and path.suffix == ".py":
+                text = path.read_text(encoding="utf-8", errors="replace")
+                for match in py_decl_re.finditer(text):
+                    ident = match.group(1)
+                    if phase_num_re.search(ident):
+                        test_phase_ident_hits.append(f"{rel}: {ident}")
+
+    # Parse lower-layer unit test targets dynamically from `CMakeLists.txt` so
+    # newly added TUs are automatically checked and missing/empty targets fail.
+    cmake_path = REPO_ROOT / "CMakeLists.txt"
+    unit_target_rules: dict[str, tuple[set[str], set[str]]] = {
+        "rocksql_storage_txn_tests": (
+            {
+                "runtime",
+                "function",
+                "parser",
+                "binder",
+                "planner",
+                "optimizer",
+                "execution",
+                "ddl",
+                "server",
+            },
+            set(),
+        ),
+        "rocksql_execution_tests": (
+            {"parser", "binder", "optimizer", "ddl", "server"},
+            logical_planner_headers,
+        ),
+        "rocksql_frontend_opt_tests": (
+            {"ddl", "server"},
+            set(),
+        ),
+    }
+
+    unit_target_missing: list[str] = []
+    unit_target_header_leaks: list[str] = []
+
+    for target_name, (forbidden_mods, forbidden_hdrs) in unit_target_rules.items():
+        sources = parse_cmake_executable_sources(cmake_path, target_name)
+        if not sources:
+            unit_target_missing.append(target_name)
+            continue
+
+        for rel_src in sources:
+            src_path = REPO_ROOT / rel_src
+            if not src_path.is_file():
+                unit_target_missing.append(f"{target_name}:{rel_src}")
+                continue
+
+            # Compute full transitive local include closure for this test TU
+            # by expanding every direct `#include "..."` through `memo_local`.
+            direct_incs, _ = parse_includes(src_path)
+            closure: set[str] = set()
+            for inc in direct_incs:
+                closure.add(inc)
+                closure.update(memo_local.get(inc, ()))
+
+            for inc in sorted(closure):
+                if module_of(inc) in forbidden_mods or inc in forbidden_hdrs:
+                    unit_target_header_leaks.append(
+                        f"{target_name} ({rel_src}) -> {inc}"
+                    )
+
+    if (
+        test_phase_filename_hits
+        or test_phase_ident_hits
+        or unit_target_missing
+        or unit_target_header_leaks
+    ):
+        failures.append(
+            "Test hygiene / unit-binary isolation (Rule 2w) violations: "
+            f"phase_files={test_phase_filename_hits}, "
+            f"phase_idents={test_phase_ident_hits}, "
+            f"missing_targets={unit_target_missing}, "
+            f"header_leaks={unit_target_header_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 2w test hygiene / unit-binary isolation violations: "
+            f"phase_files={test_phase_filename_hits}, "
+            f"phase_idents={test_phase_ident_hits}, "
+            f"missing_targets={unit_target_missing}, "
+            f"header_leaks={unit_target_header_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   Test hygiene & lower-layer unit-binary header isolation "
+            "enforced (zero phase-numbered tests; storage_txn/execution/"
+            "frontend_opt binaries isolated)"
         )
 
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).

@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase6_2_oltp_fast_path.py — Phase 6.2 Live Wire E2E Test
+# tests/e2e/test_oltp_fast_path.py — Live Wire E2E Test
 # =============================================================================
 #
 # Exercises Phase 6.2 (H5 & H6) end-to-end over live PostgreSQL v3 TCP wire:
@@ -24,7 +24,7 @@ import pytest
 from conftest import RockSqlServer
 
 
-def test_phase6_2_oltp_fast_path_live_wire(
+def test_oltp_fast_path_live_wire(
     server_factory: Callable[..., RockSqlServer],
 ) -> None:
     server = server_factory(

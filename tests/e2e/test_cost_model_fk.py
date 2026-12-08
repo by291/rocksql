@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_cost_model_fk.py — Phase 4.3b Cost Model & FK-PK Wire E2E
+# tests/e2e/test_cost_model_fk.py — Cost Model & FK-PK Wire E2E
 # =============================================================================
 #
 # Verifies Phase 4.3b end-to-end against live `rocksql-server` over PostgreSQL
@@ -40,7 +40,7 @@ def _first_scan_after_hash_join(explain: str) -> str:
     return m.group(1) if m else ""
 
 
-def test_phase4_3b_fk_cost_model_gucs_and_table_func_wire(
+def test_fk_cost_model_gucs_and_table_func_wire(
     server: RockSqlServer,
 ) -> None:
     with server.connect(autocommit=True) as conn:

@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_4a_native_parallel.py — Phase 5.4a Live Wire E2E
+# tests/e2e/test_native_parallel_exec.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 5.4a (Native GlobalSourceState / PhysicalSource /
@@ -54,7 +54,7 @@ def _assert_par_eq_seq(
     return par_rows
 
 
-def test_phase5_4a_native_parallel_live_wire(server: RockSqlServer) -> None:
+def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.execute("SET max_parallel_workers_per_gather = 4")

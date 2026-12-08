@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase6_4a_concurrency_mdl_analyze.py — Phase 6.4a Live Wire E2E
+# tests/e2e/test_concurrency_mdl_analyze.py — Live Wire E2E
 # =============================================================================
 #
 # Live TCP PostgreSQL wire verification (`psycopg` v3 against `rocksql-server`):

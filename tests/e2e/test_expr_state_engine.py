@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_2a_expr_engine.py — Phase 5.2a Live Wire E2E
+# tests/e2e/test_expr_state_engine.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 5.2a end-to-end against live `rocksql-server` over the
@@ -25,7 +25,7 @@ import pytest
 from conftest import RockSqlServer
 
 
-def test_phase5_2a_expr_engine_live_wire(server: RockSqlServer) -> None:
+def test_expr_state_engine_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Populate multi-batch table (> 1500 rows) with NULLs & mixed case.

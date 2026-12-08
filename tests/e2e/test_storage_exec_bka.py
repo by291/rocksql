@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_1b_storage_exec.py — Phase 5.1b Live Wire E2E
+# tests/e2e/test_storage_exec_bka.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 5.1b end-to-end against live `rocksql-server` over the
@@ -27,7 +27,7 @@ def _explain_analyze(cur: psycopg.Cursor, sql: str) -> str:
     return "\n".join(row[0] for row in cur.fetchall())
 
 
-def test_phase5_1b_storage_exec_live_wire(server: RockSqlServer) -> None:
+def test_storage_exec_bka_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Setup indexed inner table + small outer table for BKA & batched

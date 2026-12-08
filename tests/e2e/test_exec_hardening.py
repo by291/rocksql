@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_1a_exec_hardening.py — Phase 5.1a Live Wire E2E
+# tests/e2e/test_exec_hardening.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 5.1a end-to-end against live `rocksql-server` over the
@@ -25,7 +25,7 @@ def _explain_analyze(cur: psycopg.Cursor, sql: str) -> str:
     return "\n".join(row[0] for row in cur.fetchall())
 
 
-def test_phase5_1a_exec_hardening_live_wire(server: RockSqlServer) -> None:
+def test_exec_hardening_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Verify `enable_spill_compression` GUC lifecycle over wire.

@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_dphyp_hypergraph.py — Phase 4.4b Live Wire E2E
+# tests/e2e/test_dphyp_hypergraph.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 4.4b end-to-end against live `rocksql-server` over PostgreSQL
@@ -29,7 +29,7 @@ def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
     return "\n".join(row[0] for row in cur.fetchall())
 
 
-def test_phase4_4b_dphyp_outer_reordering_pareto_and_rf_wire(
+def test_dphyp_outer_reordering_pareto_and_rf_wire(
     server: RockSqlServer,
 ) -> None:
     with server.connect(autocommit=True) as conn:

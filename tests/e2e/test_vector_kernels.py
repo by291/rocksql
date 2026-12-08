@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_2b_vector_kernels.py — Phase 5.2b Live Wire E2E
+# tests/e2e/test_vector_kernels.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 5.2b end-to-end against live `rocksql-server` over the
@@ -25,7 +25,7 @@ import pytest
 from conftest import RockSqlServer
 
 
-def test_phase5_2b_vector_kernels_live_wire(server: RockSqlServer) -> None:
+def test_vector_kernels_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Populate > 2500 rows across 3 standard vector batches.

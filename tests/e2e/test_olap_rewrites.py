@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase4_5a_olap_rewrites.py — Phase 4.5a Live Wire E2E
+# tests/e2e/test_olap_rewrites.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies all four Phase 4.5a pillars end-to-end against live `rocksql-server`
@@ -30,7 +30,7 @@ def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
     return "\n".join(row[0] for row in cur.fetchall())
 
 
-def test_phase4_5a_four_pillars_live_wire(server: RockSqlServer) -> None:
+def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Verify all four Phase 4.5a GUC toggles over wire protocol.

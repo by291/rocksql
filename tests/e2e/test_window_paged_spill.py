@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_5a_zero_copy_mem_disk_window.py — Phase 5.5a Live Wire E2E
+# tests/e2e/test_window_paged_spill.py — Live Wire E2E
 # =============================================================================
 #
 # End-to-end live `rocksql-server` PostgreSQL v3 wire tests for Phase 5.5a
@@ -31,7 +31,7 @@ def _explain(cur: psycopg.Cursor, sql: str) -> str:
     return "\n".join(row[0] for row in cur.fetchall())
 
 
-def test_phase5_5a_zero_copy_wire_mem_arb_and_disk_window(
+def test_zero_copy_wire_mem_arb_and_disk_window(
     server_factory: Callable[..., RockSqlServer],
 ) -> None:
     server = server_factory(extra_args=["--max-query-memory", "524288"])

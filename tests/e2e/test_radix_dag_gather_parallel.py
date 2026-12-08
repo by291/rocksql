@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_4b_radix_dag_gather_fair.py — Phase 5.4b Live Wire E2E
+# tests/e2e/test_radix_dag_gather_parallel.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 5.4b (Radix-Partitioned Parallel Finalize, Dependency-Driven
@@ -58,7 +58,7 @@ def _assert_par_eq_seq(
     return par_rows
 
 
-def test_phase5_4b_radix_dag_gather_and_fair_live_wire(
+def test_radix_dag_gather_and_fair_live_wire(
     server: RockSqlServer,
 ) -> None:
     # 1. Seed analytical tables once over live wire.

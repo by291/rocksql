@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase6_3_memory_governance.py — Phase 6.3 Live Wire E2E Test
+# tests/e2e/test_memory_governance.py — Live Wire E2E Test
 # =============================================================================
 #
 # Exercises Phase 6.3 (H7 Unified Memory Governance & OLTP-Shielded Arbitration)
@@ -25,7 +25,7 @@ import pytest
 from conftest import PgRawClient, RockSqlServer
 
 
-def test_phase6_3_unified_budget_and_oltp_shield_live_wire(
+def test_unified_budget_and_oltp_shield_live_wire(
     server_factory: Callable[..., RockSqlServer],
 ) -> None:
     server = server_factory(
@@ -136,7 +136,7 @@ def test_phase6_3_unified_budget_and_oltp_shield_live_wire(
     assert not olap_errors, f"OLAP worker failed: {olap_errors}"
 
 
-def test_phase6_3_non_spillable_oom_recovery_and_explain_discard_wire(
+def test_non_spillable_oom_recovery_and_explain_discard_wire(
     server_factory: Callable[..., RockSqlServer],
 ) -> None:
     server = server_factory(

@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_5b_range_asof_rf_profiling.py — Phase 5.5b Live Wire E2E
+# tests/e2e/test_range_asof_join_rf.py — Live Wire E2E
 # =============================================================================
 #
 # End-to-end live `rocksql-server` PostgreSQL v3 wire tests for Phase 5.5b:
@@ -41,7 +41,7 @@ def _explain(
     return "\n".join(row[0] for row in cur.fetchall())
 
 
-def test_phase5_5b_range_asof_rf_and_buffers_profiling(
+def test_range_asof_rf_and_buffers_profiling(
     server_factory: Callable[..., RockSqlServer],
 ) -> None:
     server = server_factory()

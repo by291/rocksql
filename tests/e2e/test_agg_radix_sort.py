@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_phase5_3b_agg_radix_sort.py — Phase 5.3b Live Wire E2E
+# tests/e2e/test_agg_radix_sort.py — Live Wire E2E
 # =============================================================================
 #
 # Verifies Phase 5.3b (Batch `HashAgg` + `AggStateArena`, Run-Batched
@@ -27,7 +27,7 @@ import pytest
 from conftest import RockSqlServer
 
 
-def test_phase5_3b_agg_radix_sort_live_wire(server: RockSqlServer) -> None:
+def test_agg_radix_sort_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Populate multi-batch dataset (3600 rows) with indexed ordered
