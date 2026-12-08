@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "storage/key_codec.hpp"
@@ -67,21 +68,7 @@ bool IsEcOrderableType(LogicalType t) noexcept {
   }
 }
 
-// Flips a comparison operator when swapping `(const op col)` -> `(col flipped const)`.
-BinaryOp FlipComparisonOp(BinaryOp op) noexcept {
-  switch (op) {
-    case BinaryOp::LT:
-      return BinaryOp::GT;
-    case BinaryOp::LTE:
-      return BinaryOp::GTE;
-    case BinaryOp::GT:
-      return BinaryOp::LT;
-    case BinaryOp::GTE:
-      return BinaryOp::LTE;
-    default:
-      return op;
-  }
-}
+using optimizer_detail::FlipComparisonOp;
 
 // Returns true iff a non-NULL value `val` satisfies a lower or upper bound.
 bool ValueSatisfiesBound(const Value& val, bool is_lower,
@@ -299,20 +286,13 @@ bool ExprContainsUnsafeForEcFold(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return false;
   }
-  if (optimizer_detail::MayRaiseRuntimeError(expr)) {
-    return true;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& n) {
-    if (n.kind == BoundExprKind::SUBQUERY) {
-      return true;
-    }
-    if (n.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(n);
-      return sf.func != nullptr &&
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
+
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropSubquery |
+                 optimizer_detail::kExprPropMayFaultCore |
+                 optimizer_detail::kExprPropParam);
 }
 
 bool TopFiltersHaveUnsafePredicates(const LogicalPlanNode* node) noexcept {

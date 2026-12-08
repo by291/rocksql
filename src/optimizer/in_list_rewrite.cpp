@@ -47,35 +47,26 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
 namespace {
 
-bool ExprContainsVolatileOrSubquery(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SUBQUERY) {
-      return true;
-    }
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      return sf.func != nullptr &&
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
-}
+using optimizer_detail::CollectOrDisjunctViews;
 
 bool IsUnsafeConjunct(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return false;
   }
-  return optimizer_detail::MayRaiseRuntimeError(expr) ||
-         ExprContainsVolatileOrSubquery(expr);
+
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropSubquery |
+                 optimizer_detail::kExprPropMayFaultCore |
+                 optimizer_detail::kExprPropParam);
 }
 
 // Returns true iff `lhs` can safely serve as the probe-side join key of a
@@ -106,24 +97,6 @@ bool IsEligibleLhs(
     }
   }
   return true;
-}
-
-// Flattens nested `BoolOp::OR` disjuncts into raw non-owning views.
-void CollectOrDisjunctViews(const BoundExpr* expr,
-                            std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::OR) {
-      for (const auto& arg : b.args) {
-        CollectOrDisjunctViews(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
 }
 
 // Returns true iff `scan_node` (wrapped by optional `filter_pred`) can already

@@ -32,6 +32,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "common/jsonb_utils.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/physical_expr_lowering.hpp"
 #include "planner/const_eval.hpp"
 
@@ -96,91 +97,6 @@ const PhysicalColumnRefExpr* UnwrapCastColumnRef(
   }
   return nullptr;
 }
-
-// =============================================================================
-// Internal Safety Predicate
-// =============================================================================
-
-namespace optimizer_detail {
-
-bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::PARAM ||
-        node.kind == BoundExprKind::SUBQUERY ||
-        node.kind == BoundExprKind::CAST ||
-        node.kind == BoundExprKind::SCALAR_FUNC) {
-      return true;
-    }
-    if (node.kind == BoundExprKind::UNARY) {
-      return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
-    }
-    if (node.kind == BoundExprKind::BINARY) {
-      const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
-      return op == BinaryOp::ADD || op == BinaryOp::SUB ||
-             op == BinaryOp::MUL || op == BinaryOp::DIV ||
-             op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
-             op == BinaryOp::REGEX_NOT_MATCH ||
-             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH ||
-             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
-             op == BinaryOp::JSON_EXISTS_ANY ||
-             op == BinaryOp::JSON_EXISTS_ALL ||
-             op == BinaryOp::JSON_DELETE_PATH;
-    }
-    return false;
-  });
-}
-
-bool MayRaiseRuntimeError(const PhysicalExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-
-  return AnyPhysicalExpr(*expr, [](const PhysicalExpr& node) {
-    if (node.kind == PhysicalExprKind::PARAM ||
-        node.kind == PhysicalExprKind::SUBQUERY ||
-        node.kind == PhysicalExprKind::CAST ||
-        node.kind == PhysicalExprKind::SCALAR_FUNC) {
-      return true;
-    }
-    if (node.kind == PhysicalExprKind::UNARY) {
-      return static_cast<const PhysicalUnaryExpr&>(node).op == UnaryOp::MINUS;
-    }
-    if (node.kind == PhysicalExprKind::BINARY) {
-      const BinaryOp op = static_cast<const PhysicalBinaryExpr&>(node).op;
-      return op == BinaryOp::ADD || op == BinaryOp::SUB ||
-             op == BinaryOp::MUL || op == BinaryOp::DIV ||
-             op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
-             op == BinaryOp::REGEX_NOT_MATCH ||
-             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH ||
-             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
-             op == BinaryOp::JSON_EXISTS_ANY ||
-             op == BinaryOp::JSON_EXISTS_ALL ||
-             op == BinaryOp::JSON_DELETE_PATH;
-    }
-    return false;
-  });
-}
-
-bool ExprHasVolatileOrSubquery(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      return sf.func == nullptr ||
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return node.kind == BoundExprKind::SUBQUERY;
-  });
-}
-
-}  // namespace optimizer_detail
 
 // =============================================================================
 // Pass 1: Constant Folding & Boolean Simplification
@@ -519,21 +435,12 @@ bool IsSafeToHoistBoolConjunct(const BoundExpr* expr) noexcept {
     return false;
   }
 
-  if (optimizer_detail::MayRaiseRuntimeError(expr)) {
-    return false;
-  }
-
-  return !AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SUBQUERY) {
-      return true;
-    }
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      return sf.func != nullptr &&
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return !optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropSubquery |
+                 optimizer_detail::kExprPropMayFaultCore |
+                 optimizer_detail::kExprPropParam);
 }
 
 // Forward declaration for recursive simplification after CNF factoring.

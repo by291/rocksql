@@ -22,6 +22,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/selectivity_estimator.hpp"
@@ -34,37 +35,11 @@ namespace cost_detail {
 // Returns `true` iff `expr` contains a nested subquery or a `VOLATILE` scalar
 // function, matching `Pipeline::CanParallelizePipeline()`'s safety barrier.
 bool HasUnsafeParallelExpr(const BoundExpr* expr) {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& e) -> bool {
-    if (e.kind == BoundExprKind::SUBQUERY) {
-      return true;
-    }
-    if (e.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
-      return sf.func != nullptr &&
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
+  return optimizer_detail::ExprHasVolatileOrSubquery(expr);
 }
 
 bool HasUnsafeParallelExpr(const PhysicalExpr* expr) {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyPhysicalExpr(*expr, [](const PhysicalExpr& e) -> bool {
-    if (e.kind == PhysicalExprKind::SUBQUERY) {
-      return true;
-    }
-    if (e.kind == PhysicalExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(e);
-      return sf.func != nullptr &&
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
+  return optimizer_detail::ExprHasVolatileOrSubquery(expr);
 }
 
 // Mirrors `ForEachPhysicalNodeExpr` for `LogicalAggregate` / `PhysicalHashAgg`.

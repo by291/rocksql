@@ -39,25 +39,28 @@
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
 namespace rocksql {
 namespace {
 
+using optimizer_detail::ExprHasOuterRef;
+
 constexpr int64_t kMaxPartitionedTopNK = 1024;
 
-bool ExprHasOuterRef(const BoundExpr* expr) noexcept {
-  return expr != nullptr &&
-         AnyBoundExpr(*expr, [](const BoundExpr& n) {
-           return n.kind == BoundExprKind::OUTER_COLUMN_REF;
-         });
-}
-
 bool ExprIsSafeForTopNBoundary(const BoundExpr* expr) noexcept {
-  return expr == nullptr ||
-         (!optimizer_detail::ExprHasVolatileOrSubquery(expr) &&
-          !optimizer_detail::MayRaiseRuntimeError(expr) &&
-          !ExprHasOuterRef(expr));
+  if (expr == nullptr) {
+    return true;
+  }
+
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return !optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropSubquery |
+                 optimizer_detail::kExprPropOuterRef |
+                 optimizer_detail::kExprPropMayFaultCore |
+                 optimizer_detail::kExprPropParam);
 }
 
 // Extracts an exact compile-time integer constant (`INT4`/`INT8`) from `expr`,

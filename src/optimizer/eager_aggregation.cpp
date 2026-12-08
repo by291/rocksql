@@ -58,6 +58,7 @@
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
@@ -107,13 +108,14 @@ bool ExprIsUnsafeForEagerAgg(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return false;
   }
-  if (optimizer_detail::ExprHasVolatileOrSubquery(expr) ||
-      optimizer_detail::MayRaiseRuntimeError(expr)) {
-    return true;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& n) {
-    return n.kind == BoundExprKind::OUTER_COLUMN_REF;
-  });
+
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropSubquery |
+                 optimizer_detail::kExprPropOuterRef |
+                 optimizer_detail::kExprPropMayFaultCore |
+                 optimizer_detail::kExprPropParam);
 }
 
 bool ExprReferencesBinding(const BoundExpr* expr, ColumnBinding b) noexcept {

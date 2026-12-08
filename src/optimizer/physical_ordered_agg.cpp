@@ -23,6 +23,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
@@ -143,38 +144,11 @@ bool IsIndexOrderedScalarType(TypeId id) noexcept {
   }
 }
 
-// Like `optimizer_detail::MayRaiseRuntimeError`, except bare `BoundParamExpr`
-// leaves are permitted: reading a bound `$n` parameter cannot raise a runtime
-// error (and a runtime NULL parameter cleanly drops the index range so
-// `HashAgg` returns `[NULL]`), allowing prepared Generic Plans to retain
-// `Index-Only MIN/MAX` single-seek plans.
-bool MayRaiseRuntimeErrorAllowingParam(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SUBQUERY ||
-        node.kind == BoundExprKind::CAST ||
-        node.kind == BoundExprKind::SCALAR_FUNC) {
-      return true;
-    }
-    if (node.kind == BoundExprKind::UNARY) {
-      return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
-    }
-    if (node.kind == BoundExprKind::BINARY) {
-      const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
-      return op == BinaryOp::ADD || op == BinaryOp::SUB ||
-             op == BinaryOp::MUL || op == BinaryOp::DIV ||
-             op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
-             op == BinaryOp::REGEX_NOT_MATCH ||
-             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH ||
-             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
-             op == BinaryOp::JSON_EXISTS_ANY ||
-             op == BinaryOp::JSON_EXISTS_ALL ||
-             op == BinaryOp::JSON_DELETE_PATH;
-    }
-    return false;
-  });
+// Returns true if `expr` may raise a runtime SQL error (permitting bare `$n`
+// parameters so prepared Generic Plans retain Index-Only MIN/MAX single-seek
+// plans).
+bool ExprMayFaultAllowingParam(const BoundExpr* expr) noexcept {
+  return optimizer_detail::ExprMayRaiseError(expr, /*allow_param=*/true);
 }
 
 bool HasUnsafeAggParallelExpr(const LogicalAggregate& agg) {
@@ -341,7 +315,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
       for (const auto& e : proj.expressions) {
         if (e != nullptr &&
             (ExprHasVolatileOrSubquery(e.get()) ||
-             MayRaiseRuntimeErrorAllowingParam(e.get()))) {
+             ExprMayFaultAllowingParam(e.get()))) {
           return std::optional<LoweredPlan>{std::nullopt};
         }
       }
@@ -464,7 +438,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         return std::optional<LoweredPlan>{std::nullopt};
       }
       if (ExprHasVolatileOrSubquery(rng.eq_prefix_exprs[i].get()) ||
-          MayRaiseRuntimeErrorAllowingParam(rng.eq_prefix_exprs[i].get())) {
+          ExprMayFaultAllowingParam(rng.eq_prefix_exprs[i].get())) {
         return std::optional<LoweredPlan>{std::nullopt};
       }
       needed_cols.insert(orig_key_cols[i]);
@@ -482,7 +456,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         return std::optional<LoweredPlan>{std::nullopt};
       }
       if (ExprHasVolatileOrSubquery(rng.range_low->expr.get()) ||
-          MayRaiseRuntimeErrorAllowingParam(rng.range_low->expr.get())) {
+          ExprMayFaultAllowingParam(rng.range_low->expr.get())) {
         return std::optional<LoweredPlan>{std::nullopt};
       }
       needed_cols.insert(orig_key_cols[rpos]);
@@ -498,7 +472,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         return std::optional<LoweredPlan>{std::nullopt};
       }
       if (ExprHasVolatileOrSubquery(rng.range_high->expr.get()) ||
-          MayRaiseRuntimeErrorAllowingParam(rng.range_high->expr.get())) {
+          ExprMayFaultAllowingParam(rng.range_high->expr.get())) {
         return std::optional<LoweredPlan>{std::nullopt};
       }
       needed_cols.insert(orig_key_cols[rpos]);
@@ -524,7 +498,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         continue;
       }
       if (ExprHasVolatileOrSubquery(c.get()) ||
-          MayRaiseRuntimeErrorAllowingParam(c.get())) {
+          ExprMayFaultAllowingParam(c.get())) {
         return std::optional<LoweredPlan>{std::nullopt};
       }
       if (!RemapExprToBaseTableCols(c.get(), leaf_binding_to_col,

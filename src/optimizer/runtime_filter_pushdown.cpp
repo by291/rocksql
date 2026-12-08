@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "optimizer/expr_properties.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "planner/physical_plan.hpp"
@@ -44,20 +45,7 @@ struct RfTargetScan {
 };
 
 bool ExprIsVolatileOrHasSubquery(const PhysicalExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyPhysicalExpr(*expr, [](const PhysicalExpr& e) {
-    if (e.kind == PhysicalExprKind::SUBQUERY) {
-      return true;
-    }
-    if (e.kind == PhysicalExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(e);
-      return sf.func != nullptr &&
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
+  return optimizer_detail::ExprHasVolatileOrSubquery(expr);
 }
 
 bool AggListHasVolatileOrSubquery(

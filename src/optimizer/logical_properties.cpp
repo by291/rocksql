@@ -30,6 +30,7 @@
 #include "catalog/pg_catalog_virtual.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/correl_analysis.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/outer_join_simplify.hpp"
 #include "optimizer/selectivity_estimator.hpp"
@@ -56,20 +57,6 @@ bool IsSubsetSorted(const std::vector<ColumnBinding>& sub,
   return std::includes(sup.begin(), sup.end(), sub.begin(), sub.end());
 }
 
-bool HasVolatileScalarFunc(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      return sf.func == nullptr ||
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
-}
-
 // Returns `true` iff `expr` is free of subqueries, outer column references,
 // aggregates, window functions, and `VOLATILE` scalar functions — safe for
 // deriving functional dependencies or single-row join match proofs.
@@ -78,7 +65,7 @@ bool IsPureLocalFdExpr(const BoundExpr* expr) noexcept {
     return false;
   }
   if (ContainsSubqueryExpr(expr) || ExprHasOuterRefAtMinDepth(expr, 1) ||
-      HasVolatileScalarFunc(expr)) {
+      ExprHasVolatile(expr)) {
     return false;
   }
   return !AnyBoundExpr(*expr, [](const BoundExpr& node) {
@@ -407,7 +394,7 @@ void ExtractNonNullsFromPredicate(
 
   for (const BoundExpr* conj : conjuncts) {
     if (conj == nullptr || ContainsSubqueryExpr(conj) ||
-        HasVolatileScalarFunc(conj)) {
+        ExprHasVolatile(conj)) {
       continue;
     }
     std::unordered_set<ColumnBinding> refs;

@@ -14,7 +14,9 @@
 #include <vector>
 
 #include "binder/binder.hpp"
+#include "function/scalar_function.hpp"
 #include "optimizer/equivalence_class.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "parser/parser.hpp"
@@ -1269,6 +1271,126 @@ TEST(OptimizerRewritesTest,
     ASSERT_EQ(rnum.rows.size(), 1u);
     EXPECT_EQ(rnum.rows[0][0].GetInt4(), 1);
   }
+}
+
+TEST(OptimizerRewritesTest, UnifiedExprPropertiesBitmaskAndDisjunctViews) {
+  using namespace optimizer_detail;
+
+  // 1. Nullptr safety: returns kExprPropNone across all wrappers.
+  EXPECT_EQ(ComputeExprProperties(static_cast<const BoundExpr*>(nullptr)),
+            kExprPropNone);
+  EXPECT_EQ(ComputeExprProperties(static_cast<const PhysicalExpr*>(nullptr)),
+            kExprPropNone);
+  EXPECT_FALSE(ExprMayRaiseError(static_cast<const BoundExpr*>(nullptr)));
+  EXPECT_FALSE(ExprHasVolatileOrSubquery(static_cast<const PhysicalExpr*>(nullptr)));
+
+  // 2. BoundExpr: VOLATILE vs IMMUTABLE vs unresolved func == nullptr.
+  ScalarFunction volatile_fn;
+  volatile_fn.name = "test_vol";
+  volatile_fn.volatility = FunctionVolatility::VOLATILE;
+
+  ScalarFunction immutable_fn;
+  immutable_fn.name = "test_imm";
+  immutable_fn.volatility = FunctionVolatility::IMMUTABLE;
+
+  auto b_vol = std::make_unique<BoundScalarFuncExpr>(
+      &volatile_fn, LogicalType{TypeId::INT4},
+      std::vector<std::unique_ptr<BoundExpr>>{});
+  auto b_imm = std::make_unique<BoundScalarFuncExpr>(
+      &immutable_fn, LogicalType{TypeId::INT4},
+      std::vector<std::unique_ptr<BoundExpr>>{});
+  auto b_null_fn = std::make_unique<BoundScalarFuncExpr>(
+      nullptr, LogicalType{TypeId::INT4},
+      std::vector<std::unique_ptr<BoundExpr>>{});
+
+  EXPECT_TRUE(ExprHasVolatile(b_vol.get()));
+  EXPECT_TRUE(ExprHasVolatileOrSubquery(b_vol.get()));
+  EXPECT_TRUE(ExprMayRaiseError(b_vol.get(), /*allow_param=*/true));
+
+  EXPECT_FALSE(ExprHasVolatile(b_imm.get()));
+  EXPECT_TRUE(ExprMayRaiseError(b_imm.get(), /*allow_param=*/true));
+
+  // Unresolved scalar function (`func == nullptr`) is conservatively volatile.
+  EXPECT_TRUE(ExprHasVolatile(b_null_fn.get()));
+
+  // 3. Parameter vs non-parameter fault semantics (`allow_param`).
+  auto b_param = std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::INT4});
+  EXPECT_TRUE(ExprHasParam(b_param.get()));
+  EXPECT_TRUE(ExprMayRaiseError(b_param.get(), /*allow_param=*/false));
+  EXPECT_FALSE(ExprMayRaiseError(b_param.get(), /*allow_param=*/true));
+
+  // Safe equality comparison over param still respects `allow_param`.
+  auto b_eq_param = std::make_unique<BoundBinaryExpr>(
+      BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+      std::make_unique<BoundColumnRefExpr>(ColumnBinding{1, 0},
+                                           LogicalType{TypeId::INT4}, "a"),
+      b_param->Clone());
+  EXPECT_TRUE(ExprMayRaiseError(b_eq_param.get(), /*allow_param=*/false));
+  EXPECT_FALSE(ExprMayRaiseError(b_eq_param.get(), /*allow_param=*/true));
+
+  // Arithmetic / unary minus fault regardless of `allow_param`.
+  auto b_div = std::make_unique<BoundBinaryExpr>(
+      BinaryOp::DIV, LogicalType{TypeId::INT4},
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)),
+      std::make_unique<BoundColumnRefExpr>(ColumnBinding{1, 0},
+                                           LogicalType{TypeId::INT4}, "x"));
+  EXPECT_TRUE(ExprMayRaiseError(b_div.get(), /*allow_param=*/true));
+
+  auto b_outer = std::make_unique<BoundOuterColRefExpr>(
+      1u, ColumnBinding{2, 0}, LogicalType{TypeId::INT4}, "o");
+  EXPECT_TRUE(ExprHasOuterRef(b_outer.get()));
+
+  // 4. PhysicalExpr parity: `PhysicalSubqueryExpr`, `PhysicalOuterColRefExpr`,
+  //    `PhysicalScalarFuncExpr`, and `PhysicalParamExpr`.
+  auto p_subq = std::make_unique<PhysicalSubqueryExpr>(
+      SubqueryKind::EXISTS, LogicalType{TypeId::BOOLEAN}, nullptr);
+  const uint32_t p_subq_props = ComputeExprProperties(p_subq.get());
+  EXPECT_TRUE(HasAnyExprProp(p_subq_props, kExprPropSubquery));
+  EXPECT_TRUE(HasAnyExprProp(p_subq_props, kExprPropMayFaultCore));
+  EXPECT_TRUE(ExprHasVolatileOrSubquery(p_subq.get()));
+
+  auto p_outer = std::make_unique<PhysicalOuterColRefExpr>(
+      0, 1, LogicalType{TypeId::INT4});
+  EXPECT_TRUE(
+      HasAnyExprProp(ComputeExprProperties(p_outer.get()), kExprPropOuterRef));
+
+  auto p_param =
+      std::make_unique<PhysicalParamExpr>(1, LogicalType{TypeId::INT4});
+  EXPECT_TRUE(ExprMayRaiseError(p_param.get(), /*allow_param=*/false));
+  EXPECT_FALSE(ExprMayRaiseError(p_param.get(), /*allow_param=*/true));
+
+  auto p_null_fn = std::make_unique<PhysicalScalarFuncExpr>(
+      nullptr, LogicalType{TypeId::INT4},
+      std::vector<std::unique_ptr<PhysicalExpr>>{});
+  EXPECT_TRUE(ExprHasVolatile(p_null_fn.get()));
+  EXPECT_TRUE(ExprHasVolatileOrSubquery(p_null_fn.get()));
+
+  // 5. `CollectOrDisjunctViews` flattens nested ORs left-to-right.
+  auto c1 = std::make_unique<BoundConstantExpr>(Value::MakeBool(true));
+  auto c2 = std::make_unique<BoundConstantExpr>(Value::MakeBool(false));
+  auto c3 = std::make_unique<BoundConstantExpr>(Value::Null(LogicalType{TypeId::BOOLEAN}));
+  const BoundExpr* raw1 = c1.get();
+  const BoundExpr* raw2 = c2.get();
+  const BoundExpr* raw3 = c3.get();
+
+  std::vector<std::unique_ptr<BoundExpr>> inner_args;
+  inner_args.push_back(std::move(c1));
+  inner_args.push_back(std::move(c2));
+  auto inner_or =
+      std::make_unique<BoundBoolExpr>(BoolOp::OR, std::move(inner_args));
+
+  std::vector<std::unique_ptr<BoundExpr>> outer_args;
+  outer_args.push_back(std::move(inner_or));
+  outer_args.push_back(std::move(c3));
+  auto outer_or =
+      std::make_unique<BoundBoolExpr>(BoolOp::OR, std::move(outer_args));
+
+  std::vector<const BoundExpr*> views;
+  CollectOrDisjunctViews(outer_or.get(), &views);
+  ASSERT_EQ(views.size(), 3u);
+  EXPECT_EQ(views[0], raw1);
+  EXPECT_EQ(views[1], raw2);
+  EXPECT_EQ(views[2], raw3);
 }
 
 }  // namespace

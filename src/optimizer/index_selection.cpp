@@ -43,6 +43,7 @@
 #include "function/scalar_function.hpp"
 #include "optimizer/correl_analysis.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
 #include "storage/key_codec.hpp"
@@ -346,26 +347,9 @@ using index_selection_detail::IsRangeOrEqOp;
 using index_selection_detail::TryExtractColPredicate;
 using index_selection_detail::TrySelectInljForJoin;
 using index_selection_detail::TrySnapshotInljInner;
+using optimizer_detail::CollectOrDisjunctViews;
 using optimizer_detail::FlipComparisonOp;
 using optimizer_detail::IsHiddenRowIdColumn;
-
-// Flattens nested `BoolOp::OR` expressions into a flat list of disjunct views.
-void CollectOrDisjunctViews(const BoundExpr* expr,
-                            std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::OR) {
-      for (const auto& arg : b.args) {
-        CollectOrDisjunctViews(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
-}
 
 // Returns true iff `c` statically evaluates to FALSE or NULL for every row
 // (e.g. `FALSE`, `NULL`, `col = NULL`, `col < NULL`, `col LIKE NULL`).
@@ -1160,9 +1144,8 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
       visible_indexes.size() >= 2) {
     constexpr size_t kMaxMultiIndexBranches = 8;
 
-    // Fault & volatility short-circuit boundary: mirror
-    // `MayRaiseRuntimeErrorAllowingParam` so bare `$n` parameters remain
-    // eligible for prepared-statement `MultiIndexScan`, while any faulting
+    // Fault & volatility short-circuit boundary: permit bare `$n` parameters so
+    // prepared-statement `MultiIndexScan` stays eligible, while any faulting
     // arithmetic/cast/regex/scalar-func or `VOLATILE`/subquery expression
     // blocks eager branch evaluation and blocks consuming later conjuncts past
     // an earlier unsafe top-level conjunct.
@@ -1170,33 +1153,12 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
       if (expr == nullptr) {
         return false;
       }
-      if (optimizer_detail::ExprHasVolatileOrSubquery(expr)) {
-        return true;
-      }
-      return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-        if (node.kind == BoundExprKind::SUBQUERY ||
-            node.kind == BoundExprKind::CAST ||
-            node.kind == BoundExprKind::SCALAR_FUNC) {
-          return true;
-        }
-        if (node.kind == BoundExprKind::UNARY) {
-          return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
-        }
-        if (node.kind == BoundExprKind::BINARY) {
-          const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
-          return op == BinaryOp::ADD || op == BinaryOp::SUB ||
-                 op == BinaryOp::MUL || op == BinaryOp::DIV ||
-                 op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
-                 op == BinaryOp::REGEX_NOT_MATCH ||
-                 op == BinaryOp::REGEX_IMATCH ||
-                 op == BinaryOp::REGEX_NOT_IMATCH ||
-                 op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
-                 op == BinaryOp::JSON_EXISTS_ANY ||
-                 op == BinaryOp::JSON_EXISTS_ALL ||
-                 op == BinaryOp::JSON_DELETE_PATH;
-        }
-        return false;
-      });
+
+      const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+      return optimizer_detail::HasAnyExprProp(
+          props, optimizer_detail::kExprPropVolatile |
+                     optimizer_detail::kExprPropSubquery |
+                     optimizer_detail::kExprPropMayFaultCore);
     };
 
     size_t first_unsafe_conjunct_idx = conjuncts.size();

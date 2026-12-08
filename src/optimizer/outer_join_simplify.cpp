@@ -22,6 +22,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/optimizer.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
 namespace rocksql {
@@ -34,18 +35,12 @@ bool HasUnsafeProjectionExprForNullAnalysis(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return true;
   }
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::AGGREGATE ||
-        node.kind == BoundExprKind::SUBQUERY) {
-      return true;
-    }
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      return sf.func == nullptr ||
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
+
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropSubquery |
+                 optimizer_detail::kExprPropAggregate);
 }
 
 // Returns `true` iff `sub` (the child of a `LogicalSubquery`) contains a

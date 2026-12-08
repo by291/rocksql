@@ -44,6 +44,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
@@ -762,13 +763,12 @@ bool CanSafelyInlineProducer(const LogicalPlanNode* root,
       if (unsafe) {
         return;
       }
-      if (optimizer_detail::ExprHasVolatileOrSubquery(&expr)) {
-        unsafe = true;
-        return;
-      }
-      if (AnyBoundExpr(expr, [](const BoundExpr& n) {
-            return n.kind == BoundExprKind::OUTER_COLUMN_REF;
-          })) {
+
+      const uint32_t props = optimizer_detail::ComputeExprProperties(&expr);
+      if (optimizer_detail::HasAnyExprProp(
+              props, optimizer_detail::kExprPropVolatile |
+                         optimizer_detail::kExprPropSubquery |
+                         optimizer_detail::kExprPropOuterRef)) {
         unsafe = true;
       }
     });

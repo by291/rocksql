@@ -25,6 +25,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
 
@@ -41,22 +42,12 @@ bool ExprHasVolatileOrFault(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return false;
   }
-  if (optimizer_detail::MayRaiseRuntimeError(expr)) {
-    return true;
-  }
-  bool has_volatile = false;
-  VisitBoundExpr(*expr, [&has_volatile](const BoundExpr& node) -> VisitControl {
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      if (sf.func == nullptr ||
-          sf.func->volatility == FunctionVolatility::VOLATILE) {
-        has_volatile = true;
-        return VisitControl::STOP;
-      }
-    }
-    return VisitControl::CONTINUE;
-  });
-  return has_volatile;
+
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropMayFaultCore |
+                 optimizer_detail::kExprPropParam);
 }
 
 

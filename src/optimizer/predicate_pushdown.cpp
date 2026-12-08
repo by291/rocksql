@@ -31,6 +31,7 @@
 //     in the top SPJ pipeline inside the subquery.
 // =============================================================================
 
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/logical_properties.hpp"
@@ -279,40 +280,13 @@ std::pair<bool, bool> ClassifySides(
   return {uses_left, uses_right};
 }
 
-// Returns true when `expr` contains a `FunctionVolatility::VOLATILE` scalar
-// function (e.g. `nextval`, `setval`, `pg_sleep`) whose evaluation count or
-// side effects must NEVER be duplicated or altered by pushing predicates
-// across a `LogicalProjection` / `LogicalSubquery`.
-bool ExprContainsVolatileScalar(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      return sf.func != nullptr &&
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
-}
-
 bool ProjectionContainsVolatile(const LogicalProjection& proj) noexcept {
   for (const auto& expr : proj.expressions) {
-    if (ExprContainsVolatileScalar(expr.get())) {
+    if (optimizer_detail::ExprHasVolatile(expr.get())) {
       return true;
     }
   }
   return false;
-}
-
-bool ExprContainsSubquery(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    return node.kind == BoundExprKind::SUBQUERY;
-  });
 }
 
 // Forward to `optimizer_detail::IsCongruentForSqlEquality`.
@@ -349,13 +323,13 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::WINDOW: {
       const auto& win = static_cast<const LogicalWindow&>(*node);
       for (const auto& p : win.partition_by) {
-        if (ExprContainsVolatileScalar(p.get())) return true;
+        if (optimizer_detail::ExprHasVolatile(p.get())) return true;
       }
       for (const auto& ob : win.order_by) {
-        if (ExprContainsVolatileScalar(ob.expr.get())) return true;
+        if (optimizer_detail::ExprHasVolatile(ob.expr.get())) return true;
       }
       for (const auto& w : win.windows) {
-        if (ExprContainsVolatileScalar(w.get())) return true;
+        if (optimizer_detail::ExprHasVolatile(w.get())) return true;
       }
       for (const auto& child : node->children) {
         if (HasSubqueryPushdownBarrier(child.get())) {
@@ -368,10 +342,10 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::PARTITIONED_TOP_N: {
       const auto& ptn = static_cast<const LogicalPartitionedTopN&>(*node);
       for (const auto& p : ptn.partition_by) {
-        if (ExprContainsVolatileScalar(p.get())) return true;
+        if (optimizer_detail::ExprHasVolatile(p.get())) return true;
       }
       for (const auto& ob : ptn.order_by) {
-        if (ExprContainsVolatileScalar(ob.expr.get())) return true;
+        if (optimizer_detail::ExprHasVolatile(ob.expr.get())) return true;
       }
       for (const auto& child : node->children) {
         if (HasSubqueryPushdownBarrier(child.get())) {
@@ -428,15 +402,6 @@ bool SubtreeContainsCrossBoundaryOp(const LogicalPlanNode* node) noexcept {
 // Returns true if `node` (a CTE producer plan) evaluates any `VOLATILE` scalar
 // function anywhere in its expressions. Filtering a volatile CTE producer could
 // change how many times side-effecting calls like `nextval()` fire.
-bool ExprContainsOuterColRef(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    return node.kind == BoundExprKind::OUTER_COLUMN_REF;
-  });
-}
-
 bool ExprContainsVolatileRecursive(const BoundExpr* expr) noexcept;
 
 bool BoundSelectContainsVolatile(const BoundSelect* sel) noexcept {
@@ -682,7 +647,7 @@ void DeduplicateSafeConjuncts(std::vector<std::unique_ptr<BoundExpr>>* preds) {
       continue;
     }
     const bool safe_to_dedup =
-        !ExprContainsVolatileScalar(p.get()) &&
+        !optimizer_detail::ExprHasVolatile(p.get()) &&
         !AnyBoundExpr(*p, [](const BoundExpr& n) {
           return n.kind == BoundExprKind::SUBQUERY;
         });
@@ -838,8 +803,8 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
       if (p == nullptr) {
         continue;
       }
-      const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
-                            ExprContainsSubquery(p.get()) ||
+      const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
+                            optimizer_detail::ExprHasSubquery(p.get()) ||
                             optimizer_detail::MayRaiseRuntimeError(p.get());
       std::unordered_set<ColumnBinding> refs;
       CollectReferencedBindings(p.get(), &refs);
@@ -882,8 +847,8 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
       [](const std::vector<std::unique_ptr<BoundExpr>>& preds) {
         for (const auto& p : preds) {
           if (p != nullptr &&
-              (ExprContainsVolatileScalar(p.get()) ||
-               ExprContainsSubquery(p.get()) ||
+              (optimizer_detail::ExprHasVolatile(p.get()) ||
+               optimizer_detail::ExprHasSubquery(p.get()) ||
                optimizer_detail::MayRaiseRuntimeError(p.get()))) {
             return true;
           }
@@ -1033,8 +998,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           if (p == nullptr) {
             continue;
           }
-          const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
-                                ExprContainsSubquery(p.get()) ||
+          const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
+                                optimizer_detail::ExprHasSubquery(p.get()) ||
                                 optimizer_detail::MayRaiseRuntimeError(p.get());
           if (saw_unsafe || p_unsafe) {
             stay_above.push_back(std::move(p));
@@ -1131,8 +1096,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         if (p == nullptr) {
           continue;
         }
-        const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
-                              ExprContainsSubquery(p.get()) ||
+        const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
+                              optimizer_detail::ExprHasSubquery(p.get()) ||
                               optimizer_detail::MayRaiseRuntimeError(p.get());
         if (saw_unsafe || p_unsafe ||
             !IsCongruentForSqlEquality(p.get(), non_exact_cols)) {
@@ -1179,8 +1144,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       for (auto& pred : incoming_preds) {
         bool can_push = !part_bindings.empty() && pred != nullptr &&
-                        !ExprContainsVolatileScalar(pred.get()) &&
-                        !ExprContainsSubquery(pred.get());
+                        !optimizer_detail::ExprHasVolatile(pred.get()) &&
+                        !optimizer_detail::ExprHasSubquery(pred.get());
         if (can_push) {
           std::unordered_set<ColumnBinding> refs;
           VisitBoundExpr(*pred, [&](const BoundExpr& n) {
@@ -1240,8 +1205,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       for (auto& pred : incoming_preds) {
         bool can_push = !part_bindings.empty() && pred != nullptr &&
-                        !ExprContainsVolatileScalar(pred.get()) &&
-                        !ExprContainsSubquery(pred.get());
+                        !optimizer_detail::ExprHasVolatile(pred.get()) &&
+                        !optimizer_detail::ExprHasSubquery(pred.get());
         if (can_push) {
           std::unordered_set<ColumnBinding> refs;
           VisitBoundExpr(*pred, [&](const BoundExpr& n) {
@@ -1324,8 +1289,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           continue;
         }
         const BoundExpr* gb_expr = agg.group_by[idx].get();
-        if (gb_expr == nullptr || ExprContainsVolatileScalar(gb_expr) ||
-            ExprContainsSubquery(gb_expr)) {
+        if (gb_expr == nullptr || optimizer_detail::ExprHasVolatile(gb_expr) ||
+            optimizer_detail::ExprHasSubquery(gb_expr)) {
           continue;
         }
         gb_map.emplace(agg.bindings[idx], gb_expr);
@@ -1343,8 +1308,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           continue;
         }
 
-        const bool p_unsafe = ExprContainsVolatileScalar(pred.get()) ||
-                              ExprContainsSubquery(pred.get()) ||
+        const bool p_unsafe = optimizer_detail::ExprHasVolatile(pred.get()) ||
+                              optimizer_detail::ExprHasSubquery(pred.get()) ||
                               optimizer_detail::MayRaiseRuntimeError(pred.get());
 
         // Strict soundness checks (single left-to-right pass):
@@ -1429,8 +1394,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         if (p == nullptr) {
           continue;
         }
-        const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
-                              ExprContainsSubquery(p.get()) ||
+        const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
+                              optimizer_detail::ExprHasSubquery(p.get()) ||
                               optimizer_detail::MayRaiseRuntimeError(p.get());
         std::unordered_set<ColumnBinding> refs;
         CollectReferencedBindings(p.get(), &refs);
@@ -1568,14 +1533,14 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
               if (c == nullptr) {
                 continue;
               }
-              if (ExprContainsVolatileScalar(c) || ExprContainsSubquery(c) ||
+              if (optimizer_detail::ExprHasVolatile(c) || optimizer_detail::ExprHasSubquery(c) ||
                   optimizer_detail::MayRaiseRuntimeError(c)) {
                 // Stop scanning past the first unsafe conjunct so hoisting
                 // never reorders a safe predicate ahead of a volatile/faulting
                 // conjunct.
                 break;
               }
-              if (ExprContainsOuterColRef(c)) {
+              if (optimizer_detail::ExprHasOuterRef(c)) {
                 // Never lift an outer-correlated predicate outside its
                 // enclosing correlated scope into `CTE_ANCHOR`'s producer.
                 continue;
@@ -1725,8 +1690,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         if (p == nullptr) {
           continue;
         }
-        const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
-                              ExprContainsSubquery(p.get()) ||
+        const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
+                              optimizer_detail::ExprHasSubquery(p.get()) ||
                               optimizer_detail::MayRaiseRuntimeError(p.get());
         if (saw_unsafe || p_unsafe) {
           keep_above.push_back(std::move(p));
@@ -1836,8 +1801,8 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         if (p == nullptr) {
           continue;
         }
-        const bool p_unsafe = ExprContainsVolatileScalar(p.get()) ||
-                              ExprContainsSubquery(p.get()) ||
+        const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
+                              optimizer_detail::ExprHasSubquery(p.get()) ||
                               optimizer_detail::MayRaiseRuntimeError(p.get());
         bool can_push = !saw_unsafe && !p_unsafe &&
                         IsCongruentForSqlEquality(p.get(), non_exact_cols);

@@ -38,6 +38,7 @@
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
@@ -61,56 +62,24 @@ using BindingReplacementMap =
 // Shared Expression Safety, Substitution & Binding Collection Helpers
 // -----------------------------------------------------------------------------
 
-bool ExprContainsSubquery(const BoundExpr* expr) noexcept {
-  return expr != nullptr &&
-         AnyBoundExpr(*expr, [](const BoundExpr& node) {
-           return node.kind == BoundExprKind::SUBQUERY;
-         });
-}
-
-bool ExprContainsVolatile(const BoundExpr* expr) noexcept {
-  return expr != nullptr &&
-         AnyBoundExpr(*expr, [](const BoundExpr& node) {
-           if (node.kind == BoundExprKind::SCALAR_FUNC) {
-             const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-             return sf.func != nullptr &&
-                    sf.func->volatility == FunctionVolatility::VOLATILE;
-           }
-           return false;
-         });
-}
+using optimizer_detail::CollectOrDisjunctViews;
+using optimizer_detail::ExprHasParam;
+using optimizer_detail::ExprHasSubquery;
+using optimizer_detail::ExprHasVolatile;
+using optimizer_detail::FlipComparisonOp;
+using optimizer_detail::SubtreeHasSubqueryExpr;
 
 bool ExprIsPureAndFaultFree(const BoundExpr* expr) noexcept {
-  return expr == nullptr ||
-         (!ExprContainsVolatile(expr) && !ExprContainsSubquery(expr) &&
-          !optimizer_detail::MayRaiseRuntimeError(expr));
-}
-
-// Conservative check: returns true iff `node` or any descendant owns a
-// surviving `BoundSubqueryExpr`. Used to prevent pruning CTE producer columns
-// or substituting join bindings that an un-decorrelated subquery might read
-// via `BoundOuterColRefExpr`.
-bool SubtreeHasSubqueryExpr(const LogicalPlanNode* node) noexcept {
-  if (node == nullptr) {
-    return false;
-  }
-
-  bool found = false;
-  ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
-    if (!found && ExprContainsSubquery(&expr)) {
-      found = true;
-    }
-  });
-  if (found) {
+  if (expr == nullptr) {
     return true;
   }
 
-  for (const auto& ch : node->children) {
-    if (SubtreeHasSubqueryExpr(ch.get())) {
-      return true;
-    }
-  }
-  return false;
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return !optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropSubquery |
+                 optimizer_detail::kExprPropMayFaultCore |
+                 optimizer_detail::kExprPropParam);
 }
 
 // Applies `replacements` to every `BoundExpr` owned by `node` in place using
@@ -1142,31 +1111,9 @@ bool IsFloatNanValue(const Value& v) noexcept {
          std::isnan(v.GetFloat8());
 }
 
-bool ExprContainsParam(const BoundExpr* expr) noexcept {
-  return expr != nullptr &&
-         AnyBoundExpr(*expr, [](const BoundExpr& node) {
-           return node.kind == BoundExprKind::PARAM;
-         });
-}
-
 bool IsComparisonBinaryOp(BinaryOp op) noexcept {
   return op == BinaryOp::EQ || op == BinaryOp::NEQ || op == BinaryOp::LT ||
          op == BinaryOp::LTE || op == BinaryOp::GT || op == BinaryOp::GTE;
-}
-
-BinaryOp FlipComparisonOp(BinaryOp op) noexcept {
-  switch (op) {
-    case BinaryOp::LT:
-      return BinaryOp::GT;
-    case BinaryOp::LTE:
-      return BinaryOp::GTE;
-    case BinaryOp::GT:
-      return BinaryOp::LT;
-    case BinaryOp::GTE:
-      return BinaryOp::LTE;
-    default:
-      return op;
-  }
 }
 
 bool EvalNonNullCmp(BinaryOp op, const Value& a, const Value& b) noexcept {
@@ -1283,24 +1230,6 @@ struct PairColRel {
   ColumnBinding rhs;
   BinaryOp op;
 };
-
-// Extracts all flattened `OR` disjunct views without cloning.
-void CollectOrDisjunctViews(const BoundExpr* expr,
-                            std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::OR) {
-      for (const auto& arg : b.args) {
-        CollectOrDisjunctViews(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
-}
 
 // Recognizes a homogeneous `OR` chain `[col = c1, col = c2, ...]` (the exact
 // AST produced by RockSQL's parser for `col IN (c1, ..., ck)`) of arbitrary
@@ -2040,9 +1969,9 @@ std::unique_ptr<LogicalPlanNode> TryPruneFilterOverGetByCheckConstraints(
   eligible_checks.reserve(get.check_constraints.size());
   for (const BoundCheckConstraint& chk : get.check_constraints) {
     if (chk.created_commit_ts <= ctx.snapshot_read_ts && chk.expr != nullptr &&
-        !ExprContainsVolatile(chk.expr.get()) &&
-        !ExprContainsSubquery(chk.expr.get()) &&
-        !ExprContainsParam(chk.expr.get())) {
+        !ExprHasVolatile(chk.expr.get()) &&
+        !ExprHasSubquery(chk.expr.get()) &&
+        !ExprHasParam(chk.expr.get())) {
       eligible_checks.push_back(chk.expr.get());
     }
   }
@@ -2143,7 +2072,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       const size_t n = std::min(proj.expressions.size(), proj.bindings.size());
       for (size_t i = 0; i < n; ++i) {
         const BoundExpr* e = proj.expressions[i].get();
-        if (ExprContainsSubquery(e)) {
+        if (ExprHasSubquery(e)) {
           has_subq = true;
         }
         // Only demand child columns for outputs actually needed above this
@@ -2158,7 +2087,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       }
       for (size_t i = n; i < proj.expressions.size(); ++i) {
         CollectReferencedBindings(proj.expressions[i].get(), &child_needed);
-        if (ExprContainsSubquery(proj.expressions[i].get())) {
+        if (ExprHasSubquery(proj.expressions[i].get())) {
           has_subq = true;
         }
       }
@@ -2206,7 +2135,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       auto& filt = static_cast<LogicalFilter&>(*node);
       BindingSet child_needed = needed_above;
       CollectReferencedBindings(filt.predicate.get(), &child_needed);
-      const bool has_subq = ExprContainsSubquery(filt.predicate.get());
+      const bool has_subq = ExprHasSubquery(filt.predicate.get());
 
       if (!filt.children.empty() && filt.children[0] != nullptr) {
         BindingReplacementMap child_subs;
@@ -2230,7 +2159,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       bool has_subq = false;
       ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
-        if (ExprContainsSubquery(&expr)) {
+        if (ExprHasSubquery(&expr)) {
           has_subq = true;
         }
       });
@@ -2258,7 +2187,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       bool has_subq = false;
       ForEachLogicalNodeExpr(win, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
-        if (ExprContainsSubquery(&expr)) {
+        if (ExprHasSubquery(&expr)) {
           has_subq = true;
         }
       });
@@ -2337,7 +2266,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       bool has_subq = false;
       ForEachLogicalNodeExpr(agg, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
-        if (ExprContainsSubquery(&expr)) {
+        if (ExprHasSubquery(&expr)) {
           has_subq = true;
         }
       });
@@ -2362,7 +2291,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       bool has_subq = false;
       ForEachLogicalNodeExpr(join, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
-        if (ExprContainsSubquery(&expr)) {
+        if (ExprHasSubquery(&expr)) {
           has_subq = true;
         }
       });
@@ -2425,7 +2354,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       bool has_subq = false;
       ForEachLogicalNodeExpr(dj, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
-        if (ExprContainsSubquery(&expr)) {
+        if (ExprHasSubquery(&expr)) {
           has_subq = true;
         }
       });
@@ -2631,11 +2560,11 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       }
 
       // Collect bindings referenced by `SET` assignments and EPQ `WHERE`.
-      bool has_subq = ExprContainsSubquery(upd.where_predicate.get());
+      bool has_subq = ExprHasSubquery(upd.where_predicate.get());
       CollectReferencedBindings(upd.where_predicate.get(), &child_needed);
       for (const BoundUpdateAssignment& a : upd.assignments) {
         CollectReferencedBindings(a.value.get(), &child_needed);
-        if (ExprContainsSubquery(a.value.get())) {
+        if (ExprHasSubquery(a.value.get())) {
           has_subq = true;
         }
       }
@@ -2707,7 +2636,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
         child_non_sub.insert(tb);
       }
 
-      const bool has_subq = ExprContainsSubquery(del.where_predicate.get());
+      const bool has_subq = ExprHasSubquery(del.where_predicate.get());
       CollectReferencedBindings(del.where_predicate.get(), &child_needed);
 
       if (del.has_from_clause && del.has_returning &&

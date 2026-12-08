@@ -53,6 +53,7 @@
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/correl_analysis.hpp"
+#include "optimizer/expr_properties.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -2878,33 +2879,11 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
       // Pure RHS filters are hoisted below `Sort`/`PhysicalAsOfJoin` and
       // evaluated eagerly even when the left input is empty or fails join
       // predicates; reject volatile, subquery, or potentially faulting
-      // expressions (matching `PhysicalExprIsPureAndFaultFree`).
-      const bool may_fault_or_impure = AnyBoundExpr(*c, [](const BoundExpr& n) {
-        if (n.kind == BoundExprKind::SUBQUERY ||
-            n.kind == BoundExprKind::CAST ||
-            n.kind == BoundExprKind::SCALAR_FUNC) {
-          return true;
-        }
-        if (n.kind == BoundExprKind::UNARY) {
-          return static_cast<const BoundUnaryExpr&>(n).op == UnaryOp::MINUS;
-        }
-        if (n.kind == BoundExprKind::BINARY) {
-          const BinaryOp op = static_cast<const BoundBinaryExpr&>(n).op;
-          return op == BinaryOp::ADD || op == BinaryOp::SUB ||
-                 op == BinaryOp::MUL || op == BinaryOp::DIV ||
-                 op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
-                 op == BinaryOp::REGEX_NOT_MATCH ||
-                 op == BinaryOp::REGEX_IMATCH ||
-                 op == BinaryOp::REGEX_NOT_IMATCH ||
-                 op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
-                 op == BinaryOp::JSON_EXISTS_ANY ||
-                 op == BinaryOp::JSON_EXISTS_ALL ||
-                 op == BinaryOp::JSON_DELETE_PATH;
-        }
-        return false;
-      });
-      if (ExprHasOuterRefAtMinDepth(c, 2) || ExprHasVolatileOrSubquery(c) ||
-          may_fault_or_impure) {
+      // expressions (permitting bare `$n` parameters).
+      const uint32_t props = ComputeExprProperties(c);
+      if (ExprHasOuterRefAtMinDepth(c, 2) ||
+          HasAnyExprProp(props, kExprPropVolatile | kExprPropSubquery |
+                                    kExprPropMayFaultCore)) {
         return std::nullopt;
       }
       pat.pure_rhs_filters.push_back(c->Clone());

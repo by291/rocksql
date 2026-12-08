@@ -147,21 +147,6 @@ bool IsInequalityOp(BinaryOp op) noexcept {
          op == BinaryOp::GTE;
 }
 
-BinaryOp FlipInequalityOp(BinaryOp op) noexcept {
-  switch (op) {
-    case BinaryOp::LT:
-      return BinaryOp::GT;
-    case BinaryOp::LTE:
-      return BinaryOp::GTE;
-    case BinaryOp::GT:
-      return BinaryOp::LT;
-    case BinaryOp::GTE:
-      return BinaryOp::LTE;
-    default:
-      return op;
-  }
-}
-
 bool IsLowerBoundOp(BinaryOp op) noexcept {
   return op == BinaryOp::GTE || op == BinaryOp::GT;
 }
@@ -229,7 +214,7 @@ std::optional<ExtractedRangeSpec> TryExtractRangeJoinSpec(
     } else if (ExprUsesOnlyBindings(bin.left.get(), right_slots) &&
                ExprUsesOnlyBindings(bin.right.get(), left_slots)) {
       ineqs.push_back(NormIneq{i, bin.right.get(), bin.left.get(),
-                               FlipInequalityOp(bin.op)});
+                               optimizer_detail::FlipComparisonOp(bin.op)});
     }
   }
 
@@ -280,7 +265,7 @@ std::optional<ExtractedRangeSpec> TryExtractRangeJoinSpec(
   // (`right_expr >=/> left_lo AND right_expr <=/< left_hi`), when not pinned.
   if (!right_build_pinned) {
     for (size_t i = 0; i < ineqs.size(); ++i) {
-      const BinaryOp r_lo_op = FlipInequalityOp(ineqs[i].op_l_to_r);
+      const BinaryOp r_lo_op = optimizer_detail::FlipComparisonOp(ineqs[i].op_l_to_r);
       if (!IsLowerBoundOp(r_lo_op)) {
         continue;
       }
@@ -288,7 +273,7 @@ std::optional<ExtractedRangeSpec> TryExtractRangeJoinSpec(
         if (i == j) {
           continue;
         }
-        const BinaryOp r_hi_op = FlipInequalityOp(ineqs[j].op_l_to_r);
+        const BinaryOp r_hi_op = optimizer_detail::FlipComparisonOp(ineqs[j].op_l_to_r);
         if (!IsUpperBoundOp(r_hi_op)) {
           continue;
         }
@@ -321,7 +306,7 @@ std::optional<ExtractedRangeSpec> TryExtractRangeJoinSpec(
   if (build_is_left) {
     spec.probe_range_key = chosen.right_expr->Clone();
     spec.build_lo_key = chosen.left_expr->Clone();
-    spec.lo_op = FlipInequalityOp(chosen.op_l_to_r);
+    spec.lo_op = optimizer_detail::FlipComparisonOp(chosen.op_l_to_r);
   } else {
     spec.probe_range_key = chosen.left_expr->Clone();
     spec.build_lo_key = chosen.right_expr->Clone();

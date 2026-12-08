@@ -365,6 +365,7 @@ add_library(rocksql_optimizer STATIC
   src/optimizer/physical_expr_lowering.cpp
   src/optimizer/physical_planner.cpp
   src/optimizer/optimizer.cpp
+  src/optimizer/expr_properties.cpp
   src/optimizer/constant_folding.cpp
   src/optimizer/outer_join_simplify.cpp
   src/optimizer/predicate_pushdown.cpp

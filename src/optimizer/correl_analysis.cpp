@@ -20,6 +20,7 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "function/scalar_function.hpp"
+#include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
@@ -49,10 +50,7 @@ BinaryOp NegateComparisonOp(BinaryOp op) noexcept {
 }
 
 bool ContainsSubqueryExpr(const BoundExpr* expr) noexcept {
-  return expr != nullptr &&
-         AnyBoundExpr(*expr, [](const BoundExpr& node) {
-           return node.kind == BoundExprKind::SUBQUERY;
-         });
+  return ExprHasSubquery(expr);
 }
 
 bool ExprHasOuterRefAtDepth(const BoundExpr* expr,
@@ -546,20 +544,11 @@ bool IsUnsafeToSubstituteExpr(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return true;
   }
-  return AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SUBQUERY ||
-        node.kind == BoundExprKind::AGGREGATE ||
-        node.kind == BoundExprKind::WINDOW ||
-        node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-      return true;
-    }
-    if (node.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
-      return sf.func == nullptr ||
-             sf.func->volatility == FunctionVolatility::VOLATILE;
-    }
-    return false;
-  });
+
+  const uint32_t props = ComputeExprProperties(expr);
+  return HasAnyExprProp(props, kExprPropVolatile | kExprPropSubquery |
+                                   kExprPropAggregate | kExprPropWindow |
+                                   kExprPropOuterRef);
 }
 
 // =============================================================================
