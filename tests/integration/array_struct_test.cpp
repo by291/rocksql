@@ -101,7 +101,7 @@ class ArrayStructTest : public ::testing::Test {
   void OpenDb() {
     DbConfig cfg;
     cfg.data_dir = dir_.string();
-    cfg.parallel_query_threads = 4;
+    cfg.olap_max_cores = 4;
     cfg.max_parallel_workers_per_gather = 4;
     auto db_res = Database::Open(cfg);
     ASSERT_TRUE(db_res.ok()) << db_res.status().message();

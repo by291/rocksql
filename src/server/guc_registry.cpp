@@ -2,16 +2,16 @@
 // server/guc_registry.cpp — Table-Driven PostgreSQL GUC Registry Implementation
 // =============================================================================
 //
-// Implements all 47 supported configuration descriptors (48 map keys including
+// Implements all 49 supported configuration descriptors (50 map keys including
 // the `"time zone"` alias) behind a single
 // `ankerl::unordered_dense::map<std::string_view, const GucDescriptor*>` table:
 //   - 30 writable `USERSET` parameters (plus `"time zone"` alias for
 //     `"timezone"`)
-//   - 10 startup-read-only `POSTMASTER_RO` parameters (`max_query_memory`,
+//   - 12 startup-read-only `POSTMASTER_RO` parameters (`max_query_memory`,
 //     `total_memory_budget`, `block_cache_bytes`, `rocksdb_write_buffer_bytes`,
 //     `rocksdb_max_background_jobs`, `rocksdb_rate_limit_bytes_per_sec`,
 //     `temp_file_limit`, `spill_io_limit_bytes_per_sec`, `gc_interval_ms`,
-//     `auto_analyze_interval_ms`)
+//     `auto_analyze_interval_ms`, `worker_threads`, `olap_max_cores`)
 //   - 7 internal-read-only `INTERNAL_RO` parameters (`server_version`,
 //     `transaction_*`, `default_transaction_*`)
 // =============================================================================
@@ -33,6 +33,7 @@
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "common/timezone.hpp"
+#include "server/concurrency_policy.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -619,7 +620,7 @@ struct GucRegistry::Impl {
 
 GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   std::vector<GucDescriptor>& d = impl_->descriptors;
-  d.reserve(48);
+  d.reserve(50);
 
   // --- 1. Session Timeouts (3) ---------------------------------------------
   d.push_back(
@@ -628,7 +629,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
                              &SessionGucs::idle_in_txn_timeout_ms));
   d.push_back(MakeTimeoutGuc("lock_timeout", &SessionGucs::lock_timeout_ms));
 
-  // --- 2. Memory & Parallelism (2 writable + 10 startup-RO) ----------------
+  // --- 2. Memory & Concurrency (2 writable + 12 startup-RO) ----------------
   d.push_back(GucDescriptor{
       "work_mem",
       GucMutability::USERSET,
@@ -805,6 +806,34 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
                                 ? ctx.db_config->auto_analyze_interval_ms
                                 : 0u;
         return std::to_string(ms);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "worker_threads",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        if (ctx.resolved_worker_threads > 0) {
+          return std::to_string(ctx.resolved_worker_threads);
+        }
+        const ConcurrencyPolicy resolved = ConcurrencyPolicy::Resolve(
+            (ctx.db_config != nullptr) ? *ctx.db_config : DbConfig{});
+        return std::to_string(resolved.compute_cores);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "olap_max_cores",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        if (ctx.resolved_olap_max_cores > 0) {
+          return std::to_string(ctx.resolved_olap_max_cores);
+        }
+        const ConcurrencyPolicy resolved = ConcurrencyPolicy::Resolve(
+            (ctx.db_config != nullptr) ? *ctx.db_config : DbConfig{});
+        return std::to_string(resolved.olap_max_cores);
       },
   });
 

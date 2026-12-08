@@ -5,9 +5,9 @@
 // =============================================================================
 //
 // Centralizes parsing, validation, formatting, mutability checks, and alias
-// dispatch for all 47 supported PostgreSQL configuration descriptors (30
-// writable `USERSET`, 10 startup-read-only `POSTMASTER_RO` `55P02`, and 7
-// internal-read-only `INTERNAL_RO` `0A000`, plus the `"time zone"` alias for 48
+// dispatch for all 49 supported PostgreSQL configuration descriptors (30
+// writable `USERSET`, 12 startup-read-only `POSTMASTER_RO` `55P02`, and 7
+// internal-read-only `INTERNAL_RO` `0A000`, plus the `"time zone"` alias for 50
 // map keys) inside a single `ankerl::unordered_dense`-indexed descriptor table.
 //
 // Keeping GUC metadata declarative decouples `Session` from ~700 lines of
@@ -42,6 +42,8 @@ struct GucShowContext {
   const DbConfig* db_config = nullptr;
   const Transaction* active_txn = nullptr;
   bool in_active_txn = false;
+  uint32_t resolved_worker_threads = 0;
+  uint32_t resolved_olap_max_cores = 0;
 };
 
 // Runtime context passed to `GucRegistry::ExecuteSet` (`SET` / `SET LOCAL` /

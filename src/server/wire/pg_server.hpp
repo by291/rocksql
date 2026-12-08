@@ -6,29 +6,37 @@
 //
 // Listens on a configured `(host, port)` TCP endpoint (supporting `port = 0` for
 // OS-assigned ephemeral test ports via `bound_port()`) using standalone Asio
-// with C++20 coroutines (`asio::awaitable`) on a dedicated I/O reactor thread
-// paired with a blocking-aware adaptive `WorkerPool` for SQL/RocksDB execution.
+// with C++20 coroutines (`asio::awaitable`) on a dedicated I/O reactor thread.
+//
+// Single-Pool Runtime Sharing:
+//   `PgServer` NEVER creates a second thread pool — it borrows `Database`'s
+//   single unified `CooperativeScheduler` (`db_->resource_scheduler()->scheduler()`).
+//   If explicit non-zero `worker_threads` or `max_worker_threads` overrides are
+//   passed, `Start()` resolves the updated `ConcurrencyPolicy` and calls
+//   `ReconfigureLimits(...)` before `EnsureStarted()`.
 //
 // Header Isolation:
 //   All Asio types live behind the PIMPL `Impl` struct so callers (including
 //   `main.cpp` and integration tests) never pay `<asio.hpp>` compile overhead.
-//   `server/worker_pool.hpp` has zero Asio dependencies, allowing `PgServer`
-//   to expose `WorkerPoolStats` without leaking Asio into callers.
+//   `common/cooperative_scheduler.hpp` has zero Asio dependencies, allowing
+//   `PgServer` to expose `CooperativeSchedulerStats` cleanly.
 //
 // Shutdown Lifecycle:
 //   `Stop()` cancels all active sessions, posts shutdown to the I/O reactor to
 //   close the acceptor and every active client socket, joins the I/O reactor
-//   thread (waiting for all active connection coroutines and their in-flight
-//   worker posts to unwind), and then calls `WorkerPool::Stop()` before
-//   returning so `db_` and `io_ctx_` are never accessed after `Stop()`.
+//   thread (waiting for all active connection coroutines to unwind), and waits
+//   for any in-flight wire tasks dispatched onto `CooperativeScheduler` to exit
+//   `asio::post(...)` before destroying `io_ctx_`. `Stop()` NEVER stops
+//   `Database`'s shared `CooperativeScheduler` so callers may continue using
+//   `Database` or restart `PgServer` seamlessly.
 // =============================================================================
 
 #include <cstdint>
 #include <memory>
 #include <string>
 
+#include "common/cooperative_scheduler.hpp"
 #include "common/status.hpp"
-#include "server/worker_pool.hpp"
 
 namespace rocksql {
 
@@ -50,18 +58,21 @@ class PgServer {
   PgServer(PgServer&&) = delete;
   PgServer& operator=(PgServer&&) = delete;
 
-  // Binds and listens on `(host_, port_)`, launches the worker thread pool,
-  // spawns the async accept coroutine, and starts the I/O reactor thread.
+  // Binds and listens on `(host_, port_)`, applies any explicit concurrency
+  // overrides to `Database`'s shared `CooperativeScheduler`, ensures core
+  // workers are started, spawns the async accept coroutine, and starts the
+  // I/O reactor thread.
   [[nodiscard]] Status Start();
 
   // Gracefully shuts down the listener, interrupts all active client sockets,
-  // drains all connection coroutines and worker-pool tasks, and releases all
-  // server resources. Idempotent.
+  // joins `io_thread_`, and drains all in-flight wire tasks without stopping
+  // `Database`'s shared `CooperativeScheduler`. Idempotent.
   void Stop();
 
   // Runs the full PostgreSQL v3 startup + Simple/Extended Query coroutine loop
-  // on a caller-owned connected socketpair/fd without opening a TCP listener.
-  // Leaves `fd` open for the caller to close upon return.
+  // on a caller-owned connected socketpair/fd using `Database`'s shared
+  // `CooperativeScheduler` without opening a TCP listener. Leaves `fd` open
+  // for the caller to close upon return.
   void ServeClientFdForTest(int fd, uint32_t backend_pid);
 
   [[nodiscard]] uint16_t bound_port() const noexcept;
@@ -69,7 +80,7 @@ class PgServer {
   [[nodiscard]] uint32_t max_worker_threads() const noexcept;
   [[nodiscard]] uint32_t max_connections() const noexcept;
   [[nodiscard]] bool is_running() const noexcept;
-  [[nodiscard]] WorkerPoolStats GetWorkerPoolStats() const noexcept;
+  [[nodiscard]] CooperativeSchedulerStats GetSchedulerStats() const noexcept;
 
  private:
   struct Impl;

@@ -431,7 +431,6 @@ add_library(rocksql_server STATIC
   src/server/session_extended.cpp
   src/server/guc_registry.cpp
   src/server/txn_statement_scope.cpp
-  src/server/worker_pool.cpp
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp
   src/server/wire/pg_connection.cpp
@@ -590,7 +589,7 @@ if(BUILD_TESTING)
     tests/unit/pg_wire_test.cpp
     tests/unit/extended_wire_test.cpp
     tests/unit/asio_server_test.cpp
-    tests/unit/worker_pool_test.cpp
+    tests/unit/resource_scheduler_test.cpp
     tests/unit/temp_block_manager_test.cpp
     tests/unit/mvcc_gc_test.cpp
     tests/unit/virtual_catalog_test.cpp

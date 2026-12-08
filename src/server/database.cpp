@@ -285,8 +285,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   normalized.rocksdb_rate_limit_bytes_per_sec = std::min(
       normalized.rocksdb_rate_limit_bytes_per_sec,
       kMaxRocksDbRateLimitBytesPerSec);
-  normalized.max_concurrent_olap_queries = std::min(
-      normalized.max_concurrent_olap_queries, kMaxConcurrentOlapQueriesCeiling);
+  normalized.olap_max_cores =
+      std::min(normalized.olap_max_cores, kMaxOlapMaxCoresCeiling);
 
   const RocksEngineOptions rocks_opts{
       .block_cache_bytes = normalized.block_cache_bytes,
@@ -413,8 +413,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       "block_cache_bytes={} block_cache_min_bytes={} block_cache_max_bytes={} "
       "write_buffer_bytes={} rocksdb_rate_limit_bps={} "
       "rocksdb_background_jobs={} temp_file_limit_bytes={} "
-      "spill_io_limit_bps={} max_concurrent_olap={} "
-      "auto_analyze_interval_ms={} elapsed_ms={:.2f}",
+      "spill_io_limit_bps={} compute_cores={} olap_max_cores={} "
+      "interactive_max_cores={} auto_analyze_interval_ms={} elapsed_ms={:.2f}",
       normalized.data_dir, table_count, recovered_ts, normalized.sync_wal,
       normalized.gc_interval_ms, normalized.group_commit_delay_us,
       normalized.group_commit_max_batch_size,
@@ -425,7 +425,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       normalized.rocksdb_rate_limit_bytes_per_sec,
       normalized.rocksdb_max_background_jobs, normalized.temp_file_limit_bytes,
       normalized.spill_io_limit_bytes_per_sec,
-      concurrency_policy.max_concurrent_olap,
+      concurrency_policy.compute_cores, concurrency_policy.olap_max_cores,
+      concurrency_policy.interactive_max_cores,
       normalized.auto_analyze_interval_ms, elapsed_ms);
 
   // Launch background workers only after all owned subsystems are constructed.

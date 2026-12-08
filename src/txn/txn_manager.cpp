@@ -364,8 +364,8 @@ bool TxnManager::AcquireLeadershipOrWait(CommitRequest* req) {
   // Wait outside `commit_queue_mu_` so `commit_queue_mu_` and
   // `CommitRequest::mu` remain strictly independent leaf mutexes. Wrap the
   // contended sleep in `ScopedBlockingWait` (strictly outside `req->mu`) so a
-  // follower waiting behind a group-commit WAL fsync never pins a `WorkerPool`
-  // compute slot.
+  // follower waiting behind a group-commit WAL fsync never pins a
+  // `CooperativeScheduler` compute slot.
   std::unique_lock<std::mutex> req_lock(req->mu);
   if (req->role == CommitRequest::Role::FOLLOWER) {
     req_lock.unlock();

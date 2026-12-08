@@ -11,7 +11,6 @@
 #include <utility>
 
 #include "common/blocking_wait_scope.hpp"
-#include "server/worker_pool.hpp"
 
 namespace rocksql {
 namespace {
@@ -21,6 +20,20 @@ namespace {
 constexpr uint64_t kMaxMaintenanceWaitIntervalMs =
     uint64_t{365} * 24 * 3600 * 1000;
 
+CooperativeSchedulerConfig BuildSchedulerConfig(
+    const ConcurrencyPolicy& policy) noexcept {
+  return CooperativeSchedulerConfig{
+      .compute_cores = policy.compute_cores,
+      .max_threads = policy.max_threads,
+      .olap_max_cores = policy.olap_max_cores,
+      .interactive_max_cores = policy.interactive_max_cores,
+      .l0_control_reserved_threads = policy.l0_control_reserved_threads,
+      .max_queued_tasks = policy.max_queued_tasks,
+      .idle_shrink_timeout_ms = policy.worker_idle_shrink_ms,
+      .lazy_start = true,
+  };
+}
+
 }  // namespace
 
 ResourceScheduler::ResourceScheduler(const DbConfig& config,
@@ -28,18 +41,7 @@ ResourceScheduler::ResourceScheduler(const DbConfig& config,
     : config_(config),
       policy_(policy),
       scheduler_(std::make_unique<CooperativeScheduler>(
-          CooperativeSchedulerConfig{
-              .compute_cores = policy_.core_worker_threads,
-              .max_threads = policy_.max_worker_threads,
-              .olap_max_cores = std::clamp<uint32_t>(
-                  policy_.max_concurrent_olap, 1u,
-                  std::max<uint32_t>(1u, policy_.core_worker_threads)),
-              .interactive_max_cores = 0,
-              .l0_control_reserved_threads = policy_.reserved_high_threads,
-              .max_queued_tasks = policy_.max_queued_tasks,
-              .idle_shrink_timeout_ms = policy_.worker_idle_shrink_ms,
-              .lazy_start = true,
-          })) {}
+          BuildSchedulerConfig(policy_))) {}
 
 ResourceScheduler::~ResourceScheduler() { Stop(); }
 
@@ -55,12 +57,13 @@ void ResourceScheduler::StartMaintenance(
   auto_analyze_tick_fn_ = std::move(auto_analyze_tick_fn);
   maintenance_started_ = true;
 
-  if (policy_.gc_interval_ms > 0 && gc_tick_fn_) {
+  const ConcurrencyPolicy cur_policy = policy();
+  if (cur_policy.gc_interval_ms > 0 && gc_tick_fn_) {
     gc_thread_running_.store(true, std::memory_order_release);
     gc_thread_ = std::thread([this]() { GcLoop(); });
   }
 
-  if (policy_.auto_analyze_interval_ms > 0 && auto_analyze_tick_fn_) {
+  if (cur_policy.auto_analyze_interval_ms > 0 && auto_analyze_tick_fn_) {
     auto_analyze_thread_running_.store(true, std::memory_order_release);
     auto_analyze_thread_ = std::thread([this]() { AutoAnalyzeLoop(); });
   }
@@ -131,6 +134,25 @@ void ResourceScheduler::RunAutoAnalyzeNow() {
   }
 }
 
+void ResourceScheduler::ReconfigureLimits(
+    const ConcurrencyPolicy& updated_policy) {
+  {
+    std::lock_guard<std::mutex> lock(policy_mu_);
+    policy_.compute_cores = updated_policy.compute_cores;
+    policy_.max_threads = updated_policy.max_threads;
+    policy_.olap_max_cores = updated_policy.olap_max_cores;
+    policy_.interactive_max_cores = updated_policy.interactive_max_cores;
+    policy_.l0_control_reserved_threads =
+        updated_policy.l0_control_reserved_threads;
+    policy_.max_queued_tasks = updated_policy.max_queued_tasks;
+    policy_.worker_idle_shrink_ms = updated_policy.worker_idle_shrink_ms;
+  }
+
+  if (scheduler_ != nullptr) {
+    scheduler_->ReconfigureLimits(BuildSchedulerConfig(updated_policy));
+  }
+}
+
 void ResourceScheduler::Stop() {
   std::lock_guard<std::mutex> lock(lifecycle_mu_);
   if (stopped_) {
@@ -164,23 +186,14 @@ void ResourceScheduler::Stop() {
   }
 }
 
-std::unique_ptr<WorkerPool> ResourceScheduler::CreateWorkerPool(
-    uint32_t override_core, uint32_t override_max) const {
-  const ConcurrencyPolicy effective = ConcurrencyPolicy::Resolve(
-      config_, /*hw_threads=*/0, override_core, override_max);
-
-  return std::make_unique<WorkerPool>(WorkerPoolConfig{
-      .core_threads = effective.core_worker_threads,
-      .max_threads = effective.max_worker_threads,
-      .reserved_high_threads = effective.reserved_high_threads,
-      .idle_shrink_timeout_ms = effective.worker_idle_shrink_ms,
-      .max_queued_tasks = effective.max_queued_tasks,
-  });
+ConcurrencyPolicy ResourceScheduler::policy() const noexcept {
+  std::lock_guard<std::mutex> lock(policy_mu_);
+  return policy_;
 }
 
 ResourceSchedulerSnapshot ResourceScheduler::GetSnapshot() const noexcept {
   ResourceSchedulerSnapshot snap;
-  snap.policy = policy_;
+  snap.policy = policy();
 
   if (scheduler_ != nullptr) {
     snap.scheduler_stats = scheduler_->GetStats();
@@ -194,7 +207,7 @@ ResourceSchedulerSnapshot ResourceScheduler::GetSnapshot() const noexcept {
 
 void ResourceScheduler::GcLoop() {
   const auto interval = std::chrono::milliseconds(
-      std::min(policy_.gc_interval_ms, kMaxMaintenanceWaitIntervalMs));
+      std::min(policy().gc_interval_ms, kMaxMaintenanceWaitIntervalMs));
 
   while (true) {
     {
@@ -214,7 +227,7 @@ void ResourceScheduler::GcLoop() {
 
 void ResourceScheduler::AutoAnalyzeLoop() {
   const auto interval = std::chrono::milliseconds(std::min(
-      policy_.auto_analyze_interval_ms, kMaxMaintenanceWaitIntervalMs));
+      policy().auto_analyze_interval_ms, kMaxMaintenanceWaitIntervalMs));
 
   while (true) {
     {

@@ -168,7 +168,7 @@ TEST(HtapIsolationTest, H1RocksEngineConfigAndCliValidation) {
         "--block-cache-bytes=16777216",
         "--rocksdb-write-buffer-bytes=33554432",
         "--rocksdb-background-jobs=4",
-        "--max-concurrent-olap-queries=3",
+        "--olap-max-cores=3",
     };
     DbConfig cfg;
     const CliParseResult parsed = ParseServerConfig(5, argv, &cfg);
@@ -176,7 +176,7 @@ TEST(HtapIsolationTest, H1RocksEngineConfigAndCliValidation) {
     EXPECT_EQ(cfg.block_cache_bytes, 16777216ULL);
     EXPECT_EQ(cfg.rocksdb_write_buffer_bytes, 33554432ULL);
     EXPECT_EQ(cfg.rocksdb_max_background_jobs, 4u);
-    EXPECT_EQ(cfg.max_concurrent_olap_queries, 3u);
+    EXPECT_EQ(cfg.olap_max_cores, 3u);
   }
 
   // `0` is accepted for default auto-selection, while non-zero below minimum
@@ -219,7 +219,7 @@ TEST(HtapIsolationTest, H1RocksEngineConfigAndCliValidation) {
   }
 
   {
-    ScopedEnvVar bad_olap("ROCKSQL_MAX_CONCURRENT_OLAP_QUERIES", "99999");
+    ScopedEnvVar bad_olap("ROCKSQL_OLAP_MAX_CORES", "99999");
     const char* argv[] = {"rocksql-server"};
     DbConfig cfg;
     const CliParseResult parsed = ParseServerConfig(1, argv, &cfg);
@@ -1038,7 +1038,7 @@ TEST(RuntimeDemotionTest,
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
   cfg.worker_threads = 2;
-  cfg.max_concurrent_olap_queries = 1;  // olap_max_cores = 1
+  cfg.olap_max_cores = 1;
 
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -1163,7 +1163,7 @@ TEST(RuntimeDemotionTest, AutoAnalyzeRunsAtL2OlapOnCooperativeScheduler) {
   cfg.auto_analyze_interval_ms = 50;
   cfg.auto_analyze_threshold = 10;
   cfg.worker_threads = 4;
-  cfg.max_concurrent_olap_queries = 1;  // olap_max_cores = 1
+  cfg.olap_max_cores = 1;
 
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -1178,7 +1178,7 @@ TEST(RuntimeDemotionTest, AutoAnalyzeRunsAtL2OlapOnCooperativeScheduler) {
   {
     DbConfig unit_cfg;
     unit_cfg.worker_threads = 4;
-    unit_cfg.max_concurrent_olap_queries = 1;
+    unit_cfg.olap_max_cores = 1;
     unit_cfg.gc_interval_ms = 0;
     unit_cfg.auto_analyze_interval_ms = 0;
     ResourceScheduler rs(unit_cfg, ConcurrencyPolicy::Resolve(unit_cfg, 4));
@@ -1689,7 +1689,7 @@ TEST(CacheIsolationClosure, WideAndParallelIndexScanBypassBlockCache) {
   cfg.gc_interval_ms = 0;
   cfg.block_cache_bytes = 1ULL * 1024ULL * 1024ULL;  // 1 MiB tight LRU cache
   cfg.rocksdb_write_buffer_bytes = 8ULL * 1024ULL * 1024ULL;
-  cfg.parallel_query_threads = 4;
+  cfg.olap_max_cores = 4;
   cfg.max_parallel_workers_per_gather = 4;
 
   auto db_res = Database::Open(cfg);

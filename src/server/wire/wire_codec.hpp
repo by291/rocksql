@@ -36,8 +36,9 @@ class Value;
 
 namespace rocksql::wire_detail {
 
-// Target per-hop wire batch limits between `WorkerPool` and Asio `async_write`:
-// bounds server RAM per connection while amortizing coroutine/pool switches.
+// Target per-hop wire batch limits between `CooperativeScheduler` and Asio
+// `async_write`: bounds server RAM per connection while amortizing
+// coroutine/scheduler switches.
 inline constexpr size_t kWireStreamBatchMaxRows = 4096;
 inline constexpr size_t kWireStreamBatchTargetBytes = 64u * 1024u;
 
@@ -144,8 +145,9 @@ void AppendPortalSuspended(PacketBuffer* buf);
 
 // Protocol-specific `ResultBatchSink` implementation encoding zero-copy
 // `DataChunk` slices and terminal `'C'`/`'s'` frames directly into a
-// `PacketBuffer` inside `WorkerPool` tasks (keeping `io_thread_` free of
-// wire-formatting CPU while enforcing exact 64 KiB / 4096-row flush bounds).
+// `PacketBuffer` inside `CooperativeScheduler` tasks (keeping `io_thread_`
+// free of wire-formatting CPU while enforcing exact 64 KiB / 4096-row flush
+// bounds).
 class PgWireBatchSink final : public ResultBatchSink {
  public:
   explicit PgWireBatchSink(

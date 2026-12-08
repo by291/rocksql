@@ -393,6 +393,7 @@ def main() -> int:
         "planner/physical_lowering_helpers.hpp",
         "planner/planner.hpp",
         "server/stats_analyzer.hpp",
+        "server/worker_pool.hpp",
         "server/wire/worker_pool.hpp",
     }
     dead_refs = [
@@ -458,8 +459,8 @@ def main() -> int:
     #     Transitive `<asio/...>` includes are confined strictly to the async
     #     wire runtime files inside `src/server/wire/` (`pg_wire_async.hpp`,
     #     `pg_wire.cpp`, `pg_connection.{hpp,cpp}`, `pg_server.cpp`) — zero
-    #     leakage into `Session`, `Database`, `ResourceScheduler`, `WorkerPool`,
-    #     `pg_server.hpp`, or `main.cpp`.
+    #     leakage into `Session`, `Database`, `ResourceScheduler`,
+    #     `CooperativeScheduler`, `pg_server.hpp`, or `main.cpp`.
     asio_allowlist = {
         "server/wire/pg_wire_async.hpp",
         "server/wire/pg_wire.cpp",

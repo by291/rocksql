@@ -4,13 +4,18 @@
 //
 // Exercises:
 //   - `PgServer` configuration defaults (`worker_threads()`,
-//     `max_worker_threads()`, `max_connections()`, `GetWorkerPoolStats()`).
+//     `max_worker_threads()`, `max_connections()`, `GetSchedulerStats()`).
 //   - Concurrent Asio C++20 coroutine wire connections over `socketpair()`
 //     running explicit `BEGIN` / DML / `COMMIT` transactions and Extended Query
 //     frames concurrently without blocking or corrupting state.
-//   - Small-pool lock-starvation protection (`WorkerPool` `Priority::HIGH`
-//     reserved lane keeping active and failed transactions progressing under
-//     full `max_threads` `IDLE` saturation across Simple and Extended Query).
+//   - Small-pool lock-starvation protection (`CooperativeScheduler`
+//     `WorkloadTier::L0_TXN_CONTROL` reserved lane keeping active and failed
+//     transactions progressing under full `max_threads` `IDLE` saturation
+//     across Simple and Extended Query).
+//   - Streaming continuation tier dispatch (`ActiveStreamWorkloadTier()` /
+//     `PortalWorkloadTier()`) with `bypass_queue_cap = true` preventing
+//     mid-stream `53300` errors under tight `max_queued_tasks` and concurrent
+//     `L0_OLTP` bursts.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -43,15 +48,17 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "common/scope_exit.hpp"
 #include "common/session_activity.hpp"
+#include "server/concurrency_policy.hpp"
 #include "server/database.hpp"
+#include "server/resource_scheduler.hpp"
+#include "server/session.hpp"
 #include "server/wire/pg_connection.hpp"
 #include "server/wire/pg_server.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/pg_wire_async.hpp"
-#include "server/session.hpp"
-#include "server/worker_pool.hpp"
 
 namespace rocksql {
 namespace {
@@ -736,25 +743,26 @@ TEST(AsioServerTest, PgServerMaxWorkerThreadsAndStatsDefaults) {
   EXPECT_EQ(auto_server.max_worker_threads(),
             std::max<uint32_t>(auto_server.worker_threads() * 8u, 64u));
 
-  const WorkerPoolStats initial_stats = auto_server.GetWorkerPoolStats();
-  EXPECT_EQ(initial_stats.core_threads, 0u);
-  EXPECT_EQ(initial_stats.max_threads, 0u);
-  EXPECT_EQ(initial_stats.reserved_high_threads, 0u);
-  EXPECT_EQ(initial_stats.current_threads, 0u);
-  EXPECT_EQ(initial_stats.active_running_threads, 0u);
+  const CooperativeSchedulerStats initial_stats =
+      auto_server.GetSchedulerStats();
+  EXPECT_GE(initial_stats.compute_cores, 4u);
+  EXPECT_GE(initial_stats.olap_max_cores, 1u);
+  EXPECT_EQ(initial_stats.live_os_threads, 0u);
+  EXPECT_EQ(initial_stats.active_compute_threads, 0u);
   EXPECT_EQ(initial_stats.blocked_threads, 0u);
-  EXPECT_EQ(initial_stats.peak_threads, 0u);
-  EXPECT_EQ(initial_stats.normal_dispatches, 0u);
-  EXPECT_EQ(initial_stats.high_dispatches, 0u);
-  EXPECT_EQ(initial_stats.compensation_spawns, 0u);
-  EXPECT_EQ(initial_stats.reserved_spawns, 0u);
+  EXPECT_EQ(initial_stats.peak_os_threads, 0u);
+  EXPECT_EQ(initial_stats.demotions_l0_to_l1, 0u);
+  EXPECT_EQ(initial_stats.demotions_l1_to_l2, 0u);
+  EXPECT_EQ(initial_stats.cooperative_yields, 0u);
+  EXPECT_EQ(initial_stats.rejected_submissions, 0u);
+  EXPECT_EQ(initial_stats.elastic_spawns, 0u);
   EXPECT_EQ(initial_stats.idle_retirements, 0u);
 
   PgServer small_auto(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
                       /*max_connections=*/16, /*max_worker_threads=*/0);
   EXPECT_EQ(small_auto.worker_threads(), 2u);
   EXPECT_EQ(small_auto.max_worker_threads(), 64u);
-  EXPECT_EQ(small_auto.GetWorkerPoolStats().current_threads, 0u);
+  EXPECT_EQ(small_auto.GetSchedulerStats().live_os_threads, 0u);
 
   PgServer large_auto(db.get(), "127.0.0.1", 0, /*worker_threads=*/10,
                       /*max_connections=*/16, /*max_worker_threads=*/0);
@@ -794,11 +802,14 @@ TEST(AsioServerTest,
     ASSERT_TRUE(setup->Execute("INSERT INTO t VALUES (1, 1)").ok());
   }
 
-  WorkerPool pool(WorkerPoolConfig{
-      .core_threads = 2,
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 2,
       .max_threads = 2,
-      .reserved_high_threads = 2,
+      .olap_max_cores = 1,
+      .interactive_max_cores = 2,
+      .l0_control_reserved_threads = 2,
       .idle_shrink_timeout_ms = 30000,
+      .lazy_start = false,
   });
 
   asio::io_context io(/*concurrency_hint=*/1);
@@ -813,7 +824,7 @@ TEST(AsioServerTest,
     Database* db;
     std::atomic<bool>& stop;
     std::thread& io_thread;
-    WorkerPool& pool;
+    CooperativeScheduler& pool;
     ~TeardownGuard() {
       stop.store(true, std::memory_order_release);
       if (db != nullptr && db->session_registry() != nullptr) {
@@ -919,10 +930,10 @@ TEST(AsioServerTest,
   SendSimpleQuery(sp3.fds[0], "UPDATE t SET v = v + 1 WHERE id = 1;");
 
   ASSERT_TRUE(WaitUntil([&]() {
-    const WorkerPoolStats s = pool.GetStats();
-    return s.blocked_threads == 2 && s.active_running_threads == 0;
+    const CooperativeSchedulerStats s = pool.GetStats();
+    return s.blocked_threads == 2 && s.active_compute_threads == 0;
   }));
-  EXPECT_EQ(pool.GetStats().current_threads, 2u);
+  EXPECT_EQ(pool.GetStats().live_os_threads, 2u);
   EXPECT_EQ(count_waiting_locks(), 2);
 
   SendSimpleQuery(sp1.fds[0], "UPDATE t SET v = 10 WHERE id = 1;");
@@ -940,9 +951,8 @@ TEST(AsioServerTest,
 
   EXPECT_EQ(query_v(), 12);
   {
-    const WorkerPoolStats s = pool.GetStats();
-    EXPECT_GE(s.high_dispatches, 2u);
-    EXPECT_GE(s.reserved_spawns, 1u);
+    const CooperativeSchedulerStats s = pool.GetStats();
+    EXPECT_GE(s.peak_os_threads, 3u);
   }
 
   // Round 2: Extended Query (Parse / Describe / Bind / Execute / Close) under
@@ -967,12 +977,10 @@ TEST(AsioServerTest,
   SendSyncFrame(sp3.fds[0]);
 
   ASSERT_TRUE(WaitUntil([&]() {
-    const WorkerPoolStats s = pool.GetStats();
-    return s.blocked_threads == 2 && s.active_running_threads == 0;
+    const CooperativeSchedulerStats s = pool.GetStats();
+    return s.blocked_threads == 2 && s.active_compute_threads == 0;
   }));
   EXPECT_EQ(count_waiting_locks(), 2);
-
-  const uint64_t high_before_ext = pool.GetStats().high_dispatches;
 
   SendParseFrame(sp1.fds[0], "c1_upd", "UPDATE t SET v = 10 WHERE id = 1", {});
   SendDescribeFrame(sp1.fds[0], 'S', "c1_upd");
@@ -995,10 +1003,9 @@ TEST(AsioServerTest,
   DrainQueryCheckingNoError(sp3.fds[0], &txn_status);
   ASSERT_EQ(txn_status, 'I');
 
-  EXPECT_GE(pool.GetStats().high_dispatches, high_before_ext + 8u);
   EXPECT_EQ(query_v(), 12);
 
-  // Round 3: FAILED_TXN ('E') state also routes ROLLBACK through HIGH lane.
+  // Round 3: FAILED_TXN ('E') state also routes ROLLBACK through L0_TXN_CONTROL.
   SendSimpleQuery(sp1.fds[0],
                   "BEGIN; SELECT v FROM t WHERE id = 1 FOR UPDATE;");
   DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
@@ -1027,11 +1034,10 @@ TEST(AsioServerTest,
   SendSimpleQuery(sp3.fds[0], "UPDATE t SET v = v + 1 WHERE id = 1;");
 
   ASSERT_TRUE(WaitUntil([&]() {
-    const WorkerPoolStats s = pool.GetStats();
-    return s.blocked_threads == 2 && s.active_running_threads == 0;
+    const CooperativeSchedulerStats s = pool.GetStats();
+    return s.blocked_threads == 2 && s.active_compute_threads == 0;
   }));
 
-  const uint64_t high_before_rb = pool.GetStats().high_dispatches;
   SendSimpleQuery(sp1.fds[0], "ROLLBACK;");
   DrainQueryCheckingNoError(sp1.fds[0], &txn_status);
   ASSERT_EQ(txn_status, 'I');
@@ -1041,7 +1047,6 @@ TEST(AsioServerTest,
   DrainQueryCheckingNoError(sp3.fds[0], &txn_status);
   ASSERT_EQ(txn_status, 'I');
 
-  EXPECT_GE(pool.GetStats().high_dispatches, high_before_rb + 1u);
   EXPECT_EQ(query_v(), 14);
 
   SendTerminate(sp1.fds[0]);
@@ -1049,7 +1054,7 @@ TEST(AsioServerTest,
   SendTerminate(sp3.fds[0]);
   io_thread.join();
   pool.Stop();
-  EXPECT_EQ(pool.GetStats().current_threads, 0u);
+  EXPECT_EQ(pool.GetStats().live_os_threads, 0u);
 }
 
 TEST(AsioServerTest, WorkerQueueBackpressureReturns53300WithoutDroppingClient) {
@@ -1070,15 +1075,18 @@ TEST(AsioServerTest, WorkerQueueBackpressureReturns53300WithoutDroppingClient) {
   std::atomic<int> filler_done{0};
 
   // Single core thread, no compensation growth, and a 1-slot queue cap.
-  WorkerPool pool(WorkerPoolConfig{
-      .core_threads = 1,
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 1,
       .max_threads = 1,
-      .reserved_high_threads = 1,
-      .idle_shrink_timeout_ms = 30000,
+      .olap_max_cores = 1,
+      .interactive_max_cores = 1,
+      .l0_control_reserved_threads = 1,
       .max_queued_tasks = 1,
+      .idle_shrink_timeout_ms = 30000,
+      .lazy_start = false,
   });
 
-  // Always release the latch before `~WorkerPool()` joins workers.
+  // Always release the latch before `~CooperativeScheduler()` joins workers.
   ScopeExit release_latch([&]() noexcept {
     {
       std::lock_guard<std::mutex> lk(latch_mu);
@@ -1088,19 +1096,27 @@ TEST(AsioServerTest, WorkerQueueBackpressureReturns53300WithoutDroppingClient) {
   });
 
   // Occupy the single general thread and fill the 1 queue slot so any new
-  // NORMAL submission from `PgConnection` hits `SubmitStatus::QUEUE_FULL`.
-  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
-    worker_blocked.store(true, std::memory_order_release);
-    std::unique_lock<std::mutex> lk(latch_mu);
-    latch_cv.wait(lk, [&]() { return latch_released; });
-    filler_done.fetch_add(1, std::memory_order_release);
-  }));
+  // `L0_OLTP` submission from `PgConnection` hits `SubmitStatus::QUEUE_FULL`.
+  ASSERT_EQ(pool.TrySubmit(WorkloadTier::L0_OLTP,
+                           [&]() {
+                             worker_blocked.store(true,
+                                                  std::memory_order_release);
+                             std::unique_lock<std::mutex> lk(latch_mu);
+                             latch_cv.wait(lk,
+                                           [&]() { return latch_released; });
+                             filler_done.fetch_add(1,
+                                                   std::memory_order_release);
+                           }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
   ASSERT_TRUE(
       WaitUntil([&]() { return worker_blocked.load(std::memory_order_acquire); }));
 
-  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
-    filler_done.fetch_add(1, std::memory_order_release);
-  }));
+  ASSERT_EQ(pool.TrySubmit(WorkloadTier::L0_OLTP,
+                           [&]() {
+                             filler_done.fetch_add(1,
+                                                   std::memory_order_release);
+                           }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
 
   SocketPairGuard sp;
   asio::io_context io(1);
@@ -1209,6 +1225,237 @@ TEST(AsioServerTest, WorkerQueueBackpressureReturns53300WithoutDroppingClient) {
   SendTerminate(sp.fds[0]);
   io_thread.join();
   pool.Stop();
+}
+
+TEST(AsioServerTest,
+     StreamingContinuationDispatchesAtDemotedTierAndBypassesQueueCap) {
+  ScopedTempDir tmp("streaming_continuation_demoted_bypass");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.worker_threads = 2;
+  cfg.max_worker_threads = 4;
+  cfg.olap_max_cores = 1;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  {
+    auto setup = db->CreateSession();
+    ASSERT_TRUE(
+        setup
+            ->Execute("CREATE TABLE stream_big (id INT PRIMARY KEY, pad TEXT)")
+            .ok());
+    ASSERT_TRUE(
+        setup
+            ->Execute(
+                "INSERT INTO stream_big "
+                "SELECT g, repeat('x', 48) FROM generate_series(1, 10000) AS g")
+            .ok());
+  }
+
+  // Reconfigure the shared `Database` scheduler with a very tight queue cap
+  // (`max_queued_tasks = 2`) so concurrent `L0_OLTP` bursts saturate the queue
+  // while multi-batch Simple and Extended streaming queries demote past 4,096
+  // rows and continue streaming batches `2..N` with zero `53300` errors.
+  ConcurrencyPolicy tight = ConcurrencyPolicy::Resolve(cfg);
+  tight.max_queued_tasks = 2;
+  db->resource_scheduler()->ReconfigureLimits(tight);
+  CooperativeScheduler* sched = db->scheduler();
+  ASSERT_NE(sched, nullptr);
+  sched->EnsureStarted();
+
+  const uint64_t demotions_before = sched->GetStats().demotions_l0_to_l1;
+
+  asio::io_context io(/*concurrency_hint=*/1);
+  auto work_guard = asio::make_work_guard(io);
+  auto tracker = std::make_shared<InflightWireTaskTracker>();
+  std::atomic<bool> stop_requested{false};
+  std::atomic<bool> load_stop{false};
+
+  SocketPairGuard sp;
+  const int dup_fd = ::dup(sp.fds[1]);
+  ASSERT_GE(dup_fd, 0);
+  auto stream = std::make_shared<wire_async::AsyncStream>(io);
+  stream->assign(asio::generic::stream_protocol(AF_UNIX, SOCK_STREAM), dup_fd);
+
+  asio::co_spawn(
+      io,
+      [stream, &db, sched, &stop_requested, tracker,
+       &work_guard]() -> asio::awaitable<void> {
+        ScopeExit on_exit([stream, &work_guard]() noexcept {
+          asio::error_code close_ec;
+          if (stream->is_open()) {
+            stream->shutdown(asio::socket_base::shutdown_both, close_ec);
+            stream->close(close_ec);
+          }
+          work_guard.reset();
+        });
+
+        co_await PgConnection::Serve(stream, /*backend_pid=*/6101,
+                                     /*secret_key=*/0x24681357u, "socketpair",
+                                     db.get(), *sched, stop_requested, tracker);
+      },
+      asio::detached);
+
+  std::thread io_thread([&io]() { io.run(); });
+
+  // Concurrently fire periodic `L0_OLTP` bursts that saturate the tight
+  // `max_queued_tasks = 2` cap (causing `QUEUE_FULL` on excess `L0_OLTP`
+  // probes) while leaving brief pauses so demoted `L1_INTERACTIVE` / `L2_OLAP`
+  // streaming continuations make steady progress with zero `53300` aborts.
+  std::atomic<uint64_t> oltp_burst_completed{0};
+  std::thread oltp_flooder([&]() {
+    while (!load_stop.load(std::memory_order_acquire)) {
+      for (int i = 0; i < 4 && !load_stop.load(std::memory_order_acquire);
+           ++i) {
+        (void)sched->TrySubmit(WorkloadTier::L0_OLTP, [&]() {
+          std::this_thread::sleep_for(std::chrono::microseconds(150));
+          oltp_burst_completed.fetch_add(1, std::memory_order_relaxed);
+        });
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  ScopeExit stop_all([&]() noexcept {
+    load_stop.store(true, std::memory_order_release);
+    if (oltp_flooder.joinable()) {
+      oltp_flooder.join();
+    }
+    stop_requested.store(true, std::memory_order_release);
+    if (sp.fds[0] >= 0) {
+      ::shutdown(sp.fds[0], SHUT_RDWR);
+    }
+    if (io_thread.joinable()) {
+      io_thread.join();
+    }
+    tracker->WaitDrained();
+  });
+
+  SendStartupV3(sp.fds[0], "stream_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  // 1. Multi-batch Simple Query (> 10,000 rows, demotes past 4,096 rows).
+  SendSimpleQuery(sp.fds[0], "SELECT id, pad FROM stream_big;");
+  size_t simple_rows = 0;
+  char txn_status = '\0';
+  while (true) {
+    WirePacket pkt;
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'D') {
+      ++simple_rows;
+    } else if (pkt.type == 'E') {
+      auto fields = DecodeErrorFields(pkt.body);
+      ADD_FAILURE() << "unexpected Simple Query stream error sqlstate="
+                    << fields['C'] << " msg=" << fields['M'];
+    } else if (pkt.type == 'Z') {
+      ASSERT_EQ(pkt.body.size(), 1u);
+      txn_status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_EQ(simple_rows, 10000u);
+  EXPECT_EQ(txn_status, 'I');
+
+  // 2. Multi-batch Extended Query (`Parse` / `Bind` / `Execute(max_rows=0)` /
+  //    `Sync`) inside an explicit `BEGIN` transaction — verifies that even an
+  //    `IN_TXN` streaming portal demotes and streams batches `2..N` via
+  //    `PortalWorkloadTier()` with `bypass_queue_cap = true` and zero `53300`.
+  SendSimpleQuery(sp.fds[0], "BEGIN;");
+  DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'T');
+
+  SendParseFrame(sp.fds[0], "s_big", "SELECT id, pad FROM stream_big", {});
+  SendBindFrame(sp.fds[0], "p_big", "s_big", {}, {}, {});
+  SendExecuteFrame(sp.fds[0], "p_big", 0);
+  SendCloseFrame(sp.fds[0], 'P', "p_big");
+  SendCloseFrame(sp.fds[0], 'S', "s_big");
+  SendSyncFrame(sp.fds[0]);
+
+  size_t ext_rows = 0;
+  while (true) {
+    WirePacket pkt;
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'D') {
+      ++ext_rows;
+    } else if (pkt.type == 'E') {
+      auto fields = DecodeErrorFields(pkt.body);
+      ADD_FAILURE() << "unexpected Extended Query stream error sqlstate="
+                    << fields['C'] << " msg=" << fields['M'];
+    } else if (pkt.type == 'Z') {
+      ASSERT_EQ(pkt.body.size(), 1u);
+      txn_status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_EQ(ext_rows, 10000u);
+  EXPECT_EQ(txn_status, 'T');
+
+  SendSimpleQuery(sp.fds[0], "COMMIT;");
+  DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  load_stop.store(true, std::memory_order_release);
+  oltp_flooder.join();
+
+  SendTerminate(sp.fds[0]);
+  io_thread.join();
+  tracker->WaitDrained();
+
+  const CooperativeSchedulerStats after = sched->GetStats();
+  EXPECT_GT(after.demotions_l0_to_l1, demotions_before);
+  EXPECT_GT(oltp_burst_completed.load(std::memory_order_relaxed), 0u);
+  EXPECT_FALSE(sched->IsStopping());
+}
+
+TEST(AsioServerTest,
+     ServeClientFdForTestBorrowsDatabaseSchedulerWithoutStoppingIt) {
+  ScopedTempDir tmp("borrow_shared_scheduler");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.worker_threads = 2;
+  cfg.olap_max_cores = 1;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  PgServer server(db.get(), "127.0.0.1", 0);
+
+  // Run two sequential socketpair sessions on the same `PgServer` + `Database`
+  // and verify `Database`'s shared `CooperativeScheduler` stays running and
+  // usable across both sessions and across `server.Stop()`.
+  for (uint32_t round = 0; round < 2; ++round) {
+    SocketPairGuard sp;
+    std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 7000 + round); });
+
+    SendStartupV3(sp.fds[0], "borrow_user");
+    DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+    SendSimpleQuery(sp.fds[0], "SHOW olap_max_cores;");
+    char status = '\0';
+    DrainQueryCheckingNoError(sp.fds[0], &status);
+    EXPECT_EQ(status, 'I');
+
+    SendTerminate(sp.fds[0]);
+    srv.join();
+    EXPECT_FALSE(db->scheduler()->IsStopping());
+    EXPECT_GT(server.GetSchedulerStats().live_os_threads, 0u);
+  }
+
+  server.Stop();
+  EXPECT_FALSE(db->scheduler()->IsStopping());
+
+  // Embedded session continues executing cleanly on `Database` after `PgServer::Stop()`.
+  auto sess = db->CreateSession();
+  auto res = sess->Execute("SELECT 1 + 1");
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  EXPECT_EQ(res.value().back().rows[0][0].GetInt4(), 2);
 }
 
 }  // namespace

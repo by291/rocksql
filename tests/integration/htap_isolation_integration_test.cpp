@@ -78,9 +78,8 @@ TEST(HtapIsolationIntegrationTest,
   cfg.block_cache_bytes = 4ULL * 1024ULL * 1024ULL;
   cfg.rocksdb_write_buffer_bytes = 8ULL * 1024ULL * 1024ULL;
   cfg.rocksdb_max_background_jobs = 2;
-  cfg.max_concurrent_olap_queries = 2;
   cfg.worker_threads = 4;
-  cfg.parallel_query_threads = 4;
+  cfg.olap_max_cores = 2;
   cfg.max_parallel_workers_per_gather = 4;
 
   auto db_res = Database::Open(cfg);
@@ -171,7 +170,7 @@ TEST(HtapIsolationIntegrationTest,
   std::atomic<int> oltp_ops_done{0};
   std::atomic<int> olap_ops_done{0};
 
-  // 4 concurrent heavy OLAP workers saturating `max_concurrent_olap_queries=2`.
+  // 4 concurrent heavy OLAP workers saturating `olap_max_cores=2`.
   std::vector<std::thread> threads;
   for (int w = 0; w < 4; ++w) {
     threads.emplace_back([&, w]() {

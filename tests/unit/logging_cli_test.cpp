@@ -117,8 +117,7 @@ class ScopedClearRocksqlEnv {
         write_buffer_bytes_("ROCKSQL_ROCKSDB_WRITE_BUFFER_BYTES", nullptr),
         bg_jobs_("ROCKSQL_ROCKSDB_BACKGROUND_JOBS", nullptr),
         rate_limit_("ROCKSQL_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC", nullptr),
-        max_olap_("ROCKSQL_MAX_CONCURRENT_OLAP_QUERIES", nullptr),
-        parallel_threads_("ROCKSQL_PARALLEL_QUERY_THREADS", nullptr),
+        olap_max_cores_("ROCKSQL_OLAP_MAX_CORES", nullptr),
         max_parallel_workers_("ROCKSQL_MAX_PARALLEL_WORKERS_PER_GATHER", nullptr),
         enable_rf_("ROCKSQL_ENABLE_RUNTIME_FILTER", nullptr),
         spill_comp_("ROCKSQL_SPILL_COMPRESSION", nullptr),
@@ -155,8 +154,7 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar write_buffer_bytes_;
   ScopedEnvVar bg_jobs_;
   ScopedEnvVar rate_limit_;
-  ScopedEnvVar max_olap_;
-  ScopedEnvVar parallel_threads_;
+  ScopedEnvVar olap_max_cores_;
   ScopedEnvVar max_parallel_workers_;
   ScopedEnvVar enable_rf_;
   ScopedEnvVar spill_comp_;
@@ -1128,7 +1126,7 @@ TEST(CliConfigHtapDefaults, InvalidCheckedEnvVarsFailStartup) {
       {"ROCKSQL_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC", "bad"},
       {"ROCKSQL_SPILL_IO_LIMIT_BYTES_PER_SEC", "bad"},
       {"ROCKSQL_SPILL_COMPRESSION", "brotli"},
-      {"ROCKSQL_PARALLEL_QUERY_THREADS", "999"},
+      {"ROCKSQL_OLAP_MAX_CORES", "999"},
       {"ROCKSQL_MAX_PARALLEL_WORKERS_PER_GATHER", "999"},
   };
 
@@ -1146,7 +1144,7 @@ TEST(CliConfigHtapDefaults, NewParallelAndSpillFlagsParseCleanly) {
 
   DbConfig cfg;
   const CliParseResult res =
-      RunCli({"rocksql-server", "--parallel-query-threads=6",
+      RunCli({"rocksql-server", "--olap-max-cores=6",
               "--max-parallel-workers-per-gather=4",
               "--enable-runtime-filter=false", "--spill-compression=zstd",
               "--temp-file-limit=2GiB",
@@ -1154,13 +1152,79 @@ TEST(CliConfigHtapDefaults, NewParallelAndSpillFlagsParseCleanly) {
               "--rocksdb-rate-limit-bytes-per-sec=200MiB"},
              &cfg);
   ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
-  EXPECT_EQ(cfg.parallel_query_threads, 6u);
+  EXPECT_EQ(cfg.olap_max_cores, 6u);
   EXPECT_EQ(cfg.max_parallel_workers_per_gather, 4u);
   EXPECT_FALSE(cfg.enable_runtime_filter);
   EXPECT_EQ(cfg.default_spill_compression, SpillCompressionCodec::ZSTD);
   EXPECT_EQ(cfg.temp_file_limit_bytes, 2ULL * 1024ULL * 1024ULL * 1024ULL);
   EXPECT_EQ(cfg.spill_io_limit_bytes_per_sec, 50ULL * 1024ULL * 1024ULL);
   EXPECT_EQ(cfg.rocksdb_rate_limit_bytes_per_sec, 200ULL * 1024ULL * 1024ULL);
+}
+
+TEST(CliConfigHtapDefaults, OlapMaxCoresFlagAndLegacyFlagRejection) {
+  ScopedClearRocksqlEnv clear_env;
+
+  // `--olap-max-cores` accepts `[0, 64]` via CLI and `ROCKSQL_OLAP_MAX_CORES`.
+  {
+    DbConfig cfg;
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--olap-max-cores=0"}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.olap_max_cores, 0u);
+  }
+
+  {
+    DbConfig cfg;
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--olap-max-cores=4"}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.olap_max_cores, 4u);
+  }
+
+  {
+    ScopedEnvVar env_olap("ROCKSQL_OLAP_MAX_CORES", "64");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.olap_max_cores, 64u);
+  }
+
+  // Out-of-range CLI and env values fail startup.
+  {
+    DbConfig cfg;
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--olap-max-cores=65"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR);
+  }
+
+  {
+    DbConfig cfg;
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--olap-max-cores=-1"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR);
+  }
+
+  {
+    ScopedEnvVar bad_env("ROCKSQL_OLAP_MAX_CORES", "99");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR);
+  }
+
+  // Retired legacy knobs MUST be rejected as unknown flags (no aliases).
+  {
+    DbConfig cfg;
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--max-concurrent-olap-queries=2"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR);
+  }
+
+  {
+    DbConfig cfg;
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--parallel-query-threads=4"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR);
+  }
 }
 
 }  // namespace

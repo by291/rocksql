@@ -5,17 +5,27 @@
 // Implements `PgConnection::Serve` and the per-message coroutine handlers
 // declared in `server/wire/pg_connection.hpp`.
 //
-// Reactor / Worker Pool Handoff:
-//   `RunOnWorkerPool(worker_pool_, priority, fn)` bridges RockSQL's custom
-//   `WorkerPool` into Asio C++20 coroutines via `asio::async_initiate` +
-//   `asio::post(io_exec, ...)` so CPU- and RocksDB-heavy `Session` operations
-//   (plus synchronous `LockManager` waits) never stall the
-//   single-threaded network `io_context`. Active explicit transactions
-//   (`IN_TXN` / `FAILED_TXN`) dispatch at `Priority::HIGH` so lock holders can
-//   always progress even when `max_worker_threads` is saturated by `IDLE`
-//   waiters. When `fn()` completes, `asio::post(io_exec, ...)` resumes the
-//   connection coroutine back on the `io_context` executor for non-blocking
-//   `async_write`.
+// Reactor / CooperativeScheduler Handoff:
+//   `RunOnScheduler(scheduler_, tracker_, tier, fair_key, bypass_queue_cap, fn)`
+//   bridges RockSQL's unified `CooperativeScheduler` into Asio C++20 coroutines
+//   via `asio::async_initiate` + `asio::post(io_exec, ...)` so CPU- and
+//   RocksDB-heavy `Session` operations (plus synchronous `LockManager` waits)
+//   never stall the single-threaded network `io_context`:
+//     - Explicit transaction control, `IN_TXN`/`FAILED_TXN` new statements,
+//       in-transaction protocol metadata steps, and teardown/abort cleanups
+//       dispatch on `WorkloadTier::L0_TXN_CONTROL` (bypasses queue caps and
+//       owns elastic blocking compensation).
+//     - Idle queries enter at `WorkloadTier::L0_OLTP` and obey queue
+//       backpressure (`53300`).
+//     - Streaming continuations (batches 2..N in Simple Query and Extended
+//       Execute) dispatch at the stream's actual runtime-demoted tier
+//       (`ActiveStreamWorkloadTier()` / `PortalWorkloadTier()`) with
+//       `bypass_queue_cap = true` so active streams never abort mid-stream
+//       with `53300` and never hijack `L0_TXN_CONTROL`.
+//     - When `fn()` completes, `asio::post(io_exec, ...)` resumes the
+//       connection coroutine back on the `io_context` executor for non-blocking
+//       `async_write`, and `InflightWireTaskTracker::Leave()` fires strictly
+//       after all Asio handles are released on the worker thread.
 // =============================================================================
 
 #include "server/wire/pg_connection.hpp"
@@ -33,6 +43,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <exception>
 #include <optional>
@@ -46,8 +57,9 @@
 #include <vector>
 
 #include "common/logging.hpp"
-#include "common/session_activity.hpp"
 #include "common/scope_exit.hpp"
+#include "common/session_activity.hpp"
+#include "common/text_utils.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"
@@ -69,6 +81,68 @@ std::string FormatWireMessageType(char msg_type) {
   return fmt::format("0x{:02x}", byte);
 }
 
+// Lightweight zero-allocation classifier recognizing explicit transaction
+// lifecycle commands (`COMMIT`, `ROLLBACK`, `ABORT`, `END`, `SAVEPOINT`,
+// `RELEASE`) after skipping leading whitespace and SQL comments.
+bool IsExplicitTxnControlSql(std::string_view sql) noexcept {
+  size_t pos = 0;
+  const size_t n = sql.size();
+
+  while (pos < n) {
+    const char ch = sql[pos];
+    if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' ||
+        ch == '\v') {
+      ++pos;
+      continue;
+    }
+    if (ch == '-' && pos + 1 < n && sql[pos + 1] == '-') {
+      pos += 2;
+      while (pos < n && sql[pos] != '\n') {
+        ++pos;
+      }
+      continue;
+    }
+    if (ch == '/' && pos + 1 < n && sql[pos + 1] == '*') {
+      pos += 2;
+      int depth = 1;
+      while (pos < n && depth > 0) {
+        if (sql[pos] == '/' && pos + 1 < n && sql[pos + 1] == '*') {
+          ++depth;
+          pos += 2;
+        } else if (sql[pos] == '*' && pos + 1 < n && sql[pos + 1] == '/') {
+          --depth;
+          pos += 2;
+        } else {
+          ++pos;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+
+  std::array<char, 16> keyword{};
+  size_t len = 0;
+  while (pos < n) {
+    const unsigned char c = static_cast<unsigned char>(sql[pos]);
+    const bool is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          c == '_';
+    if (!is_alpha) {
+      break;
+    }
+    if (len < keyword.size()) {
+      keyword[len++] = text_utils::ToLowerAscii(static_cast<char>(c));
+    } else {
+      return false;
+    }
+    ++pos;
+  }
+
+  const std::string_view kw(keyword.data(), len);
+  return kw == "commit" || kw == "rollback" || kw == "abort" || kw == "end" ||
+         kw == "savepoint" || kw == "release";
+}
+
 template <typename T>
 struct IsResult : std::false_type {};
 
@@ -78,36 +152,42 @@ struct IsResult<Result<T>> : std::true_type {};
 template <typename T>
 constexpr bool kIsResultV = IsResult<T>::value;
 
-Status WorkerQueueFullStatus() {
+Status SchedulerQueueFullStatus() {
   return Status::Error(
       SqlState::TOO_MANY_CONNECTIONS,
       "server worker queue is full; please retry later");
 }
 
-// Offloads synchronous compute/storage work `fn()` onto `pool` at `priority`
-// and posts completion back onto the awaiting coroutine's single-threaded Asio
-// `io_context` reactor (`io_exec`):
-//   1. `asio::async_initiate` + `asio::post(io_exec, ...)`: `pool.TrySubmit()`
-//      runs `fn()` on a `WorkerPool` OS thread; posting completion back to
-//      `io_exec` guarantees `PgConnection`'s coroutine frame, `AsyncStream`
-//      socket writes, and `Session` access stay strictly serialized on the
-//      reactor thread.
-//   2. `io_work` + `shared_handler`: `asio::make_work_guard(io_exec)` keeps
-//      `io_context::run()` alive while `fn()` runs off-thread. Wrapping Asio's
-//      move-only handler in `std::shared_ptr` satisfies `std::function<void()>`
-//      copyability, and moving it into `asio::post` ensures handler cleanup
-//      happens on `io_exec`.
+// Offloads synchronous compute/storage work `fn()` onto `scheduler` at `tier`
+// (with optional DRR `fair_key` and `bypass_queue_cap`) and posts completion
+// back onto the awaiting coroutine's single-threaded Asio `io_context` reactor
+// (`io_exec`):
+//   1. `asio::async_initiate` + `asio::post(io_exec, ...)`:
+//      `scheduler.TrySubmit()` runs `fn()` on a `CooperativeScheduler` OS
+//      thread; posting completion back to `io_exec` guarantees
+//      `PgConnection`'s coroutine frame, `AsyncStream` socket writes, and
+//      `Session` access stay strictly serialized on the reactor thread.
+//   2. Single `std::shared_ptr<TaskState>` + `InflightWireTaskTracker`:
+//      `TaskState` bundles `io_exec`, `io_work`, `handler`, and `work` into
+//      one allocation. Inside the worker lambda, `state.reset()` runs strictly
+//      BEFORE `tracker->Leave()`, guaranteeing every Asio handle and
+//      `io_context` reference is destroyed before `PgServer::Stop()` can
+//      tear down `io_ctx_` (even without stopping `Database`'s shared
+//      scheduler).
 //   3. Backpressure & shutdown handling: when `TrySubmit` returns `QUEUE_FULL`
 //      for a `Status` or `Result<T>` operation, we surface a structured
 //      `53300 too_many_connections` error back to the client instead of
 //      dropping the TCP connection. When `STOPPING` is returned, we raise a
 //      runtime error so the connection coroutine unwinds cleanly on shutdown.
 template <typename Fn>
-auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
+auto RunOnScheduler(CooperativeScheduler& scheduler,
+                    const std::shared_ptr<InflightWireTaskTracker>& tracker,
+                    WorkloadTier tier, uint64_t fair_key,
+                    bool bypass_queue_cap, Fn fn)
     -> asio::awaitable<std::invoke_result_t<Fn>> {
   using Ret = std::invoke_result_t<Fn>;
   static_assert(!std::is_void_v<Ret>,
-                "RunOnWorkerPool expects a non-void return type");
+                "RunOnScheduler expects a non-void return type");
   static_assert(asio::is_disposition_v<std::exception_ptr>,
                 "Asio disposition_traits<std::exception_ptr> required");
 
@@ -116,52 +196,94 @@ auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
   std::optional<Ret> result = co_await asio::async_initiate<
       decltype(asio::use_awaitable),
       void(std::exception_ptr, std::optional<Ret>)>(
-      [&pool, priority, io_exec, work = std::move(fn)](auto handler) mutable {
-        auto io_work = asio::make_work_guard(io_exec);
-        auto shared_handler =
-            std::make_shared<decltype(handler)>(std::move(handler));
-        auto task_work = std::make_shared<Fn>(std::move(work));
+      [&scheduler, tracker, tier, fair_key, bypass_queue_cap, io_exec,
+       work = std::move(fn)](auto handler) mutable {
+        using Exec = std::decay_t<decltype(io_exec)>;
+        using Handler = std::decay_t<decltype(handler)>;
+        using WorkGuard = asio::executor_work_guard<Exec>;
 
-        const WorkerPool::SubmitStatus submit_status = pool.TrySubmit(
-            priority,
-            [io_exec, io_work, shared_handler, task_work]() mutable {
-              std::exception_ptr ex;
-              std::optional<Ret> value;
-              try {
-                value.emplace((*task_work)());
-              } catch (...) {
-                ex = std::current_exception();
-              }
+        struct TaskState {
+          Exec io_exec;
+          WorkGuard io_work;
+          Handler handler;
+          Fn work;
 
-              // Drop captured references on the worker thread prior to hopping
-              // back to `io_exec`.
-              task_work.reset();
+          TaskState(Exec exec, Handler h, Fn w)
+              : io_exec(std::move(exec)),
+                io_work(asio::make_work_guard(io_exec)),
+                handler(std::move(h)),
+                work(std::move(w)) {}
+        };
 
-              asio::post(
-                  io_exec,
-                  [io_work = std::move(io_work),
-                   shared_handler = std::move(shared_handler),
-                   ex = std::move(ex),
-                   value = std::move(value)]() mutable {
-                    auto h = std::move(shared_handler);
-                    (*h)(std::move(ex), std::move(value));
+        auto state = std::make_shared<TaskState>(
+            std::move(io_exec), std::move(handler), std::move(work));
+
+        if (tracker != nullptr) {
+          tracker->Enter();
+        }
+
+        const CooperativeScheduler::SubmitStatus submit_status =
+            scheduler.TrySubmit(
+                tier,
+                [state, tracker]() mutable {
+                  ScopeExit leave_tracker([tracker]() noexcept {
+                    if (tracker != nullptr) {
+                      tracker->Leave();
+                    }
                   });
-            });
 
-        if (submit_status == WorkerPool::SubmitStatus::QUEUE_FULL) {
-          task_work.reset();
+                  std::exception_ptr ex;
+                  std::optional<Ret> value;
+                  try {
+                    value.emplace(state->work());
+                  } catch (...) {
+                    ex = std::current_exception();
+                  }
+
+                  // Release all user work and post completion back onto
+                  // `io_exec`, then drop `state` completely BEFORE
+                  // `leave_tracker` notifies `WaitDrained()`.
+                  auto exec = std::move(state->io_exec);
+                  auto io_work = std::move(state->io_work);
+                  auto shared_handler =
+                      std::make_shared<Handler>(std::move(state->handler));
+                  state.reset();
+
+                  asio::post(
+                      exec,
+                      [io_work = std::move(io_work),
+                       shared_handler = std::move(shared_handler),
+                       ex = std::move(ex),
+                       value = std::move(value)]() mutable {
+                        auto h = std::move(shared_handler);
+                        (*h)(std::move(ex), std::move(value));
+                      });
+                  exec = Exec{};
+                },
+                fair_key, bypass_queue_cap);
+
+        if (submit_status == CooperativeScheduler::SubmitStatus::QUEUE_FULL) {
+          if (tracker != nullptr) {
+            tracker->Leave();
+          }
 
           std::exception_ptr ex;
           std::optional<Ret> value;
           if constexpr (std::is_same_v<Ret, Status> || kIsResultV<Ret>) {
-            value.emplace(WorkerQueueFullStatus());
+            value.emplace(SchedulerQueueFullStatus());
           } else {
             ex = std::make_exception_ptr(
-                std::runtime_error("WorkerPool queue is full"));
+                std::runtime_error("CooperativeScheduler queue is full"));
           }
 
+          auto exec = std::move(state->io_exec);
+          auto io_work = std::move(state->io_work);
+          auto shared_handler =
+              std::make_shared<Handler>(std::move(state->handler));
+          state.reset();
+
           asio::post(
-              io_exec,
+              exec,
               [io_work = std::move(io_work),
                shared_handler = std::move(shared_handler),
                ex = std::move(ex),
@@ -169,15 +291,26 @@ auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
                 auto h = std::move(shared_handler);
                 (*h)(std::move(ex), std::move(value));
               });
-        } else if (submit_status == WorkerPool::SubmitStatus::STOPPING) {
-          // Defensive fallback: if `WorkerPool::Stop()` has already begun, post
-          // an error back onto `io_exec` so the coroutine never hangs forever.
-          task_work.reset();
+        } else if (submit_status ==
+                   CooperativeScheduler::SubmitStatus::STOPPING) {
+          if (tracker != nullptr) {
+            tracker->Leave();
+          }
+
+          // Defensive fallback: if `CooperativeScheduler::Stop()` has already
+          // begun, post an error back onto `io_exec` so the coroutine never
+          // hangs forever.
           std::exception_ptr ex = std::make_exception_ptr(
-              std::runtime_error("WorkerPool is stopped"));
+              std::runtime_error("CooperativeScheduler is stopped"));
+
+          auto exec = std::move(state->io_exec);
+          auto io_work = std::move(state->io_work);
+          auto shared_handler =
+              std::make_shared<Handler>(std::move(state->handler));
+          state.reset();
 
           asio::post(
-              io_exec,
+              exec,
               [io_work = std::move(io_work),
                shared_handler = std::move(shared_handler),
                ex = std::move(ex)]() mutable {
@@ -191,50 +324,95 @@ auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
   co_return std::move(*result);
 }
 
-// Offloads a void teardown/abort action onto `pool` at `Priority::HIGH` so
-// `io_thread_` never blocks on `LockManager` / RocksDB / spill cleanup.
-// Falls back synchronously ONLY if `WorkerPool::Stop()` has already begun
-// during server shutdown, guaranteeing zero leaked transactions or locks.
+// Offloads a void teardown/abort action onto `scheduler` at
+// `WorkloadTier::L0_TXN_CONTROL` (always bypassing queue caps) so `io_thread_`
+// never blocks on `LockManager` / RocksDB / spill cleanup. Falls back
+// synchronously ONLY if `CooperativeScheduler::Stop()` has already begun
+// during shutdown, guaranteeing zero leaked transactions or locks.
 template <typename Fn>
-asio::awaitable<void> RunHighCleanupOnWorker(WorkerPool& pool, Fn fn) {
+asio::awaitable<void> RunControlCleanupOnScheduler(
+    CooperativeScheduler& scheduler,
+    const std::shared_ptr<InflightWireTaskTracker>& tracker, Fn fn) {
   const auto io_exec = co_await asio::this_coro::executor;
 
   co_await asio::async_initiate<decltype(asio::use_awaitable), void()>(
-      [&pool, io_exec, work = std::move(fn)](auto handler) mutable {
-        auto io_work = asio::make_work_guard(io_exec);
-        auto shared_handler =
-            std::make_shared<decltype(handler)>(std::move(handler));
-        auto task_work = std::make_shared<Fn>(std::move(work));
+      [&scheduler, tracker, io_exec, work = std::move(fn)](auto handler) mutable {
+        using Exec = std::decay_t<decltype(io_exec)>;
+        using Handler = std::decay_t<decltype(handler)>;
+        using WorkGuard = asio::executor_work_guard<Exec>;
 
-        const WorkerPool::SubmitStatus submit_status = pool.TrySubmit(
-            WorkerPool::Priority::HIGH,
-            [io_exec, io_work, shared_handler, task_work]() mutable {
-              try {
-                (*task_work)();
-              } catch (...) {
-              }
-              task_work.reset();
+        struct CleanupState {
+          Exec io_exec;
+          WorkGuard io_work;
+          Handler handler;
+          Fn work;
 
-              asio::post(
-                  io_exec,
-                  [io_work = std::move(io_work),
-                   shared_handler = std::move(shared_handler)]() mutable {
-                    auto h = std::move(shared_handler);
-                    (*h)();
+          CleanupState(Exec exec, Handler h, Fn w)
+              : io_exec(std::move(exec)),
+                io_work(asio::make_work_guard(io_exec)),
+                handler(std::move(h)),
+                work(std::move(w)) {}
+        };
+
+        auto state = std::make_shared<CleanupState>(
+            std::move(io_exec), std::move(handler), std::move(work));
+
+        if (tracker != nullptr) {
+          tracker->Enter();
+        }
+
+        const CooperativeScheduler::SubmitStatus submit_status =
+            scheduler.TrySubmit(
+                WorkloadTier::L0_TXN_CONTROL,
+                [state, tracker]() mutable {
+                  ScopeExit leave_tracker([tracker]() noexcept {
+                    if (tracker != nullptr) {
+                      tracker->Leave();
+                    }
                   });
-            });
 
-        if (submit_status != WorkerPool::SubmitStatus::ACCEPTED) {
-          // `Priority::HIGH` bypasses queue caps, so rejection only happens
-          // once `WorkerPool::Stop()` has begun draining during shutdown.
+                  try {
+                    state->work();
+                  } catch (...) {
+                  }
+
+                  auto exec = std::move(state->io_exec);
+                  auto io_work = std::move(state->io_work);
+                  auto shared_handler =
+                      std::make_shared<Handler>(std::move(state->handler));
+                  state.reset();
+
+                  asio::post(
+                      exec,
+                      [io_work = std::move(io_work),
+                       shared_handler = std::move(shared_handler)]() mutable {
+                        auto h = std::move(shared_handler);
+                        (*h)();
+                      });
+                  exec = Exec{};
+                },
+                /*fair_key=*/0, /*bypass_queue_cap=*/true);
+
+        if (submit_status != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+          if (tracker != nullptr) {
+            tracker->Leave();
+          }
+
+          // `L0_TXN_CONTROL` bypasses queue caps, so rejection only happens
+          // once `CooperativeScheduler::Stop()` has begun draining.
           try {
-            (*task_work)();
+            state->work();
           } catch (...) {
           }
-          task_work.reset();
+
+          auto exec = std::move(state->io_exec);
+          auto io_work = std::move(state->io_work);
+          auto shared_handler =
+              std::make_shared<Handler>(std::move(state->handler));
+          state.reset();
 
           asio::post(
-              io_exec,
+              exec,
               [io_work = std::move(io_work),
                shared_handler = std::move(shared_handler)]() mutable {
                 auto h = std::move(shared_handler);
@@ -247,29 +425,43 @@ asio::awaitable<void> RunHighCleanupOnWorker(WorkerPool& pool, Fn fn) {
 
 }  // namespace
 
-PgConnection::PgConnection(std::shared_ptr<wire_async::AsyncStream> stream,
-                           uint32_t conn_id, std::string peer_addr,
-                           std::unique_ptr<Session> session,
-                           WorkerPool& worker_pool) noexcept
+PgConnection::PgConnection(
+    std::shared_ptr<wire_async::AsyncStream> stream, uint32_t conn_id,
+    std::string peer_addr, std::unique_ptr<Session> session,
+    CooperativeScheduler& scheduler,
+    std::shared_ptr<InflightWireTaskTracker> inflight_tracker) noexcept
     : stream_(std::move(stream)),
       conn_id_(conn_id),
       peer_addr_(std::move(peer_addr)),
       session_(std::move(session)),
-      worker_pool_(worker_pool) {}
+      scheduler_(scheduler),
+      inflight_tracker_(std::move(inflight_tracker)) {}
 
-WorkerPool::Priority PgConnection::CurrentTaskPriority() const noexcept {
+WorkloadTier PgConnection::CurrentTaskTier() const noexcept {
   // Sessions in `IN_TXN` or `FAILED_TXN` may already hold row locks, shared/
-  // exclusive schema locks, or SSI RW-conflict state; dispatching them as
-  // `HIGH` keeps lock holders moving even if `IDLE` peers saturate `max_threads`.
+  // exclusive schema locks, or SSI RW-conflict state; dispatching their new
+  // statements at `L0_TXN_CONTROL` bypasses queue caps so lock holders never
+  // deadlock, while `QueryExecutionBudget` still starts at `L0_OLTP` and
+  // demotes heavy in-transaction queries to `L1_INTERACTIVE`/`L2_OLAP` within
+  // 5ms / 4,096 rows.
   return (session_ && session_->txn_state() != Session::TxnState::IDLE)
-             ? WorkerPool::Priority::HIGH
-             : WorkerPool::Priority::NORMAL;
+             ? WorkloadTier::L0_TXN_CONTROL
+             : WorkloadTier::L0_OLTP;
+}
+
+WorkloadTier PgConnection::TaskTierForSql(std::string_view sql) const noexcept {
+  if (CurrentTaskTier() == WorkloadTier::L0_TXN_CONTROL ||
+      IsExplicitTxnControlSql(sql)) {
+    return WorkloadTier::L0_TXN_CONTROL;
+  }
+  return WorkloadTier::L0_OLTP;
 }
 
 asio::awaitable<void> PgConnection::Serve(
     std::shared_ptr<wire_async::AsyncStream> stream, uint32_t backend_pid,
     uint32_t secret_key, std::string peer_addr, Database* db,
-    WorkerPool& worker_pool, const std::atomic<bool>& stop_requested) {
+    CooperativeScheduler& scheduler, const std::atomic<bool>& stop_requested,
+    std::shared_ptr<InflightWireTaskTracker> inflight_tracker) {
   if (db == nullptr || !stream) {
     co_return;
   }
@@ -357,7 +549,8 @@ asio::awaitable<void> PgConnection::Serve(
     //    `idle_in_transaction_session_timeout` (`25P03`), `pg_terminate_backend`
     //    (`57P01`), or `PgServer::Stop()`.
     PgConnection conn(std::move(stream), backend_pid, std::move(peer_addr),
-                      std::move(session), worker_pool);
+                      std::move(session), scheduler,
+                      std::move(inflight_tracker));
     conn.last_reported_timezone_ = active_tz;
 
     const auto exec = co_await asio::this_coro::executor;
@@ -387,7 +580,7 @@ asio::awaitable<void> PgConnection::Serve(
     // Clear the terminate callback BEFORE destroying `conn.session_` so no
     // concurrent `TerminateByPid()` can invoke a stale wakeup hook or retain
     // `wake_timer` past teardown. On normal exit we offload `session_.reset()`
-    // onto `worker_pool` (`Priority::HIGH`) so `io_thread_` never blocks on
+    // onto `scheduler` (`L0_TXN_CONTROL`) so `io_thread_` never blocks on
     // RocksDB / `LockManager` / spill teardown; `cleanup_session` stays as a
     // fallback backstop if an exception unwinds the coroutine early.
     {
@@ -453,7 +646,7 @@ asio::awaitable<void> PgConnection::Serve(
 
           if (idle_timeout_ms > 0 && !timer_ec) {
             // Idle-in-transaction deadline elapsed: offload abort of the
-            // explicit txn onto `worker_pool` (releasing MVCC watermarks &
+            // explicit txn onto `scheduler` (releasing MVCC watermarks &
             // `LockManager` MDL/row locks), emit `FATAL 25P03` with NO
             // `ReadyForQuery`, and close the socket.
             co_await conn.OnIdleInTransactionTimeoutAsync();
@@ -516,15 +709,16 @@ asio::awaitable<void> PgConnection::Serve(
       }
 
       // Offload session destruction (rollback of any open transaction, spill
-      // unlink, MDL/row lock release, and SessionRegistry unregister) onto a
-      // HIGH-priority worker so `io_thread_` stays strictly non-blocking.
+      // unlink, MDL/row lock release, and SessionRegistry unregister) onto
+      // `L0_TXN_CONTROL` so `io_thread_` stays strictly non-blocking.
       if (conn.session_) {
         if (conn.session_->activity()) {
           conn.session_->activity()->ClearTerminateCallback();
         }
         std::unique_ptr<Session> dying_session = std::move(conn.session_);
-        co_await RunHighCleanupOnWorker(
-            worker_pool, [&dying_session]() { dying_session.reset(); });
+        co_await RunControlCleanupOnScheduler(
+            scheduler, conn.inflight_tracker_,
+            [&dying_session]() { dying_session.reset(); });
       }
     }
 
@@ -554,8 +748,7 @@ asio::awaitable<bool> PgConnection::EmitExtendedError(const Status& err) {
   co_return (co_await wire_async::SendErrorResponse(*stream_, err)).ok();
 }
 
-asio::awaitable<bool> PgConnection::EmitSimpleErrorAndReady(
-    const Status& err) {
+asio::awaitable<bool> PgConnection::EmitSimpleErrorAndReady(const Status& err) {
   if (!co_await SyncReportedTimeZone()) {
     co_return false;
   }
@@ -573,8 +766,9 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
                                    StreamBatchStatus first_status,
                                    bool has_pre_pulled_first_batch) {
   auto abort_simple_on_io_error = [this]() -> asio::awaitable<void> {
-    co_await RunHighCleanupOnWorker(
-        worker_pool_, [this]() { session_->AbortSimpleQueryStream(); });
+    co_await RunControlCleanupOnScheduler(
+        scheduler_, inflight_tracker_,
+        [this]() { session_->AbortSimpleQueryStream(); });
   };
 
   if (!stmt.is_streaming) {
@@ -617,13 +811,24 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
     }
   }
 
+  // Allocate one stable DRR `fair_key` for this streaming statement so
+  // demoted batches (`L1_INTERACTIVE` / `L2_OLAP`) interleave fairly against
+  // concurrent analytical streams.
+  const uint64_t stream_fair_key = scheduler_.NextFairKey();
+
   while (true) {
     wire_detail::PgWireBatchSink batch_sink;
-    // Dispatch continuation batches at `Priority::HIGH` so an in-flight stream
-    // already holding autocommit MDL locks and an MVCC snapshot is never shed
-    // mid-stream by `NORMAL` queue backpressure.
-    auto batch_res = co_await RunOnWorkerPool(
-        worker_pool_, WorkerPool::Priority::HIGH,
+
+    // Dispatch streaming continuations at the query's ACTUAL runtime workload
+    // tier (`L0_OLTP`, `L1_INTERACTIVE`, or `L2_OLAP`) with
+    // `bypass_queue_cap = true`:
+    //   - Already-admitted streams NEVER abort mid-stream with `53300`.
+    //   - Demoted streams NEVER hijack `L0_TXN_CONTROL` or starve OLTP
+    //     `COMMIT`s.
+    const WorkloadTier cont_tier = session_->ActiveStreamWorkloadTier();
+    auto batch_res = co_await RunOnScheduler(
+        scheduler_, inflight_tracker_, cont_tier, stream_fair_key,
+        /*bypass_queue_cap=*/true,
         [&]() { return session_->FetchNextSimpleBatch(batch_sink); });
     if (co_await TerminateIfFatal(batch_res.status())) {
       co_return SimpleStmtOutcome::DISCONNECT;
@@ -663,16 +868,18 @@ asio::awaitable<void> PgConnection::AbortForTerminationAsync() {
   if (!session_) {
     co_return;
   }
-  co_await RunHighCleanupOnWorker(
-      worker_pool_, [this]() { session_->AbortForTermination(); });
+  co_await RunControlCleanupOnScheduler(
+      scheduler_, inflight_tracker_,
+      [this]() { session_->AbortForTermination(); });
 }
 
 asio::awaitable<void> PgConnection::OnIdleInTransactionTimeoutAsync() {
   if (!session_) {
     co_return;
   }
-  co_await RunHighCleanupOnWorker(
-      worker_pool_, [this]() { session_->OnIdleInTransactionTimeout(); });
+  co_await RunControlCleanupOnScheduler(
+      scheduler_, inflight_tracker_,
+      [this]() { session_->OnIdleInTransactionTimeout(); });
 }
 
 asio::awaitable<bool> PgConnection::TerminateIfFatal(const Status& st) {
@@ -688,7 +895,7 @@ asio::awaitable<bool> PgConnection::TerminateIfFatal(const Status& st) {
   if (st.sql_state() == SqlState::ADMIN_SHUTDOWN ||
       (session_->activity() && session_->activity()->IsTerminated())) {
     // Emit `FATAL 57P01` with NO `ReadyForQuery` ('Z') and offload release of
-    // any held explicit transaction/lock onto `worker_pool_` immediately — even
+    // any held explicit transaction/lock onto `scheduler_` immediately — even
     // when self-termination (`SELECT pg_terminate_backend(pg_backend_pid())`)
     // ran inside the query.
     co_await AbortForTerminationAsync();
@@ -769,8 +976,9 @@ asio::awaitable<bool> PgConnection::Handle(const ParseMsg& msg) {
                   FormatSqlForLog(msg.query));
   }
 
-  Status st = co_await RunOnWorkerPool(
-      worker_pool_, CurrentTaskPriority(), [&]() {
+  Status st = co_await RunOnScheduler(
+      scheduler_, inflight_tracker_, CurrentTaskTier(), /*fair_key=*/0,
+      /*bypass_queue_cap=*/false, [&]() {
         return session_->Parse(msg.stmt_name, msg.query, msg.param_oids);
       });
   if (co_await TerminateIfFatal(st)) {
@@ -787,8 +995,9 @@ asio::awaitable<bool> PgConnection::Handle(const BindMsg& msg) {
                 conn_id_, msg.portal_name, msg.stmt_name,
                 msg.param_values.size());
 
-  Status st = co_await RunOnWorkerPool(
-      worker_pool_, CurrentTaskPriority(), [&]() {
+  Status st = co_await RunOnScheduler(
+      scheduler_, inflight_tracker_, CurrentTaskTier(), /*fair_key=*/0,
+      /*bypass_queue_cap=*/false, [&]() {
         return session_->BindWithDecoder(
             msg.portal_name, msg.stmt_name,
             [&](std::span<const LogicalType> param_types,
@@ -811,8 +1020,9 @@ asio::awaitable<bool> PgConnection::Handle(const DescribeMsg& msg) {
   spdlog::trace("wire_describe conn_id={} target={} name=\"{}\"", conn_id_,
                 msg.target, msg.name);
 
-  auto desc_res = co_await RunOnWorkerPool(
-      worker_pool_, CurrentTaskPriority(), [&]() {
+  auto desc_res = co_await RunOnScheduler(
+      scheduler_, inflight_tracker_, CurrentTaskTier(), /*fair_key=*/0,
+      /*bypass_queue_cap=*/false, [&]() {
         return (msg.target == 'S') ? session_->DescribeStatement(msg.name)
                                    : session_->DescribePortal(msg.name);
       });
@@ -844,20 +1054,35 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
 
   uint64_t rows_fetched = 0;
   bool is_first_batch = true;
+  const uint64_t portal_fair_key = scheduler_.NextFairKey();
 
-  // Stream bounded wire-encoded batches from `WorkerPool` -> Asio `async_write`
-  // so large `Execute(max_rows=0)` or large `max_rows` fetches apply genuine
-  // TCP backpressure without materializing full result sets in server RAM.
+  // Stream bounded wire-encoded batches from `CooperativeScheduler` -> Asio
+  // `async_write` so large `Execute(max_rows=0)` or large `max_rows` fetches
+  // apply genuine TCP backpressure without materializing full result sets in
+  // server RAM.
   while (true) {
     wire_detail::PgWireBatchSink sink;
     const bool batch_is_first = is_first_batch;
-    // Dispatch continuation batches (`!batch_is_first`) at `Priority::HIGH` so
-    // an already-started streaming `Execute` holding MDL/MVCC snapshots and
-    // armed statement activity is never shed mid-stream by `NORMAL` queue caps.
-    const WorkerPool::Priority prio =
-        batch_is_first ? CurrentTaskPriority() : WorkerPool::Priority::HIGH;
-    auto batch_res = co_await RunOnWorkerPool(
-        worker_pool_, prio, [&]() {
+
+    // Dispatch continuation batches (`!batch_is_first`) — and subsequent
+    // cursor-style `Execute` calls on an already-demoted suspended portal —
+    // at `session_->PortalWorkloadTier(msg.portal_name)` with
+    // `bypass_queue_cap = true` so active portals never abort mid-stream with
+    // `53300` and never hijack `L0_TXN_CONTROL`.
+    const WorkloadTier portal_tier =
+        session_->PortalWorkloadTier(msg.portal_name);
+    WorkloadTier dispatch_tier = CurrentTaskTier();
+    bool bypass_cap = false;
+    uint64_t fair_key = 0;
+    if (!batch_is_first || portal_tier >= WorkloadTier::L1_INTERACTIVE) {
+      dispatch_tier = portal_tier;
+      bypass_cap = true;
+      fair_key = portal_fair_key;
+    }
+
+    auto batch_res = co_await RunOnScheduler(
+        scheduler_, inflight_tracker_, dispatch_tier, fair_key, bypass_cap,
+        [&]() {
           return session_->ExecutePortalBatch(msg.portal_name, msg.max_rows,
                                               batch_is_first, &rows_fetched,
                                               sink);
@@ -870,9 +1095,9 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
     if (!batch_res.ok()) {
       if (!batch_is_first ||
           batch_res.status().sql_state() == SqlState::TOO_MANY_CONNECTIONS) {
-        co_await RunHighCleanupOnWorker(worker_pool_, [&]() {
-          session_->AbortActivePortalExecute(msg.portal_name);
-        });
+        co_await RunControlCleanupOnScheduler(
+            scheduler_, inflight_tracker_,
+            [&]() { session_->AbortActivePortalExecute(msg.portal_name); });
       }
       co_return co_await EmitExtendedError(batch_res.status());
     }
@@ -896,10 +1121,10 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       if (!(co_await wire_async::SendRawBytes(*stream_, wire_bytes)).ok()) {
         // Client socket reset or external termination mid-stream: release any
         // open portal iterators and disarm statement activity immediately via
-        // `Priority::HIGH` so backpressure can never block resource cleanup.
-        co_await RunHighCleanupOnWorker(worker_pool_, [&]() {
-          session_->AbortActivePortalExecute(msg.portal_name);
-        });
+        // `L0_TXN_CONTROL` so backpressure can never block resource cleanup.
+        co_await RunControlCleanupOnScheduler(
+            scheduler_, inflight_tracker_,
+            [&]() { session_->AbortActivePortalExecute(msg.portal_name); });
         co_return false;
       }
     }
@@ -914,8 +1139,9 @@ asio::awaitable<bool> PgConnection::Handle(const CloseMsg& msg) {
   spdlog::trace("wire_close conn_id={} target={} name=\"{}\"", conn_id_,
                 msg.target, msg.name);
 
-  Status st = co_await RunOnWorkerPool(
-      worker_pool_, CurrentTaskPriority(), [&]() {
+  Status st = co_await RunOnScheduler(
+      scheduler_, inflight_tracker_, CurrentTaskTier(), /*fair_key=*/0,
+      /*bypass_queue_cap=*/false, [&]() {
         return (msg.target == 'S') ? session_->CloseStatement(msg.name)
                                    : session_->ClosePortal(msg.name);
       });
@@ -943,13 +1169,14 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
   // Single-Hop Simple Query Fusion:
   //   Parse + start statement #1 + (for streaming `SELECT`/`RETURNING`) pull
-  //   and wire-encode the first bounded batch inside ONE `WorkerPool` task.
-  //   Single-statement OLTP point `SELECT` and DML complete in 1 hop; multi-
-  //   batch large `SELECT`s and multi-statement scripts reuse the exact same
-  //   `DrainSimpleStatement` flow below.
+  //   and wire-encode the first bounded batch inside ONE `CooperativeScheduler`
+  //   task. Single-statement OLTP point `SELECT` and DML complete in 1 hop;
+  //   multi-batch large `SELECT`s and multi-statement scripts reuse the exact
+  //   same `DrainSimpleStatement` flow below.
   wire_detail::PgWireBatchSink first_sink;
-  auto first_res = co_await RunOnWorkerPool(
-      worker_pool_, CurrentTaskPriority(), [&]() {
+  auto first_res = co_await RunOnScheduler(
+      scheduler_, inflight_tracker_, TaskTierForSql(msg.query), /*fair_key=*/0,
+      /*bypass_queue_cap=*/false, [&]() {
         return session_->ExecuteSimpleQueryFirstStep(msg.query, first_sink);
       });
   if (co_await TerminateIfFatal(first_res.status())) {
@@ -987,18 +1214,21 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
 
   // Continuation loop strictly for multi-statement Simple Query scripts
   // (`has_more_statements == true`), terminating immediately on the last
-  // statement with zero trailing empty EOF hop.
+  // statement with zero trailing empty EOF hop. Uses `bypass_queue_cap = true`
+  // because the client's Simple Query message is already admitted in-flight.
   while (has_more_statements) {
-    auto start_res = co_await RunOnWorkerPool(
-        worker_pool_, WorkerPool::Priority::HIGH,
+    auto start_res = co_await RunOnScheduler(
+        scheduler_, inflight_tracker_, CurrentTaskTier(), /*fair_key=*/0,
+        /*bypass_queue_cap=*/true,
         [&]() { return session_->StartNextSimpleStatement(); });
     if (co_await TerminateIfFatal(start_res.status())) {
       co_return false;
     }
 
     if (!start_res.ok()) {
-      co_await RunHighCleanupOnWorker(
-          worker_pool_, [this]() { session_->AbortSimpleQueryStream(); });
+      co_await RunControlCleanupOnScheduler(
+          scheduler_, inflight_tracker_,
+          [this]() { session_->AbortSimpleQueryStream(); });
       co_return co_await EmitSimpleErrorAndReady(start_res.status());
     }
 

@@ -5,13 +5,13 @@
 // Implements `PgServer` using standalone Asio + C++20 coroutines:
 //   - Single `asio::io_context` reactor thread running `AcceptLoop()` and all
 //     per-connection `PgConnection::Serve` coroutines.
-//   - Blocking-aware adaptive `WorkerPool` executing offloaded `Session` work
-//     with `Priority::HIGH` reserved-lane protection for active transactions
-//     so compute/storage queries and lock waits never stall socket I/O or
-//     starve lock-holding connections.
+//   - Borrows `Database`'s single unified `CooperativeScheduler` directly
+//     (zero duplicate thread pools) to execute offloaded `Session` work under
+//     MLFQ core budgets and cooperative yield discipline.
 //   - Zero-lock active socket tracking strictly on the `io_context` thread with
-//     `asio::executor_work_guard` ensuring `io_context::run()` never returns
-//     while any coroutine is suspended on `worker_pool_`.
+//     `asio::executor_work_guard` plus `InflightWireTaskTracker` guaranteeing
+//     `io_ctx_` is never destroyed while any borrowed worker thread still holds
+//     an `io_exec` handle.
 // =============================================================================
 
 #include "server/wire/pg_server.hpp"
@@ -44,12 +44,12 @@
 #include <unordered_map>
 #include <utility>
 
-#include "common/session_activity.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "common/scope_exit.hpp"
+#include "common/session_activity.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/database.hpp"
 #include "server/resource_scheduler.hpp"
-#include "server/worker_pool.hpp"
 #include "server/wire/pg_connection.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/pg_wire_async.hpp"
@@ -97,12 +97,11 @@ struct PgServer::Impl {
         requested_worker_threads_(worker_threads),
         requested_max_worker_threads_(max_worker_threads),
         max_connections_(max_connections) {
-    const DbConfig base_cfg =
-        (db != nullptr) ? db->config() : DbConfig{};
+    const DbConfig base_cfg = (db != nullptr) ? db->config() : DbConfig{};
     const ConcurrencyPolicy resolved = ConcurrencyPolicy::Resolve(
         base_cfg, /*hw_threads=*/0, worker_threads, max_worker_threads);
-    worker_threads_ = resolved.core_worker_threads;
-    max_worker_threads_ = resolved.max_worker_threads;
+    worker_threads_ = resolved.compute_cores;
+    max_worker_threads_ = resolved.max_threads;
   }
 
   // Resolves `(host_, port_)` preferring IPv4 candidates (so `"localhost"`
@@ -234,9 +233,8 @@ struct PgServer::Impl {
           ep_ec ? std::string("unknown") : FormatTcpEndpoint(remote_ep);
 
       if (max_connections_ > 0 && active_sockets_.size() >= max_connections_) {
-        spdlog::warn(
-            "connection_rejected_max_limit peer={} active={} max={}",
-            peer_addr, active_sockets_.size(), max_connections_);
+        spdlog::warn("connection_rejected_max_limit peer={} active={} max={}",
+                     peer_addr, active_sockets_.size(), max_connections_);
         asio::error_code close_ec;
         tcp_sock.shutdown(asio::socket_base::shutdown_both, close_ec);
         tcp_sock.close(close_ec);
@@ -267,7 +265,7 @@ struct PgServer::Impl {
 
               co_await PgConnection::Serve(
                   stream, backend_pid, secret_key, std::move(peer_addr), db_,
-                  *worker_pool_, stop_requested_);
+                  *scheduler_, stop_requested_, inflight_tracker_);
             },
             asio::detached);
       } catch (const std::exception& ex) {
@@ -321,15 +319,18 @@ struct PgServer::Impl {
   // idempotent and never race joining `io_thread_` or tearing down `io_ctx_`.
   std::mutex lifecycle_mu_;
 
-  // Guards reads/swaps of `worker_pool_` so `GetWorkerPoolStats()` stays
-  // thread-safe even if called concurrently with `Start()` or `Stop()`.
-  mutable std::mutex pool_mu_;
+  // Non-owning pointer borrowed from `db_->resource_scheduler()->scheduler()`.
+  // Never stopped by `PgServer::Stop()`; owned exclusively by
+  // `ResourceScheduler`.
+  CooperativeScheduler* scheduler_ = nullptr;
 
-  // Lifecycle-scoped Asio runtime recreated cleanly per `Start()`/`Stop()` cycle.
+  // Lifecycle-scoped Asio runtime recreated cleanly per `Start()`/`Stop()`
+  // cycle, paired with `inflight_tracker_` so `io_ctx_` is never destroyed
+  // while any borrowed worker lambda is still returning from `asio::post(...)`.
   std::unique_ptr<asio::io_context> io_ctx_;
   std::optional<WorkGuard> work_guard_;
   std::optional<asio::ip::tcp::acceptor> acceptor_;
-  std::shared_ptr<WorkerPool> worker_pool_;
+  std::shared_ptr<InflightWireTaskTracker> inflight_tracker_;
   std::thread io_thread_;
 
   // Runs exclusively on `io_thread_`. Generates a non-zero 32-bit secret key
@@ -362,9 +363,10 @@ PgServer::~PgServer() { Stop(); }
 Status PgServer::Start() {
   std::lock_guard<std::mutex> lock(impl_->lifecycle_mu_);
 
-  if (impl_->db_ == nullptr) {
+  if (impl_->db_ == nullptr || impl_->db_->resource_scheduler() == nullptr ||
+      impl_->db_->scheduler() == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PgServer::Start called with null Database");
+                         "PgServer::Start called with null Database/scheduler");
   }
   if (impl_->running_.load(std::memory_order_acquire)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -377,25 +379,32 @@ Status PgServer::Start() {
   impl_->interrupted_clients_ = 0;
   impl_->io_ctx_ = std::make_unique<asio::io_context>(/*concurrency_hint=*/1);
   impl_->work_guard_.emplace(asio::make_work_guard(*impl_->io_ctx_));
+  impl_->inflight_tracker_ = std::make_shared<InflightWireTaskTracker>();
 
   if (Status st = impl_->OpenAcceptor(); !st.ok()) {
     impl_->work_guard_.reset();
     impl_->acceptor_.reset();
+    impl_->inflight_tracker_.reset();
     impl_->io_ctx_.reset();
     return st;
   }
 
-  // Lazily construct `WorkerPool` through `Database::resource_scheduler()` so
-  // embedded `Database::Open()` spawns zero wire worker threads and pre-Start
-  // `GetWorkerPoolStats()` reports all zeros.
-  std::shared_ptr<WorkerPool> pool =
-      impl_->db_->resource_scheduler()->CreateWorkerPool(
-          impl_->requested_worker_threads_,
-          impl_->requested_max_worker_threads_);
-  {
-    std::lock_guard<std::mutex> pool_lock(impl_->pool_mu_);
-    impl_->worker_pool_ = std::move(pool);
+  // Borrow `Database`'s single unified `CooperativeScheduler` directly. When
+  // explicit non-zero worker-thread overrides were supplied to `PgServer`,
+  // live-reconfigure the shared scheduler limits before ensuring permanent
+  // core threads are started.
+  CooperativeScheduler* sched = impl_->db_->scheduler();
+  if (impl_->requested_worker_threads_ > 0 ||
+      impl_->requested_max_worker_threads_ > 0) {
+    const ConcurrencyPolicy resolved = ConcurrencyPolicy::Resolve(
+        impl_->db_->config(), /*hw_threads=*/0, impl_->requested_worker_threads_,
+        impl_->requested_max_worker_threads_);
+    impl_->db_->resource_scheduler()->ReconfigureLimits(resolved);
+    impl_->worker_threads_ = resolved.compute_cores;
+    impl_->max_worker_threads_ = resolved.max_threads;
   }
+  sched->EnsureStarted();
+  impl_->scheduler_ = sched;
 
   // Set `accept_running_ = true` BEFORE spawning `AcceptLoop` so an immediate
   // `Stop()` cannot release `work_guard_` before `AcceptLoop` runs its first
@@ -407,11 +416,12 @@ Status PgServer::Start() {
 
   impl_->io_thread_ = std::thread([this]() { impl_->io_ctx_->run(); });
 
+  const CooperativeSchedulerStats stats = sched->GetStats();
   spdlog::info(
-      "pg_server_listening host={} port={} worker_threads={} "
-      "max_worker_threads={} max_connections={}",
-      impl_->host_, impl_->bound_port_, impl_->worker_threads_,
-      impl_->max_worker_threads_, impl_->max_connections_);
+      "pg_server_listening host={} port={} compute_cores={} olap_max_cores={} "
+      "max_threads={} max_connections={}",
+      impl_->host_, impl_->bound_port_, stats.compute_cores,
+      stats.olap_max_cores, stats.max_threads, impl_->max_connections_);
   return Status::Ok();
 }
 
@@ -428,17 +438,19 @@ void PgServer::Stop() {
 
   // Teardown Ordering Invariant:
   //   1. `CancelAllForShutdown()` interrupts active sessions so workers
-  //      blocked in `LockManager`, `SsiManager`, or `pg_sleep`
-  //      unwind immediately.
+  //      blocked in `LockManager`, `SsiManager`, or `pg_sleep` unwind
+  //      immediately.
   //   2. `InitiateShutdownOnIoThread()` closes the acceptor and active client
   //      sockets on `io_ctx_`.
   //   3. `io_thread_.join()` waits until `AcceptLoop` and every
   //      `PgConnection::Serve` coroutine has completely exited — guaranteeing
-  //      zero active coroutines remain to call `WorkerPool::Submit()` and
-  //      every in-flight `asio::post(io_exec, ...)` has already run before we
-  //      tear down `worker_pool_` or `io_ctx_`.
-  //   4. `worker_pool_->Stop()` then drains/joins all core, compensation, and
-  //      reserved threads before `io_ctx_.reset()` and return.
+  //      zero active coroutines remain to call `CooperativeScheduler::TrySubmit`.
+  //   4. `inflight_tracker_->WaitDrained()` waits until every in-flight wire
+  //      task lambda on the borrowed `CooperativeScheduler` has completely
+  //      returned from `asio::post(...)` and dropped its `io_exec` handle.
+  //   5. Tear down `io_ctx_` WITHOUT calling `scheduler_->Stop()`, because
+  //      `ResourceScheduler` owns `scheduler_` and callers may keep using
+  //      `Database` or restart `PgServer`.
   if (impl_->db_ != nullptr && impl_->db_->session_registry() != nullptr) {
     impl_->db_->session_registry()->CancelAllForShutdown();
   }
@@ -452,16 +464,12 @@ void PgServer::Stop() {
     impl_->io_thread_.join();
   }
 
-  std::shared_ptr<WorkerPool> pool_to_stop;
-  {
-    std::lock_guard<std::mutex> pool_lock(impl_->pool_mu_);
-    pool_to_stop = std::move(impl_->worker_pool_);
-  }
-  if (pool_to_stop) {
-    pool_to_stop->Stop();
-    pool_to_stop.reset();
+  if (impl_->inflight_tracker_) {
+    impl_->inflight_tracker_->WaitDrained();
+    impl_->inflight_tracker_.reset();
   }
 
+  impl_->scheduler_ = nullptr;
   impl_->acceptor_.reset();
   impl_->work_guard_.reset();
   impl_->active_sockets_.clear();
@@ -473,6 +481,10 @@ void PgServer::Stop() {
 }
 
 void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
+  if (impl_->db_ == nullptr || impl_->db_->scheduler() == nullptr) {
+    return;
+  }
+
   SuppressProcessSigpipeOnce();
   (void)PgWire::DisableSigpipe(fd);
 
@@ -485,12 +497,11 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
   BestEffortSetCloexec(dup_fd);
   (void)PgWire::DisableSigpipe(dup_fd);
 
+  CooperativeScheduler* sched = impl_->db_->scheduler();
+  sched->EnsureStarted();
+
   asio::io_context test_io(/*concurrency_hint=*/1);
-  WorkerPool test_pool(WorkerPoolConfig{
-      .core_threads = 1,
-      .max_threads = 4,
-      .reserved_high_threads = 1,
-  });
+  auto tracker = std::make_shared<InflightWireTaskTracker>();
   const std::atomic<bool> test_stop{false};
 
   auto stream = std::make_shared<wire_async::AsyncStream>(test_io);
@@ -499,7 +510,6 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
                  ec);
   if (ec) {
     ::close(dup_fd);
-    test_pool.Stop();
     return;
   }
 
@@ -510,7 +520,7 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
   auto work_guard = asio::make_work_guard(test_io);
   asio::co_spawn(
       test_io,
-      [this, stream, backend_pid, secret_key, &test_pool, &test_stop,
+      [this, stream, backend_pid, secret_key, sched, &test_stop, tracker,
        &work_guard]() -> asio::awaitable<void> {
         ScopeExit on_exit([stream, &work_guard]() noexcept {
           asio::error_code close_ec;
@@ -525,13 +535,13 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
         });
 
         co_await PgConnection::Serve(stream, backend_pid, secret_key,
-                                     "socketpair", impl_->db_, test_pool,
-                                     test_stop);
+                                     "socketpair", impl_->db_, *sched,
+                                     test_stop, tracker);
       },
       asio::detached);
 
   test_io.run();
-  test_pool.Stop();
+  tracker->WaitDrained();
 }
 
 uint16_t PgServer::bound_port() const noexcept { return impl_->bound_port_; }
@@ -552,16 +562,11 @@ bool PgServer::is_running() const noexcept {
   return impl_->running_.load(std::memory_order_acquire);
 }
 
-WorkerPoolStats PgServer::GetWorkerPoolStats() const noexcept {
-  std::shared_ptr<WorkerPool> pool;
-  {
-    std::lock_guard<std::mutex> pool_lock(impl_->pool_mu_);
-    pool = impl_->worker_pool_;
+CooperativeSchedulerStats PgServer::GetSchedulerStats() const noexcept {
+  if (impl_->db_ == nullptr || impl_->db_->scheduler() == nullptr) {
+    return CooperativeSchedulerStats{};
   }
-  if (!pool) {
-    return WorkerPoolStats{};
-  }
-  return pool->GetStats();
+  return impl_->db_->scheduler()->GetStats();
 }
 
 }  // namespace rocksql

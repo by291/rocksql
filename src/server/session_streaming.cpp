@@ -704,7 +704,7 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
   out.non_streaming_result = std::move(start.non_streaming_result);
 
   // For streamable `SELECT` / `DML RETURNING`, pull and push the first bounded
-  // batch into `first_batch_sink` inside the exact same `WorkerPool` hop. Any
+  // batch into `first_batch_sink` inside the exact same `CooperativeScheduler` hop. Any
   // immediate error (`SELECT 1 / 0`) propagates out BEFORE `PgConnection`
   // writes `'T'`, preserving wire error deferral identically.
   if (out.is_streaming) {

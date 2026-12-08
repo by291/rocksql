@@ -5,13 +5,14 @@
 //                                 Coordinator
 // =============================================================================
 //
-// Owns and coordinates all execution pools and periodic background maintenance
-// threads for a single `Database` instance:
+// Owns and coordinates the single execution scheduler and periodic background
+// maintenance threads for a `Database` instance:
 //   - `ConcurrencyPolicy`: resolved, overflow-safe sizing policy shared across
-//     the scheduler and server configuration.
+//     the scheduler, `PgServer`, and read-only `SHOW` GUCs.
 //   - `CooperativeScheduler`: single unified core-aligned MLFQ scheduler
-//     serving intra-query parallel pipelines/gathers, background `AUTO-ANALYZE`
-//     at `WorkloadTier::L2_OLAP`, and (once wire cutover lands) wire sessions.
+//     serving wire sessions (`PgServer` borrows it directly), intra-query
+//     parallel pipelines/gathers, and background `AUTO-ANALYZE` at
+//     `WorkloadTier::L2_OLAP`.
 //   - Background Maintenance Loops: periodic MVCC GC (`gc_thread_`) and
 //     `AUTO-ANALYZE` (`auto_analyze_thread_`) with cooperative shutdown flags
 //     (`gc_cancel_requested_`, `auto_analyze_stop_`) and serialized manual
@@ -25,8 +26,10 @@
 //   2. `Database::Open()` emits `spdlog::info("database_opened ...")` strictly
 //      BEFORE calling `StartMaintenance(...)` so `spdlog`'s default logger
 //      initialization happens-before `pthread_create` (TSan clean).
-//   3. `CreateWorkerPool(...)` remains temporarily available for `PgServer`
-//      until wire-layer cutover onto `CooperativeScheduler`.
+//   3. `PgServer` borrows `scheduler()` directly and calls
+//      `ReconfigureLimits(...)` (if explicit non-zero server overrides were
+//      supplied) followed by `scheduler()->EnsureStarted()`. `PgServer::Stop()`
+//      NEVER calls `scheduler_->Stop()`.
 //   4. `Stop()` signals cooperative cancel/stop flags and joins
 //      `auto_analyze_thread_` and `gc_thread_` strictly BEFORE calling
 //      `scheduler_->Stop()`, so an active `L2_OLAP` `AUTO-ANALYZE` task always
@@ -49,8 +52,6 @@
 #include "server/concurrency_policy.hpp"
 
 namespace rocksql {
-
-class WorkerPool;
 
 // Consistent observability snapshot of resolved concurrency budgets, live
 // `CooperativeScheduler` counters, and background maintenance worker state.
@@ -102,24 +103,23 @@ class ResourceScheduler {
   void RunGcNow();
 
   // Synchronously triggers the registered `AUTO-ANALYZE` callback once under
-  // `auto_analyze_run_mu_`.
+  // `auto_analyze_run_mu_`, dispatched onto `CooperativeScheduler` at
+  // `WorkloadTier::L2_OLAP`.
   void RunAutoAnalyzeNow();
+
+  // Live-updates the shared `CooperativeScheduler` limits and stored policy
+  // snapshot (used when `PgServer::Start()` applies explicit non-zero
+  // `worker_threads` / `max_worker_threads` overrides).
+  void ReconfigureLimits(const ConcurrencyPolicy& updated_policy);
 
   // Signals cooperative shutdown flags, joins `auto_analyze_thread_` and
   // `gc_thread_`, and then stops `CooperativeScheduler`. Idempotent.
   void Stop();
 
-  // Lazily constructs an adaptive `WorkerPool` sized via
-  // `ConcurrencyPolicy::Resolve(config_, 0, override_core, override_max)`.
-  [[nodiscard]] std::unique_ptr<WorkerPool> CreateWorkerPool(
-      uint32_t override_core = 0, uint32_t override_max = 0) const;
-
   [[nodiscard]] CooperativeScheduler* scheduler() const noexcept {
     return scheduler_.get();
   }
-  [[nodiscard]] const ConcurrencyPolicy& policy() const noexcept {
-    return policy_;
-  }
+  [[nodiscard]] ConcurrencyPolicy policy() const noexcept;
   [[nodiscard]] std::atomic<bool>* gc_cancel_flag() noexcept {
     return &gc_cancel_requested_;
   }
@@ -138,6 +138,10 @@ class ResourceScheduler {
   void StopAutoAnalyzeThread();
 
   DbConfig config_;
+
+  // Guards reads/updates of `policy_` across `ReconfigureLimits()` and
+  // `GetSnapshot()` / `policy()`.
+  mutable std::mutex policy_mu_;
   ConcurrencyPolicy policy_;
 
   std::unique_ptr<CooperativeScheduler> scheduler_;

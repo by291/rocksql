@@ -190,7 +190,7 @@ struct StreamBatchStatus {
 // Implementations:
 //   - `wire_detail::PgWireBatchSink` (`src/server/wire/wire_codec.{hpp,cpp}`):
 //     encodes PG v3 `'D'`/`'C'`/`'s'` frames directly into a `PacketBuffer`
-//     inside `WorkerPool` tasks (zero `io_thread_` CPU, exact 64 KiB / 4096-row
+//     inside `CooperativeScheduler` tasks (zero `io_thread_` CPU, exact 64 KiB / 4096-row
 //     yield threshold, zero `Value` boxing).
 //   - `RowMaterializingSink` (internal to `src/server/`): appends boxed `Value`
 //     rows into `std::vector<std::vector<Value>>` for embedded
@@ -225,7 +225,7 @@ class ResultBatchSink {
 // (`Session::ExecuteSimpleQueryFirstStep`). Combines
 // `BeginSimpleQueryStream` + `StartNextSimpleStatement` + first bounded batch
 // push into `first_batch_sink` (for streaming `SELECT`/`RETURNING`) inside ONE
-// `WorkerPool` task so single-statement OLTP queries complete in 1 hop instead
+// `CooperativeScheduler` task so single-statement OLTP queries complete in 1 hop instead
 // of 3-4 hops.
 struct SimpleFirstStepResult {
   bool done = false;
@@ -312,7 +312,7 @@ class Session {
   // Binds `portal_name` to `stmt_name` by invoking `decode_fn` with this
   // session's effective `TimeZoneSpec*`, preserving unnamed-portal cleanup and
   // `FAILED_TXN` transitions on decode errors. Wire layers pass
-  // `wire_detail::DecodeBindParams` here inside a single `WorkerPool` hop.
+  // `wire_detail::DecodeBindParams` here inside a single `CooperativeScheduler` hop.
   [[nodiscard]] Status BindWithDecoder(const std::string& portal_name,
                                        const std::string& stmt_name,
                                        const BindParamDecoder& decode_fn);

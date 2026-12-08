@@ -672,6 +672,11 @@ Result<QueryResult> Session::ExecuteShowGuc(
   ctx.db_config = (db_ != nullptr) ? &db_->config() : nullptr;
   ctx.active_txn = active_txn_.get();
   ctx.in_active_txn = (txn_state_ == TxnState::IN_TXN);
+  if (db_ != nullptr && db_->scheduler() != nullptr) {
+    const CooperativeSchedulerStats sched_stats = db_->scheduler()->GetStats();
+    ctx.resolved_worker_threads = sched_stats.compute_cores;
+    ctx.resolved_olap_max_cores = sched_stats.olap_max_cores;
+  }
 
   auto val_res = GucRegistry::Instance().ExecuteShow(stmt.name, ctx);
   if (!val_res.ok()) {

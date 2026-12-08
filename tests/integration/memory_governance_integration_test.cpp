@@ -97,7 +97,7 @@ TEST(MemoryGovernanceIntegrationTest,
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.max_query_memory_bytes = 2 * kMiB;
-  cfg.parallel_query_threads = 4;
+  cfg.olap_max_cores = 4;
   cfg.max_parallel_workers_per_gather = 4;
 
   auto db_res = Database::Open(cfg);
@@ -647,7 +647,7 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.max_query_memory_bytes = 2 * kMiB;
-  cfg.parallel_query_threads = 4;
+  cfg.olap_max_cores = 4;
   cfg.max_parallel_workers_per_gather = 4;
 
   auto db_res = Database::Open(cfg);

@@ -340,7 +340,7 @@ TEST(OltpFastPathIntegrationTest, SeqScanArenaLateMatParallelAndSpillParity) {
   cfg.data_dir = tmp.path().string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
-  cfg.parallel_query_threads = 4;
+  cfg.olap_max_cores = 4;
   cfg.max_parallel_workers_per_gather = 4;
   cfg.txn_buffer_spill_bytes = 4096;
 

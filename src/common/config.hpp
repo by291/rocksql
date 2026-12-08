@@ -51,7 +51,7 @@ inline constexpr uint64_t kMaxRocksDbWriteBufferBytes =
 inline constexpr uint32_t kMaxRocksDbBackgroundJobs = 64;
 inline constexpr uint64_t kMaxRocksDbRateLimitBytesPerSec =
     10ULL * 1024ULL * 1024ULL * 1024ULL;
-inline constexpr uint32_t kMaxConcurrentOlapQueriesCeiling = 1024;
+inline constexpr uint32_t kMaxOlapMaxCoresCeiling = 64;
 
 inline constexpr uint64_t kMinQueryMemoryBytes = 4ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxQueryMemoryBytes =
@@ -208,16 +208,13 @@ struct DbConfig {
   double auto_analyze_scale_factor = 0.1;
 
   // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
-  //   - `parallel_query_threads`: intra-query parallel worker hint
-  //     (`0` = auto).
   //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.
   //   - `enable_runtime_filter`: session GUC default (`on`/`off`).
-  uint32_t parallel_query_threads = 0;
   uint32_t max_parallel_workers_per_gather =
       kDefaultMaxParallelWorkersPerGather;
   bool enable_runtime_filter = true;
 
-  // HTAP storage cache, write-buffer, background job, and OLAP concurrency
+  // HTAP storage cache, write-buffer, background job, and OLAP core-budget
   // isolation knobs:
   //   - `block_cache_bytes`: RocksDB shared LRU block cache budget across all
   //     column families (`0` = 128 MiB default; range `[1 MiB, 64 GiB]`).
@@ -230,14 +227,15 @@ struct DbConfig {
   //   - `rocksdb_rate_limit_bytes_per_sec`: RocksDB background flush &
   //     compaction write rate ceiling in bytes/sec (`0` = disabled in embedded
   //     `DbConfig{}` for deterministic unit tests; range `[0, 10 GiB/s]`).
-  //   - `max_concurrent_olap_queries`: maximum concurrent heavy analytical
-  //     queries admitted simultaneously across all sessions (`0` = auto
-  //     `max(1, core_worker_threads / 2)`; range `[0, 1024]`).
+  //   - `olap_max_cores`: hard compute-core cap for `WorkloadTier::L2_OLAP`
+  //     execution, `AUTO-ANALYZE`, and intra-query parallel worker fanout
+  //     (`0` = auto `max(1, compute_cores / 2)`; range `[0, 64]`, clamped to
+  //     `[1, compute_cores]` by `ConcurrencyPolicy::Resolve`).
   uint64_t block_cache_bytes = kDefaultBlockCacheBytes;
   uint64_t rocksdb_write_buffer_bytes = kDefaultRocksDbWriteBufferBytes;
   uint32_t rocksdb_max_background_jobs = 0;
   uint64_t rocksdb_rate_limit_bytes_per_sec = 0;
-  uint32_t max_concurrent_olap_queries = 0;
+  uint32_t olap_max_cores = 0;
 
   // Spill disk quota, write I/O rate ceiling, and default session codec
   // (all `0` / `LZ4` in `DbConfig{}` so embedded unit tests stay

@@ -694,7 +694,7 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       return false;
     };
 
-    // Notify `WorkerPool` strictly around actual condition-variable sleeps.
+    // Notify `CooperativeScheduler` strictly around actual condition-variable sleeps.
     if (!wake_pred()) {
       ScopedBlockingWait blocking_wait;
       if (wait_deadline_ns == 0) {

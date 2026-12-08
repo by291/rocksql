@@ -4,7 +4,7 @@
 #
 # Verifies HTAP Isolation Bleed-Stop over live PostgreSQL v3 wire:
 #   - Explicit `--block-cache-bytes`, `--rocksdb-write-buffer-bytes`,
-#     `--rocksdb-background-jobs`, and `--max-concurrent-olap-queries` flags.
+#     `--rocksdb-background-jobs`, and `--olap-max-cores` flags.
 #   - Concurrent `psycopg` OLAP storm (`HashJoin`/`HashAgg`/`Sort`),
 #     `CREATE INDEX`, `ANALYZE`, and live OLTP point reads/updates + sequence
 #     keyless inserts running simultaneously without stalls or errors.
@@ -29,7 +29,7 @@ def test_htap_isolation_live_wire(
             "--block-cache-bytes=4194304",
             "--rocksdb-write-buffer-bytes=8388608",
             "--rocksdb-background-jobs=2",
-            "--max-concurrent-olap-queries=2",
+            "--olap-max-cores=2",
             "--worker-threads=4",
             "--gc-interval-ms=200",
         ]

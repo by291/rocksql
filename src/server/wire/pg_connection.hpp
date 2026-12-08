@@ -9,28 +9,66 @@
 // (`asio::awaitable<void>`):
 //   - Network reads and writes suspend non-blockingly on the Asio I/O reactor.
 //   - Blocking SQL / RocksDB / catalog `Session` calls are offloaded to the
-//     shared adaptive `WorkerPool` via `co_await`, keeping the I/O reactor
-//     responsive while routing active explicit transactions (`IN_TXN` /
-//     `FAILED_TXN`) to `Priority::HIGH` so lock holders never starve behind
-//     blocked `IDLE` peers.
+//     shared core-aligned `CooperativeScheduler` via `co_await`, keeping the
+//     I/O reactor responsive while applying MLFQ tier discipline:
+//       * `L0_TXN_CONTROL` (bypasses queue cap): explicit transaction control,
+//         `IN_TXN`/`FAILED_TXN` new statements, in-transaction protocol steps
+//         (`Parse`/`Bind`/`Describe`/`Close`), and disconnect/timeout cleanup.
+//       * `L0_OLTP`: idle queries.
+//       * Streaming continuations (batches 2..N in Simple Query and Extended
+//         Execute): dispatched at the stream's actual demoted `WorkloadTier`
+//         (`ActiveStreamWorkloadTier()` / `PortalWorkloadTier()`) with
+//         `bypass_queue_cap = true` so active streams never abort mid-stream
+//         with `53300` and never hijack `L0_TXN_CONTROL`.
 // =============================================================================
 
 #include <asio/awaitable.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 
+#include "common/cooperative_scheduler.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/pg_wire_async.hpp"
-#include "server/worker_pool.hpp"
 
 namespace rocksql {
 
 class Database;
 class Session;
+
+// Lightweight reference-counted barrier tracking in-flight wire tasks posted
+// onto a borrowed `CooperativeScheduler`. Allows `PgServer::Stop()` to wait
+// until every worker lambda has exited `asio::post(io_exec, ...)` and released
+// all handles to `io_ctx_` without stopping `Database`'s shared scheduler.
+class InflightWireTaskTracker {
+ public:
+  void Enter() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++inflight_;
+  }
+
+  void Leave() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (inflight_ > 0 && --inflight_ == 0) {
+      cv_.notify_all();
+    }
+  }
+
+  void WaitDrained() noexcept {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [this]() { return inflight_ == 0; });
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  uint64_t inflight_ = 0;
+};
 
 class PgConnection {
  public:
@@ -38,22 +76,32 @@ class PgConnection {
   // dispatch) and message loop on `stream` until `'X'` (Terminate), clean EOF,
   // I/O error, idle-in-transaction timeout (`25P03`), administrator termination
   // (`57P01`), or `stop_requested` becomes true. Offloads blocking `Session`
-  // operations onto `worker_pool`.
+  // operations onto `scheduler`.
   static asio::awaitable<void> Serve(
       std::shared_ptr<wire_async::AsyncStream> stream, uint32_t backend_pid,
       uint32_t secret_key, std::string peer_addr, Database* db,
-      WorkerPool& worker_pool, const std::atomic<bool>& stop_requested);
+      CooperativeScheduler& scheduler, const std::atomic<bool>& stop_requested,
+      std::shared_ptr<InflightWireTaskTracker> inflight_tracker = nullptr);
 
  private:
-  PgConnection(std::shared_ptr<wire_async::AsyncStream> stream,
-               uint32_t conn_id, std::string peer_addr,
-               std::unique_ptr<Session> session,
-               WorkerPool& worker_pool) noexcept;
+  PgConnection(
+      std::shared_ptr<wire_async::AsyncStream> stream, uint32_t conn_id,
+      std::string peer_addr, std::unique_ptr<Session> session,
+      CooperativeScheduler& scheduler,
+      std::shared_ptr<InflightWireTaskTracker> inflight_tracker) noexcept;
 
-  // Classifies the connection's next `Session` call for `WorkerPool`:
+  // Classifies the connection's next `Session` call for `CooperativeScheduler`:
   // active/aborted explicit transactions (`IN_TXN` / `FAILED_TXN`) may hold
-  // row, schema, or SSI locks and therefore dispatch at `Priority::HIGH`.
-  [[nodiscard]] WorkerPool::Priority CurrentTaskPriority() const noexcept;
+  // row, schema, or SSI locks and therefore dispatch at `L0_TXN_CONTROL` (while
+  // their `QueryExecutionBudget` still starts at `L0_OLTP` and demotes in
+  // 5ms/4096 rows if heavy); idle sessions dispatch at `L0_OLTP`.
+  [[nodiscard]] WorkloadTier CurrentTaskTier() const noexcept;
+
+  // Classifies a new Simple Query SQL payload: returns `L0_TXN_CONTROL` when
+  // the session is in `IN_TXN`/`FAILED_TXN` OR the leading command is explicit
+  // transaction control (`COMMIT`, `ROLLBACK`, `ABORT`, `END`, `SAVEPOINT`,
+  // `RELEASE`), else `L0_OLTP`.
+  [[nodiscard]] WorkloadTier TaskTierForSql(std::string_view sql) const noexcept;
 
   // Emits one `ErrorResponse` ('E') and enters Extended Query skip-until-Sync
   // mode; returns false iff writing to the client socket fails.
@@ -82,21 +130,21 @@ class PgConnection {
   // rollback), keeping wire drivers (`psql`/`psycopg`/JDBC) synchronized.
   [[nodiscard]] asio::awaitable<bool> SyncReportedTimeZone();
 
-  // Checks after a `worker_pool_` operation whether `25P03` (idle-in-txn
+  // Checks after a `scheduler_` operation whether `25P03` (idle-in-txn
   // timeout) or `57P01` / `activity_->IsTerminated()` (administrator terminate)
-  // occurred. If so, offloads any open transaction abort to `worker_pool_`
-  // (`Priority::HIGH`), sends a single `FATAL` `ErrorResponse` ('E') with NO
+  // occurred. If so, offloads any open transaction abort to `scheduler_`
+  // (`L0_TXN_CONTROL`), sends a single `FATAL` `ErrorResponse` ('E') with NO
   // `ReadyForQuery`, sets `disconnect_reason_`, and returns `true` so the
   // caller terminates the connection loop.
   [[nodiscard]] asio::awaitable<bool> TerminateIfFatal(const Status& st);
 
-  // Offloads `session_->AbortForTermination()` onto `worker_pool_` at
-  // `Priority::HIGH` (with synchronous fallback only if `WorkerPool::Stop()`
-  // has already begun) so `io_thread_` never blocks on lock/spill teardown.
+  // Offloads `session_->AbortForTermination()` onto `scheduler_` at
+  // `L0_TXN_CONTROL` (with synchronous fallback only if `Stop()` has already
+  // begun) so `io_thread_` never blocks on lock/spill teardown.
   [[nodiscard]] asio::awaitable<void> AbortForTerminationAsync();
 
-  // Offloads `session_->OnIdleInTransactionTimeout()` onto `worker_pool_` at
-  // `Priority::HIGH` so `io_thread_` never blocks on transaction abort.
+  // Offloads `session_->OnIdleInTransactionTimeout()` onto `scheduler_` at
+  // `L0_TXN_CONTROL` so `io_thread_` never blocks on transaction abort.
   [[nodiscard]] asio::awaitable<void> OnIdleInTransactionTimeoutAsync();
 
   // Returns false iff the connection loop should terminate (EOF, `'X'`, or
@@ -121,7 +169,8 @@ class PgConnection {
   uint32_t conn_id_ = 0;
   std::string peer_addr_;
   std::unique_ptr<Session> session_;
-  WorkerPool& worker_pool_;
+  CooperativeScheduler& scheduler_;
+  std::shared_ptr<InflightWireTaskTracker> inflight_tracker_;
   bool in_extended_error_ = false;
   std::string last_reported_timezone_ = "UTC";
   std::string_view disconnect_reason_ = "io_error";

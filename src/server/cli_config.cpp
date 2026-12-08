@@ -383,21 +383,12 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint64_t{0}, kMaxRocksDbRateLimitBytesPerSec))
           ->capture_default_str();
 
-  CLI::Option* opt_max_concurrent_olap =
-      app.add_option("--max-concurrent-olap-queries",
-                     cfg.max_concurrent_olap_queries,
-                     "Max concurrent heavy OLAP queries across all sessions "
-                     "(0 = auto)")
-          ->envname("ROCKSQL_MAX_CONCURRENT_OLAP_QUERIES")
-          ->check(CLI::Range(uint32_t{0}, kMaxConcurrentOlapQueriesCeiling))
-          ->capture_default_str();
-
-  CLI::Option* opt_parallel_query_threads =
-      app.add_option("--parallel-query-threads", cfg.parallel_query_threads,
-                     "Intra-query parallel executor threads (0 = auto, "
-                     "range 0..64)")
-          ->envname("ROCKSQL_PARALLEL_QUERY_THREADS")
-          ->check(CLI::Range(uint32_t{0}, kMaxParallelWorkersPerGather))
+  CLI::Option* opt_olap_max_cores =
+      app.add_option("--olap-max-cores", cfg.olap_max_cores,
+                     "Hard compute-core cap for L2_OLAP queries, AUTO-ANALYZE, "
+                     "and parallel fanout (0 = auto, range 0..64)")
+          ->envname("ROCKSQL_OLAP_MAX_CORES")
+          ->check(CLI::Range(uint32_t{0}, kMaxOlapMaxCoresCeiling))
           ->capture_default_str();
 
   CLI::Option* opt_max_parallel_workers_per_gather =
@@ -471,8 +462,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
        opt_total_memory_budget, opt_auto_analyze_interval,
        opt_auto_analyze_threshold, opt_auto_analyze_scale,
        opt_block_cache_bytes, opt_rocksdb_write_buffer_bytes,
-       opt_rocksdb_background_jobs, opt_rocksdb_rate_limit,
-       opt_max_concurrent_olap, opt_parallel_query_threads,
+       opt_rocksdb_background_jobs, opt_rocksdb_rate_limit, opt_olap_max_cores,
        opt_max_parallel_workers_per_gather, opt_spill_compression,
        opt_temp_file_limit, opt_spill_io_limit});
   if (env_check.status != CliParseStatus::OK) {

@@ -782,7 +782,7 @@ Result<std::optional<SourceResult>> Pipeline::PullNextChunkParallelGather(
         }
       } else {
         // Release `g->mu` strictly before entering `ScopedBlockingWait` so
-        // `WorkerPool::mu_` never nests inside `g->mu`.
+        // `CooperativeScheduler::mu_` never nests inside `g->mu`.
         lk.unlock();
         {
           ScopedBlockingWait blocking_wait;
