@@ -73,6 +73,7 @@ add_library(rocksql_common STATIC
   src/common/jsonb_utils.cpp
   src/common/logging.cpp
   src/common/memory_manager.cpp
+  src/common/memory_pool.cpp
   src/common/session_activity.cpp
   src/common/text_utils.cpp
   src/common/timezone.cpp
@@ -597,6 +598,7 @@ if(BUILD_TESTING)
     tests/unit/htap_isolation_test.cpp
     tests/unit/oltp_fast_path_test.cpp
     tests/unit/memory_governance_test.cpp
+    tests/unit/memory_pool_test.cpp
     tests/unit/concurrency_mdl_analyze_test.cpp
   )
   target_link_libraries(rocksql_server_wire_tests
