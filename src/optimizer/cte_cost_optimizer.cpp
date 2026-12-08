@@ -49,6 +49,7 @@
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
+#include "optimizer/physical_optimizer.hpp"
 
 namespace rocksql {
 namespace {
@@ -954,31 +955,30 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
     return node;
   }
 
-  // 4. Symmetric Post-Index Preview Cost Comparison.
+  // 4. Symmetric Physical-Optimizer Preview Cost Comparison.
   //    Disable stats side-effects on preview runs so telemetry only reflects
-  //    the final committed plan.
+  //    the final committed plan. Because `PhysicalOptimizer::Optimize` is
+  //    strictly read-only on the logical tree, neither trial requires cloning
+  //    solely to run index/join selection.
   OptimizerContext preview_ctx = ctx;
   preview_ctx.cte_props = local_ctes;
   preview_ctx.logical_props = nullptr;
   preview_ctx.stats = nullptr;
 
-  // 4a. Materialized trial: clone `anchor`, run `SelectIndexesInPlan` preview,
-  //     and add explicit materialization write cost (`0.5 * producer_rows`).
-  auto mat_clone = CloneLogicalPlanWithFreshBindings(anchor);
-  if (mat_clone == nullptr) {
-    return node;
-  }
-  auto mat_preview = SelectIndexesInPlan(std::move(mat_clone), preview_ctx);
-  if (mat_preview == nullptr) {
+  // 4a. Materialized trial: price `anchor` directly via
+  //     `PhysicalOptimizer::Optimize` and add explicit materialization write
+  //     cost (`0.5 * producer_rows`).
+  auto mat_phys_res = PhysicalOptimizer::Optimize(anchor, preview_ctx);
+  if (!mat_phys_res.ok() || mat_phys_res.value() == nullptr) {
     return node;
   }
   const double cost_mat =
-      CostModel::EstimateLogicalPlan(*mat_preview, preview_ctx).cost +
+      mat_phys_res.value()->estimated_cost +
       prod_props.estimated_rows * kCteMaterializeWriteCostPerRow;
 
   // 4b. Inlined trial: clone consumer replacing every `LogicalCteScan(cte_id)`
   //     with `LogicalSubquery(Clone(producer))`, run Stage 2 normalization,
-  //     then clone & run `SelectIndexesInPlan` preview symmetrically.
+  //     then price symmetrically via `PhysicalOptimizer::Optimize`.
   LogicalPlanCloner inline_cloner(anchor.cte_id, anchor.children[0].get());
   auto inlined_trial = inline_cloner.Clone(*anchor.children[1]);
   if (inlined_trial == nullptr) {
@@ -988,17 +988,12 @@ std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(
   if (inlined_trial == nullptr) {
     return node;
   }
-  auto inline_preview_clone = CloneLogicalPlanWithFreshBindings(*inlined_trial);
-  if (inline_preview_clone == nullptr) {
+  auto inline_phys_res =
+      PhysicalOptimizer::Optimize(*inlined_trial, preview_ctx);
+  if (!inline_phys_res.ok() || inline_phys_res.value() == nullptr) {
     return node;
   }
-  auto inline_preview =
-      SelectIndexesInPlan(std::move(inline_preview_clone), preview_ctx);
-  if (inline_preview == nullptr) {
-    return node;
-  }
-  const double cost_inline =
-      CostModel::EstimateLogicalPlan(*inline_preview, preview_ctx).cost;
+  const double cost_inline = inline_phys_res.value()->estimated_cost;
 
   // 5. Commit iff inlining beats materialization by at least 5%.
   if (cost_inline < cost_mat * kCteInlineCostThreshold) {

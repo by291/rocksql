@@ -1328,7 +1328,9 @@ TEST(CatalogTest, IndexCreatedCommitTsProtoRoundTripAndOptimizerVisibility) {
       auto logical = Planner::CreateLogicalPlan(*bound).value();
       auto opt =
           Optimizer::Optimize(std::move(logical), cat->View(), snapshot_read_ts);
-      auto phys = Planner::CreatePhysicalPlan(*opt, cat->View()).value();
+      auto phys =
+          Planner::CreatePhysicalPlan(*opt, cat->View(), snapshot_read_ts)
+              .value();
       return Planner::FormatExplain(*phys);
     };
 

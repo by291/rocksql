@@ -539,10 +539,10 @@ TEST(PspPlanCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
     EXPECT_EQ(n1.rows.size(), 3u);
     auto n2 = RunPreparedTextParams(sess, "s_range", {"500", "504"});
     EXPECT_EQ(n2.rows.size(), 5u);
-    auto w1 = RunPreparedTextParams(sess, "s_range", {"1", "1800"});
-    EXPECT_EQ(w1.rows.size(), 1800u);
-    auto w2 = RunPreparedTextParams(sess, "s_range", {"100", "1900"});
-    EXPECT_EQ(w2.rows.size(), 1801u);
+    auto w1 = RunPreparedTextParams(sess, "s_range", {"1", "1900"});
+    EXPECT_EQ(w1.rows.size(), 1900u);
+    auto w2 = RunPreparedTextParams(sess, "s_range", {"50", "1950"});
+    EXPECT_EQ(w2.rows.size(), 1901u);
 
     auto st = sess.GetPreparedStatementStats("s_range");
     ASSERT_TRUE(st.has_value());
@@ -554,7 +554,7 @@ TEST(PspPlanCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
     const std::string ex_narrow =
         ExplainPreparedTextParams(sess, "ex_range", {"10", "12"});
     const std::string ex_wide =
-        ExplainPreparedTextParams(sess, "ex_range", {"1", "1800"});
+        ExplainPreparedTextParams(sess, "ex_range", {"1", "1900"});
     EXPECT_NE(ex_narrow.find("IndexScan"), std::string::npos) << ex_narrow;
     EXPECT_NE(ex_wide.find("SeqScan"), std::string::npos) << ex_wide;
   }

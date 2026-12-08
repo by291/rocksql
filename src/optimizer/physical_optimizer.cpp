@@ -29,6 +29,7 @@
 #include "function/scalar_function.hpp"
 #include "optimizer/correl_analysis.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/index_selection_internal.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
@@ -262,24 +263,49 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
 }
 
 // Lowers a `LogicalGet` (optionally wrapped by `enclosing_filter`). When an
-// ancestor requests `required_order` that the baseline `SeqScan` does not
-// satisfy, enumerates PK + snapshot-visible secondary indexes in `FORWARD` /
-// `BACKWARD` (and single-column unique `unique_nulls_first`) modes and picks
-// the strictly lowest effective cost plan (`IndexScan [+ Filter]` vs
-// `SeqScan [+ Filter] + Sort/TopN`, factoring in `enclosing_limit_rows`).
+// Unified leaf access-path search for `LogicalGet` (optionally wrapped by an
+// enclosing `LogicalFilter`). Competes up to four physical access paths under
+// one `(required_order, enclosing_limit_rows, zero_output_cols)` cost model:
+//   - Candidate 1: `PhysicalSeqScanNode` (row-store or `COLUMNAR_PAX`) +
+//     optional `PhysicalFilterNode`.
+//   - Candidate 2a: Filter-driven single-index `PhysicalIndexScanNode`
+//     (single-range, single-OR multi-range, or 2-OR cross-product) with
+//     direction / single-column unique NULL-partition probing.
+//   - Candidate 2b: Filter-driven `PhysicalMultiIndexScanNode` (`BITMAP_OR` /
+//     `BITMAP_AND`, including zero-column `COUNT(*)` projection shrinking when
+//     `zero_output_cols && required_order.Empty() && residual == nullptr`).
+//   - Candidate 3: Order-driven `PhysicalIndexScanNode` across PK and
+//     MVCC-visible secondary indexes when `!required_order.Empty()` and the
+//     current winner does not yet satisfy `required_order` (or `enable_seqscan`
+//     is OFF).
 Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
                                  const LogicalFilter* enclosing_filter,
                                  const OrderSpec& required_order,
                                  std::optional<double> enclosing_limit_rows,
                                  const LowerContext& lctx,
                                  bool zero_output_cols = false) {
-  (void)zero_output_cols;
+  const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
+  const CostParameters& cost_params = lctx.opt_ctx.config.cost;
+  const BoundExpr* filter_pred =
+      (enclosing_filter != nullptr) ? enclosing_filter->predicate.get()
+                                    : nullptr;
+
+  // ---------------------------------------------------------------------------
+  // Candidate 1: `PhysicalSeqScanNode` (Row or `COLUMNAR_PAX`) [+ Filter]
+  // ---------------------------------------------------------------------------
+  PhysicalProperties base_props = DeriveSeqScanProperties(get);
+  if (filter_pred != nullptr) {
+    base_props = PropagateFilterProperties(base_props, filter_pred);
+  }
+  const bool base_satisfies_order = OrderSatisfies(base_props, required_order);
+
   auto seq_node = std::make_unique<PhysicalSeqScanNode>(
       get.table, get.projected_col_indices, get.schema);
-  PhysicalSeqScanNode* seq_ptr = seq_node.get();
+  if (!required_order.Empty() && base_satisfies_order) {
+    seq_node->preserve_order = true;
+  }
   AnnotateNodeCost(seq_node.get(), lctx, LookupLogicalProps(get, lctx));
 
-  PhysicalProperties base_props = DeriveSeqScanProperties(get);
   std::unique_ptr<PhysicalPlanNode> base_node = std::move(seq_node);
 
   std::optional<SlotMap> get_slots;
@@ -290,8 +316,9 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     }
     get_slots = std::move(slots_res).value();
 
-    auto pred_res = LowerBoundExprToPhysical(enclosing_filter->predicate.get(),
-                                             *get_slots, lctx);
+    auto pred_res =
+        LowerBoundExprToPhysical(enclosing_filter->predicate.get(), *get_slots,
+                                 lctx);
     if (!pred_res.ok()) {
       return pred_res.status();
     }
@@ -302,36 +329,243 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     AnnotateNodeCost(filter_node.get(), lctx,
                      LookupLogicalProps(*enclosing_filter, lctx));
     base_node = std::move(filter_node);
-    base_props = PropagateFilterProperties(base_props,
-                                           enclosing_filter->predicate.get());
   }
 
-  // Fast path: no ordering requested, index scans disabled, table metadata
-  // unavailable, or baseline PK-ordered `SeqScan` already satisfies order
-  // while `enable_seqscan` is ON. When `enable_seqscan == false` and
-  // `enable_indexscan == true`, still evaluate ordered `IndexScan` candidates
-  // (including PK `IndexScan`) so they beat `SeqScan + disable_cost`.
-  const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
-  const CostParameters& cost_params = lctx.opt_ctx.config.cost;
-  const bool base_satisfies_order = OrderSatisfies(base_props, required_order);
-  if (!required_order.Empty() && base_satisfies_order) {
-    seq_ptr->preserve_order = true;
-  }
-  if (required_order.Empty() || !toggles.enable_indexscan ||
-      get.table == nullptr ||
-      (base_satisfies_order && toggles.enable_seqscan)) {
+  // Fast exit when index scans are disabled, table metadata is absent, or
+  // neither a filter predicate nor an ordering requirement exists.
+  if (!toggles.enable_indexscan || get.table == nullptr ||
+      (filter_pred == nullptr && required_order.Empty())) {
     return LoweredPlan{std::move(base_node), std::move(base_props)};
   }
 
-  const BoundExpr* filter_pred =
-      (enclosing_filter != nullptr) ? enclosing_filter->predicate.get()
-                                    : nullptr;
-
-  double best_cost =
+  const double seq_eff_cost =
       ComputeEffectiveOrderedCost(*base_node, base_satisfies_order,
                                   enclosing_limit_rows, lctx) +
       (toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
+  double best_cost = seq_eff_cost;
+  bool best_satisfies = base_satisfies_order;
+  bool winner_is_always_prefer_pk = false;
   LoweredPlan best_plan{std::move(base_node), std::move(base_props)};
+
+  // ---------------------------------------------------------------------------
+  // Candidate 2: Filter-Driven `IndexScan` (2a) & `MultiIndexScan` (2b)
+  // ---------------------------------------------------------------------------
+  if (enclosing_filter != nullptr && filter_pred != nullptr) {
+    index_selection_detail::FilterIndexEvalResult eval =
+        index_selection_detail::EvaluateFilterIndexCandidates(
+            get, *filter_pred, zero_output_cols, lctx.opt_ctx);
+
+    // Candidate 2a: Best single-index scan (single-range or multi-range).
+    if (eval.best_single.has_value()) {
+      auto& single = *eval.best_single;
+      const bool shrink_zero_cols = zero_output_cols &&
+                                    required_order.Empty() &&
+                                    single.residual_predicate == nullptr;
+      const std::vector<uint32_t> empty_cols;
+      const std::vector<ColumnSchema> empty_schema;
+      const std::vector<ColumnBinding> empty_bindings;
+      const auto& scan_proj_cols =
+          shrink_zero_cols ? empty_cols : get.projected_col_indices;
+      const auto& scan_schema = shrink_zero_cols ? empty_schema : get.schema;
+      const auto& scan_bindings =
+          shrink_zero_cols ? empty_bindings : get.bindings;
+
+      IndexScanSpec tuned_spec = std::move(single.spec);
+      PhysicalProperties cand_props = DeriveIndexScanProperties(
+          *get.table, tuned_spec, scan_proj_cols, scan_bindings);
+      cand_props = PropagateFilterProperties(cand_props, filter_pred);
+      bool cand_satisfies = OrderSatisfies(cand_props, required_order);
+
+      // Probe direction / single-column unique NULL-partition flips on BOTH
+      // single-range and multi-range filter index scans when `required_order`
+      // is not yet satisfied.
+      if (!required_order.Empty() && !cand_satisfies) {
+        const bool is_single_col_unique =
+            tuned_spec.index.has_value() && tuned_spec.index->is_unique &&
+            tuned_spec.index->key_columns.size() == 1;
+
+        std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
+        if (is_single_col_unique) {
+          variants.emplace_back(ScanDirection::BACKWARD, false);
+          variants.emplace_back(ScanDirection::FORWARD, false);
+          variants.emplace_back(ScanDirection::BACKWARD, true);
+          variants.emplace_back(ScanDirection::FORWARD, true);
+        } else {
+          variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
+          variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
+        }
+
+        const ScanDirection orig_dir = tuned_spec.scan_direction;
+        const std::optional<bool> orig_unf = tuned_spec.unique_nulls_first;
+        for (const auto& [dir, unf] : variants) {
+          tuned_spec.scan_direction = dir;
+          tuned_spec.unique_nulls_first = unf;
+          PhysicalProperties probe_props = DeriveIndexScanProperties(
+              *get.table, tuned_spec, scan_proj_cols, scan_bindings);
+          probe_props = PropagateFilterProperties(probe_props, filter_pred);
+          if (OrderSatisfies(probe_props, required_order)) {
+            cand_props = std::move(probe_props);
+            cand_satisfies = true;
+            break;
+          }
+        }
+        if (!cand_satisfies) {
+          tuned_spec.scan_direction = orig_dir;
+          tuned_spec.unique_nulls_first = orig_unf;
+        }
+      }
+
+      tuned_spec.is_covering = optimizer_detail::ComputeIsCovering(
+          *get.table, tuned_spec, scan_proj_cols);
+
+      auto phys_spec_res = LowerIndexScanSpec(tuned_spec, SlotMap{}, lctx);
+      if (!phys_spec_res.ok()) {
+        return phys_spec_res.status();
+      }
+
+      auto cand_scan = std::make_unique<PhysicalIndexScanNode>(
+          get.table, std::move(phys_spec_res).value(), scan_proj_cols,
+          scan_schema);
+      // Set `preserve_order` BEFORE `AnnotateNodeCost` so `CostModel` disables
+      // parallel index-scan speedup accurately when order is required.
+      cand_scan->preserve_order = (!required_order.Empty() && cand_satisfies);
+      std::unique_ptr<PhysicalPlanNode> cand_node = std::move(cand_scan);
+
+      const LogicalProperties* scan_lp =
+          (single.residual_predicate == nullptr)
+              ? LookupLogicalProps(*enclosing_filter, lctx)
+              : nullptr;
+      AnnotateNodeCost(cand_node.get(), lctx, scan_lp);
+
+      if (single.residual_predicate != nullptr) {
+        auto res_pred_res = LowerBoundExprToPhysical(
+            single.residual_predicate.get(), *get_slots, lctx);
+        if (!res_pred_res.ok()) {
+          return res_pred_res.status();
+        }
+        auto res_filter = std::make_unique<PhysicalFilterNode>(
+            std::move(res_pred_res).value(), enclosing_filter->schema,
+            std::move(cand_node));
+        AnnotateNodeCost(res_filter.get(), lctx,
+                         LookupLogicalProps(*enclosing_filter, lctx));
+        cand_node = std::move(res_filter);
+      }
+
+      const double cand_cost = ComputeEffectiveOrderedCost(
+          *cand_node, cand_satisfies, enclosing_limit_rows, lctx);
+
+      const bool always_prefer_pk =
+          single.is_pk_point && tuned_spec.ranges.size() == 1 &&
+          single.est_scan_rows <= 1.0;
+      const bool un_analyzed_prefer =
+          !eval.has_stats &&
+          (required_order.Empty() || cand_satisfies || !best_satisfies);
+
+      if (always_prefer_pk || un_analyzed_prefer || cand_cost < best_cost) {
+        best_cost = cand_cost;
+        best_satisfies = cand_satisfies;
+        winner_is_always_prefer_pk = always_prefer_pk;
+        best_plan = LoweredPlan{std::move(cand_node), std::move(cand_props)};
+      }
+    }
+
+    // Candidate 2b: Best multi-index scan (`BITMAP_OR` / `BITMAP_AND`),
+    // competing strictly against `min(best_cost, seq_eff_cost)` and skipped
+    // when a single-row PK point lookup already won.
+    if (eval.best_multi.has_value() && !winner_is_always_prefer_pk) {
+      auto& multi = *eval.best_multi;
+      const bool shrink_zero_cols = zero_output_cols &&
+                                    required_order.Empty() &&
+                                    multi.residual_predicate == nullptr;
+      const std::vector<uint32_t> empty_cols;
+      const std::vector<ColumnSchema> empty_schema;
+      const std::vector<ColumnBinding> empty_bindings;
+      const auto& scan_proj_cols =
+          shrink_zero_cols ? empty_cols : get.projected_col_indices;
+      const auto& scan_schema = shrink_zero_cols ? empty_schema : get.schema;
+      const auto& scan_bindings =
+          shrink_zero_cols ? empty_bindings : get.bindings;
+
+      const SlotMap empty_slots;
+      std::vector<PhysicalIndexScanSpec> phys_branches;
+      phys_branches.reserve(multi.branches.size());
+      for (const IndexScanSpec& br : multi.branches) {
+        auto br_res = LowerIndexScanSpec(br, empty_slots, lctx);
+        if (!br_res.ok()) {
+          return br_res.status();
+        }
+        phys_branches.push_back(std::move(br_res).value());
+      }
+
+      // Lower `fallback_predicate` against FULL base-table column slots
+      // `{get.table_index, col_idx} -> col_idx`, NOT `scan_proj_cols`, so
+      // `work_mem` SeqScan fallback works even on zero-column `COUNT(*)`.
+      std::unique_ptr<PhysicalExpr> phys_fallback;
+      if (multi.fallback_predicate != nullptr) {
+        SlotMap full_table_slots;
+        full_table_slots.reserve(get.table->columns.size());
+        for (uint32_t c = 0;
+             c < static_cast<uint32_t>(get.table->columns.size()); ++c) {
+          full_table_slots.emplace(ColumnBinding{get.table_index, c}, c);
+        }
+        auto fb_res = LowerBoundExprToPhysical(multi.fallback_predicate.get(),
+                                               full_table_slots, lctx);
+        if (!fb_res.ok()) {
+          return fb_res.status();
+        }
+        phys_fallback = std::move(fb_res).value();
+      }
+
+      PhysicalProperties cand_props = DeriveMultiIndexScanProperties(
+          *get.table, scan_proj_cols, scan_bindings);
+      cand_props = PropagateFilterProperties(cand_props, filter_pred);
+      const bool cand_satisfies = OrderSatisfies(cand_props, required_order);
+
+      auto multi_scan = std::make_unique<PhysicalMultiIndexScanNode>(
+          get.table, multi.combine_op, std::move(phys_branches), scan_proj_cols,
+          scan_schema, std::move(phys_fallback));
+      std::unique_ptr<PhysicalPlanNode> cand_node = std::move(multi_scan);
+
+      const LogicalProperties* scan_lp =
+          (multi.residual_predicate == nullptr)
+              ? LookupLogicalProps(*enclosing_filter, lctx)
+              : nullptr;
+      AnnotateNodeCost(cand_node.get(), lctx, scan_lp);
+
+      if (multi.residual_predicate != nullptr) {
+        auto res_pred_res = LowerBoundExprToPhysical(
+            multi.residual_predicate.get(), *get_slots, lctx);
+        if (!res_pred_res.ok()) {
+          return res_pred_res.status();
+        }
+        auto res_filter = std::make_unique<PhysicalFilterNode>(
+            std::move(res_pred_res).value(), enclosing_filter->schema,
+            std::move(cand_node));
+        AnnotateNodeCost(res_filter.get(), lctx,
+                         LookupLogicalProps(*enclosing_filter, lctx));
+        cand_node = std::move(res_filter);
+      }
+
+      const double cand_cost = ComputeEffectiveOrderedCost(
+          *cand_node, cand_satisfies, enclosing_limit_rows, lctx);
+      if (cand_cost < std::min(best_cost, seq_eff_cost)) {
+        best_cost = cand_cost;
+        best_satisfies = cand_satisfies;
+        best_plan = LoweredPlan{std::move(cand_node), std::move(cand_props)};
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Candidate 3: Order-Driven `PhysicalIndexScanNode`
+  // ---------------------------------------------------------------------------
+  // Skip when a single-row PK point lookup already won, no order is requested,
+  // or the current winner already satisfies `required_order` while
+  // `enable_seqscan` is ON.
+  if (winner_is_always_prefer_pk || required_order.Empty() ||
+      (best_satisfies && toggles.enable_seqscan)) {
+    return best_plan;
+  }
 
   // Collect candidate access paths: explicit Primary Key + snapshot-visible
   // secondary indexes (`created_commit_ts <= snapshot_read_ts`).
@@ -2204,6 +2438,25 @@ Result<std::unique_ptr<PhysicalPlanNode>> PhysicalOptimizer::Optimize(
   if (ctx.config.toggles.enable_runtime_filter) {
     physical_opt_detail::AttachRuntimeFilters(root.get());
   }
+
+  // Record `multi_index_scans_selected` strictly from the final committed
+  // physical root so discarded probe branches never pollute optimizer stats.
+  if (ctx.stats != nullptr && root != nullptr) {
+    auto count_multi = [](const auto& self,
+                          const PhysicalPlanNode* node) noexcept -> uint32_t {
+      if (node == nullptr) {
+        return 0;
+      }
+      uint32_t total =
+          (node->kind == PhysicalPlanKind::MULTI_INDEX_SCAN) ? 1u : 0u;
+      for (const auto& ch : node->children) {
+        total += self(self, ch.get());
+      }
+      return total;
+    };
+    ctx.stats->multi_index_scans_selected += count_multi(count_multi, root.get());
+  }
+
   return root;
 }
 

@@ -1561,10 +1561,6 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
         get.projected_col_indices, get.schema, get.table_index,
         std::move(carried_checks), std::move(best_multi->fallback_predicate));
 
-    if (ctx.stats != nullptr) {
-      ++ctx.stats->multi_index_scans_selected;
-    }
-
     std::vector<std::unique_ptr<BoundExpr>> residual;
     for (size_t i = 0; i < conjuncts.size(); ++i) {
       if (!best_multi->consumed[i]) {

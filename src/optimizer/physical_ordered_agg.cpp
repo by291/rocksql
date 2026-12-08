@@ -874,8 +874,7 @@ Result<LoweredPlan> OptimizeAggregateNode(
        OrderSatisfies(base_sa_props, required_order)) &&
       base_seq_penalty == 0.0;
   if (!child_req.Empty() && !base_already_satisfies_both &&
-      toggles.enable_indexscan &&
-      CanProbeOrderedChild(agg.children[0].get(), lctx)) {
+      toggles.enable_indexscan) {
     // Under an enclosing `LIMIT K` on output groups, estimate the expected
     // child input rows needed to produce `K` groups so leaf index scans price
     // streaming early-stop accurately.
@@ -887,35 +886,47 @@ Result<LoweredPlan> OptimizeAggregateNode(
       est_child_fetch = std::max(1.0, base_ch_est.rows * frac);
     }
 
-    auto probed_res = LowerLogicalNode(*agg.children[0], child_req,
-                                       est_child_fetch, lctx);
-    if (!probed_res.ok()) {
-      return probed_res.status();
-    }
-    if (GroupByOrderSatisfied(probed_res.value().props, agg.group_by)) {
-      auto sa_exprs_res = resolve_gb_and_aggs();
-      if (!sa_exprs_res.ok()) {
-        return sa_exprs_res.status();
-      }
-      auto sa_node = std::make_unique<PhysicalStreamAggNode>(
-          std::move(sa_exprs_res.value().first),
-          std::move(sa_exprs_res.value().second), agg.schema,
-          std::move(probed_res.value().node));
-      AnnotateNodeCost(sa_node.get(), lctx, LookupLogicalProps(agg, lctx));
+    const planner_detail::OrderProbeKey probe_key{
+        agg.children[0].get(), child_req, est_child_fetch.value_or(-1.0)};
+    const bool probe_cached_failed =
+        (lctx.failed_order_probes != nullptr &&
+         lctx.failed_order_probes->contains(probe_key));
 
-      PhysicalProperties sa_props =
-          PropagateStreamAggProperties(probed_res.value().props, agg);
-      const bool satisfies_req =
-          required_order.Empty() || OrderSatisfies(sa_props, required_order);
-      const double sa_cost =
-          ComputeEffectiveOrderedCost(*sa_node, satisfies_req,
-                                      enclosing_limit_rows, lctx) +
-          seqscan_penalty(sa_node->children[0].get());
-      if (sa_cost < best_cost) {
-        best_cost = sa_cost;
-        winner = AggWinner::STREAM_ON_PROBED;
-        winner_props = std::move(sa_props);
-        probed_stream_node = std::move(sa_node);
+    if (!probe_cached_failed &&
+        CanProbeOrderedChild(agg.children[0].get(), lctx)) {
+      auto probed_res = LowerLogicalNode(*agg.children[0], child_req,
+                                         est_child_fetch, lctx);
+      if (!probed_res.ok()) {
+        return probed_res.status();
+      }
+      if (GroupByOrderSatisfied(probed_res.value().props, agg.group_by)) {
+        auto sa_exprs_res = resolve_gb_and_aggs();
+        if (!sa_exprs_res.ok()) {
+          return sa_exprs_res.status();
+        }
+        auto sa_node = std::make_unique<PhysicalStreamAggNode>(
+            std::move(sa_exprs_res.value().first),
+            std::move(sa_exprs_res.value().second), agg.schema,
+            std::move(probed_res.value().node));
+        AnnotateNodeCost(sa_node.get(), lctx, LookupLogicalProps(agg, lctx));
+
+        PhysicalProperties sa_props =
+            PropagateStreamAggProperties(probed_res.value().props, agg);
+        const bool satisfies_req =
+            required_order.Empty() || OrderSatisfies(sa_props, required_order);
+        const double sa_cost =
+            ComputeEffectiveOrderedCost(*sa_node, satisfies_req,
+                                        enclosing_limit_rows, lctx) +
+            seqscan_penalty(sa_node->children[0].get());
+        if (sa_cost < best_cost) {
+          best_cost = sa_cost;
+          winner = AggWinner::STREAM_ON_PROBED;
+          winner_props = std::move(sa_props);
+          probed_stream_node = std::move(sa_node);
+        }
+      } else if (lctx.failed_order_probes != nullptr &&
+                 !OrderSatisfies(probed_res.value().props, child_req)) {
+        lctx.failed_order_probes->emplace(probe_key);
       }
     }
   }
@@ -1133,8 +1144,7 @@ Result<LoweredPlan> OptimizeDistinctNode(
        OrderSatisfies(baseline_props, required_order)) &&
       base_seq_penalty == 0.0;
   if (!child_req.Empty() && !base_already_satisfies_both &&
-      toggles.enable_indexscan &&
-      CanProbeOrderedChild(dist.children[0].get(), lctx)) {
+      toggles.enable_indexscan) {
     std::optional<double> est_child_fetch;
     if (enclosing_limit_rows.has_value() && hash_dist->estimated_rows > 0.0 &&
         base_ch_est.rows > 0.0) {
@@ -1143,29 +1153,41 @@ Result<LoweredPlan> OptimizeDistinctNode(
       est_child_fetch = std::max(1.0, base_ch_est.rows * frac);
     }
 
-    auto probed_res = LowerLogicalNode(*dist.children[0], child_req,
-                                       est_child_fetch, lctx);
-    if (!probed_res.ok()) {
-      return probed_res.status();
-    }
-    if (DistinctOrderSatisfied(probed_res.value().props, dist.bindings)) {
-      auto sd_node = std::make_unique<PhysicalSortedDistinctNode>(
-          std::move(probed_res.value().node));
-      AnnotateNodeCost(sd_node.get(), lctx, LookupLogicalProps(dist, lctx));
+    const planner_detail::OrderProbeKey probe_key{
+        dist.children[0].get(), child_req, est_child_fetch.value_or(-1.0)};
+    const bool probe_cached_failed =
+        (lctx.failed_order_probes != nullptr &&
+         lctx.failed_order_probes->contains(probe_key));
 
-      PhysicalProperties sd_props =
-          PropagateSortedDistinctProperties(probed_res.value().props);
-      const bool satisfies_req =
-          required_order.Empty() || OrderSatisfies(sd_props, required_order);
-      const double sd_cost =
-          ComputeEffectiveOrderedCost(*sd_node, satisfies_req,
-                                      enclosing_limit_rows, lctx) +
-          seqscan_penalty(sd_node->children[0].get());
-      if (sd_cost < best_cost) {
-        best_cost = sd_cost;
-        winner = DistinctWinner::SORTED_ON_PROBED;
-        winner_props = std::move(sd_props);
-        probed_sd_node = std::move(sd_node);
+    if (!probe_cached_failed &&
+        CanProbeOrderedChild(dist.children[0].get(), lctx)) {
+      auto probed_res = LowerLogicalNode(*dist.children[0], child_req,
+                                         est_child_fetch, lctx);
+      if (!probed_res.ok()) {
+        return probed_res.status();
+      }
+      if (DistinctOrderSatisfied(probed_res.value().props, dist.bindings)) {
+        auto sd_node = std::make_unique<PhysicalSortedDistinctNode>(
+            std::move(probed_res.value().node));
+        AnnotateNodeCost(sd_node.get(), lctx, LookupLogicalProps(dist, lctx));
+
+        PhysicalProperties sd_props =
+            PropagateSortedDistinctProperties(probed_res.value().props);
+        const bool satisfies_req =
+            required_order.Empty() || OrderSatisfies(sd_props, required_order);
+        const double sd_cost =
+            ComputeEffectiveOrderedCost(*sd_node, satisfies_req,
+                                        enclosing_limit_rows, lctx) +
+            seqscan_penalty(sd_node->children[0].get());
+        if (sd_cost < best_cost) {
+          best_cost = sd_cost;
+          winner = DistinctWinner::SORTED_ON_PROBED;
+          winner_props = std::move(sd_props);
+          probed_sd_node = std::move(sd_node);
+        }
+      } else if (lctx.failed_order_probes != nullptr &&
+                 !OrderSatisfies(probed_res.value().props, child_req)) {
+        lctx.failed_order_probes->emplace(probe_key);
       }
     }
   }
