@@ -1,7 +1,7 @@
 # Phase 7 Wave 5b Design Spec: Unified `CostModel`, Shared `LogicalProperties` Cardinality & Dual-Format HTAP `StorageAccessPath`
 
 - **Date**: 2026-12-08
-- **Status**: Ready for Approval (Builder-Reviewed — all 11 findings integrated)
+- **Status**: Completed (2026-12-08)
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R5` (part 2 — unified logical/physical `CostModel` & zero post-hoc `estimated_rows` patching), `R12` (part 1 — `StorageFormat` & `StorageAccessPath` HTAP extensibility seam)
 - **Predecessor**: [Wave 5a](2026-12-08-p7-w5a-optimizer-infra-value-domain-expr-properties-design.md) (`Completed`, `0e93631`)
@@ -387,3 +387,14 @@ Add **Rule `2y`** to `scripts/check_layer_deps.py`:
    - **Gate 2**: `cmake --build --preset default -j8` (`0` warnings) + `ctest --preset default -LE e2e --output-on-failure -j4` (100% PASS) + `ctest --preset default -L e2e --output-on-failure` (100% PASS).
    - **Gate 3**: `cmake --build --preset asan-ubsan -j8` (`0` warnings) + `ctest --preset asan-ubsan -L "frontend_opt|engine_unit" --output-on-failure -j4` (0 ASan/UBSan errors, 0 leaks).
    - **Gate 4**: `cmake --build --preset tsan -j8` (`0` warnings) + `ctest --preset tsan -L "frontend_opt|execution" --output-on-failure -j4` (0 data races).
+
+---
+
+## 5. Verification Summary
+
+- **Commits**: `bf1ef19` (retire `EstimateLegacyRangeFraction`, `EstimateLimitRowsLocal`, dead physical overload), `5d5ea9f` (`StorageFormat`, `TableCatalogEntry::storage_format` Protobuf tag 18, `StorageAccessPath`, `EstimateProjectedColumnsWidthBytes`, `EstimateAccessPathCost`, `[columnar]` EXPLAIN), `41aa663` (unified `EstimateRangeJoinCost`, `EstimatePartitionedTopNCost`, shared physical join selectivity/cardinality helpers, `EstimateLogicalPlan(JOIN)` `known_empty` clamp), `67912dc` (`LogicalProperties`-driven `EstimatePhysicalNode`/`AnnotateNodeCost`/`AnnotateInljInnerScanCost`, zero post-hoc `estimated_*` patching, unconditional root `Derive(logical)` pre-warming), `1a07894` (Rule `2y` in `scripts/check_layer_deps.py`), `32944f6` (whole-branch review fixes: projected INLJ inner width, pre-pruning columnar seq needed columns, tightened Rule `2y` regexes).
+- **Whole-Branch Adversarial Review**: 0 Critical, 2 Important + 1 Minor — all 3 resolved in `32944f6` prior to running final verification gates.
+- **Gate 1 (`check_layer_deps.py`)**: Rules `2a`–`2y` PASS, 0 module SCCs (173 headers, 200 TUs).
+- **Gate 2 (`default`)**: `0` warnings; `905/905` non-E2E tests PASS (100%); `1/1` (`e2e_pytest`) E2E suite PASS (100%).
+- **Gate 3 (`asan-ubsan`)**: `0` warnings; `266/266` `frontend_opt|engine_unit` tests PASS (0 ASan/UBSan errors, 0 leaks).
+- **Gate 4 (`tsan`)**: `0` warnings; `148/148` `frontend_opt|execution` tests PASS (0 data races).
