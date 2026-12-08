@@ -43,8 +43,7 @@ bool IsRfEligibleBaseLeaf(const LogicalPlanNode* node) noexcept {
     }
     node = filt.children[0].get();
   }
-  return node != nullptr && (node->kind == LogicalPlanKind::GET ||
-                             node->kind == LogicalPlanKind::INDEX_SCAN);
+  return node != nullptr && node->kind == LogicalPlanKind::GET;
 }
 
 // Counts leaves in the contiguous hypergraph-eligible join region rooted at

@@ -1,31 +1,25 @@
 // =============================================================================
-// optimizer/column_pruning.cpp — Multi-Table Column Pruning & Covering Flags
+// optimizer/column_pruning.cpp — Multi-Table Column Pruning
 // =============================================================================
 //
-// Implements Pass 6 (`PruneColumnsInPlan` + `FinalizeCoveringFlags`):
-//   1. `PruneColumnsInPlan`: walks the logical plan top-down tracking the set
-//      of `needed_bindings` (`ankerl::unordered_dense::set<ColumnBinding>`) at each
-//      operator boundary, compacting scan outputs (`LogicalGet`,
-//      `LogicalVirtualScan`, `LogicalIndexScan`) and derived
-//      `LogicalSubquery(LogicalProjection)` boundaries directly by binding
-//      membership. Because every logical expression references columns by
-//      stable `ColumnBinding`, pruning requires ZERO upward `old_to_new`
-//      permutations and ZERO parent expression or `LockRows` remapping.
-//      Invariants:
-//        - `UPDATE` / `DELETE` set `preserve_all = true` down the target side
-//          so physical DML operators receive full table schemas (including
-//          hidden `_rowid`), while `SEMI` / `ANTI` right children still prune
-//          to join condition columns only.
-//        - `DISTINCT` and `UNION` preserve all child columns to keep set
-//          deduplication and arm-alignment schemas intact.
-//        - `LOCK_ROWS` retains every target table's `pk_col_bindings` alongside
-//          upstream needed bindings so `PhysicalLockRows` always receives the
-//          required row-lock keys even when PK / `_rowid` is absent from
-//          `SELECT`.
-//   2. `FinalizeCoveringFlags`: recomputes `IndexScanSpec::is_covering` via
-//      `optimizer_detail::ComputeIsCovering` AFTER pruning has dropped unused
-//      base columns, turning previously non-covering index scans covering when
-//      only indexed/PK columns survive.
+// Implements Stage 4 (`PruneColumnsInPlan`):
+//   Walks the pure logical plan top-down tracking the set of `needed_bindings`
+//   (`ankerl::unordered_dense::set<ColumnBinding>`) at each operator boundary,
+//   compacting scan outputs (`LogicalGet`, `LogicalVirtualScan`) and derived
+//   `LogicalSubquery(LogicalProjection)` boundaries directly by binding
+//   membership. Because every logical expression references columns by stable
+//   `ColumnBinding`, pruning requires ZERO upward `old_to_new` permutations and
+//   ZERO parent expression or `LockRows` remapping.
+//   Invariants:
+//     - `UPDATE` / `DELETE` set `preserve_all = true` down the target side so
+//       physical DML operators receive full table schemas (including hidden
+//       `_rowid`), while `SEMI` / `ANTI` right children still prune to join
+//       condition columns only.
+//     - `DISTINCT` and `UNION` preserve all child columns to keep set
+//       deduplication and arm-alignment schemas intact.
+//     - `LOCK_ROWS` retains every target table's `pk_col_bindings` alongside
+//       upstream needed bindings so `PhysicalLockRows` always receives the
+//       required row-lock keys even when PK / `_rowid` is absent from `SELECT`.
 // =============================================================================
 
 #include "optimizer/optimizer.hpp"
@@ -124,19 +118,6 @@ void ShrinkCteScansInConsumer(LogicalPlanNode* node, uint64_t cte_id,
       }
       return;
     }
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(*node);
-      if (inlj.children.size() >= 2 && inlj.children[0] != nullptr &&
-          inlj.children[1] != nullptr) {
-        inlj.schema = LogicalIndexNestedLoopJoin::InljOutputSchema(
-            inlj.join_type, inlj.output_outer_first, inlj.children[0]->schema,
-            inlj.children[1]->schema);
-        inlj.bindings = LogicalIndexNestedLoopJoin::InljOutputBindings(
-            inlj.join_type, inlj.output_outer_first, inlj.children[0]->bindings,
-            inlj.children[1]->bindings);
-      }
-      return;
-    }
     case LogicalPlanKind::WINDOW: {
       auto& win = static_cast<LogicalWindow&>(*node);
       if (!win.children.empty() && win.children[0] != nullptr) {
@@ -188,8 +169,6 @@ struct ColumnPruner {
     switch (node->kind) {
       case LogicalPlanKind::GET:
       case LogicalPlanKind::VIRTUAL_SCAN:
-      case LogicalPlanKind::INDEX_SCAN:
-      case LogicalPlanKind::MULTI_INDEX_SCAN:
       case LogicalPlanKind::TABLE_FUNC:
       case LogicalPlanKind::VALUES:
       case LogicalPlanKind::WORK_TABLE_SCAN:
@@ -209,7 +188,6 @@ struct ColumnPruner {
 
       case LogicalPlanKind::JOIN:
       case LogicalPlanKind::DEPENDENT_JOIN:
-      case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
         PruneJoinOrDependentJoinNode(node, needed_bindings, preserve_all);
         return;
 
@@ -231,16 +209,14 @@ struct ColumnPruner {
     }
   }
 
-  // Prunes leaf scans (`GET`, `INDEX_SCAN`, `MULTI_INDEX_SCAN`, `VIRTUAL_SCAN`),
-  // CTE boundaries (`CTE_ANCHOR`/`CTE_SCAN`), and multi-branch set operations.
+  // Prunes leaf scans (`GET`, `VIRTUAL_SCAN`), CTE boundaries
+  // (`CTE_ANCHOR`/`CTE_SCAN`), and multi-branch set operations.
   void PruneScanOrCteNode(LogicalPlanNode* node,
                     const ankerl::unordered_dense::set<ColumnBinding>& needed_bindings,
                     bool preserve_all) {
     switch (node->kind) {
     case LogicalPlanKind::GET:
-    case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN:
-    case LogicalPlanKind::MULTI_INDEX_SCAN: {
+    case LogicalPlanKind::VIRTUAL_SCAN: {
       if (preserve_all) {
         return;
       }
@@ -248,19 +224,9 @@ struct ColumnPruner {
       std::vector<uint32_t>* projected_cols = nullptr;
       if (node->kind == LogicalPlanKind::GET) {
         projected_cols = &static_cast<LogicalGet&>(*node).projected_col_indices;
-      } else if (node->kind == LogicalPlanKind::VIRTUAL_SCAN) {
+      } else {
         projected_cols =
             &static_cast<LogicalVirtualScan&>(*node).projected_col_indices;
-      } else if (node->kind == LogicalPlanKind::INDEX_SCAN) {
-        projected_cols =
-            &static_cast<LogicalIndexScan&>(*node).projected_col_indices;
-      } else {
-        // Note: `fallback_predicate` is resolved against full base-table
-        // column slots during lowering, so we intentionally do NOT add its
-        // referenced columns to `projected_col_indices` (preserving zero-col
-        // `COUNT(*)`).
-        projected_cols =
-            &static_cast<LogicalMultiIndexScan&>(*node).projected_col_indices;
       }
 
       const size_t prev_width = projected_cols->size();
@@ -672,82 +638,6 @@ struct ColumnPruner {
       return;
     }
 
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(*node);
-      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
-          inlj.children[1] == nullptr) {
-        return;
-      }
-
-      const ankerl::unordered_dense::set<ColumnBinding> outer_avail(
-          inlj.children[0]->bindings.begin(), inlj.children[0]->bindings.end());
-      const ankerl::unordered_dense::set<ColumnBinding> inner_avail(
-          inlj.children[1]->bindings.begin(), inlj.children[1]->bindings.end());
-      const bool is_semi_anti = (inlj.join_type == JoinType::SEMI ||
-                                 inlj.join_type == JoinType::ANTI);
-
-      ankerl::unordered_dense::set<ColumnBinding> outer_needed;
-      ankerl::unordered_dense::set<ColumnBinding> inner_needed;
-
-      auto add_bindings = [&](const ankerl::unordered_dense::set<ColumnBinding>& refs) {
-        for (const ColumnBinding& b : refs) {
-          if (outer_avail.contains(b)) {
-            outer_needed.insert(b);
-          } else if (inner_avail.contains(b)) {
-            inner_needed.insert(b);
-          }
-        }
-      };
-
-      if (preserve_all) {
-        outer_needed = outer_avail;
-        if (!is_semi_anti) {
-          inner_needed = inner_avail;
-        }
-      } else {
-        add_bindings(needed_bindings);
-      }
-
-      // Retain every outer binding referenced by the inner index lookup spec,
-      // plus every binding referenced by `inner_residual_filter` or
-      // `residual_condition`.
-      ankerl::unordered_dense::set<ColumnBinding> expr_bindings;
-      if (inlj.children[1]->kind == LogicalPlanKind::INDEX_SCAN) {
-        const auto& inner_scan =
-            static_cast<const LogicalIndexScan&>(*inlj.children[1]);
-        for (const IndexScanRange& rng : inner_scan.spec.ranges) {
-          for (const auto& e : rng.eq_prefix_exprs) {
-            CollectReferencedBindings(e.get(), &expr_bindings);
-          }
-          if (rng.range_low.has_value()) {
-            CollectReferencedBindings(rng.range_low->expr.get(), &expr_bindings);
-          }
-          if (rng.range_high.has_value()) {
-            CollectReferencedBindings(rng.range_high->expr.get(),
-                                      &expr_bindings);
-          }
-        }
-      }
-      CollectReferencedBindings(inlj.inner_residual_filter.get(),
-                                &expr_bindings);
-      CollectReferencedBindings(inlj.residual_condition.get(), &expr_bindings);
-      add_bindings(expr_bindings);
-
-      PruneSubtree(inlj.children[0].get(), outer_needed, preserve_all);
-      // For `SEMI`/`ANTI` without residual inner columns, `inner_needed` is
-      // empty so `FinalizeCoveringFlags` upgrades secondary probes to covering!
-      PruneSubtree(inlj.children[1].get(), inner_needed,
-                   is_semi_anti ? false : preserve_all);
-
-      inlj.schema = LogicalIndexNestedLoopJoin::InljOutputSchema(
-          inlj.join_type, inlj.output_outer_first, inlj.children[0]->schema,
-          inlj.children[1]->schema);
-      inlj.bindings = LogicalIndexNestedLoopJoin::InljOutputBindings(
-          inlj.join_type, inlj.output_outer_first, inlj.children[0]->bindings,
-          inlj.children[1]->bindings);
-      return;
-    }
-
       default:
         return;
     }
@@ -1083,24 +973,6 @@ void PruneColumnsInPlan(LogicalPlanNode* root, const CatalogView& catalog) {
                                                 root->bindings.end());
   ColumnPruner pruner{catalog, {}};
   pruner.PruneSubtree(root, root_needed, /*preserve_all=*/false);
-}
-
-void FinalizeCoveringFlags(LogicalPlanNode* node) {
-  if (node == nullptr) {
-    return;
-  }
-
-  for (auto& child : node->children) {
-    FinalizeCoveringFlags(child.get());
-  }
-
-  if (node->kind == LogicalPlanKind::INDEX_SCAN) {
-    auto& scan = static_cast<LogicalIndexScan&>(*node);
-    if (scan.table != nullptr) {
-      scan.spec.is_covering = optimizer_detail::ComputeIsCovering(
-          *scan.table, scan.spec, scan.projected_col_indices);
-    }
-  }
 }
 
 }  // namespace rocksql

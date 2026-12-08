@@ -160,14 +160,11 @@ class Optimizer {
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 
-[[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
-
 // Stage 3 pre-join-order rewrite upgrading large homogeneous constant
 // `IN (...)` (`OR` of `=`) and `NOT IN (...)` (`AND` of `<>`) chains into
 // `LogicalJoin(SEMI/ANTI, ..., LogicalValues)` when `enable_hashjoin` is on
 // (preserving index-eligible `IN` lists `<= kMaxIndexOrBranches` for
-// `SelectIndexesInPlan`).
+// `PhysicalOptimizer`).
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> RewriteLargeInListsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 
@@ -193,7 +190,6 @@ CollectBoundStatementTables(const BoundStatement& stmt);
 
 void PruneColumnsInPlan(LogicalPlanNode* root,
                         const CatalogView& catalog = {});
-void FinalizeCoveringFlags(LogicalPlanNode* node);
 
 // -----------------------------------------------------------------------------
 // Order-Driven Index Scan Candidate Synthesis (Physical Planner)

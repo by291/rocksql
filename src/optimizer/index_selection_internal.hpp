@@ -132,15 +132,4 @@ struct InljCandidateResult {
     const OptimizerContext& ctx,
     std::optional<double> override_out_rows = std::nullopt);
 
-// Compares the CBO cost of `join_owner` (already index-selected on both sides)
-// against eligible INLJ orientations using pre-Pass-5 inner snapshots, and
-// returns a `LogicalIndexNestedLoopJoin` when INLJ wins (or `nullptr` if the
-// baseline join should be kept).
-[[nodiscard]] std::unique_ptr<LogicalPlanNode> TrySelectInljForJoin(
-    LogicalJoin& join_owner, const std::optional<InljInnerSnapshot>& left_snap,
-    const std::optional<InljInnerSnapshot>& right_snap,
-    const ankerl::unordered_dense::set<ColumnBinding>* parent_needed_bindings,
-    bool preserve_all_columns, bool is_semi_anti_mark,
-    const OptimizerContext& ctx);
-
 }  // namespace rocksql::index_selection_detail

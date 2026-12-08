@@ -22,13 +22,12 @@
 //     leading equi-join keys. Each DP entry tracks a bitmask of ALL satisfied
 //     interesting orders so a 1-column order never prunes a 2-column composite
 //     order.
-//   - Base Leaf Access-Path Seeding & Stage 3 Alignment: evaluates PK-ordered
-//     `SeqScan` alongside order-providing `FORWARD`/`BACKWARD` `IndexScan`s
-//     via `BuildIndexCandidateForOrder`, competing `HashJoin`, `MergeJoin`,
-//     `INLJ`, and `NestedLoopJoin`, and sets `LogicalGet::prefer_pk_order` /
-//     `LogicalJoin::order_hint` (or materializes ordered `LogicalIndexScan`)
-//     when the winning root relies on that order so Stage 3
-//     (`SelectIndexesInPlan`) never overrides DPhyp's order-preserving choice.
+//   - Base Leaf Access-Path Seeding: evaluates PK-ordered `SeqScan` alongside
+//     order-providing `FORWARD`/`BACKWARD` `IndexScan`s via zero-allocation
+//     `StorageAccessPath` costing, competing `HashJoin`, `MergeJoin`, `INLJ`,
+//     and `NestedLoopJoin`, and emits strictly pure logical IR (`LogicalGet`,
+//     `LogicalFilter`, `LogicalJoin`) with zero physical hints for
+//     `PhysicalOptimizer` to lower holistically.
 //   - Graceful Fallback (`n > 20` or `csg_cmp_count > max_dphyp_csg_cmp_pairs`):
 //     runs GOO (Greedy Operator Ordering) + Linearized DP (`O(n^3)`) reusing
 //     the exact same Pareto frontier and CD-C conflict validator.
@@ -442,15 +441,6 @@ PhysicalProperties DeriveExistingLeafProperties(const LogicalPlanNode* node) {
   }
   if (node->kind == LogicalPlanKind::GET) {
     return DeriveSeqScanProperties(static_cast<const LogicalGet&>(*node));
-  }
-  if (node->kind == LogicalPlanKind::INDEX_SCAN) {
-    const auto& iscan = static_cast<const LogicalIndexScan&>(*node);
-    if (iscan.table != nullptr) {
-      return DeriveIndexScanProperties(*iscan.table, iscan.spec,
-                                       iscan.projected_col_indices,
-                                       iscan.bindings);
-    }
-    return {};
   }
   if (node->kind == LogicalPlanKind::FILTER && !node->children.empty() &&
       node->children[0] != nullptr) {
@@ -992,9 +982,9 @@ struct HypergraphDpSolver {
             }
 
             // Zero-allocation leaf index pricing via `StorageAccessPath`
-            // (eliminating per-candidate `LogicalIndexScan` +
-            // `LogicalPropertyDeriver` allocations while matching
-            // `PhysicalOptimizer`'s `preserve_order = (sat_mask != 0)` cost).
+            // (avoiding per-candidate scan node + `LogicalPropertyDeriver`
+            // allocations while matching `PhysicalOptimizer`'s
+            // `preserve_order = (sat_mask != 0)` cost).
             const std::optional<TableStats> tbl_stats =
                 ctx.catalog ? ctx.catalog.GetTableStats(tbl.table_id)
                             : std::nullopt;
@@ -2082,8 +2072,6 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
   switch (node->kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN:
-    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::CTE_SCAN:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
@@ -2228,24 +2216,6 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
         dj.bindings = LogicalJoin::JoinOutputBindings(
             dj.join_type, dj.children[0]->bindings, dj.children[1]->bindings,
             dj.mark_binding);
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(*node);
-      if (inlj.children.size() >= 2 && inlj.children[0] != nullptr &&
-          inlj.children[1] != nullptr) {
-        const OrderSpec outer_req =
-            MapRequiredOrderThroughInljOuter(inlj, required_order);
-        inlj.children[0] =
-            OptimizeNode(std::move(inlj.children[0]), outer_req, ctx);
-        inlj.schema = LogicalIndexNestedLoopJoin::InljOutputSchema(
-            inlj.join_type, inlj.output_outer_first, inlj.children[0]->schema,
-            inlj.children[1]->schema);
-        inlj.bindings = LogicalIndexNestedLoopJoin::InljOutputBindings(
-            inlj.join_type, inlj.output_outer_first, inlj.children[0]->bindings,
-            inlj.children[1]->bindings);
       }
       return node;
     }

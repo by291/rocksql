@@ -9,9 +9,9 @@
 // logical `ColumnBinding` space so `PhysicalPlanner` can:
 //
 //   1. Push required orderings (`OrderSpec`) top-down from `LogicalSort` and
-//      `PhysicalMergeJoin` candidates to leaf scans (`LogicalGet` /
-//      `LogicalIndexScan`) across `Projection`, `Subquery`, `Filter`, `Limit`,
-//      `LockRows`, and outer-preserving `IndexNestedLoopJoin`.
+//      `PhysicalMergeJoin` candidates to leaf scans (`LogicalGet`) across
+//      `Projection`, `Subquery`, `Filter`, `Limit`, `LockRows`, and
+//      outer-preserving `IndexNestedLoopJoin`.
 //   2. Derive and propagate bottom-up `PhysicalProperties` from PK-ordered
 //      `PhysicalSeqScan`, `FORWARD`/`BACKWARD` `PhysicalIndexScan` (including
 //      single-column unique `0x00`/`0x01` partition alignment and conservative
@@ -155,14 +155,9 @@ struct PhysicalProperties {
 [[nodiscard]] OrderSpec MapRequiredOrderThroughSubquery(
     const LogicalSubquery& sub, const OrderSpec& required);
 
-// Maps a parent's `required` order to the outer child of an INLJ when every
-// key in `required` references the outer child's bindings. Returns an empty
-// `OrderSpec` if any key references the inner child.
-[[nodiscard]] OrderSpec MapRequiredOrderThroughInljOuter(
-    const LogicalIndexNestedLoopJoin& inlj, const OrderSpec& required);
-
-// Pure overload mapping `required` to an INLJ outer child directly from its
-// `outer_bindings` without requiring a `LogicalIndexNestedLoopJoin` node.
+// Maps a parent's `required` order to an INLJ outer child directly from its
+// `outer_bindings` when every key references the outer child's bindings.
+// Returns an empty `OrderSpec` if any key references the inner child.
 [[nodiscard]] OrderSpec MapRequiredOrderThroughInljOuter(
     const OrderSpec& required,
     const std::vector<ColumnBinding>& outer_bindings);
@@ -177,17 +172,11 @@ struct PhysicalProperties {
 //     with all catalog `NOT NULL` and PK columns in `non_null_bindings`.
 [[nodiscard]] PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get);
 
-// Derives `PhysicalProperties` for `LogicalMultiIndexScan`: exposes PK
-// `ASC NULLS LAST` when `!table.has_hidden_rowid && !table.pk_col_indices.empty()`
-// (stopping on any pruned leading PK column), valid in both PK-merge and
-// `work_mem` SeqScan fallback modes.
-[[nodiscard]] PhysicalProperties DeriveMultiIndexScanProperties(
-    const LogicalMultiIndexScan& scan);
-
-// Pure overload deriving `MultiIndexScan` physical properties directly from
-// catalog table metadata, projected columns, and output bindings (preserving
-// PK ascending order and NOT NULL constraints without requiring a
-// `LogicalMultiIndexScan` node).
+// Derives `PhysicalProperties` for a `PhysicalMultiIndexScanNode` directly
+// from catalog table metadata, projected columns, and output bindings: exposes
+// PK `ASC NULLS LAST` when `!table.has_hidden_rowid &&
+// !table.pk_col_indices.empty()` (stopping on any pruned leading PK column),
+// valid in both PK-merge and `work_mem` SeqScan fallback modes.
 [[nodiscard]] PhysicalProperties DeriveMultiIndexScanProperties(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
@@ -226,7 +215,7 @@ struct PhysicalProperties {
 [[nodiscard]] PhysicalProperties PropagateSubqueryProperties(
     const PhysicalProperties& child_props, const LogicalSubquery& sub);
 
-// Propagates outer-child properties through `LogicalIndexNestedLoopJoin`
+// Propagates outer-child properties through a physical INLJ
 // (`INNER`/`LEFT`/`SEMI`/`ANTI`), keeping outer ordering intact and never
 // leaking nullable inner-side constants/non-NULLs or cross-side ECs.
 [[nodiscard]] PhysicalProperties PropagateInljProperties(

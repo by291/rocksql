@@ -626,16 +626,6 @@ OrderSpec MapRequiredOrderThroughInljOuter(
   return required;
 }
 
-OrderSpec MapRequiredOrderThroughInljOuter(
-    const LogicalIndexNestedLoopJoin& inlj, const OrderSpec& required) {
-  if (required.Empty() || inlj.children.empty() ||
-      inlj.children[0] == nullptr) {
-    return {};
-  }
-
-  return MapRequiredOrderThroughInljOuter(required, inlj.children[0]->bindings);
-}
-
 // =============================================================================
 // Bottom-Up Property Derivation & Propagation
 // =============================================================================
@@ -735,15 +725,6 @@ PhysicalProperties DeriveMultiIndexScanProperties(
   }
 
   return props;
-}
-
-PhysicalProperties DeriveMultiIndexScanProperties(
-    const LogicalMultiIndexScan& scan) {
-  if (scan.table == nullptr) {
-    return PhysicalProperties{};
-  }
-  return DeriveMultiIndexScanProperties(
-      *scan.table, scan.projected_col_indices, scan.bindings);
 }
 
 PhysicalProperties DeriveIndexScanProperties(

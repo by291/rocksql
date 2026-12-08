@@ -130,8 +130,8 @@ struct HyperLeaf {
   LogicalColumnStatMap stat_map;
   double row_width_bytes = 64.0;
   bool parallel_eligible = false;
-  // True iff this leaf is a `LogicalGet` or `LogicalIndexScan` (with optional
-  // non-volatile `LogicalFilter`) eligible to receive a Runtime Filter probe.
+  // True iff this leaf is a `LogicalGet` (with optional non-volatile
+  // `LogicalFilter`) eligible to receive a Runtime Filter probe.
   bool rf_eligible = false;
   double base_scan_cost = 0.0;
 };

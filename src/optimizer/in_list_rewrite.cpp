@@ -3,7 +3,8 @@
 // =============================================================================
 //
 // Stage 3 pre-join-order rewrite (`RewriteLargeInListsInPlan`) running
-// directly BEFORE `ReorderJoinsInPlan` and `SelectIndexesInPlan`:
+// directly BEFORE `ReorderJoinsInPlan` (with physical index absorption
+// deferred to `PhysicalOptimizer`):
 //
 //   1. Positive `IN` (`lhs = c1 OR lhs = c2 OR ... OR lhs = cN`):
 //      When NOT absorbable by a PK or visible secondary index multi-range scan
@@ -28,12 +29,12 @@
 //   - Respects `ctx.config.toggles.enable_hashjoin`: no-op when disabled so we
 //     never force an `O(rows * N)` NestedLoopJoin over `Values`.
 //   - Preserves sort elimination: skips rewriting a `LogicalFilter` whose
-//     direct scan child (`LogicalIndexScan` or PK/indexed `LogicalGet`) already
+//     direct scan child (`LogicalGet` via PK or visible secondary index) already
 //     satisfies an enclosing `OrderSpec` (`ORDER BY ... [LIMIT]`).
 //   - Preserves indexability & join-graph contiguity: flushes ALL safe
 //     non-rewritten conjuncts preceding the first unsafe conjunct BELOW all
 //     inserted `SEMI`/`ANTI` joins (so `WHERE u IN (1..100) AND id = 5` keeps
-//     `id = 5` directly on `LogicalGet` for `SelectIndexesInPlan`), and keeps
+//     `id = 5` directly on `LogicalGet` for `PhysicalOptimizer`), and keeps
 //     unsafe + trailing conjuncts ABOVE.
 // =============================================================================
 
@@ -147,33 +148,6 @@ bool LeafScanCanSatisfyRequiredOrder(const LogicalPlanNode* scan_node,
   }
   const BoundExpr* leaf_pred = unwrapped ? nullptr : filter_pred;
   scan_node = cur;
-
-  if (scan_node->kind == LogicalPlanKind::INDEX_SCAN) {
-    const auto& iscan = static_cast<const LogicalIndexScan&>(*scan_node);
-    if (iscan.table == nullptr) {
-      return false;
-    }
-
-    // Check forward and backward scan directions (mirroring `LowerIndexScanLeaf`).
-    for (ScanDirection dir :
-         {ScanDirection::FORWARD, ScanDirection::BACKWARD}) {
-      for (bool nulls_first : {false, true}) {
-        IndexScanSpec probe_spec = iscan.spec.Clone();
-        probe_spec.scan_direction = dir;
-        probe_spec.unique_nulls_first = nulls_first;
-        PhysicalProperties props = DeriveIndexScanProperties(
-            *iscan.table, probe_spec, iscan.projected_col_indices,
-            iscan.bindings);
-        if (leaf_pred != nullptr) {
-          props = PropagateFilterProperties(props, leaf_pred);
-        }
-        if (OrderSatisfies(props, cur_req)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
 
   if (scan_node->kind == LogicalPlanKind::GET) {
     const auto& get = static_cast<const LogicalGet&>(*scan_node);
@@ -368,7 +342,7 @@ ankerl::unordered_dense::set<uint32_t> CollectSafeEqualityPrefixCols(
   return eq_cols;
 }
 
-// Returns true iff `SelectIndexesInPlan` can absorb a positive `IN` (`OR`
+// Returns true iff `PhysicalOptimizer` can absorb a positive `IN` (`OR`
 // chain) on `lhs` with `raw_disjunct_count` branches into a multi-range
 // `IndexScan` on `child` (`LogicalGet`):
 //   1. `enable_indexscan` is enabled.
@@ -590,7 +564,7 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
   //     groups are queued as contiguous `SEMI`/`ANTI` joins, while ALL
   //     non-rewritten safe conjuncts (even those written after a rewritten `IN`
   //     conjunct, e.g., `WHERE u IN (1..100) AND id = 5`) flush BELOW the
-  //     inserted joins onto `LogicalGet` so `SelectIndexesInPlan` still sees
+  //     inserted joins onto `LogicalGet` so `PhysicalOptimizer` still sees
   //     index predicates directly on the base scan and `HypergraphBuilder`
   //     receives a contiguous join stack.
   //   - Suffix `[first_unsafe, N)`: NEVER rewritten and kept ABOVE all
@@ -821,23 +795,6 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
         if (node->children[1] != nullptr) {
           node->children[1] = RewriteRecursive(std::move(node->children[1]),
                                                required_order, ctx);
-        }
-      }
-      return node;
-    }
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(*node);
-      if (inlj.children.size() >= 2) {
-        const OrderSpec outer_req =
-            MapRequiredOrderThroughInljOuter(inlj, required_order);
-        if (inlj.children[0] != nullptr) {
-          inlj.children[0] =
-              RewriteRecursive(std::move(inlj.children[0]), outer_req, ctx);
-        }
-        if (inlj.children[1] != nullptr) {
-          inlj.children[1] =
-              RewriteRecursive(std::move(inlj.children[1]), OrderSpec{}, ctx);
         }
       }
       return node;

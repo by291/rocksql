@@ -36,8 +36,8 @@ namespace rocksql::optimizer_detail {
 
 // Maximum raw `OR`/`IN` disjunct count eligible for multi-range `IndexScan`
 // absorption (shared between `in_list_rewrite.cpp` and `index_selection.cpp`
-// so pre-join-order `RewriteLargeInListsInPlan` and `SelectIndexesInPlan`
-// agree identically on the multi-range cutoff).
+// so pre-join-order `RewriteLargeInListsInPlan` and `PhysicalOptimizer` agree
+// identically on the multi-range cutoff).
 inline constexpr size_t kMaxIndexOrBranches = 1024;
 
 // Lightweight single-pass structural summary of a logical plan tree used to

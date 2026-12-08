@@ -73,15 +73,12 @@ bool SubqueryHasSimplificationBarrier(const LogicalPlanNode* node) noexcept {
              SubqueryHasSimplificationBarrier(node->children[0].get());
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN:
-    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::CTE_SCAN:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::JOIN:
     case LogicalPlanKind::DEPENDENT_JOIN:
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
       return false;
   }
   return true;
@@ -394,7 +391,6 @@ void SimplifyRecursive(LogicalPlanNode* node,
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::RECURSIVE_UNION:
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE:
@@ -405,8 +401,6 @@ void SimplifyRecursive(LogicalPlanNode* node,
 
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN:
-    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::CTE_SCAN:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::VALUES:

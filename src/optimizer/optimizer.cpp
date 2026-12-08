@@ -30,17 +30,16 @@
 //     2. `eager_aggregation`  (`eager_aggregation.cpp`, gated on
 //                             `has_aggregate && has_join`)
 //
-//   Stage 3 — Context-Aware CBO Enumeration & Access Paths (Single Pass):
+//   Stage 3 — Pure Logical CBO Join Ordering (Single Pass):
 //     1. `in_list_rewrite` (`in_list_rewrite.cpp`, gated on `has_in_or_neq`)
 //        Runs BEFORE join reordering so large `IN`/`NOT IN` hash `SEMI`/`ANTI`
 //        joins participate in global DPhyp join ordering while index-absorbable
 //        `IN` lists (`raw_disjuncts <= kMaxIndexOrBranches` on indexed columns)
-//        are preserved for `SelectIndexesInPlan`.
+//        are preserved for `PhysicalOptimizer`.
 //     2. `join_reordering` (`join_order.cpp`, gated on `has_join`)
-//     3. `index_selection` (`index_selection.cpp`)
 //
 //   Stage 4 — Post-Optimization Cleanup (Single Pass):
-//     1. `column_pruning` (`column_pruning.cpp`) + `FinalizeCoveringFlags`
+//     1. `column_pruning` (`column_pruning.cpp`)
 // =============================================================================
 
 #include "optimizer/optimizer.hpp"
@@ -122,10 +121,6 @@ void CollectPlanFeaturesRecursive(const LogicalPlanNode* node,
     case LogicalPlanKind::DEPENDENT_JOIN:
       feat->has_join = true;
       feat->has_dependent_join = true;
-      break;
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
-      feat->has_join = true;
       break;
 
     case LogicalPlanKind::FILTER: {

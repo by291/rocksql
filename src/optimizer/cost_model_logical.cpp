@@ -865,53 +865,6 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
                           EstimateSeqScanCost(props.estimated_rows, params)};
     }
 
-    case LogicalPlanKind::INDEX_SCAN: {
-      const auto& scan = static_cast<const LogicalIndexScan&>(node);
-      if (scan.table == nullptr) {
-        return CostEstimate{1.0, params.index_seek_cost};
-      }
-      const LogicalProperties& props = deriver.Derive(node);
-      const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
-      const StorageAccessPath path = BuildIndexScanAccessPath(
-          *scan.table, scan.spec, props.estimated_rows, tbl_stats,
-          /*preserve_order=*/false);
-      return EstimateAccessPathCost(path, params,
-                                    ctx.config.max_parallel_workers);
-    }
-
-    case LogicalPlanKind::MULTI_INDEX_SCAN: {
-      const auto& scan = static_cast<const LogicalMultiIndexScan&>(node);
-      if (scan.table == nullptr) {
-        return CostEstimate{1.0, params.index_seek_cost};
-      }
-      const LogicalProperties& props = deriver.Derive(node);
-      const double base_rows = EstimateSeqScanRows(*scan.table, catalog);
-      std::vector<double> branch_rows;
-      std::vector<size_t> branch_range_counts;
-      branch_rows.reserve(scan.branches.size());
-      branch_range_counts.reserve(scan.branches.size());
-      for (const IndexScanSpec& br : scan.branches) {
-        const double bsel = EstimateIndexSpecSelectivity(
-            *scan.table, br, catalog, SelectivityConfigFrom(ctx));
-        double brows = base_rows * bsel;
-        if (br.AllPointLookups()) {
-          brows = std::min(brows, static_cast<double>(br.ranges.size()));
-        }
-        branch_rows.push_back(brows);
-        branch_range_counts.push_back(br.ranges.size());
-      }
-      const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
-      const double table_width =
-          EstimateTableRowWidthBytes(*scan.table, tbl_stats);
-      const double total_cost = EstimateMultiIndexScanCost(
-          scan.combine_op, branch_rows, branch_range_counts,
-          props.estimated_rows, scan.projected_col_indices.empty(), params,
-          table_width);
-      // PK collection + sort/merge completes before first row is emitted.
-      const double startup = total_cost * 0.5;
-      return CostEstimate{props.estimated_rows, total_cost, startup};
-    }
-
     case LogicalPlanKind::VALUES: {
       const LogicalProperties& props = deriver.Derive(node);
       return CostEstimate{props.estimated_rows, props.estimated_rows * 0.5, 0.0};
@@ -1121,44 +1074,6 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const LogicalProperties& self_props = deriver.Derive(node);
       const double cost = l_est.cost + l_est.rows * std::max(1.0, r_est.cost);
       return CostEstimate{self_props.estimated_rows, cost};
-    }
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      const auto& inlj = static_cast<const LogicalIndexNestedLoopJoin&>(node);
-      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
-          inlj.children[1] == nullptr ||
-          inlj.children[1]->kind != LogicalPlanKind::INDEX_SCAN) {
-        return CostEstimate{0.0, 0.0};
-      }
-
-      const CostEstimate outer_est =
-          EstimateLogicalPlan(*inlj.children[0], ctx);
-      const auto& inner_scan =
-          static_cast<const LogicalIndexScan&>(*inlj.children[1]);
-      if (inner_scan.table == nullptr) {
-        return outer_est;
-      }
-
-      const double per_probe_rows = EstimateInljPerProbeRows(
-          *inner_scan.table, inner_scan.spec, catalog,
-          SelectivityConfigFrom(ctx));
-      const LogicalProperties& self_props = deriver.Derive(node);
-      const bool no_extra =
-          !inner_scan.spec.index.has_value() || inner_scan.spec.is_covering;
-      const bool has_residual = inlj.inner_residual_filter != nullptr ||
-                                inlj.residual_condition != nullptr;
-      const auto inner_tbl_stats =
-          LookupTableStats(inner_scan.table.get(), catalog);
-      const double inner_table_width =
-          EstimateTableRowWidthBytes(*inner_scan.table, inner_tbl_stats);
-      const double inner_index_width = EstimateIndexKeyWidthBytes(
-          *inner_scan.table, inner_scan.spec, inner_tbl_stats);
-      const double cost = EstimateInljCost(
-          outer_est, per_probe_rows, no_extra, inner_scan.spec.ranges.size(),
-          self_props.estimated_rows, has_residual, params, inner_table_width,
-          inner_index_width);
-      return CostEstimate{self_props.estimated_rows, cost,
-                          outer_est.startup_cost};
     }
 
     case LogicalPlanKind::AGGREGATE: {
@@ -1953,16 +1868,6 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     case LogicalPlanKind::CTE_SCAN:
       return true;
 
-    case LogicalPlanKind::INDEX_SCAN: {
-      // Align logical parallel source detection with
-      // `PhysicalIndexScan::SupportsParallel()` (Phase 6.2 H5.2): small point
-      // lookup sets (`< kMinParallelIndexPointKeys`) stay strictly sequential,
-      // while wide range scans and large multi-key lookups are parallelizable.
-      const auto& scan = static_cast<const LogicalIndexScan&>(node);
-      return !(scan.spec.AllPointLookups() &&
-               scan.spec.ranges.size() < kMinParallelIndexPointKeys);
-    }
-
     case LogicalPlanKind::CTE_ANCHOR: {
       // `PipelineBuilder` compiles `children[0]` into an upstream pipeline and
       // tail-recurses into `children[1]`, placing the consumer directly in the
@@ -2052,7 +1957,6 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     }
 
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::WORK_TABLE_SCAN:
@@ -2062,7 +1966,6 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::UNION:
     case LogicalPlanKind::DEPENDENT_JOIN:
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::AGGREGATE:
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::LIMIT:

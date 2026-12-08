@@ -1479,7 +1479,6 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     case LogicalPlanKind::SET_OP:
     case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::LOCK_ROWS:
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE:
@@ -1510,8 +1509,6 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       return node;
     }
 
-    case LogicalPlanKind::INDEX_SCAN:
-    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
       return node;

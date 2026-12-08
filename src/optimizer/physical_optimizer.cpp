@@ -2,11 +2,11 @@
 // optimizer/physical_optimizer.cpp — Dedicated Physical Optimization Pass
 // =============================================================================
 //
-// Implements `PhysicalOptimizer::Optimize`, order-aware leaf scan
-// enumeration (`LowerGetLeaf`, `LowerIndexScanLeaf`), and recursive
-// `LogicalPlanNode -> PhysicalPlanNode` lowering dispatch. Join algorithm
-// competition, ordered aggregation / distinct, and Runtime Filter pushdown
-// live in `physical_join_lowering.cpp`, `physical_ordered_agg.cpp`, and
+// Implements `PhysicalOptimizer::Optimize`, unified leaf access-path
+// enumeration (`LowerGetLeaf`), and recursive `LogicalPlanNode ->
+// PhysicalPlanNode` lowering dispatch. Five-way join algorithm competition,
+// ordered aggregation / distinct, and Runtime Filter pushdown live in
+// `physical_join_lowering.cpp`, `physical_ordered_agg.cpp`, and
 // `runtime_filter_pushdown.cpp`.
 // =============================================================================
 
@@ -149,120 +149,6 @@ double ComputeEffectiveOrderedCost(
 
 namespace {
 
-// Lowers a `LogicalIndexScan` (optionally wrapped by `enclosing_filter`),
-// flipping `scan_direction` and/or single-column `unique_nulls_first` when
-// doing so satisfies `required_order` at zero additional scan cost.
-Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
-                                       const LogicalFilter* enclosing_filter,
-                                       const OrderSpec& required_order,
-                                       const LowerContext& lctx) {
-  IndexScanSpec tuned_spec = scan.spec.Clone();
-  bool preserve_order = false;
-
-  PhysicalProperties base_props;
-  if (scan.table != nullptr) {
-    base_props = DeriveIndexScanProperties(*scan.table, tuned_spec,
-                                           scan.projected_col_indices,
-                                           scan.bindings);
-  }
-
-  // If `required_order` is not yet satisfied, probe direction / single-column
-  // unique NULL-partition flips on the exact same index (preserving all bounds
-  // and identical scan cost).
-  if (!required_order.Empty() && scan.table != nullptr) {
-    PhysicalProperties check_props =
-        (enclosing_filter != nullptr)
-            ? PropagateFilterProperties(base_props,
-                                        enclosing_filter->predicate.get())
-            : base_props;
-
-    if (OrderSatisfies(check_props, required_order)) {
-      preserve_order = true;
-    } else {
-      const bool is_single_col_unique =
-          tuned_spec.index.has_value() && tuned_spec.index->is_unique &&
-          tuned_spec.index->key_columns.size() == 1;
-
-      std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
-      if (is_single_col_unique) {
-        // Prefer `unique_nulls_first = false` (non-NULL `0x01` partition first)
-        // ahead of `true` so null-rejecting filters (`WHERE u IS NOT NULL`)
-        // never scan the `0x00` NULL partition before hitting non-NULL rows!
-        variants.emplace_back(ScanDirection::BACKWARD, false);
-        variants.emplace_back(ScanDirection::FORWARD, false);
-        variants.emplace_back(ScanDirection::BACKWARD, true);
-        variants.emplace_back(ScanDirection::FORWARD, true);
-      } else {
-        variants.emplace_back(ScanDirection::BACKWARD, std::nullopt);
-        variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
-      }
-
-      const ScanDirection orig_dir = tuned_spec.scan_direction;
-      const std::optional<bool> orig_unf = tuned_spec.unique_nulls_first;
-      bool matched = false;
-
-      for (const auto& [dir, unf] : variants) {
-        tuned_spec.scan_direction = dir;
-        tuned_spec.unique_nulls_first = unf;
-        PhysicalProperties cand_props = DeriveIndexScanProperties(
-            *scan.table, tuned_spec, scan.projected_col_indices, scan.bindings);
-        PhysicalProperties cand_post =
-            (enclosing_filter != nullptr)
-                ? PropagateFilterProperties(cand_props,
-                                            enclosing_filter->predicate.get())
-                : cand_props;
-        if (OrderSatisfies(cand_post, required_order)) {
-          base_props = std::move(cand_props);
-          preserve_order = true;
-          matched = true;
-          break;
-        }
-      }
-
-      if (!matched) {
-        tuned_spec.scan_direction = orig_dir;
-        tuned_spec.unique_nulls_first = orig_unf;
-      }
-    }
-  }
-
-  auto phys_spec_res = LowerIndexScanSpec(tuned_spec, SlotMap{}, lctx);
-  if (!phys_spec_res.ok()) {
-    return phys_spec_res.status();
-  }
-
-  auto scan_node = std::make_unique<PhysicalIndexScanNode>(
-      scan.table, std::move(phys_spec_res).value(), scan.projected_col_indices,
-      scan.schema);
-  scan_node->preserve_order = preserve_order;
-  AnnotateNodeCost(scan_node.get(), lctx, LookupLogicalProps(scan, lctx));
-
-  if (enclosing_filter == nullptr) {
-    return LoweredPlan{std::move(scan_node), std::move(base_props)};
-  }
-
-  auto slots_res = BuildSlotMap(scan.bindings, "LogicalFilter");
-  if (!slots_res.ok()) {
-    return slots_res.status();
-  }
-  auto pred_res = LowerBoundExprToPhysical(enclosing_filter->predicate.get(),
-                                           slots_res.value(), lctx);
-  if (!pred_res.ok()) {
-    return pred_res.status();
-  }
-
-  auto filter_node = std::make_unique<PhysicalFilterNode>(
-      std::move(pred_res).value(), enclosing_filter->schema,
-      std::move(scan_node));
-  AnnotateNodeCost(filter_node.get(), lctx,
-                   LookupLogicalProps(*enclosing_filter, lctx));
-
-  PhysicalProperties out_props = PropagateFilterProperties(
-      base_props, enclosing_filter->predicate.get());
-  return LoweredPlan{std::move(filter_node), std::move(out_props)};
-}
-
-// Lowers a `LogicalGet` (optionally wrapped by `enclosing_filter`). When an
 // Unified leaf access-path search for `LogicalGet` (optionally wrapped by an
 // enclosing `LogicalFilter`). Competes up to four physical access paths under
 // one `(required_order, enclosing_limit_rows, zero_output_cols)` cost model:
@@ -783,52 +669,6 @@ Result<LoweredPlan> LowerLogicalNode(
       break;
     }
 
-    case LogicalPlanKind::INDEX_SCAN: {
-      return LowerIndexScanLeaf(static_cast<const LogicalIndexScan&>(logical),
-                                /*enclosing_filter=*/nullptr, required_order,
-                                lctx);
-    }
-
-    case LogicalPlanKind::MULTI_INDEX_SCAN: {
-      const auto& scan = static_cast<const LogicalMultiIndexScan&>(logical);
-      const SlotMap empty_slots;
-
-      std::vector<PhysicalIndexScanSpec> phys_branches;
-      phys_branches.reserve(scan.branches.size());
-      for (const IndexScanSpec& br : scan.branches) {
-        auto br_res = LowerIndexScanSpec(br, empty_slots, lctx);
-        if (!br_res.ok()) {
-          return br_res.status();
-        }
-        phys_branches.push_back(std::move(br_res).value());
-      }
-
-      // Lower `fallback_predicate` against FULL base-table column slots
-      // `{scan.table_index, col_idx} -> col_idx` (matching `LogicalLockRows::
-      // epq_filter_predicate`), NOT `projected_col_indices`!
-      std::unique_ptr<PhysicalExpr> phys_fallback;
-      if (scan.fallback_predicate != nullptr && scan.table != nullptr) {
-        SlotMap full_table_slots;
-        full_table_slots.reserve(scan.table->columns.size());
-        for (uint32_t c = 0;
-             c < static_cast<uint32_t>(scan.table->columns.size()); ++c) {
-          full_table_slots.emplace(ColumnBinding{scan.table_index, c}, c);
-        }
-        auto fb_res = LowerBoundExprToPhysical(scan.fallback_predicate.get(),
-                                               full_table_slots, lctx);
-        if (!fb_res.ok()) {
-          return fb_res.status();
-        }
-        phys_fallback = std::move(fb_res).value();
-      }
-
-      out_props = DeriveMultiIndexScanProperties(scan);
-      phys = std::make_unique<PhysicalMultiIndexScanNode>(
-          scan.table, scan.combine_op, std::move(phys_branches),
-          scan.projected_col_indices, scan.schema, std::move(phys_fallback));
-      break;
-    }
-
     case LogicalPlanKind::VALUES: {
       const auto& vals = static_cast<const LogicalValues&>(logical);
       const SlotMap empty_slots;
@@ -1033,18 +873,13 @@ Result<LoweredPlan> LowerLogicalNode(
                              "Planner: LogicalFilter expected 1 child");
       }
 
-      // Fuse leaf-level `Filter(Get)` and `Filter(IndexScan)` lowering so
-      // order-driven index selection sees the complete local predicate intact
-      // and prices `Filter -> IndexScan` directly under `enclosing_limit_rows`.
+      // Fuse leaf-level `Filter(Get)` lowering so unified access-path search
+      // sees the complete local predicate intact and prices `SeqScan` /
+      // `IndexScan` / `MultiIndexScan` directly under `enclosing_limit_rows`.
       if (filter.children[0]->kind == LogicalPlanKind::GET) {
         return LowerGetLeaf(static_cast<const LogicalGet&>(*filter.children[0]),
                             &filter, required_order, enclosing_limit_rows, lctx,
                             zero_output_cols);
-      }
-      if (filter.children[0]->kind == LogicalPlanKind::INDEX_SCAN) {
-        return LowerIndexScanLeaf(
-            static_cast<const LogicalIndexScan&>(*filter.children[0]), &filter,
-            required_order, lctx);
       }
 
       auto child = LowerLogicalNode(*filter.children[0], required_order,
@@ -1487,118 +1322,6 @@ Result<LoweredPlan> LowerLogicalNode(
           dj.join_type, std::move(dep_cond_res).value(), dj.schema,
           std::move(left_res.value().node), std::move(right_res.value().node),
           std::move(dep_mark_test_res).value(), dj.mark_null_aware);
-      break;
-    }
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      const auto& inlj = static_cast<const LogicalIndexNestedLoopJoin&>(logical);
-      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
-          inlj.children[1] == nullptr ||
-          inlj.children[1]->kind != LogicalPlanKind::INDEX_SCAN) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "LowerLogicalNode: LogicalIndexNestedLoopJoin requires outer and "
-            "LogicalIndexScan inner children");
-      }
-
-      const OrderSpec outer_req =
-          MapRequiredOrderThroughInljOuter(inlj, required_order);
-      const std::optional<double> outer_limit =
-          (inlj.join_type == JoinType::LEFT) ? enclosing_limit_rows
-                                             : std::nullopt;
-      auto outer_res =
-          LowerLogicalNode(*inlj.children[0], outer_req, outer_limit, lctx);
-      if (!outer_res.ok()) {
-        return outer_res.status();
-      }
-      auto outer_phys = std::move(outer_res.value().node);
-      out_props =
-          PropagateInljProperties(outer_res.value().props, inlj.join_type);
-
-      auto outer_slots_res =
-          BuildSlotMap(inlj.children[0]->bindings, "INLJ.outer");
-      if (!outer_slots_res.ok()) {
-        return outer_slots_res.status();
-      }
-      const SlotMap& outer_slots = outer_slots_res.value();
-
-      const auto& inner_logical =
-          static_cast<const LogicalIndexScan&>(*inlj.children[1]);
-      auto inner_slots_res =
-          BuildSlotMap(inner_logical.bindings, "INLJ.inner");
-      if (!inner_slots_res.ok()) {
-        return inner_slots_res.status();
-      }
-      const SlotMap& inner_slots = inner_slots_res.value();
-
-      // Lower all inner `IndexScanSpec` lookup expressions against `outer`'s
-      // `SlotMap` so `IndexNestedLoopProbeOp` can evaluate them directly on
-      // outer input chunks.
-      auto phys_spec_res =
-          LowerIndexScanSpec(inner_logical.spec, outer_slots, lctx);
-      if (!phys_spec_res.ok()) {
-        return phys_spec_res.status();
-      }
-
-      auto inner_phys = std::make_unique<PhysicalIndexScanNode>(
-          inner_logical.table, std::move(phys_spec_res).value(),
-          inner_logical.projected_col_indices, inner_logical.schema);
-      if (inner_phys->table != nullptr) {
-        const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
-            *inner_phys->table, inner_phys->spec, lctx.opt_ctx.catalog,
-            SelectivityConfigFrom(lctx.opt_ctx));
-        AnnotateInljInnerScanCost(inner_phys.get(), per_probe_rows, lctx);
-      }
-
-      // Lower `inner_residual_filter` against `inner_slots`, and lower
-      // `residual_condition` uniformly against `outer || inner` (matching
-      // `IndexNestedLoopProbeOp`'s evaluation layout regardless of
-      // `output_outer_first`).
-      auto phys_inner_filter_res = LowerBoundExprToPhysical(
-          inlj.inner_residual_filter.get(), inner_slots, lctx);
-      if (!phys_inner_filter_res.ok()) {
-        return phys_inner_filter_res.status();
-      }
-
-      std::unique_ptr<PhysicalExpr> phys_residual;
-      if (inlj.residual_condition != nullptr) {
-        std::vector<ColumnBinding> outer_inner_bindings =
-            inlj.children[0]->bindings;
-        outer_inner_bindings.insert(outer_inner_bindings.end(),
-                                    inner_logical.bindings.begin(),
-                                    inner_logical.bindings.end());
-        auto combined_slots_res =
-            BuildSlotMap(outer_inner_bindings, "INLJ.outer_inner");
-        if (!combined_slots_res.ok()) {
-          return combined_slots_res.status();
-        }
-        auto res_cond = LowerBoundExprToPhysical(
-            inlj.residual_condition.get(), combined_slots_res.value(), lctx);
-        if (!res_cond.ok()) {
-          return res_cond.status();
-        }
-        phys_residual = std::move(res_cond).value();
-      }
-
-      // Snapshot active session cost GUCs onto the physical INLJ node so AQE-2
-      // (`AdaptiveInljProbeOp`) honors custom cost parameters at runtime
-      // without depending on `src/optimizer/`.
-      const CostParameters& cp = lctx.opt_ctx.config.cost;
-      AdaptiveJoinCostSpec adaptive_cost_spec;
-      adaptive_cost_spec.default_table_rows = CostModel::kDefaultTableRows;
-      adaptive_cost_spec.seq_page_cost = cp.seq_page_cost;
-      adaptive_cost_spec.random_page_cost = cp.random_page_cost;
-      adaptive_cost_spec.index_covering_row_cost = cp.index_covering_row_cost;
-      adaptive_cost_spec.inlj_probe_setup_cost = cp.inlj_probe_setup_cost;
-      adaptive_cost_spec.hash_build_row_cost = cp.hash_build_row_cost;
-      adaptive_cost_spec.hash_probe_row_cost = cp.hash_probe_row_cost;
-      adaptive_cost_spec.spill_io_penalty = cp.spill_io_penalty;
-
-      phys = std::make_unique<PhysicalIndexNestedLoopJoinNode>(
-          inlj.join_type, inlj.output_outer_first,
-          std::move(phys_inner_filter_res).value(), std::move(phys_residual),
-          inlj.schema, std::move(outer_phys), std::move(inner_phys),
-          adaptive_cost_spec);
       break;
     }
 

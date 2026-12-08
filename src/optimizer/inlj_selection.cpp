@@ -3,8 +3,8 @@
 // =============================================================================
 //
 // Implements INLJ inner-subtree snapshotting, correlated-predicate extraction,
-// CBO comparison against the baseline join plan (`TrySelectInljForJoin`), and
-// the DPhyp INLJ cost probe (`optimizer_detail::EstimateBestInljJoinCost`).
+// read-only candidate evaluation (`BuildBestInljCandidate`), and the DPhyp
+// INLJ cost probe (`optimizer_detail::EstimateBestInljJoinCost`).
 // =============================================================================
 
 #include "optimizer/index_selection_internal.hpp"
@@ -303,7 +303,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
 
     // Mandatory outer-dependency invariant: at least ONE matched index key
     // predicate MUST reference an outer column binding. Static-only inner
-    // filters belong on a standalone `LogicalIndexScan` + `HashJoin`.
+    // filters belong on a standalone index scan + `HashJoin`.
     bool any_outer_key = false;
     for (size_t i = 0; i < ext.consumed.size(); ++i) {
       if (ext.consumed[i] && inlj_preds[i].has_value() &&
@@ -448,117 +448,6 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
   return best;
 }
 
-namespace {
-
-// Computes a toggle-aware baseline join cost for INLJ comparison in
-// `SelectIndexesInSubtree`:
-//   - `CostModel::EstimateLogicalPlan(*join.children[i], ctx)` already charges
-//     `+disable_cost` on any `LogicalGet` leaf when `!enable_seqscan`.
-//   - When `enable_hashjoin == true`, delegates directly to
-//     `CostModel::EstimateLogicalPlan(join, ctx)`.
-//   - When `!enable_hashjoin`, prices baseline join via
-//     `CostModel::EstimateLogicalJoinBaseline` so a disabled `HashJoin` never
-//     wrongly rejects a legal, enabled `INLJ`.
-CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
-                                         const OptimizerContext& ctx,
-                                         CostEstimate* out_left_est,
-                                         CostEstimate* out_right_est) {
-  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                 ctx.cte_props,
-                                 SelectivityConfigFrom(ctx));
-  (void)deriver.Derive(join);
-  OptimizerContext eval_ctx = ctx;
-  eval_ctx.logical_props = &deriver;
-
-  const CostEstimate l_est =
-      CostModel::EstimateLogicalPlan(*join.children[0], eval_ctx);
-  const CostEstimate r_est =
-      CostModel::EstimateLogicalPlan(*join.children[1], eval_ctx);
-
-  if (out_left_est != nullptr) {
-    *out_left_est = l_est;
-  }
-  if (out_right_est != nullptr) {
-    *out_right_est = r_est;
-  }
-
-  if (eval_ctx.config.toggles.enable_hashjoin) {
-    return CostModel::EstimateLogicalPlan(join, eval_ctx);
-  }
-
-  LogicalColumnStatMap combined_stats =
-      deriver.Derive(*join.children[0]).column_stats;
-  const LogicalColumnStatMap& r_stats =
-      deriver.Derive(*join.children[1]).column_stats;
-  for (const auto& [b, src] : r_stats) {
-    combined_stats.emplace(b, src);
-  }
-
-  const ankerl::unordered_dense::set<ColumnBinding> left_bindings(
-      join.children[0]->bindings.begin(), join.children[0]->bindings.end());
-  const ankerl::unordered_dense::set<ColumnBinding> right_bindings(
-      join.children[1]->bindings.begin(), join.children[1]->bindings.end());
-
-  bool has_equi = false;
-  bool has_null_safe_equi = false;
-  if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
-    std::vector<const BoundExpr*> conjuncts;
-    CollectAndConjunctViews(join.condition.get(), &conjuncts);
-    for (const BoundExpr* c : conjuncts) {
-      if (c == nullptr || c->kind != BoundExprKind::BINARY) {
-        continue;
-      }
-      const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-      if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
-        continue;
-      }
-      ankerl::unordered_dense::set<ColumnBinding> lset;
-      ankerl::unordered_dense::set<ColumnBinding> rset;
-      CollectReferencedBindings(bin.left.get(), &lset);
-      CollectReferencedBindings(bin.right.get(), &rset);
-      auto all_in = [](const ankerl::unordered_dense::set<ColumnBinding>& refs,
-                       const ankerl::unordered_dense::set<ColumnBinding>& side) {
-        return !refs.empty() &&
-               std::all_of(refs.begin(), refs.end(),
-                           [&](const ColumnBinding& b) {
-                             return side.contains(b);
-                           });
-      };
-      if ((all_in(lset, left_bindings) && all_in(rset, right_bindings)) ||
-          (all_in(lset, right_bindings) && all_in(rset, left_bindings))) {
-        has_equi = true;
-        if (bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
-          has_null_safe_equi = true;
-        }
-      }
-    }
-  }
-
-  JoinCostContext join_ctx;
-  join_ctx.catalog = ctx.catalog;
-  join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
-  join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
-  join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
-  const LogicalProperties& l_props = deriver.Derive(*join.children[0]);
-  const LogicalProperties& r_props = deriver.Derive(*join.children[1]);
-  join_ctx.left_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
-      join.children[0]->schema, join.children[0]->bindings,
-      l_props.column_stats);
-  join_ctx.right_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
-      join.children[1]->schema, join.children[1]->bindings,
-      r_props.column_stats);
-  join_ctx.left_parallel_eligible =
-      CostModel::LogicalSubtreeHasParallelSource(*join.children[0], &eval_ctx);
-  join_ctx.right_parallel_eligible =
-      CostModel::LogicalSubtreeHasParallelSource(*join.children[1], &eval_ctx);
-  return CostModel::EstimateLogicalJoinBaseline(
-      join.join_type, l_est, r_est, join.condition.get(), combined_stats,
-      has_equi, ctx.config, has_null_safe_equi, &join_ctx,
-      SelectivityConfigFrom(ctx));
-}
-
-}  // namespace
-
 std::optional<InljInnerSnapshot> TrySnapshotInljInner(
     const LogicalPlanNode& inner_node) {
   std::vector<const BoundExpr*> filter_preds;
@@ -599,117 +488,6 @@ std::optional<InljInnerSnapshot> TrySnapshotInljInner(
     FlattenAndConjuncts(pred->Clone(), &snap.local_conjuncts);
   }
   return snap;
-}
-
-std::unique_ptr<LogicalPlanNode> TrySelectInljForJoin(
-    LogicalJoin& join_owner, const std::optional<InljInnerSnapshot>& left_snap,
-    const std::optional<InljInnerSnapshot>& right_snap,
-    const ankerl::unordered_dense::set<ColumnBinding>* parent_needed_bindings,
-    bool preserve_all_columns, bool is_semi_anti_mark,
-    const OptimizerContext& ctx) {
-  const JoinType jt = join_owner.join_type;
-  const bool skip_inlj_for_merge =
-      join_owner.order_hint == LogicalJoin::JoinOrderHint::PREFER_MERGE;
-  if (skip_inlj_for_merge ||
-      (!right_snap.has_value() && !left_snap.has_value())) {
-    return nullptr;
-  }
-
-  CostEstimate left_eff_est{};
-  CostEstimate right_eff_est{};
-  const CostEstimate baseline_est = EstimateJoinBaselineForInlj(
-      join_owner, ctx, &left_eff_est, &right_eff_est);
-  double effective_baseline_cost = baseline_est.cost;
-  if (join_owner.order_hint ==
-      LogicalJoin::JoinOrderHint::PREFER_HASH_WITH_RF) {
-    effective_baseline_cost =
-        std::max(0.0, baseline_est.cost - join_owner.order_hint_credit);
-  } else if (join_owner.order_hint ==
-             LogicalJoin::JoinOrderHint::PREFER_INLJ) {
-    effective_baseline_cost =
-        baseline_est.cost + std::max(0.0, join_owner.order_hint_credit);
-  }
-  std::optional<InljCandidateResult> best_inlj;
-  bool best_uses_left_as_outer = true;
-
-  auto extract_parent_inner_cols =
-      [&](const InljInnerSnapshot& snap, bool force_all,
-          bool zero_for_semi_anti) -> std::set<uint32_t> {
-    std::set<uint32_t> cols;
-    if (zero_for_semi_anti) {
-      return cols;
-    }
-    if (force_all || parent_needed_bindings == nullptr) {
-      for (uint32_t c : snap.projected_col_indices) {
-        cols.insert(c);
-      }
-      return cols;
-    }
-    for (const ColumnBinding& b : *parent_needed_bindings) {
-      if (b.table_index == snap.table_index) {
-        cols.insert(b.column_index);
-      }
-    }
-    return cols;
-  };
-
-  const bool prefer_inlj =
-      join_owner.order_hint == LogicalJoin::JoinOrderHint::PREFER_INLJ;
-  if (right_snap.has_value() && (!prefer_inlj || jt != JoinType::RIGHT)) {
-    const ankerl::unordered_dense::set<ColumnBinding> outer_bindings(
-        join_owner.children[0]->bindings.begin(),
-        join_owner.children[0]->bindings.end());
-    const std::set<uint32_t> needed_inner_cols =
-        extract_parent_inner_cols(*right_snap,
-                                  preserve_all_columns && !is_semi_anti_mark,
-                                  is_semi_anti_mark);
-    auto cand = BuildBestInljCandidate(
-        jt, /*output_outer_first=*/true, left_eff_est, outer_bindings,
-        *right_snap, join_owner.condition.get(), needed_inner_cols, ctx,
-        baseline_est.rows);
-    if (cand.has_value() && cand->estimated_cost < effective_baseline_cost) {
-      best_inlj = std::move(cand);
-      best_uses_left_as_outer = true;
-    }
-  }
-
-  if (left_snap.has_value() && (!prefer_inlj || jt == JoinType::RIGHT)) {
-    const JoinType flipped_jt =
-        (jt == JoinType::RIGHT) ? JoinType::LEFT : jt;
-    const ankerl::unordered_dense::set<ColumnBinding> outer_bindings(
-        join_owner.children[1]->bindings.begin(),
-        join_owner.children[1]->bindings.end());
-    const std::set<uint32_t> needed_inner_cols =
-        extract_parent_inner_cols(*left_snap, preserve_all_columns,
-                                  /*zero_for_semi_anti=*/false);
-    auto cand = BuildBestInljCandidate(
-        flipped_jt, /*output_outer_first=*/false, right_eff_est, outer_bindings,
-        *left_snap, join_owner.condition.get(), needed_inner_cols, ctx,
-        baseline_est.rows);
-    if (cand.has_value() && cand->estimated_cost < effective_baseline_cost &&
-        (!best_inlj.has_value() ||
-         cand->estimated_cost < best_inlj->estimated_cost)) {
-      best_inlj = std::move(cand);
-      best_uses_left_as_outer = false;
-    }
-  }
-
-  if (!best_inlj.has_value()) {
-    return nullptr;
-  }
-
-  const InljInnerSnapshot& snap =
-      best_uses_left_as_outer ? *right_snap : *left_snap;
-  auto outer_node =
-      std::move(join_owner.children[best_uses_left_as_outer ? 0 : 1]);
-  auto inner_scan = std::make_unique<LogicalIndexScan>(
-      snap.table, std::move(best_inlj->inner_spec), snap.projected_col_indices,
-      snap.schema, snap.table_index);
-  return std::make_unique<LogicalIndexNestedLoopJoin>(
-      best_inlj->effective_join_type, best_inlj->output_outer_first,
-      std::move(best_inlj->inner_residual_filter),
-      std::move(best_inlj->residual_condition), std::move(outer_node),
-      std::move(inner_scan));
 }
 
 std::optional<double> EstimateBestInljJoinCostImpl(

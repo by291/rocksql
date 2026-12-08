@@ -717,27 +717,6 @@ void PopulateBaseTableConstraints(
   }
 }
 
-// Returns `true` iff a single `IndexScanRange` has any `NULL` constant bound
-// (which evaluates to 0 rows at runtime in `PhysicalIndexScan`).
-bool IndexRangeHasNullConstBound(const IndexScanRange& rng) noexcept {
-  auto is_null_const = [](const BoundExpr* e) noexcept {
-    return e != nullptr && e->kind == BoundExprKind::CONSTANT &&
-           static_cast<const BoundConstantExpr&>(*e).value.IsNull();
-  };
-  for (const auto& eq : rng.eq_prefix_exprs) {
-    if (is_null_const(eq.get())) {
-      return true;
-    }
-  }
-  if (rng.range_low.has_value() && is_null_const(rng.range_low->expr.get())) {
-    return true;
-  }
-  if (rng.range_high.has_value() && is_null_const(rng.range_high->expr.get())) {
-    return true;
-  }
-  return false;
-}
-
 // RAII scope guard for pushing/restoring one CTE or work-table entry inside
 // `LogicalPropertyDeriver::active_ctes_`.
 class ScopedCteEntry {
@@ -1033,8 +1012,6 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
   switch (node.kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN:
-    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
       return ComputeScanNode(node);
@@ -1051,7 +1028,6 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       return ComputeFilterOrProjectionNode(node);
 
     case LogicalPlanKind::JOIN:
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::DEPENDENT_JOIN:
       return ComputeJoinOrInljNode(node);
 
@@ -1099,138 +1075,6 @@ LogicalProperties LogicalPropertyDeriver::ComputeScanNode(
       LogicalProperties props;
       props.estimated_rows =
           EstimateVirtualTableRows(vs.virtual_table, catalog_);
-      return props;
-    }
-
-    case LogicalPlanKind::INDEX_SCAN: {
-      const auto& scan = static_cast<const LogicalIndexScan&>(node);
-      LogicalProperties props;
-      if (scan.table == nullptr) {
-        props.estimated_rows = 1.0;
-        return props;
-      }
-
-      const bool all_ranges_null_bound =
-          !scan.spec.ranges.empty() &&
-          std::all_of(scan.spec.ranges.begin(), scan.spec.ranges.end(),
-                      IndexRangeHasNullConstBound);
-      if (scan.spec.ranges.empty() || all_ranges_null_bound) {
-        props.known_empty = true;
-        props.max_one_row = true;
-        props.estimated_rows = 0.0;
-        return props;
-      }
-
-      const double base_rows =
-          CostModel::EstimateSeqScanRows(*scan.table, catalog_);
-      const double sel = CostModel::EstimateIndexSpecSelectivity(
-          *scan.table, scan.spec, catalog_, sel_cfg_);
-      double est_rows = base_rows * sel;
-      if (scan.spec.AllPointLookups()) {
-        est_rows =
-            std::min(est_rows, static_cast<double>(scan.spec.ranges.size()));
-      }
-      props.estimated_rows = est_rows;
-
-      props.column_stats = BuildBaseScanStatMap(scan.table_index, *scan.table,
-                                                scan.projected_col_indices,
-                                                catalog_, &scan.spec);
-      PopulateBaseTableConstraints(scan.table_index, *scan.table,
-                                   scan.projected_col_indices,
-                                   snapshot_read_ts_, &props);
-
-      // Determine the key column list of the scanned index.
-      std::vector<uint32_t> key_cols;
-      if (scan.spec.index.has_value()) {
-        key_cols.reserve(scan.spec.index->key_columns.size());
-        for (const IndexColumnDef& kc : scan.spec.index->key_columns) {
-          key_cols.push_back(kc.col_idx);
-        }
-      } else {
-        key_cols = scan.table->pk_col_indices;
-      }
-
-      // Common constrained key prefix across ALL ranges is guaranteed non-NULL
-      // (RockSQL index range bounds exclude SQL NULLs).
-      size_t min_constrained = key_cols.size();
-      for (const IndexScanRange& rng : scan.spec.ranges) {
-        size_t constrained = rng.eq_prefix_exprs.size();
-        if (rng.range_low.has_value() || rng.range_high.has_value()) {
-          constrained = std::min(key_cols.size(), constrained + 1);
-        }
-        min_constrained = std::min(min_constrained, constrained);
-      }
-      for (size_t i = 0; i < min_constrained && i < key_cols.size(); ++i) {
-        props.non_null_bindings.insert(
-            ColumnBinding{scan.table_index, key_cols[i]});
-      }
-
-      // Single-range scan: constant equality prefixes pin columns (`{} -> {b}`)
-      // and MVCC-visible single point lookup guarantees `max_one_row`.
-      if (scan.spec.ranges.size() == 1) {
-        const IndexScanRange& rng = scan.spec.ranges[0];
-        for (size_t i = 0;
-             i < rng.eq_prefix_exprs.size() && i < key_cols.size(); ++i) {
-          if (IsPureConstantExpr(rng.eq_prefix_exprs[i].get()) &&
-              key_cols[i] < scan.table->columns.size() &&
-              IsExactFdType(scan.table->columns[key_cols[i]].type)) {
-            props.functional_dependencies.push_back(FunctionalDependency{
-                {}, {ColumnBinding{scan.table_index, key_cols[i]}}});
-          }
-        }
-        const bool index_visible =
-            !scan.spec.index.has_value() ||
-            scan.spec.index->created_commit_ts <= snapshot_read_ts_;
-        if (rng.is_point_lookup && index_visible) {
-          props.max_one_row = true;
-        }
-      }
-
-      return props;
-    }
-
-    case LogicalPlanKind::MULTI_INDEX_SCAN: {
-      const auto& scan = static_cast<const LogicalMultiIndexScan&>(node);
-      LogicalProperties props;
-      if (scan.table == nullptr) {
-        props.estimated_rows = 1.0;
-        return props;
-      }
-
-      const double base_rows =
-          CostModel::EstimateSeqScanRows(*scan.table, catalog_);
-      double combined_sel = 1.0;
-      if (scan.fallback_predicate != nullptr) {
-        std::vector<uint32_t> full_cols(scan.table->columns.size());
-        for (uint32_t c = 0; c < static_cast<uint32_t>(full_cols.size()); ++c) {
-          full_cols[c] = c;
-        }
-        LogicalColumnStatMap full_stats = BuildBaseScanStatMap(
-            scan.table_index, *scan.table, full_cols, catalog_, nullptr);
-        combined_sel = CostModel::EstimateLogicalSelectivity(
-            scan.fallback_predicate.get(), full_stats, sel_cfg_);
-      } else if (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) {
-        double prod_miss = 1.0;
-        for (const IndexScanSpec& br : scan.branches) {
-          const double bsel = CostModel::EstimateIndexSpecSelectivity(
-              *scan.table, br, catalog_, sel_cfg_);
-          prod_miss *= (1.0 - std::clamp(bsel, 0.0, 1.0));
-        }
-        combined_sel = 1.0 - prod_miss;
-      } else {
-        for (const IndexScanSpec& br : scan.branches) {
-          const double bsel = CostModel::EstimateIndexSpecSelectivity(
-              *scan.table, br, catalog_, sel_cfg_);
-          combined_sel *= std::clamp(bsel, 0.0, 1.0);
-        }
-      }
-      props.estimated_rows = std::max(1.0, base_rows * combined_sel);
-      props.column_stats = BuildBaseScanStatMap(scan.table_index, *scan.table,
-                                                scan.projected_col_indices,
-                                                catalog_, nullptr);
-      PopulateBaseTableConstraints(scan.table_index, *scan.table,
-                                   scan.projected_col_indices,
-                                   snapshot_read_ts_, &props);
       return props;
     }
 
@@ -1969,148 +1813,6 @@ LogicalProperties LogicalPropertyDeriver::ComputeJoinOrInljNode(
           out.unique_keys = left.unique_keys;
           out.max_one_row = out.known_empty || left.max_one_row;
           break;
-      }
-
-      return out;
-    }
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      const auto& inlj = static_cast<const LogicalIndexNestedLoopJoin&>(node);
-      if (inlj.children.size() < 2 || inlj.children[0] == nullptr ||
-          inlj.children[1] == nullptr ||
-          inlj.children[1]->kind != LogicalPlanKind::INDEX_SCAN) {
-        return LogicalProperties{.estimated_rows = 0.0,
-                                 .known_empty = true,
-                                 .max_one_row = true};
-      }
-
-      // Explicitly derive BOTH children so root pre-warming caches them.
-      const LogicalProperties outer = Derive(*inlj.children[0]);
-      const LogicalProperties inner = Derive(*inlj.children[1]);
-      const auto& inner_scan =
-          static_cast<const LogicalIndexScan&>(*inlj.children[1]);
-
-      LogicalProperties out;
-      const bool residual_false =
-          IsConstFalseOrNull(inlj.inner_residual_filter.get()) ||
-          IsConstFalseOrNull(inlj.residual_condition.get());
-
-      if (inlj.join_type == JoinType::INNER ||
-          inlj.join_type == JoinType::SEMI) {
-        out.known_empty =
-            outer.known_empty || inner.known_empty || residual_false;
-      } else {
-        // `LEFT` and `ANTI` preserve outer rows even if inner yields 0 matches.
-        out.known_empty = outer.known_empty;
-      }
-
-      out.column_stats = outer.column_stats;
-      if (inlj.join_type != JoinType::SEMI &&
-          inlj.join_type != JoinType::ANTI) {
-        LogicalColumnStatMap inner_stats = inner.column_stats;
-        if (inlj.join_type == JoinType::LEFT ||
-            inlj.join_type == JoinType::FULL) {
-          ClearPinnedConstantsLogical(&inner_stats);
-        }
-        for (auto& [k, v] : inner_stats) {
-          out.column_stats.emplace(k, std::move(v));
-        }
-      }
-
-      // Cardinality matching `CostModel::EstimateLogicalPlan(INLJ)`.
-      if (out.known_empty || inner_scan.table == nullptr) {
-        out.estimated_rows = out.known_empty ? 0.0 : outer.estimated_rows;
-      } else {
-        const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
-            *inner_scan.table, inner_scan.spec, catalog_, sel_cfg_);
-        double residual_sel = 1.0;
-        if (inlj.inner_residual_filter != nullptr) {
-          residual_sel *= EstimateSelectivityLogical(
-              inlj.inner_residual_filter.get(), inner.column_stats, sel_cfg_);
-        }
-        if (inlj.residual_condition != nullptr) {
-          LogicalColumnStatMap combined = outer.column_stats;
-          for (const auto& [b, src] : inner.column_stats) {
-            combined.emplace(b, src);
-          }
-          residual_sel *= EstimateSelectivityLogical(
-              inlj.residual_condition.get(), combined, sel_cfg_);
-        }
-        const double matched_rows = outer.estimated_rows * per_probe_rows *
-                                    std::clamp(residual_sel, 0.0, 1.0);
-        if (inlj.join_type == JoinType::LEFT) {
-          out.estimated_rows = std::max(outer.estimated_rows, matched_rows);
-        } else if (inlj.join_type == JoinType::SEMI) {
-          out.estimated_rows =
-              std::min(outer.estimated_rows, std::max(0.0, matched_rows));
-        } else if (inlj.join_type == JoinType::ANTI) {
-          out.estimated_rows = std::max(
-              0.0, outer.estimated_rows -
-                       std::min(outer.estimated_rows,
-                                std::max(0.0, matched_rows)));
-        } else {
-          out.estimated_rows = matched_rows;
-        }
-      }
-
-      // Single-range MVCC-visible point lookup guarantees at most 1 inner row
-      // per outer row.
-      const bool index_visible =
-          !inner_scan.spec.index.has_value() ||
-          inner_scan.spec.index->created_commit_ts <= snapshot_read_ts_;
-      const bool inner_at_most_one =
-          inner.max_one_row ||
-          (inner_scan.spec.ranges.size() == 1 &&
-           inner_scan.spec.AllPointLookups() && index_visible);
-
-      if (inlj.join_type == JoinType::INNER) {
-        out.non_null_bindings = outer.non_null_bindings;
-        out.non_null_bindings.insert(inner.non_null_bindings.begin(),
-                                     inner.non_null_bindings.end());
-        ExtractNonNullsFromPredicate(inlj.inner_residual_filter.get(),
-                                     &out.non_null_bindings);
-        ExtractNonNullsFromPredicate(inlj.residual_condition.get(),
-                                     &out.non_null_bindings);
-
-        out.functional_dependencies = outer.functional_dependencies;
-        out.functional_dependencies.insert(
-            out.functional_dependencies.end(),
-            inner.functional_dependencies.begin(),
-            inner.functional_dependencies.end());
-        ExtractFdsFromPredicate(inlj.inner_residual_filter.get(),
-                                &out.functional_dependencies);
-        ExtractFdsFromPredicate(inlj.residual_condition.get(),
-                                &out.functional_dependencies);
-
-        out.max_one_row =
-            out.known_empty || (outer.max_one_row && inner_at_most_one);
-        if (inner_at_most_one) {
-          out.unique_keys.insert(out.unique_keys.end(),
-                                 outer.unique_keys.begin(),
-                                 outer.unique_keys.end());
-        }
-        AppendCompositeJoinKeys(outer.unique_keys, inner.unique_keys,
-                                &out.unique_keys);
-      } else if (inlj.join_type == JoinType::LEFT) {
-        // Strictly preserve ONLY `outer` non-nulls & FDs (never leak inner
-        // residual non-nulls across a `LEFT` join).
-        out.non_null_bindings = outer.non_null_bindings;
-        out.functional_dependencies = outer.functional_dependencies;
-        out.max_one_row =
-            outer.known_empty || (outer.max_one_row && inner_at_most_one);
-        if (inner_at_most_one) {
-          out.unique_keys.insert(out.unique_keys.end(),
-                                 outer.unique_keys.begin(),
-                                 outer.unique_keys.end());
-        }
-        AppendCompositeJoinKeys(outer.unique_keys, inner.unique_keys,
-                                &out.unique_keys);
-      } else {
-        // `SEMI` / `ANTI`.
-        out.non_null_bindings = outer.non_null_bindings;
-        out.functional_dependencies = outer.functional_dependencies;
-        out.unique_keys = outer.unique_keys;
-        out.max_one_row = out.known_empty || outer.max_one_row;
       }
 
       return out;

@@ -36,20 +36,6 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
     }
   };
 
-  auto visit_ranges = [&](std::vector<IndexScanRange>& ranges) {
-    for (IndexScanRange& rng : ranges) {
-      for (auto& eq : rng.eq_prefix_exprs) {
-        visit(eq);
-      }
-      if (rng.range_low.has_value()) {
-        visit(rng.range_low->expr);
-      }
-      if (rng.range_high.has_value()) {
-        visit(rng.range_high->expr);
-      }
-    }
-  };
-
   switch (node.kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
@@ -62,20 +48,6 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
     case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::DISTINCT:
       return;
-
-    case LogicalPlanKind::INDEX_SCAN: {
-      visit_ranges(static_cast<LogicalIndexScan&>(node).spec.ranges);
-      return;
-    }
-
-    case LogicalPlanKind::MULTI_INDEX_SCAN: {
-      auto& ms = static_cast<LogicalMultiIndexScan&>(node);
-      for (IndexScanSpec& br : ms.branches) {
-        visit_ranges(br.ranges);
-      }
-      visit(ms.fallback_predicate);
-      return;
-    }
 
     case LogicalPlanKind::TABLE_FUNC: {
       for (auto& arg : static_cast<LogicalTableFunc&>(node).args) {
@@ -116,13 +88,6 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
       auto& dj = static_cast<LogicalDependentJoin&>(node);
       visit(dj.condition);
       visit(dj.mark_test_expr);
-      return;
-    }
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      auto& inlj = static_cast<LogicalIndexNestedLoopJoin&>(node);
-      visit(inlj.inner_residual_filter);
-      visit(inlj.residual_condition);
       return;
     }
 
@@ -238,20 +203,6 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
     }
   };
 
-  auto visit_ranges = [&](const std::vector<IndexScanRange>& ranges) {
-    for (const IndexScanRange& rng : ranges) {
-      for (const auto& eq : rng.eq_prefix_exprs) {
-        visit(eq);
-      }
-      if (rng.range_low.has_value()) {
-        visit(rng.range_low->expr);
-      }
-      if (rng.range_high.has_value()) {
-        visit(rng.range_high->expr);
-      }
-    }
-  };
-
   switch (node.kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
@@ -264,20 +215,6 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
     case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::DISTINCT:
       return;
-
-    case LogicalPlanKind::INDEX_SCAN: {
-      visit_ranges(static_cast<const LogicalIndexScan&>(node).spec.ranges);
-      return;
-    }
-
-    case LogicalPlanKind::MULTI_INDEX_SCAN: {
-      const auto& ms = static_cast<const LogicalMultiIndexScan&>(node);
-      for (const IndexScanSpec& br : ms.branches) {
-        visit_ranges(br.ranges);
-      }
-      visit(ms.fallback_predicate);
-      return;
-    }
 
     case LogicalPlanKind::TABLE_FUNC: {
       for (const auto& arg : static_cast<const LogicalTableFunc&>(node).args) {
@@ -319,13 +256,6 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
       const auto& dj = static_cast<const LogicalDependentJoin&>(node);
       visit(dj.condition);
       visit(dj.mark_test_expr);
-      return;
-    }
-
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      const auto& inlj = static_cast<const LogicalIndexNestedLoopJoin&>(node);
-      visit(inlj.inner_residual_filter);
-      visit(inlj.residual_condition);
       return;
     }
 

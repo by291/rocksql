@@ -10,10 +10,10 @@
 // Key Invariants:
 //   1. `CloneLogicalPlanWithFreshBindings` allocates fresh `table_index`es,
 //      preserves non-contiguous `explicit_bindings`, clones & remaps
-//      `check_constraints` on `LogicalGet`/`LogicalIndexScan`, allocates fresh
-//      `mark_binding` on `JoinType::MARK` joins, and allocates fresh `cte_id`s
-//      ONLY for nested `LogicalCteAnchor`s inside the cloned producer while
-//      preserving outer enclosing `cte_id`s on `LogicalCteScan`s.
+//      `check_constraints` on `LogicalGet`, allocates fresh `mark_binding` on
+//      `JoinType::MARK` joins, and allocates fresh `cte_id`s ONLY for nested
+//      `LogicalCteAnchor`s inside the cloned producer while preserving outer
+//      enclosing `cte_id`s on `LogicalCteScan`s.
 //   2. Safety gates strictly preserve materialization for:
 //        - `is_recursive || explicit_materialized`,
 //        - producers containing `VOLATILE`, `BoundOuterColRefExpr`,
@@ -21,14 +21,15 @@
 //          `WORK_TABLE_SCAN`, `DEPENDENT_JOIN`, or DML,
 //        - consumers referencing `cte_id` inside a `BoundSubqueryExpr`,
 //        - `ref_count > kMaxInlineCteRefs (4)`.
-//   3. Symmetric post-index preview costing: BOTH the materialized trial
-//      (`cost_mat`, including `0.5 * producer_rows` materialization write cost)
-//      AND the Stage-2-normalized inlined trial (`cost_inline`) run through
-//      `SelectIndexesInPlan` preview so pushed consumer filters unlocking
-//      indexes are priced apples-to-apples against materialized scans.
-//   4. On commit, returns the pre-index-previewed `normalized_inlined` tree so
-//      Stage 2.5 `ApplyEagerAggregationInPlan` and Stage 3 DPhyp +
-//      `SelectIndexesInPlan` optimize the full plan holistically.
+//   3. Symmetric physical-optimizer preview costing: BOTH the materialized
+//      trial (`cost_mat`, including `0.5 * producer_rows` materialization write
+//      cost) AND the Stage-2-normalized inlined trial (`cost_inline`) run
+//      through read-only `PhysicalOptimizer::Optimize` so pushed consumer
+//      filters unlocking indexes are priced apples-to-apples against
+//      materialized scans.
+//   4. On commit, returns the Stage-2-normalized pure logical tree so Stage
+//      2.5 `ApplyEagerAggregationInPlan`, Stage 3 DPhyp, and
+//      `PhysicalOptimizer::Optimize` optimize the full plan holistically.
 // =============================================================================
 
 #include "optimizer/cte_cost_optimizer.hpp"
@@ -118,7 +119,6 @@ class LogicalPlanCloner {
         auto out = std::make_unique<LogicalGet>(
             g.table, g.projected_col_indices, g.schema, new_tbl,
             std::move(checks));
-        out->prefer_pk_order = g.prefer_pk_order;
         RecordBindingPairs(g.bindings, out->bindings, out->schema);
         return out;
       }
@@ -130,66 +130,6 @@ class LogicalPlanCloner {
             v.virtual_table, v.table_name, v.projected_col_indices, v.schema,
             new_tbl);
         RecordBindingPairs(v.bindings, out->bindings, out->schema);
-        return out;
-      }
-
-      case LogicalPlanKind::INDEX_SCAN: {
-        const auto& is = static_cast<const LogicalIndexScan&>(node);
-        const uint64_t new_tbl = AllocateTableIndex();
-        RegisterBaseTableRemap(is.table_index, new_tbl, is.table.get());
-
-        IndexScanSpec spec_copy = is.spec.Clone();
-        for (IndexScanRange& rng : spec_copy.ranges) {
-          for (auto& e : rng.eq_prefix_exprs) {
-            e = RemapOwnedExpr(std::move(e));
-          }
-          if (rng.range_low.has_value()) {
-            rng.range_low->expr = RemapOwnedExpr(std::move(rng.range_low->expr));
-          }
-          if (rng.range_high.has_value()) {
-            rng.range_high->expr =
-                RemapOwnedExpr(std::move(rng.range_high->expr));
-          }
-        }
-        auto checks = CloneAndRemapChecks(is.check_constraints);
-        auto out = std::make_unique<LogicalIndexScan>(
-            is.table, std::move(spec_copy), is.projected_col_indices, is.schema,
-            new_tbl, std::move(checks));
-        RecordBindingPairs(is.bindings, out->bindings, out->schema);
-        return out;
-      }
-
-      case LogicalPlanKind::MULTI_INDEX_SCAN: {
-        const auto& ms = static_cast<const LogicalMultiIndexScan&>(node);
-        const uint64_t new_tbl = AllocateTableIndex();
-        RegisterBaseTableRemap(ms.table_index, new_tbl, ms.table.get());
-
-        std::vector<IndexScanSpec> branches_copy;
-        branches_copy.reserve(ms.branches.size());
-        for (const IndexScanSpec& br : ms.branches) {
-          IndexScanSpec spec_copy = br.Clone();
-          for (IndexScanRange& rng : spec_copy.ranges) {
-            for (auto& e : rng.eq_prefix_exprs) {
-              e = RemapOwnedExpr(std::move(e));
-            }
-            if (rng.range_low.has_value()) {
-              rng.range_low->expr =
-                  RemapOwnedExpr(std::move(rng.range_low->expr));
-            }
-            if (rng.range_high.has_value()) {
-              rng.range_high->expr =
-                  RemapOwnedExpr(std::move(rng.range_high->expr));
-            }
-          }
-          branches_copy.push_back(std::move(spec_copy));
-        }
-        auto checks = CloneAndRemapChecks(ms.check_constraints);
-        auto fb_pred = CloneAndRemapExpr(ms.fallback_predicate.get());
-        auto out = std::make_unique<LogicalMultiIndexScan>(
-            ms.table, ms.combine_op, std::move(branches_copy),
-            ms.projected_col_indices, ms.schema, new_tbl, std::move(checks),
-            std::move(fb_pred));
-        RecordBindingPairs(ms.bindings, out->bindings, out->schema);
         return out;
       }
 
@@ -373,34 +313,9 @@ class LogicalPlanCloner {
           RecordSingleBinding(j.mark_binding, new_mark,
                               LogicalType{TypeId::BOOLEAN}, j.mark_col_name);
         }
-        auto out = std::make_unique<LogicalJoin>(
+        return std::make_unique<LogicalJoin>(
             j.join_type, std::move(cond), std::move(lhs), std::move(rhs),
             new_mark, j.mark_col_name, std::move(mtest), j.mark_null_aware);
-        out->order_hint = j.order_hint;
-        out->order_hint_credit = j.order_hint_credit;
-        return out;
-      }
-
-      case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-        const auto& inlj =
-            static_cast<const LogicalIndexNestedLoopJoin&>(node);
-        if (inlj.children.size() != 2 || inlj.children[0] == nullptr ||
-            inlj.children[1] == nullptr) {
-          return nullptr;
-        }
-        auto outer = Clone(*inlj.children[0]);
-        auto inner = Clone(*inlj.children[1]);
-        if (outer == nullptr || inner == nullptr ||
-            inner->kind != LogicalPlanKind::INDEX_SCAN) {
-          return nullptr;
-        }
-        auto inner_scan = std::unique_ptr<LogicalIndexScan>(
-            static_cast<LogicalIndexScan*>(inner.release()));
-        return std::make_unique<LogicalIndexNestedLoopJoin>(
-            inlj.join_type, inlj.output_outer_first,
-            CloneAndRemapExpr(inlj.inner_residual_filter.get()),
-            CloneAndRemapExpr(inlj.residual_condition.get()), std::move(outer),
-            std::move(inner_scan));
       }
 
       case LogicalPlanKind::AGGREGATE: {

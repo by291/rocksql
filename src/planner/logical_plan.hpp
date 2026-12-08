@@ -18,10 +18,10 @@
 //   - `INSERT INTO t VALUES ...`:
 //       `LogicalValues(aligned rows) -> LogicalInsert(t)`
 //   - `UPDATE t SET ... [WHERE p]`:
-//       `LogicalGet(t, full) | LogicalIndexScan(t, full) -> [LogicalFilter(p)]
+//       `LogicalGet(t, full) -> [LogicalFilter(p)]
 //        -> LogicalUpdate(t, assignments)`
 //   - `DELETE FROM t [WHERE p]`:
-//       `LogicalGet(t, full) | LogicalIndexScan(t, full) -> [LogicalFilter(p)]
+//       `LogicalGet(t, full) -> [LogicalFilter(p)]
 //        -> LogicalDelete(t)`
 // =============================================================================
 
@@ -51,12 +51,10 @@ using IndexKeyBound = IndexKeyBoundT<BoundExpr>;
 using IndexScanRange = IndexScanRangeT<BoundExpr>;
 using IndexScanSpec = IndexScanSpecT<BoundExpr>;
 
-// Discriminator for logical plan operators.
+// Discriminator for pure relational logical plan operators.
 enum class LogicalPlanKind {
   GET,
   VIRTUAL_SCAN,
-  INDEX_SCAN,
-  MULTI_INDEX_SCAN,
   TABLE_FUNC,
   VALUES,
   UNION,
@@ -70,7 +68,6 @@ enum class LogicalPlanKind {
   SUBQUERY,
   JOIN,
   DEPENDENT_JOIN,
-  INDEX_NESTED_LOOP_JOIN,
   AGGREGATE,
   WINDOW,
   PARTITIONED_TOP_N,
@@ -143,11 +140,6 @@ struct LogicalGet : LogicalPlanNode {
   // `table_index`. Intentionally NOT visited by `ForEachLogicalNodeExpr` or
   // `PruneColumnsInPlan` (not evaluated at scan runtime).
   std::vector<BoundCheckConstraint> check_constraints;
-  // Optimizer-only Stage 3 alignment hint set by DPhyp Pareto join ordering
-  // when PK-ordered `SeqScan` was chosen over a filter-only secondary
-  // `IndexScan` to avoid a downstream `Sort` (or enable zero-sort `MergeJoin` /
-  // `StreamAgg`).
-  bool prefer_pk_order = false;
 
   LogicalGet(std::shared_ptr<const TableCatalogEntry> tbl,
              std::vector<uint32_t> col_indices,
@@ -180,71 +172,6 @@ struct LogicalVirtualScan : LogicalPlanNode {
         virtual_table(vt),
         table_name(std::move(tbl_name)),
         projected_col_indices(std::move(col_indices)) {}
-};
-
-// Index-backed point or range scan source produced by index selection.
-// Inherits `table_index` from the `LogicalGet` it replaces so all upstream
-// `ColumnBinding` references stay valid without remapping.
-struct LogicalIndexScan : LogicalPlanNode {
-  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
-  std::shared_ptr<const TableCatalogEntry> table;
-  IndexScanSpec spec;
-  std::vector<uint32_t> projected_col_indices;
-  // Optimizer-only metadata carried from the replaced `LogicalGet`.
-  std::vector<BoundCheckConstraint> check_constraints;
-
-  LogicalIndexScan(std::shared_ptr<const TableCatalogEntry> tbl,
-                   IndexScanSpec scan_spec,
-                   std::vector<uint32_t> col_indices,
-                   std::vector<ColumnSchema> out_schema,
-                   uint64_t tbl_idx = AllocateTableIndex(),
-                   std::vector<BoundCheckConstraint> checks = {})
-      : LogicalPlanNode(LogicalPlanKind::INDEX_SCAN, std::move(out_schema),
-                        MakeProjectedBindings(tbl_idx, col_indices)),
-        table_index(tbl_idx),
-        table(std::move(tbl)),
-        spec(std::move(scan_spec)),
-        projected_col_indices(std::move(col_indices)),
-        check_constraints(std::move(checks)) {}
-};
-
-// Multi-index PK-RID merge scan combining `2..8` MVCC-visible index branches
-// (`BITMAP_OR` union or `BITMAP_AND` intersection) before clustered ascending
-// PK base-table fetches.
-//   - Inherits `table_index` from the `LogicalGet` it replaces so upstream
-//     bindings remain invariant.
-//   - `fallback_predicate` holds ONLY the exact consumed conjunct(s) in full
-//     base-table binding space `{table_index, col_idx}` for runtime `work_mem`
-//     fallback to streaming `SeqScan`; it is intentionally excluded from
-//     `ColumnPruner` so `projected_col_indices` stays minimal (e.g., empty for
-//     `COUNT(*)`).
-struct LogicalMultiIndexScan : LogicalPlanNode {
-  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
-  std::shared_ptr<const TableCatalogEntry> table;
-  MultiIndexCombineOp combine_op = MultiIndexCombineOp::BITMAP_OR;
-  std::vector<IndexScanSpec> branches;
-  std::vector<uint32_t> projected_col_indices;
-  std::vector<BoundCheckConstraint> check_constraints;
-  std::unique_ptr<BoundExpr> fallback_predicate;
-
-  LogicalMultiIndexScan(std::shared_ptr<const TableCatalogEntry> tbl,
-                        MultiIndexCombineOp op,
-                        std::vector<IndexScanSpec> scan_branches,
-                        std::vector<uint32_t> col_indices,
-                        std::vector<ColumnSchema> out_schema,
-                        uint64_t tbl_idx = AllocateTableIndex(),
-                        std::vector<BoundCheckConstraint> checks = {},
-                        std::unique_ptr<BoundExpr> fallback_pred = nullptr)
-      : LogicalPlanNode(LogicalPlanKind::MULTI_INDEX_SCAN,
-                        std::move(out_schema),
-                        MakeProjectedBindings(tbl_idx, col_indices)),
-        table_index(tbl_idx),
-        table(std::move(tbl)),
-        combine_op(op),
-        branches(std::move(scan_branches)),
-        projected_col_indices(std::move(col_indices)),
-        check_constraints(std::move(checks)),
-        fallback_predicate(std::move(fallback_pred)) {}
 };
 
 // Inline scalar tuple generator (used for `INSERT VALUES`, table-less
@@ -514,28 +441,12 @@ struct LogicalSubquery : LogicalPlanNode {
 //     `21000` on `> 1` matches per left row).
 //   - All other join types: output is `left || right`.
 struct LogicalJoin : LogicalPlanNode {
-  // Optimizer-only Stage 3 alignment hint set by DPhyp Pareto join ordering so
-  // `SelectIndexesInPlan` respects property-aware (`PREFER_MERGE` /
-  // `PREFER_INLJ`) and Runtime-Filter-aware (`PREFER_HASH_WITH_RF`) join
-  // algorithm choices.
-  enum class JoinOrderHint : uint8_t {
-    NONE = 0,
-    PREFER_HASH_WITH_RF = 1,
-    PREFER_MERGE = 2,
-    PREFER_INLJ = 3,
-  };
-
   JoinType join_type;
   std::unique_ptr<BoundExpr> condition;
   std::unique_ptr<BoundExpr> mark_test_expr;
   bool mark_null_aware = false;
   ColumnBinding mark_binding;
   std::string mark_col_name;
-  JoinOrderHint order_hint = JoinOrderHint::NONE;
-  // Cost credit associated with `order_hint`: downstream sort cost saved by
-  // `PREFER_INLJ`, or expected Runtime Filter pruning savings for
-  // `PREFER_HASH_WITH_RF`.
-  double order_hint_credit = 0.0;
 
   LogicalJoin(JoinType jt, std::unique_ptr<BoundExpr> cond,
               std::unique_ptr<LogicalPlanNode> left,
@@ -633,68 +544,6 @@ struct LogicalDependentJoin : LogicalPlanNode {
         mark_col_name(std::move(m_col_name)) {
     children.push_back(std::move(left));
     children.push_back(std::move(right));
-  }
-};
-
-// Cost-based Index Nested Loop Join (INLJ) node selected in Pass 5:
-//   - `children[0]` is the outer driver subtree (streamed without inner
-//     materialization).
-//   - `children[1]` is always a `LogicalIndexScan` on the inner base table
-//     whose `spec.ranges` expressions reference outer `ColumnBinding`s and/or
-//     scan-invariant expressions.
-//   - `join_type` is one of `INNER`, `LEFT`, `SEMI`, `ANTI` (`RIGHT` joins
-//     eligible for INLJ are flipped to `LEFT` with `output_outer_first = false`).
-//   - When `join_type` is `SEMI`/`ANTI`, `output_outer_first` is `true` and
-//     `schema`/`bindings` equal `outer` ONLY. Otherwise, `schema`/`bindings`
-//     are `outer || inner` (`output_outer_first == true`) or `inner || outer`
-//     (`output_outer_first == false`), preserving logical `left || right`.
-//   - `inner_residual_filter` (optional) holds unconsumed inner-only predicates
-//     evaluated on probed inner rows before match determination.
-//   - `residual_condition` (optional) holds unconsumed join predicates over
-//     `outer U inner` evaluated before match determination / NULL-padding.
-struct LogicalIndexNestedLoopJoin : LogicalPlanNode {
-  JoinType join_type;
-  bool output_outer_first = true;
-  std::unique_ptr<BoundExpr> inner_residual_filter;
-  std::unique_ptr<BoundExpr> residual_condition;
-
-  [[nodiscard]] static std::vector<ColumnSchema> InljOutputSchema(
-      JoinType jt, bool outer_first, const std::vector<ColumnSchema>& outer,
-      const std::vector<ColumnSchema>& inner) {
-    if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
-      return outer;
-    }
-    return outer_first ? LogicalJoin::ConcatSchemas(outer, inner)
-                       : LogicalJoin::ConcatSchemas(inner, outer);
-  }
-
-  [[nodiscard]] static std::vector<ColumnBinding> InljOutputBindings(
-      JoinType jt, bool outer_first, const std::vector<ColumnBinding>& outer,
-      const std::vector<ColumnBinding>& inner) {
-    if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
-      return outer;
-    }
-    return outer_first
-               ? LogicalJoin::JoinOutputBindings(JoinType::INNER, outer, inner)
-               : LogicalJoin::JoinOutputBindings(JoinType::INNER, inner, outer);
-  }
-
-  LogicalIndexNestedLoopJoin(JoinType jt, bool outer_first,
-                             std::unique_ptr<BoundExpr> inner_filter,
-                             std::unique_ptr<BoundExpr> residual_cond,
-                             std::unique_ptr<LogicalPlanNode> outer,
-                             std::unique_ptr<LogicalIndexScan> inner)
-      : LogicalPlanNode(
-            LogicalPlanKind::INDEX_NESTED_LOOP_JOIN,
-            InljOutputSchema(jt, outer_first, outer->schema, inner->schema),
-            InljOutputBindings(jt, outer_first, outer->bindings,
-                               inner->bindings)),
-        join_type(jt),
-        output_outer_first(outer_first),
-        inner_residual_filter(std::move(inner_filter)),
-        residual_condition(std::move(residual_cond)) {
-    children.push_back(std::move(outer));
-    children.push_back(std::move(inner));
   }
 };
 

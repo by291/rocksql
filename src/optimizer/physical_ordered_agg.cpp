@@ -233,12 +233,9 @@ void CollectBaseTableColsFromExpr(const BoundExpr* expr,
 //              max_batch_rows = residual ? 0 : 1)`
 //
 // Safely unwraps pure column-mapping `Projection`/`Subquery` and `Filter`
-// layers over either a `LogicalGet` or a single-range `LogicalIndexScan`
-// (reconstructing absorbed bounds so Pass 5 index selection on a sibling index
-// never blocks `Index-Only MIN/MAX`), enforces multi-column unique `0x00`
-// partition safety and strict `VOLATILE` / `MayRaiseRuntimeError`
-// disqualification, and returns a physical plan ONLY when strictly cheaper
-// than `baseline_cost`.
+// layers over a `LogicalGet`, enforces multi-column unique `0x00` partition
+// safety and strict `VOLATILE` / `MayRaiseRuntimeError` disqualification, and
+// returns a physical plan ONLY when strictly cheaper than `baseline_cost`.
 Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     const LogicalAggregate& agg, double baseline_cost,
     const LowerContext& lctx) {
@@ -277,7 +274,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   }
 
   // Unwrap pure column-mapping `Subquery` / `Projection` layers and any
-  // `Filter` layers above a `LogicalGet` or single-range `LogicalIndexScan`.
+  // `Filter` layers above a `LogicalGet`.
   ColumnBinding cur_target = target_ref.binding;
   const LogicalPlanNode* cur = agg.children[0].get();
   std::vector<const BoundExpr*> filter_preds;
@@ -352,8 +349,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
       continue;
     }
 
-    if (cur->kind == LogicalPlanKind::GET ||
-        cur->kind == LogicalPlanKind::INDEX_SCAN) {
+    if (cur->kind == LogicalPlanKind::GET) {
       break;
     }
 
@@ -364,41 +360,24 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     return std::optional<LoweredPlan>{std::nullopt};
   }
 
-  std::shared_ptr<const TableCatalogEntry> table;
-  uint64_t base_table_index = ColumnBinding::kInvalidTableIndex;
-  const std::vector<uint32_t>* leaf_proj_cols = nullptr;
-  const LogicalIndexScan* leaf_idx_scan = nullptr;
-
-  if (cur->kind == LogicalPlanKind::GET) {
-    const auto& get = static_cast<const LogicalGet&>(*cur);
-    table = get.table;
-    base_table_index = get.table_index;
-    leaf_proj_cols = &get.projected_col_indices;
-  } else {
-    leaf_idx_scan = static_cast<const LogicalIndexScan*>(cur);
-    if (leaf_idx_scan->spec.ranges.size() != 1) {
-      // Multi-range `IN` / `OR` scans cannot be collapsed to a single seek.
-      return std::optional<LoweredPlan>{std::nullopt};
-    }
-    table = leaf_idx_scan->table;
-    base_table_index = leaf_idx_scan->table_index;
-    leaf_proj_cols = &leaf_idx_scan->projected_col_indices;
-  }
+  const auto& leaf_get = static_cast<const LogicalGet&>(*cur);
+  const std::shared_ptr<const TableCatalogEntry>& table = leaf_get.table;
+  const uint64_t base_table_index = leaf_get.table_index;
+  const std::vector<uint32_t>& leaf_proj_cols = leaf_get.projected_col_indices;
 
   if (table == nullptr ||
-      base_table_index == ColumnBinding::kInvalidTableIndex ||
-      leaf_proj_cols == nullptr) {
+      base_table_index == ColumnBinding::kInvalidTableIndex) {
     return std::optional<LoweredPlan>{std::nullopt};
   }
 
   // Build leaf binding -> base-table column index map and locate
   // `target_table_col_idx`.
   ankerl::unordered_dense::map<ColumnBinding, uint32_t> leaf_binding_to_col;
-  const size_t leaf_n = std::min(cur->bindings.size(), leaf_proj_cols->size());
+  const size_t leaf_n = std::min(cur->bindings.size(), leaf_proj_cols.size());
   leaf_binding_to_col.reserve(leaf_n);
   for (size_t i = 0; i < leaf_n; ++i) {
     if (cur->bindings[i].IsValid()) {
-      leaf_binding_to_col.emplace(cur->bindings[i], (*leaf_proj_cols)[i]);
+      leaf_binding_to_col.emplace(cur->bindings[i], leaf_proj_cols[i]);
     }
   }
   const auto target_it = leaf_binding_to_col.find(cur_target);
@@ -408,88 +387,11 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   }
   const uint32_t target_table_col_idx = target_it->second;
 
-  // Build unified conjunct list in base-table binding space, reconstructing
-  // absorbed single-range predicates when Pass 5 already produced a
-  // `LogicalIndexScan`.
+  // Build unified conjunct list in base-table binding space directly from the
+  // unwrapped `LogicalFilter` predicates.
   std::vector<std::unique_ptr<BoundExpr>> unified_conjuncts;
   ankerl::unordered_dense::set<uint32_t> needed_cols;
   needed_cols.insert(target_table_col_idx);
-
-  auto make_base_col_ref = [&](uint32_t col_idx) {
-    const ColumnDef& col = table->columns[col_idx];
-    return std::make_unique<BoundColumnRefExpr>(
-        ColumnBinding{base_table_index, col_idx}, col.type, col.name);
-  };
-
-  if (leaf_idx_scan != nullptr) {
-    const IndexScanRange& rng = leaf_idx_scan->spec.ranges[0];
-    std::vector<uint32_t> orig_key_cols;
-    if (!leaf_idx_scan->spec.index.has_value()) {
-      orig_key_cols = table->pk_col_indices;
-    } else {
-      orig_key_cols.reserve(leaf_idx_scan->spec.index->key_columns.size());
-      for (const IndexColumnDef& kc : leaf_idx_scan->spec.index->key_columns) {
-        orig_key_cols.push_back(kc.col_idx);
-      }
-    }
-
-    for (size_t i = 0; i < rng.eq_prefix_exprs.size(); ++i) {
-      if (i >= orig_key_cols.size() || orig_key_cols[i] >= table->columns.size() ||
-          rng.eq_prefix_exprs[i] == nullptr) {
-        return std::optional<LoweredPlan>{std::nullopt};
-      }
-      if (ExprHasVolatileOrSubquery(rng.eq_prefix_exprs[i].get()) ||
-          ExprMayFaultAllowingParam(rng.eq_prefix_exprs[i].get())) {
-        return std::optional<LoweredPlan>{std::nullopt};
-      }
-      needed_cols.insert(orig_key_cols[i]);
-      unified_conjuncts.push_back(std::make_unique<BoundBinaryExpr>(
-          BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-          make_base_col_ref(orig_key_cols[i]),
-          rng.eq_prefix_exprs[i]->Clone()));
-    }
-
-    const size_t rpos = rng.eq_prefix_exprs.size();
-    if (rng.range_low.has_value()) {
-      if (rpos >= orig_key_cols.size() ||
-          orig_key_cols[rpos] >= table->columns.size() ||
-          rng.range_low->expr == nullptr) {
-        return std::optional<LoweredPlan>{std::nullopt};
-      }
-      if (ExprHasVolatileOrSubquery(rng.range_low->expr.get()) ||
-          ExprMayFaultAllowingParam(rng.range_low->expr.get())) {
-        return std::optional<LoweredPlan>{std::nullopt};
-      }
-      needed_cols.insert(orig_key_cols[rpos]);
-      unified_conjuncts.push_back(std::make_unique<BoundBinaryExpr>(
-          rng.range_low->inclusive ? BinaryOp::GTE : BinaryOp::GT,
-          LogicalType{TypeId::BOOLEAN}, make_base_col_ref(orig_key_cols[rpos]),
-          rng.range_low->expr->Clone()));
-    }
-    if (rng.range_high.has_value()) {
-      if (rpos >= orig_key_cols.size() ||
-          orig_key_cols[rpos] >= table->columns.size() ||
-          rng.range_high->expr == nullptr) {
-        return std::optional<LoweredPlan>{std::nullopt};
-      }
-      if (ExprHasVolatileOrSubquery(rng.range_high->expr.get()) ||
-          ExprMayFaultAllowingParam(rng.range_high->expr.get())) {
-        return std::optional<LoweredPlan>{std::nullopt};
-      }
-      needed_cols.insert(orig_key_cols[rpos]);
-      unified_conjuncts.push_back(std::make_unique<BoundBinaryExpr>(
-          rng.range_high->inclusive ? BinaryOp::LTE : BinaryOp::LT,
-          LogicalType{TypeId::BOOLEAN}, make_base_col_ref(orig_key_cols[rpos]),
-          rng.range_high->expr->Clone()));
-    }
-    if (!rng.range_low.has_value() && !rng.range_high.has_value() &&
-        rng.exclude_range_col_nulls && rpos < orig_key_cols.size() &&
-        orig_key_cols[rpos] < table->columns.size()) {
-      needed_cols.insert(orig_key_cols[rpos]);
-      unified_conjuncts.push_back(std::make_unique<BoundNullTestExpr>(
-          NullTestOp::IS_NOT_NULL, make_base_col_ref(orig_key_cols[rpos])));
-    }
-  }
 
   for (const BoundExpr* pred : filter_preds) {
     std::vector<std::unique_ptr<BoundExpr>> parts;
@@ -684,7 +586,10 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     // Build single-row `PhysicalHashAggNode` evaluating `MIN/MAX(target)` over
     // the at-most-1 row emitted by `Limit(1)` (returns `[NULL]` on 0 rows).
     auto cloned_agg = agg_expr.CloneAgg();
-    cloned_agg->args[0] = make_base_col_ref(target_table_col_idx);
+    cloned_agg->args[0] = std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{base_table_index, target_table_col_idx},
+        table->columns[target_table_col_idx].type,
+        table->columns[target_table_col_idx].name);
     auto phys_agg_res = LowerAggSpec(*cloned_agg, cand_slots, lctx);
     if (!phys_agg_res.ok()) {
       return phys_agg_res.status();

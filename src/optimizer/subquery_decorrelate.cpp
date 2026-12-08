@@ -249,14 +249,11 @@ struct PushedPlan {
     // `PhysicalDependentJoinNode` (for `LATERAL`) or `SubqueryExecutor`.
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN:
-    case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::DEPENDENT_JOIN:
-    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
     case LogicalPlanKind::LOCK_ROWS:
     case LogicalPlanKind::INSERT:
     case LogicalPlanKind::UPDATE:

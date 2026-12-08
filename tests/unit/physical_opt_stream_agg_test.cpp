@@ -26,7 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
+#include "catalog/catalog.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
@@ -36,8 +38,12 @@
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "optimizer/planner.hpp"
+#include "parser/parser.hpp"
 #include "planner/explain.hpp"
+#include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -1002,9 +1008,8 @@ TEST(PhysicalOptStreamAggTest,
     EXPECT_EQ(verify_equiv_scalar(sql).GetInt4(), -42);
   }
 
-  // 6. Composite prefix `WHERE grp = 7` (even when Pass 5 already produced
-  //    `LogicalIndexScan` on `idx_grp`!) reconstructs predicates and picks
-  //    `idx_grp_score` with `Limit(1)` and `actual rows=1`!
+  // 6. Composite prefix `WHERE grp = 7` lowers through `PhysicalOptimizer`
+  //    and picks `idx_grp_score` with `Limit(1)` and `actual rows=1`!
   {
     const std::string max_sql =
         "SELECT MAX(score) FROM metrics WHERE grp = 7";
@@ -1061,6 +1066,451 @@ TEST(PhysicalOptStreamAggTest,
         ExplainText(*sess, "SELECT MIN(v_asc) FROM metrics");
     EXPECT_EQ(off_plan.find("Limit (limit=1)"), std::string::npos) << off_plan;
     ExecOk(*sess, "SET enable_indexscan = on");
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// =============================================================================
+// Unified Property-Enforced PhysicalOptimizer & Pure Logical IR Regressions
+// =============================================================================
+
+namespace {
+
+// Recursively counts `LogicalPlanKind` occurrences and validates that every
+// node in an `Optimizer::Optimize` output belongs strictly to the pure logical
+// IR vocabulary (exhaustive switch — any new non-logical kind triggers a
+// compile-time `-Wswitch` warning).
+void AssertPureLogicalIr(const LogicalPlanNode* node, int* get_count,
+                         int* join_count) {
+  ASSERT_NE(node, nullptr);
+  switch (node->kind) {
+    case LogicalPlanKind::GET:
+      ++(*get_count);
+      break;
+    case LogicalPlanKind::JOIN:
+      ++(*join_count);
+      break;
+    case LogicalPlanKind::VIRTUAL_SCAN:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::CTE_ANCHOR:
+    case LogicalPlanKind::RECURSIVE_UNION:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
+    case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::VALUES:
+    case LogicalPlanKind::FILTER:
+    case LogicalPlanKind::PROJECTION:
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::LIMIT:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
+    case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::DEPENDENT_JOIN:
+    case LogicalPlanKind::SUBQUERY:
+    case LogicalPlanKind::LOCK_ROWS:
+    case LogicalPlanKind::INSERT:
+    case LogicalPlanKind::UPDATE:
+    case LogicalPlanKind::DELETE:
+      break;
+  }
+
+  for (const auto& ch : node->children) {
+    if (ch != nullptr) {
+      AssertPureLogicalIr(ch.get(), get_count, join_count);
+    }
+  }
+}
+
+template <typename Fn>
+void WalkPhysicalTree(const PhysicalPlanNode* node, const Fn& fn) {
+  if (node == nullptr) {
+    return;
+  }
+  fn(*node);
+  for (const auto& ch : node->children) {
+    WalkPhysicalTree(ch.get(), fn);
+  }
+}
+
+std::unique_ptr<LogicalPlanNode> CompileLogicalPlan(
+    Database& db, const std::string& sql, bool run_optimizer) {
+  auto parsed = Parser::Parse(sql);
+  EXPECT_TRUE(parsed.ok()) << sql << ": " << parsed.status().message();
+  if (!parsed.ok() || parsed.value().empty()) {
+    return nullptr;
+  }
+
+  auto bound = Binder::Bind(*parsed.value()[0], db.catalog()->View());
+  EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
+  if (!bound.ok()) {
+    return nullptr;
+  }
+
+  auto logical = Planner::CreateLogicalPlan(*bound.value());
+  EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
+  if (!logical.ok()) {
+    return nullptr;
+  }
+
+  if (!run_optimizer) {
+    return std::move(logical).value();
+  }
+
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db.catalog()->View();
+  opt_ctx.snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+  return Optimizer::Optimize(std::move(logical).value(), opt_ctx);
+}
+
+}  // namespace
+
+TEST(PhysicalOptUnifiedTest, PureLogicalIrAndUnifiedLeafLowering) {
+  const auto dir = MakeFreshDir("unified_leaf_ir");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // 1. Multi-index table for pure-logical verification + 0-col COUNT(*)
+  //    MultiIndexScan covering shrinking + residual-filter safety.
+  ExecOk(*sess,
+         "CREATE TABLE t_mi ("
+         "  id INT PRIMARY KEY,"
+         "  a INT NOT NULL,"
+         "  b INT NOT NULL,"
+         "  c INT NOT NULL,"
+         "  pad TEXT"
+         ")");
+  ExecOk(*sess, "CREATE INDEX idx_mi_a ON t_mi (a)");
+  ExecOk(*sess, "CREATE INDEX idx_mi_b ON t_mi (b)");
+  ExecOk(*sess,
+         "INSERT INTO t_mi "
+         "SELECT g, g % 200, (g * 7) % 200, g % 10, repeat('x', 80) "
+         "FROM generate_series(1, 4000) g");
+  ExecOk(*sess, "ANALYZE t_mi");
+
+  // 2. Verify `Optimizer::Optimize` emits strictly pure logical IR across
+  //    single-index, multi-index, ordered, and join shapes.
+  {
+    const std::vector<std::string> queries = {
+        "SELECT id FROM t_mi WHERE a = 5",
+        "SELECT COUNT(*) FROM t_mi WHERE a = 5 AND b = 5",
+        "SELECT id, a FROM t_mi ORDER BY a DESC LIMIT 10",
+        "SELECT x.id, y.id FROM t_mi x JOIN t_mi y ON y.a = x.id "
+        "WHERE x.id = 5",
+    };
+
+    for (const auto& q : queries) {
+      auto opt = CompileLogicalPlan(*db, q, /*run_optimizer=*/true);
+      ASSERT_NE(opt, nullptr) << q;
+      int get_count = 0;
+      int join_count = 0;
+      AssertPureLogicalIr(opt.get(), &get_count, &join_count);
+      EXPECT_GE(get_count, 1) << q;
+    }
+  }
+
+  // 3. `SELECT COUNT(*) FROM t_mi WHERE a = 5 AND b = 5` lowers to
+  //    `PhysicalMultiIndexScanNode` with 0 projected columns (zero base-table
+  //    fetches), while adding a residual `AND c > 3` retains `c` and never
+  //    shrinks `projected_col_indices` to empty.
+  {
+    const std::string count_sql =
+        "SELECT COUNT(*) FROM t_mi WHERE a = 5 AND b = 5";
+    auto opt = CompileLogicalPlan(*db, count_sql, /*run_optimizer=*/true);
+    ASSERT_NE(opt, nullptr);
+
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
+    opt_ctx.snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+    OptimizerStats stats;
+    opt_ctx.stats = &stats;
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
+    ASSERT_TRUE(phys.ok()) << phys.status().message();
+
+    const PhysicalMultiIndexScanNode* mi_node = nullptr;
+    WalkPhysicalTree(phys.value().get(), [&](const PhysicalPlanNode& n) {
+      if (n.kind == PhysicalPlanKind::MULTI_INDEX_SCAN) {
+        mi_node = static_cast<const PhysicalMultiIndexScanNode*>(&n);
+      }
+    });
+    ASSERT_NE(mi_node, nullptr) << ExplainText(*sess, count_sql);
+    EXPECT_TRUE(mi_node->projected_col_indices.empty())
+        << "Zero-output COUNT(*) without residual filter must shrink "
+           "MultiIndexScan to 0 projected columns";
+    EXPECT_EQ(stats.multi_index_scans_selected, 1U);
+
+    // Execute both with and without residual filter and cross-check against
+    // `enable_indexscan = off`.
+    const std::string resid_sql =
+        "SELECT COUNT(*) FROM t_mi WHERE a = 5 AND b = 5 AND c > 3";
+    auto opt_res = CompileLogicalPlan(*db, resid_sql, /*run_optimizer=*/true);
+    ASSERT_NE(opt_res, nullptr);
+    auto phys_res = Planner::CreatePhysicalPlan(*opt_res, opt_ctx);
+    ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
+
+    WalkPhysicalTree(phys_res.value().get(), [&](const PhysicalPlanNode& n) {
+      if (n.kind == PhysicalPlanKind::MULTI_INDEX_SCAN) {
+        const auto& mi = static_cast<const PhysicalMultiIndexScanNode&>(n);
+        EXPECT_FALSE(mi.projected_col_indices.empty())
+            << "MultiIndexScan with residual filter must retain columns "
+               "required by the residual predicate";
+      }
+    });
+
+    auto res_on = sess->Execute(resid_sql);
+    ASSERT_TRUE(res_on.ok()) << res_on.status().message();
+    ExecOk(*sess, "SET enable_indexscan = off");
+    auto res_off = sess->Execute(resid_sql);
+    ASSERT_TRUE(res_off.ok()) << res_off.status().message();
+    ExecOk(*sess, "SET enable_indexscan = on");
+    EXPECT_EQ(res_on.value()[0].rows[0][0], res_off.value()[0].rows[0][0]);
+  }
+
+  // 4. Wide `COLUMNAR_PAX` table: post-pruning `LowerGetLeaf` prices narrow
+  //    1-column projection strictly cheaper than wide 15-column projection
+  //    under the dual-format columnar width cost model.
+  {
+    ExecOk(*sess,
+           "CREATE TABLE pax_wide ("
+           "  id INT PRIMARY KEY,"
+           "  c1 INT, c2 INT, c3 INT, c4 INT, c5 INT,"
+           "  c6 INT, c7 INT, c8 INT, c9 INT, c10 INT,"
+           "  t1 TEXT, t2 TEXT, t3 TEXT, t4 TEXT"
+           ")");
+    ExecOk(*sess,
+           "INSERT INTO pax_wide "
+           "SELECT g, g, g, g, g, g, g, g, g, g, g, "
+           "       repeat('a', 32), repeat('b', 32), repeat('c', 32), "
+           "       repeat('d', 32) "
+           "FROM generate_series(1, 1000) g");
+    ExecOk(*sess, "ANALYZE pax_wide");
+
+    auto cat_view = db->catalog()->View();
+    auto orig_tbl_res = cat_view.GetTable("public", "pax_wide");
+    ASSERT_TRUE(orig_tbl_res.ok()) << orig_tbl_res.status().message();
+    auto orig_tbl = std::move(orig_tbl_res).value();
+    ASSERT_NE(orig_tbl, nullptr);
+
+    // Clone catalog metadata with `StorageFormat::COLUMNAR_PAX` (same
+    // table_id so `CatalogView::GetTableStats` resolves ANALYZE statistics).
+    auto pax_tbl = std::make_shared<TableCatalogEntry>(*orig_tbl);
+    pax_tbl->storage_format = StorageFormat::COLUMNAR_PAX;
+
+    auto make_pax_get = [&](std::vector<uint32_t> cols) {
+      std::vector<ColumnSchema> schema;
+      schema.reserve(cols.size());
+      for (uint32_t c : cols) {
+        schema.push_back(
+            ColumnSchema{pax_tbl->columns[c].name, pax_tbl->columns[c].type});
+      }
+      return std::make_unique<LogicalGet>(pax_tbl, std::move(cols),
+                                          std::move(schema), /*tbl_idx=*/1);
+    };
+
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = cat_view;
+    opt_ctx.snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+
+    auto narrow_log = make_pax_get({0});
+    std::vector<uint32_t> all_cols;
+    for (uint32_t c = 0; c < 15; ++c) {
+      all_cols.push_back(c);
+    }
+    auto wide_log = make_pax_get(std::move(all_cols));
+
+    auto narrow_phys = Planner::CreatePhysicalPlan(*narrow_log, opt_ctx);
+    auto wide_phys = Planner::CreatePhysicalPlan(*wide_log, opt_ctx);
+    ASSERT_TRUE(narrow_phys.ok()) << narrow_phys.status().message();
+    ASSERT_TRUE(wide_phys.ok()) << wide_phys.status().message();
+
+    const PhysicalSeqScanNode* narrow_scan = nullptr;
+    const PhysicalSeqScanNode* wide_scan = nullptr;
+    WalkPhysicalTree(narrow_phys.value().get(), [&](const PhysicalPlanNode& n) {
+      if (n.kind == PhysicalPlanKind::SEQ_SCAN) {
+        narrow_scan = static_cast<const PhysicalSeqScanNode*>(&n);
+      }
+    });
+    WalkPhysicalTree(wide_phys.value().get(), [&](const PhysicalPlanNode& n) {
+      if (n.kind == PhysicalPlanKind::SEQ_SCAN) {
+        wide_scan = static_cast<const PhysicalSeqScanNode*>(&n);
+      }
+    });
+    ASSERT_NE(narrow_scan, nullptr);
+    ASSERT_NE(wide_scan, nullptr);
+    ASSERT_NE(narrow_scan->table, nullptr);
+    EXPECT_EQ(narrow_scan->table->storage_format, StorageFormat::COLUMNAR_PAX);
+    EXPECT_EQ(narrow_scan->projected_col_indices.size(), 1U);
+    EXPECT_EQ(wide_scan->projected_col_indices.size(), 15U);
+    EXPECT_LT(narrow_scan->estimated_cost, wide_scan->estimated_cost);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(PhysicalOptUnifiedTest, FiveWayJoinCompetitionAndNativeRfCosting) {
+  const auto dir = MakeFreshDir("unified_join_5way");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE small_u ("
+         "  id INT PRIMARY KEY,"
+         "  tag INT NOT NULL,"
+         "  lo INT NOT NULL"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE big_o ("
+         "  id INT PRIMARY KEY,"
+         "  user_id INT NOT NULL,"
+         "  score INT NOT NULL,"
+         "  payload TEXT"
+         ")");
+  ExecOk(*sess, "CREATE INDEX idx_o_user ON big_o (user_id)");
+  ExecOk(*sess, "CREATE INDEX idx_o_score ON big_o (score)");
+
+  ExecOk(*sess,
+         "INSERT INTO small_u "
+         "SELECT g, g % 50, g * 10 FROM generate_series(1, 50) g");
+  ExecOk(*sess,
+         "INSERT INTO big_o "
+         "SELECT g, (g % 50) + 1, g, repeat('z', 64) "
+         "FROM generate_series(1, 5000) g");
+  ExecOk(*sess, "ANALYZE small_u");
+  ExecOk(*sess, "ANALYZE big_o");
+
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
+  opt_ctx.snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+
+  // 1. Pure non-equi join: `PhysicalOptimizer`'s unified 5-way `LowerJoinNode`
+  //    evaluates `INLJ` even when `equi_pairs` is empty and picks `INLJ` on
+  //    `idx_o_score` over an `O(N*M)` `NestedLoopJoin`.
+  {
+    const std::string non_equi_sql =
+        "SELECT u.id, o.id "
+        "FROM small_u u JOIN big_o o "
+        "  ON o.score > u.lo AND o.score < u.lo + 3 "
+        "WHERE u.id <= 5";
+    const std::string plan = ExplainText(*sess, non_equi_sql);
+    EXPECT_NE(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
+
+    auto res_inlj = sess->Execute(non_equi_sql);
+    ASSERT_TRUE(res_inlj.ok()) << res_inlj.status().message();
+    ExecOk(*sess, "SET enable_indexscan = off");
+    auto res_nlj = sess->Execute(non_equi_sql);
+    ASSERT_TRUE(res_nlj.ok()) << res_nlj.status().message();
+    ExecOk(*sess, "SET enable_indexscan = on");
+    EXPECT_EQ(res_inlj.value()[0].rows.size(), res_nlj.value()[0].rows.size());
+  }
+
+  // 2. Order-preserving `INLJ`: `ORDER BY u.id` eliminates the enclosing `Sort`
+  //    and stamps `preserve_order = true` onto the outer scan leaf so parallel
+  //    execution never scrambles outer row order.
+  {
+    const std::string ordered_inlj_sql =
+        "SELECT u.id, o.id "
+        "FROM small_u u JOIN big_o o ON o.user_id = u.id "
+        "WHERE u.tag = 1 "
+        "ORDER BY u.id";
+    auto opt = CompileLogicalPlan(*db, ordered_inlj_sql, /*run_optimizer=*/true);
+    ASSERT_NE(opt, nullptr);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
+    ASSERT_TRUE(phys.ok()) << phys.status().message();
+
+    bool saw_inlj = false;
+    bool saw_sort = false;
+    bool outer_preserve_order = false;
+    WalkPhysicalTree(phys.value().get(), [&](const PhysicalPlanNode& n) {
+      if (n.kind == PhysicalPlanKind::SORT) {
+        saw_sort = true;
+      }
+      if (n.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN) {
+        saw_inlj = true;
+        if (!n.children.empty() && n.children[0] != nullptr) {
+          WalkPhysicalTree(n.children[0].get(), [&](const PhysicalPlanNode& c) {
+            if (c.kind == PhysicalPlanKind::SEQ_SCAN) {
+              outer_preserve_order |=
+                  static_cast<const PhysicalSeqScanNode&>(c).preserve_order;
+            } else if (c.kind == PhysicalPlanKind::INDEX_SCAN) {
+              outer_preserve_order |=
+                  static_cast<const PhysicalIndexScanNode&>(c).preserve_order;
+            }
+          });
+        }
+      }
+    });
+    EXPECT_TRUE(saw_inlj) << ExplainText(*sess, ordered_inlj_sql);
+    EXPECT_FALSE(saw_sort) << ExplainText(*sess, ordered_inlj_sql);
+    EXPECT_TRUE(outer_preserve_order)
+        << "Outer scan beneath order-preserving INLJ must set preserve_order";
+  }
+
+  // 3. Direct `Planner::CreatePhysicalPlan` WITHOUT `Optimizer::Optimize`
+  //    (bypassing DPhyp completely): both `big_o` (5000 rows, PK `id`) and
+  //    `tiny_u` (5 rows, PK `id`) are naturally PK-sorted on `id`. With
+  //    `enable_runtime_filter = false`, zero-sort `MergeJoin` beats `HashJoin`;
+  //    with `enable_runtime_filter = true`, `LowerJoinNode`'s native
+  //    `EstimatePhysicalHashJoinRfSavings` slashes `big_o`'s probe cost so
+  //    `HashJoin` flips ahead of `MergeJoin` without ever calling DPhyp.
+  {
+    ExecOk(*sess, "CREATE TABLE tiny_u (id INT PRIMARY KEY, v INT)");
+    ExecOk(*sess,
+           "INSERT INTO tiny_u SELECT g, g FROM generate_series(1, 5) g");
+    ExecOk(*sess, "ANALYZE tiny_u");
+
+    const std::string rf_sql =
+        "SELECT o.id, u.id FROM big_o o JOIN tiny_u u ON o.id = u.id "
+        "ORDER BY o.id";
+    auto raw_logical =
+        CompileLogicalPlan(*db, rf_sql, /*run_optimizer=*/false);
+    ASSERT_NE(raw_logical, nullptr);
+
+    OptimizerContext rf_on_ctx;
+    rf_on_ctx.catalog = db->catalog()->View();
+    rf_on_ctx.snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+    rf_on_ctx.config.max_parallel_workers = 0;
+    rf_on_ctx.config.toggles.enable_runtime_filter = true;
+    rf_on_ctx.config.toggles.enable_inlj = false;
+
+    OptimizerContext rf_off_ctx = rf_on_ctx;
+    rf_off_ctx.config.toggles.enable_runtime_filter = false;
+
+    auto phys_rf_on = Planner::CreatePhysicalPlan(*raw_logical, rf_on_ctx);
+    auto phys_rf_off = Planner::CreatePhysicalPlan(*raw_logical, rf_off_ctx);
+    ASSERT_TRUE(phys_rf_on.ok()) << phys_rf_on.status().message();
+    ASSERT_TRUE(phys_rf_off.ok()) << phys_rf_off.status().message();
+
+    bool rf_on_has_hash = false;
+    bool rf_off_has_merge = false;
+    WalkPhysicalTree(phys_rf_on.value().get(), [&](const PhysicalPlanNode& n) {
+      if (n.kind == PhysicalPlanKind::HASH_JOIN) {
+        rf_on_has_hash = true;
+      }
+    });
+    WalkPhysicalTree(phys_rf_off.value().get(), [&](const PhysicalPlanNode& n) {
+      if (n.kind == PhysicalPlanKind::MERGE_JOIN) {
+        rf_off_has_merge = true;
+      }
+    });
+    EXPECT_TRUE(rf_off_has_merge)
+        << "Without RF, zero-sort MergeJoin on PK-sorted tables should win:\n"
+        << Planner::FormatExplain(*phys_rf_off.value());
+    EXPECT_TRUE(rf_on_has_hash)
+        << "With native PhysicalOptimizer RF costing, HashJoin should beat "
+           "zero-sort MergeJoin even without Optimizer::Optimize / DPhyp:\n"
+        << Planner::FormatExplain(*phys_rf_on.value());
   }
 
   std::error_code ec;

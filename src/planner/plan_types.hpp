@@ -134,8 +134,7 @@ struct StorageAccessPath {
 // stay strictly on the zero-overhead sequential path.
 inline constexpr size_t kMinParallelIndexPointKeys = 256;
 
-// Combination operator for `LogicalMultiIndexScan` /
-// `PhysicalMultiIndexScanNode` PK-RID merge scans.
+// Combination operator for `PhysicalMultiIndexScanNode` PK-RID merge scans.
 enum class MultiIndexCombineOp : uint8_t {
   BITMAP_OR = 0,
   BITMAP_AND = 1,
