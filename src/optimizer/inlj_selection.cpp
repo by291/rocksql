@@ -27,7 +27,6 @@
 #include "function/scalar_function.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/expr_properties.hpp"
-#include "optimizer/logical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
 
 namespace rocksql {

@@ -58,13 +58,14 @@ struct LoweredPlan {
     const PhysicalPlanNode* node) noexcept;
 
 // Retroactively marks leaf `SEQ_SCAN` / `INDEX_SCAN` nodes beneath unary
-// order-preserving streaming chains as `preserve_order = true` when a parent
-// (`StreamAgg`, `SortedDistinct`, `MergeJoin`) adopts a baseline `OrderSpec{}`
-// child for its native order.
+// order-preserving streaming chains (including `INDEX_NESTED_LOOP_JOIN` outer
+// inputs) as `preserve_order = true` when a parent (`StreamAgg`,
+// `SortedDistinct`, `MergeJoin`, `IndexNestedLoopJoin`) relies on native order.
 void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
 
-// Join algorithm selection (`HashJoin` / `MergeJoin` / `NestedLoopJoin`),
-// defined in `physical_join_lowering.cpp`.
+// Five-way join algorithm selection (`HashJoin` / `MergeJoin` / `RangeJoin` /
+// `IndexNestedLoopJoin` / `NestedLoopJoin`), defined in
+// `physical_join_lowering.cpp`.
 [[nodiscard]] Result<LoweredPlan> LowerJoinNode(
     const LogicalJoin& join, const OrderSpec& required_order,
     std::optional<double> enclosing_limit_rows,

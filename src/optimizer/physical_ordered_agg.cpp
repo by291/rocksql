@@ -805,6 +805,11 @@ Result<LoweredPlan> OptimizeAggregateNode(
         return probed_res.status();
       }
       if (GroupByOrderSatisfied(probed_res.value().props, agg.group_by)) {
+        // Ensure every underlying scan/INLJ outer chain preserves order even
+        // when `probed_res` satisfied grouping via a different direction than
+        // `child_req` (so `LowerGetLeaf` / `MaterializeInljWinner` did not set
+        // `preserve_order` during the probe).
+        MarkSubtreePreserveOrder(probed_res.value().node.get());
         auto sa_exprs_res = resolve_gb_and_aggs();
         if (!sa_exprs_res.ok()) {
           return sa_exprs_res.status();
@@ -1072,6 +1077,10 @@ Result<LoweredPlan> OptimizeDistinctNode(
         return probed_res.status();
       }
       if (DistinctOrderSatisfied(probed_res.value().props, dist.bindings)) {
+        // Stamp `preserve_order = true` onto underlying scan leaves before
+        // wrapping in `PhysicalSortedDistinctNode` (protects against parallel
+        // scans when probed order satisfied distinct in another direction).
+        MarkSubtreePreserveOrder(probed_res.value().node.get());
         auto sd_node = std::make_unique<PhysicalSortedDistinctNode>(
             std::move(probed_res.value().node));
         AnnotateNodeCost(sd_node.get(), lctx, LookupLogicalProps(dist, lctx));

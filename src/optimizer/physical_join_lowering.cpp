@@ -2,7 +2,8 @@
 // optimizer/physical_join_lowering.cpp — Physical Join Algorithm Selection
 // =============================================================================
 //
-// Competes `PhysicalHashJoinNode`, streaming `PhysicalMergeJoinNode`, and
+// Competes `PhysicalHashJoinNode`, streaming `PhysicalMergeJoinNode`,
+// `PhysicalRangeJoinNode`, `PhysicalIndexNestedLoopJoinNode`, and
 // `PhysicalNestedLoopJoinNode` under required output ordering and enclosing
 // LIMIT bounds.
 // =============================================================================
@@ -717,11 +718,13 @@ Result<LoweredPlan> MaterializeInljWinner(
 }  // namespace
 
 // Lowers a `LogicalJoin` into the lowest-cost physical operator among:
-//   - `PhysicalNestedLoopJoinNode` (for `CROSS` and pure non-equi joins),
-//   - `PhysicalHashJoinNode` (with build/probe orientation chosen by cardinality),
+//   - `PhysicalHashJoinNode` (both legal build/probe orientations + native RF),
 //   - Streaming `PhysicalMergeJoinNode` (eligible for all 6 join types whenever
 //     typed equi-keys exist, aligning key order with `required_order` and
-//     factoring in downstream Sort-avoidance & `enclosing_limit_rows`).
+//     factoring in downstream Sort-avoidance & `enclosing_limit_rows`),
+//   - `PhysicalRangeJoinNode` (band/interval/single-ineq range joins),
+//   - `PhysicalIndexNestedLoopJoinNode` (equi and non-equi index probes),
+//   - `PhysicalNestedLoopJoinNode` (fallback for `CROSS` and non-equi joins).
 Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
                                   const OrderSpec& required_order,
                                   std::optional<double> enclosing_limit_rows,
@@ -961,9 +964,12 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     // or `SINGLE_INEQ`), `PhysicalIndexNestedLoopJoinNode` (range-predicate
     // index probe), and `PhysicalNestedLoopJoinNode` strictly on effective
     // cost without moving children until the winner is chosen.
-    const CostEstimate nlj_est = CostModel::EstimateLogicalJoinStep(
+    CostEstimate nlj_est = CostModel::EstimateLogicalJoinStep(
         join.join_type, l_base_est, r_base_est, join.condition.get(),
         combined_stat_map, /*is_hash_join=*/false, cost_params, sel_cfg);
+    if (join_override_rows.has_value()) {
+      nlj_est.rows = *join_override_rows;
+    }
     const double nlj_eff_cost =
         effective_join_cost(nlj_est, /*satisfies=*/false,
                             /*output_parallel_eligible=*/false) +
@@ -1268,15 +1274,23 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     const LogicalColumnStatMap& cand_probe_stats =
         actual_build_is_left ? right_stat_map : left_stat_map;
 
+    // Discount RF probe savings BEFORE `effective_join_cost(...)` so bounded
+    // `LIMIT` proration (`EstimateBoundedLimitCost`) preserves mandatory
+    // hash-table build `startup_cost` instead of subtracting unprorated probe
+    // savings from an already-prorated limit cost.
     const double raw_rf_savings = EstimatePhysicalHashJoinRfSavings(
         cand_phys_jt, cand_spilled, cand_build_node, cand_probe_node,
         cand_build_keys, cand_probe_keys, cand_probe_slots,
         logical_null_safe_keys, cand_build_stats, cand_probe_stats,
         lctx.opt_ctx);
-    const double min_cost = cand_build_node.estimated_cost + 0.01;
+    const double min_total_cost =
+        std::max(cand_step_est.startup_cost, cand_build_node.estimated_cost) +
+        0.01;
     const double max_deductible =
-        std::max(0.0, cand_step_est.cost - min_cost);
+        std::max(0.0, cand_step_est.cost - min_total_cost);
     const double applied_rf = std::min(raw_rf_savings, max_deductible);
+    CostEstimate rf_step_est = cand_step_est;
+    rf_step_est.cost = std::max(min_total_cost, cand_step_est.cost - applied_rf);
 
     const bool cand_build_outer =
         (join.join_type == JoinType::FULL) ||
@@ -1287,10 +1301,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         (actual_build_is_left ? right_par_eligible : left_par_eligible);
 
     const double cand_eff_cost =
-        std::max(0.01,
-                 effective_join_cost(cand_step_est, /*satisfies=*/false,
-                                     cand_probe_par) -
-                     applied_rf) +
+        effective_join_cost(rf_step_est, /*satisfies=*/false, cand_probe_par) +
         base_seqscan_penalty +
         (toggles.enable_hashjoin ? 0.0 : cost_params.disable_cost);
 
@@ -1618,7 +1629,10 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       best_eff = range_eff_cost;
       winner = JoinWinner::RANGE;
     }
-    if (merge_state.has_value() && merge_state->eff_cost <= best_eff) {
+    if (merge_state.has_value() &&
+        merge_state->eff_cost +
+                (winner == JoinWinner::RANGE ? hash_band_collision_extra : 0.0) <=
+            best_eff) {
       best_eff = merge_state->eff_cost;
       winner = JoinWinner::MERGE;
     }

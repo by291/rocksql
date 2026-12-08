@@ -45,7 +45,6 @@ namespace rocksql {
 namespace physical_opt_detail {
 
 using optimizer_detail::ExprHasVolatileOrSubquery;
-using planner_detail::AnnotateInljInnerScanCost;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
 using planner_detail::LookupLogicalProps;
@@ -179,14 +178,22 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   // ---------------------------------------------------------------------------
   // Candidate 1: `PhysicalSeqScanNode` (Row or `COLUMNAR_PAX`) [+ Filter]
   // ---------------------------------------------------------------------------
-  PhysicalProperties base_props = DeriveSeqScanProperties(get);
+  const bool seq_shrink_zero_cols = zero_output_cols &&
+                                    required_order.Empty() &&
+                                    enclosing_filter == nullptr;
+  PhysicalProperties base_props =
+      seq_shrink_zero_cols ? PhysicalProperties{} : DeriveSeqScanProperties(get);
   if (filter_pred != nullptr) {
     base_props = PropagateFilterProperties(base_props, filter_pred);
   }
   const bool base_satisfies_order = OrderSatisfies(base_props, required_order);
 
+  const std::vector<uint32_t> empty_seq_cols;
+  const std::vector<ColumnSchema> empty_seq_schema;
   auto seq_node = std::make_unique<PhysicalSeqScanNode>(
-      get.table, get.projected_col_indices, get.schema);
+      get.table,
+      seq_shrink_zero_cols ? empty_seq_cols : get.projected_col_indices,
+      seq_shrink_zero_cols ? empty_seq_schema : get.schema);
   if (!required_order.Empty() && base_satisfies_order) {
     seq_node->preserve_order = true;
   }
@@ -239,7 +246,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   if (enclosing_filter != nullptr && filter_pred != nullptr) {
     index_selection_detail::FilterIndexEvalResult eval =
         index_selection_detail::EvaluateFilterIndexCandidates(
-            get, *filter_pred, zero_output_cols, lctx.opt_ctx);
+            get, *filter_pred, zero_output_cols && required_order.Empty(),
+            lctx.opt_ctx);
 
     // Candidate 2a: Best single-index scan (single-range or multi-range).
     if (eval.best_single.has_value()) {
@@ -347,7 +355,7 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
           !eval.has_stats &&
           (required_order.Empty() || cand_satisfies || !best_satisfies);
 
-      if (always_prefer_pk || un_analyzed_prefer || cand_cost < best_cost) {
+      if (always_prefer_pk || un_analyzed_prefer || cand_cost <= best_cost) {
         best_cost = cand_cost;
         best_satisfies = cand_satisfies;
         winner_is_always_prefer_pk = always_prefer_pk;

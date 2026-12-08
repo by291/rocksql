@@ -43,10 +43,8 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "common/text_utils.hpp"
 #include "function/scalar_function.hpp"
-#include "optimizer/correl_analysis.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/expr_properties.hpp"
-#include "optimizer/logical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
 #include "optimizer/value_domain.hpp"
 #include "storage/key_codec.hpp"
@@ -102,7 +100,7 @@ bool ComputeIsCovering(const TableCatalogEntry& table, const IndexScanSpec& spec
 }  // namespace optimizer_detail
 
 // =============================================================================
-// Pass 5: Predicate Extraction, Candidate Scoring & Access-Path Rewriting
+// Predicate Extraction, Candidate Scoring & Access-Path Evaluation
 // =============================================================================
 
 namespace {
@@ -1516,7 +1514,7 @@ FilterIndexEvalResult EvaluateFilterIndexCandidates(
     FilterSingleIndexCandidate single;
     single.spec = std::move(core.best_single->spec);
     single.spec.is_covering =
-        core.best_single->is_pk ? true : core.best_single->no_extra_lookup;
+        core.best_single->is_pk ? false : core.best_single->no_extra_lookup;
     single.residual_predicate = build_residual(core.best_single->consumed);
     single.est_scan_rows = core.best_single->est_scan_rows;
     single.est_cost = core.best_single->est_cost;

@@ -561,7 +561,7 @@ OrderSpec BuildOrderSpecFromKeyExprs(
 }
 
 // =============================================================================
-// Expected Runtime Filter Pruning Benefit (`TraceProbeColumnToScan`-Aligned)
+// Expected Runtime Filter Pruning Benefit (`TraceProbeColumnToScans`-Aligned)
 // =============================================================================
 
 constexpr double kRfSavingsWeight = 0.5;
@@ -595,13 +595,13 @@ double EstimateExprDistinctCount(const BoundExpr* expr, double side_rows,
 
 // Estimates expected Runtime Filter Bloom/MinMax pruning benefit for one
 // `HashJoin` orientation (`build_entry` -> `probe_entry`), strictly matching:
-//   - `physical_optimizer.cpp:3994-4015` (`INNER`, `SEMI` right-build, and
+//   - `runtime_filter_pushdown.cpp` (`INNER`, `SEMI` right-build, and
 //     Build-outer `LEFT`; direct non-volatile same-type `BoundColumnRefExpr`
 //     probe key; non-null-safe `BinaryOp::EQ`);
-//   - `runtime_filter.cpp:428-436` (`work_mem_bytes`-aware Bloom saturation
-//     gate: `max_bloom_bits = min(2 MiB, max(64 KiB, work_mem / 4)) * 8`,
-//     active only when `build_rows <= max_bloom_bits / 2`);
-//   - `TraceProbeColumnToScan` (`probe_entry.rf_traceable_leaves`), scoping
+//   - `runtime_filter.cpp` (`work_mem_bytes`-aware Bloom saturation gate:
+//     `max_bloom_bits = min(2 MiB, max(64 KiB, work_mem / 4)) * 8`, active
+//     only when `build_rows <= max_bloom_bits / 2`);
+//   - `TraceProbeColumnToScans` (`probe_entry.rf_traceable_leaves`), scoping
 //     savings strictly to the targeted probe leaf's remaining scan cost plus
 //     hash-probe CPU cost.
 RfBenefitResult EstimateRuntimeFilterBenefit(
@@ -992,9 +992,19 @@ struct HypergraphDpSolver {
                 tbl_stats.has_value()
                     ? std::max(1.0, static_cast<double>(tbl_stats->row_count))
                     : CostModel::kDefaultTableRows;
-            const double spec_sel = CostModel::EstimateIndexSpecSelectivity(
-                tbl, cand_opt->spec, ctx.catalog, sel_cfg);
-            double scan_rows = base_rows * spec_sel;
+            double scan_rows = 0.0;
+            if (cand_opt->residual_predicate == nullptr &&
+                ext.filter_pred != nullptr) {
+              // When the index consumes 100% of the leaf filter, use the
+              // logical leaf cardinality directly so extended stats (MCVs /
+              // functional dependencies) and `known_empty` stay consistent
+              // across SeqScan and IndexScan DP entries.
+              scan_rows = leaf.est.rows;
+            } else {
+              const double spec_sel = CostModel::EstimateIndexSpecSelectivity(
+                  tbl, cand_opt->spec, ctx.catalog, sel_cfg);
+              scan_rows = base_rows * spec_sel;
+            }
             if (cand_opt->spec.AllPointLookups()) {
               scan_rows = std::min(
                   scan_rows,
@@ -1009,7 +1019,7 @@ struct HypergraphDpSolver {
               cand_est.rows = leaf.est.rows;
               cand_est.cost += scan_rows * 0.1;
             } else if (ext.filter_pred != nullptr) {
-              cand_est.rows = std::min(scan_rows, leaf.est.rows);
+              cand_est.rows = leaf.est.rows;
             }
 
             // Only seed ordered index candidates that either satisfy an
@@ -1209,7 +1219,7 @@ struct HypergraphDpSolver {
       hj.parallel_eligible = !unsafe_cond && !best_spilled && probe_par;
 
       // Propagate `rf_traceable_leaves` strictly matching
-      // `TraceProbeColumnToScan` (`physical_optimizer.cpp:3957-3978`):
+      // `TraceProbeColumnToScans` (`runtime_filter_pushdown.cpp`):
       //   - `INNER`: both sides propagate
       //   - `LEFT` / `SEMI` / `ANTI`: ONLY preserved left side propagates
       //   - `FULL`: cleared (empty)

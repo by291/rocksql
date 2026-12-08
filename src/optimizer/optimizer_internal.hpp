@@ -8,8 +8,8 @@
 // translation units in `src/optimizer/`:
 //   - `constant_folding.cpp`   (Pass 1: constant folding & boolean simplification)
 //   - `predicate_pushdown.cpp` (Pass 3: predicate pushdown across Joins/Proj)
-//   - `index_selection.cpp`    (Pass 5: stats-aware access-path selection)
-//   - `column_pruning.cpp`     (Pass 6: top-down column pruning & covering)
+//   - `index_selection.cpp`    (Shared stats-aware index candidate evaluation)
+//   - `column_pruning.cpp`     (Top-down logical column pruning)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/optimizer/optimizer.hpp` or any
