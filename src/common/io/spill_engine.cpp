@@ -889,32 +889,57 @@ Status SpillEngine::EvictUnlinkedEntryLocked(std::unique_lock<std::mutex>& lk,
   assert(!entry.in_lru);
 
   OperatorMemoryPool* pool = entry.pool;
+  const SpillBlockId id = entry.id;
   const size_t raw_len = entry.raw_len;
   const uint64_t release_bytes = entry.tracked_bytes;
 
   // Fast path: immutable block was reloaded from an existing `.spill` file and
   // already has its disk copy + disk quota reservation intact.
   if (!entry.disk_path.empty()) {
+    if (pool == nullptr || release_bytes == 0u) {
+      std::vector<uint8_t> dropped = std::move(entry.raw_data);
+      entry.tracked_bytes = 0u;
+      entry.state = BlockState::EVICTED;
+      if (resident_blocks_ > 0u) {
+        --resident_blocks_;
+      }
+      resident_bytes_ -= static_cast<uint64_t>(raw_len);
+      ++eviction_count_;
+      state_cv_.notify_all();
+      lk.unlock();
+      return Status::Ok();
+    }
+
+    // Hold `BlockState::EVICTING` across `pool->Release()` outside `block_mu_`
+    // so concurrent `DestroyBlock()` / `PinBlock()` waiters cannot destroy
+    // `pool` or retry `TryReserve()` before the release completes.
+    entry.state = BlockState::EVICTING;
     std::vector<uint8_t> dropped = std::move(entry.raw_data);
-    entry.tracked_bytes = 0;
-    entry.state = BlockState::EVICTED;
-    if (resident_blocks_ > 0) {
+    entry.tracked_bytes = 0u;
+    lk.unlock();
+
+    dropped.clear();
+    dropped.shrink_to_fit();
+    pool->Release(release_bytes);
+
+    lk.lock();
+    auto it = blocks_.find(id);
+    assert(it != blocks_.end() &&
+           "BlockEntry vanished while in BlockState::EVICTING");
+    BlockEntry& settled = *it->second;
+    settled.state = BlockState::EVICTED;
+    if (resident_blocks_ > 0u) {
       --resident_blocks_;
     }
     resident_bytes_ -= static_cast<uint64_t>(raw_len);
     ++eviction_count_;
     state_cv_.notify_all();
     lk.unlock();
-
-    if (pool != nullptr && release_bytes > 0) {
-      pool->Release(release_bytes);
-    }
     return Status::Ok();
   }
 
   // Zero-copy out-of-lock eviction: move `raw_data` into stack-local `payload`
   // before releasing `block_mu_`, and move it straight back on failure.
-  const SpillBlockId id = entry.id;
   const SpillCompressionCodec codec = entry.codec;
   entry.state = BlockState::EVICTING;
   std::vector<uint8_t> payload = std::move(entry.raw_data);
@@ -927,13 +952,12 @@ Status SpillEngine::EvictUnlinkedEntryLocked(std::unique_lock<std::mutex>& lk,
       SpillBufferToDisk(payload.data(), raw_len, codec, &new_disk_path,
                         &stored_flag, &disk_bytes);
 
-  lk.lock();
-  auto it = blocks_.find(id);
-  assert(it != blocks_.end() &&
-         "BlockEntry vanished while in BlockState::EVICTING");
-  BlockEntry& settled = *it->second;
-
   if (!spill_st.ok()) {
+    lk.lock();
+    auto it = blocks_.find(id);
+    assert(it != blocks_.end() &&
+           "BlockEntry vanished while in BlockState::EVICTING");
+    BlockEntry& settled = *it->second;
     settled.raw_data = std::move(payload);
     settled.state = BlockState::RESIDENT;
     LruPushBackLocked(settled);
@@ -942,29 +966,40 @@ Status SpillEngine::EvictUnlinkedEntryLocked(std::unique_lock<std::mutex>& lk,
     return spill_st;
   }
 
+  // Drop `payload` and finish `pool->RecordSpill()` + `pool->Release()` BEFORE
+  // transitioning out of `BlockState::EVICTING` so `DestroyBlock()` cannot
+  // return to a caller destroying `pool` and waking `PinBlock()` callers see
+  // freed budget immediately.
+  payload.clear();
+  payload.shrink_to_fit();
+  total_spilled_bytes_disk_.fetch_add(disk_bytes, std::memory_order_relaxed);
+  total_spilled_bytes_raw_.fetch_add(static_cast<uint64_t>(raw_len),
+                                     std::memory_order_relaxed);
+  if (pool != nullptr) {
+    pool->RecordSpill(static_cast<uint64_t>(raw_len), disk_bytes, /*runs=*/1);
+    if (release_bytes > 0u) {
+      pool->Release(release_bytes);
+    }
+  }
+
+  lk.lock();
+  auto it = blocks_.find(id);
+  assert(it != blocks_.end() &&
+         "BlockEntry vanished while in BlockState::EVICTING");
+  BlockEntry& settled = *it->second;
   settled.disk_path = std::move(new_disk_path);
   settled.stored_flag = stored_flag;
   settled.disk_bytes = disk_bytes;
   settled.has_disk_reservation = true;
-  settled.tracked_bytes = 0;
+  settled.tracked_bytes = 0u;
   settled.state = BlockState::EVICTED;
-  if (resident_blocks_ > 0) {
+  if (resident_blocks_ > 0u) {
     --resident_blocks_;
   }
   resident_bytes_ -= static_cast<uint64_t>(raw_len);
   ++eviction_count_;
   state_cv_.notify_all();
   lk.unlock();
-
-  total_spilled_bytes_disk_.fetch_add(disk_bytes, std::memory_order_relaxed);
-  total_spilled_bytes_raw_.fetch_add(static_cast<uint64_t>(raw_len),
-                                     std::memory_order_relaxed);
-  if (pool != nullptr) {
-    pool->RecordSpill(static_cast<uint64_t>(raw_len), disk_bytes, /*runs=*/1);
-    if (release_bytes > 0) {
-      pool->Release(release_bytes);
-    }
-  }
   return Status::Ok();
 }
 
@@ -1119,6 +1154,11 @@ Result<PinnedBlockGuard> SpillEngine::PinBlock(SpillBlockId id) {
   }
 
   auto abort_loading = [&](uint64_t reserved_bytes, const Status& err) {
+    // Release any reserved RAM while still in `BlockState::LOADING` before
+    // waking `DestroyBlock()` or `PinBlock()` waiters.
+    if (bound_pool != nullptr && reserved_bytes > 0u) {
+      bound_pool->Release(reserved_bytes);
+    }
     {
       std::lock_guard<std::mutex> lk(block_mu_);
       auto it = blocks_.find(id);
@@ -1126,9 +1166,6 @@ Result<PinnedBlockGuard> SpillEngine::PinBlock(SpillBlockId id) {
         it->second->state = BlockState::EVICTED;
         state_cv_.notify_all();
       }
-    }
-    if (bound_pool != nullptr && reserved_bytes > 0u) {
-      bound_pool->Release(reserved_bytes);
     }
     return err;
   };

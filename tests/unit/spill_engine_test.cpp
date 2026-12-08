@@ -372,6 +372,105 @@ TEST(SpillEngineTest, ConcurrentPinVsZeroCopyEvictAndDiskFullRollback) {
   }
 }
 
+TEST(SpillEngineTest, ConcurrentEvictVsDestroyAndPoolTeardown) {
+  TempDirGuard dir("se_evict_destroy_pool");
+  SpillEngine engine(dir.string());
+  RootMemoryPool root(0, 0);
+
+  const std::vector<uint8_t> payload =
+      MakeCompressiblePayload(64 * kKiB, 0x3C);
+
+  constexpr int kRounds = 40;
+  for (int r = 0; r < kRounds; ++r) {
+    // 1. Cold eviction (`RESIDENT -> EVICTING -> EVICTED`) vs `DestroyBlock`
+    //    followed immediately by `OperatorMemoryPool` destruction.
+    {
+      auto pool = std::make_unique<OperatorMemoryPool>(
+          &root, 128 * kKiB, /*is_spillable=*/true, MemoryClass::STANDARD);
+      auto id_res = engine.CreateBlock(payload, pool.get(),
+                                       SpillCompressionCodec::ZSTD);
+      ASSERT_TRUE(id_res.ok()) << id_res.status().message();
+      const SpillBlockId id = id_res.value();
+
+      std::barrier sync_point(2);
+      std::thread evictor([&]() {
+        sync_point.arrive_and_wait();
+        (void)engine.EvictBlock(id);
+      });
+      std::thread destroyer([&]() {
+        sync_point.arrive_and_wait();
+        engine.DestroyBlock(id);
+        pool.reset();
+      });
+      evictor.join();
+      destroyer.join();
+    }
+
+    // 2. Fast-path re-eviction (reloaded block already has `.spill` file)
+    //    vs `DestroyBlock` + immediate `OperatorMemoryPool` teardown.
+    {
+      auto pool = std::make_unique<OperatorMemoryPool>(
+          &root, 128 * kKiB, /*is_spillable=*/true, MemoryClass::STANDARD);
+      auto id_res =
+          engine.CreateBlock(payload, pool.get(), SpillCompressionCodec::LZ4);
+      ASSERT_TRUE(id_res.ok()) << id_res.status().message();
+      const SpillBlockId id = id_res.value();
+      ASSERT_TRUE(engine.EvictBlock(id).ok());
+      {
+        auto guard_res = engine.PinBlock(id);
+        ASSERT_TRUE(guard_res.ok()) << guard_res.status().message();
+      }
+
+      std::barrier sync_point(2);
+      std::thread evictor([&]() {
+        sync_point.arrive_and_wait();
+        (void)engine.EvictBlock(id);
+      });
+      std::thread destroyer([&]() {
+        sync_point.arrive_and_wait();
+        engine.DestroyBlock(id);
+        pool.reset();
+      });
+      evictor.join();
+      destroyer.join();
+    }
+
+    // 3. Failing reload (`EVICTED -> LOADING -> abort_loading`) vs
+    //    `DestroyBlock` + immediate `OperatorMemoryPool` teardown.
+    {
+      auto pool = std::make_unique<OperatorMemoryPool>(
+          &root, 128 * kKiB, /*is_spillable=*/true, MemoryClass::STANDARD);
+      auto id_res =
+          engine.CreateBlock(payload, pool.get(), SpillCompressionCodec::LZ4);
+      ASSERT_TRUE(id_res.ok()) << id_res.status().message();
+      const SpillBlockId id = id_res.value();
+      ASSERT_TRUE(engine.EvictBlock(id).ok());
+      ASSERT_TRUE(CleanupStaleSpillFiles(dir.string()).ok());
+
+      std::barrier sync_point(2);
+      std::atomic<bool> pin_ok{false};
+      std::thread pinner([&]() {
+        sync_point.arrive_and_wait();
+        auto res = engine.PinBlock(id);
+        pin_ok.store(res.ok(), std::memory_order_relaxed);
+      });
+      std::thread destroyer([&]() {
+        sync_point.arrive_and_wait();
+        engine.DestroyBlock(id);
+        pool.reset();
+      });
+      pinner.join();
+      destroyer.join();
+      EXPECT_FALSE(pin_ok.load());
+    }
+  }
+
+  EXPECT_EQ(root.TotalTrackedBytes(), 0u);
+  EXPECT_EQ(engine.GetStats().active_blocks, 0u);
+  EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+  EXPECT_EQ(CountSpillFiles(dir.path()), 0u);
+}
+
 TEST(SpillEngineTest, UnifiedDiskQuotaAcrossBlocksStreamsAndSortedFiles) {
   TempDirGuard dir("se_unified_quota");
   SpillEngine engine(SpillEngineConfig{
