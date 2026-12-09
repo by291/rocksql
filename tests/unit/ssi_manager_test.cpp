@@ -751,10 +751,11 @@ TEST(SsiManagerTest, PostCommitRetentionAndAutomaticPruning) {
   EXPECT_EQ(snap[0].table_id, 20u);
   EXPECT_TRUE(snap[0].is_tuple_granularity);
 
-  // T3 starts at read_ts = 2 (cannot overlap T1 which finished at 2), and
-  // acquires a read-only lock, then T2 aborts -> min_active_read_ts advances
-  // from 1 to 2, immediately pruning T1 while keeping active T3!
-  ssi.RegisterTxn(3, 203, /*read_ts=*/2, true, false);
+  // T3 starts at read_ts = 2 (cannot overlap T1 which finished at 2) as a
+  // default RW transaction that only reads before committing read-only, then
+  // T2 aborts -> min_active_read_ts advances from 1 to 2, immediately pruning
+  // T1 while keeping active T3 and its SIRead lock!
+  ssi.RegisterTxn(3, 203, /*read_ts=*/2, /*declared_read_only=*/false, false);
   ASSERT_TRUE(ssi.OnReadPoint(3, k2).ok());
   EXPECT_EQ(ssi.TrackedTxnCount(), 3u);
 
@@ -1682,9 +1683,9 @@ TEST(SsiManagerTest, PerKeyWriterIndexEscalationAndCleanPruning) {
                  /*max_write_locks_per_table=*/4);
   constexpr uint32_t kTableId = 42;
 
-  // Long-running OLAP reader pins `min_active_read_ts = 1`, keeping all 500
-  // subsequent OLTP writers retained in `TableSsiShard`.
-  ssi.RegisterTxn(1, 100, /*read_ts=*/1, /*declared_read_only=*/true, false);
+  // Long-running default-RW SERIALIZABLE reader pins `min_active_read_ts = 1`,
+  // keeping all 500 subsequent OLTP writers retained in `TableSsiShard`.
+  ssi.RegisterTxn(1, 100, /*read_ts=*/1, /*declared_read_only=*/false, false);
 
   // 1. Commit 500 distinct single-key writers (`txn 100..599` at `ts 2..501`).
   for (uint32_t i = 0; i < 500; ++i) {
@@ -1929,6 +1930,344 @@ TEST(SsiManagerTest, LogicalTableIdMappingDetectsSkewAcrossStorageGenerations) {
             .sql_state(),
         SqlState::SERIALIZATION_FAILURE);
     ssi.OnAbort(20);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+}
+
+TEST(SsiManagerTest, ScopedDeferrablePruningReclaimsOlderCommittedWhileSleeping) {
+  SsiManager ssi;
+  const std::string k1 = MakeRowKey(50, 1);
+  const std::string k2 = MakeRowKey(50, 2);
+  const std::string k3 = MakeRowKey(50, 3);
+  const std::string k4 = MakeRowKey(50, 4);
+
+  // Pin an early reader so C_old (commit_ts = 5) is initially retained.
+  ssi.RegisterTxn(1, 101, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(2, 102, /*read_ts=*/1, false, false);
+  SsiPreparedCommit prep2;
+  ASSERT_TRUE(ssi.ValidateCommit(2, 5, MakeWriteSet(50, {k1}), &prep2).ok());
+  ssi.FinalizeCommit(2, 5, MakeWriteSet(50, {k1}), prep2);
+  EXPECT_EQ(ssi.TrackedTxnCount(), 2u);
+
+  // Active RW blocker W_block starts at read_ts = 20, and deferrable waiter D
+  // starts at read_ts = 20. Release early reader 1 so min_active_read_ts = 20.
+  ssi.RegisterTxn(10, 110, /*read_ts=*/20, false, false);
+  ssi.RegisterTxn(11, 111, /*read_ts=*/20, /*declared_read_only=*/true,
+                  /*deferrable=*/true);
+
+  std::atomic<bool> sampled{false};
+  std::thread waiter([&]() {
+    Status st = ssi.AcquireSafeSnapshot(11, nullptr, [&]() {
+      sampled.store(true, std::memory_order_release);
+      return uint64_t{20};
+    });
+    EXPECT_TRUE(st.ok()) << st.message();
+  });
+
+  while (!sampled.load(std::memory_order_acquire) ||
+         ssi.DeferrableWaiterCount() == 0) {
+    std::this_thread::yield();
+  }
+
+  // Abort early reader 1 while deferrable waiter D is STILL sleeping at
+  // candidate_s = 20: scoped pruning MUST immediately reclaim C_old (ts = 5 <=
+  // prune_floor = 20) instead of globally halting pruning!
+  ssi.OnAbort(1);
+  EXPECT_EQ(ssi.DeferrableWaiterCount(), 1u);
+  EXPECT_EQ(ssi.TrackedTxnCount(), 2u);  // Only active W_block (10) & D (11).
+
+  // Commit an unrelated older-ts transaction (ts = 15 <= 20) while D sleeps:
+  // it must also be pruned immediately!
+  ssi.RegisterTxn(12, 112, /*read_ts=*/20, false, false);
+  SsiPreparedCommit prep12;
+  ASSERT_TRUE(ssi.ValidateCommit(12, 15, MakeWriteSet(50, {k2}), &prep12).ok());
+  ssi.FinalizeCommit(12, 15, MakeWriteSet(50, {k2}), prep12);
+  EXPECT_EQ(ssi.TrackedTxnCount(), 2u);
+
+  // Commit a newer transaction (ts = 25 > 20) while D sleeps at candidate_s =
+  // 20: it MUST remain retained until W_block finishes and D exits.
+  ssi.RegisterTxn(13, 113, /*read_ts=*/20, false, false);
+  SsiPreparedCommit prep13;
+  ASSERT_TRUE(ssi.ValidateCommit(13, 25, MakeWriteSet(50, {k3}), &prep13).ok());
+  ssi.FinalizeCommit(13, 25, MakeWriteSet(50, {k3}), prep13);
+  EXPECT_EQ(ssi.TrackedTxnCount(), 3u);
+
+  // Commit W_block cleanly at ts = 26 -> D wakes, succeeds, and everything
+  // prunes back to 0!
+  SsiPreparedCommit prep10;
+  ASSERT_TRUE(ssi.ValidateCommit(10, 26, MakeWriteSet(50, {k4}), &prep10).ok());
+  ssi.FinalizeCommit(10, 26, MakeWriteSet(50, {k4}), prep10);
+
+  waiter.join();
+  EXPECT_EQ(ssi.DeferrableWaiterCount(), 0u);
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+}
+
+TEST(SsiManagerTest, DeferrableWaitSetPinningPreventsPruningOfEarlyPipelinedCommit) {
+  // Simulates a pipelined commit where a waited-on RW txn `W` has `commit_ts`
+  // strictly less than the deferrable waiter's `candidate_s` AND carries an
+  // `out_conflict` with `min_committed_out_ts <= candidate_s`.
+  // `deferrable_wait_pinned_txns` MUST keep `W` from being pruned so the
+  // waiter reliably observes the conflict and retries with a newer snapshot!
+  SsiManager ssi;
+  const std::string k1 = MakeRowKey(51, 1);
+  const std::string k2 = MakeRowKey(51, 2);
+
+  // T_out commits k1 at ts = 10 while W (read_ts = 5) already read k1 ->
+  // W.min_committed_out_ts == 10.
+  ssi.RegisterTxn(1, 201, /*read_ts=*/5, false, false);  // T_out
+  ssi.RegisterTxn(2, 202, /*read_ts=*/5, false, false);  // W
+  ASSERT_TRUE(ssi.OnReadPoint(2, k1).ok());
+
+  SsiPreparedCommit prep1;
+  ASSERT_TRUE(ssi.ValidateCommit(1, 10, MakeWriteSet(51, {k1}), &prep1).ok());
+  ssi.FinalizeCommit(1, 10, MakeWriteSet(51, {k1}), prep1);
+
+  // Deferrable waiter D samples candidate_s = 15 (strictly greater than W's
+  // upcoming commit_ts = 12!) and blocks on wait_set = {2}.
+  ssi.RegisterTxn(3, 203, /*read_ts=*/15, /*declared_read_only=*/true,
+                  /*deferrable=*/true);
+  std::atomic<int> sample_calls{0};
+  std::atomic<uint64_t> global_ts{15};
+  std::atomic<uint64_t> final_s{0};
+
+  std::thread waiter([&]() {
+    Status st = ssi.AcquireSafeSnapshot(3, nullptr, [&]() {
+      const int call = sample_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+      const uint64_t s = (call == 1) ? uint64_t{15} : global_ts.load();
+      final_s.store(s, std::memory_order_release);
+      return s;
+    });
+    EXPECT_TRUE(st.ok()) << st.message();
+  });
+
+  while (sample_calls.load(std::memory_order_acquire) < 1 ||
+         ssi.DeferrableWaiterCount() == 0) {
+    std::this_thread::yield();
+  }
+
+  // Finalize W with commit_ts = 12 < candidate_s (15). Without `wait_set`
+  // pinning, CleanupCommittedLocked (prune_floor = 15) would immediately erase
+  // W before D woke up! With pinning, W survives long enough for D to detect
+  // `W.min_committed_out_ts (10) <= 15` and retry with global_ts = 16!
+  global_ts.store(16, std::memory_order_release);
+  SsiPreparedCommit prep2;
+  ASSERT_TRUE(ssi.ValidateCommit(2, 12, MakeWriteSet(51, {k2}), &prep2).ok());
+  ssi.FinalizeCommit(2, 12, MakeWriteSet(51, {k2}), prep2);
+
+  waiter.join();
+  EXPECT_GE(sample_calls.load(std::memory_order_acquire), 2);
+  EXPECT_EQ(final_s.load(std::memory_order_acquire), 16u);
+  EXPECT_EQ(ssi.DeferrableWaiterCount(), 0u);
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+}
+
+TEST(SsiManagerTest, ReadOnlySafeFastPathPromotionShedsLocksUnpinsAndCatchesFekete) {
+  const std::string kx = MakeRowKey(60, 1);
+  const std::string ky = MakeRowKey(60, 2);
+  const std::string kz = MakeRowKey(60, 3);
+
+  // 1. Immediate promotion when zero RW txns are active: skips SIRead locks,
+  //    unpins active_read_ts_counts so subsequent OLTP commits prune freely!
+  {
+    SsiManager ssi;
+    const uint64_t before = ssi.ro_safe_promotions();
+    ssi.RegisterTxn(1, 301, /*read_ts=*/1, /*declared_read_only=*/true,
+                    /*deferrable=*/false);
+    EXPECT_TRUE(ssi.IsReadOnlySafe(1));
+    EXPECT_EQ(ssi.ro_safe_promotions(), before + 1);
+
+    // Reads produce zero SIRead predicate locks in Snapshot().
+    ASSERT_TRUE(ssi.OnReadPoint(1, kx).ok());
+    const std::array<std::string_view, 2> batch_keys = {kx, ky};
+    ASSERT_TRUE(ssi.OnReadPoints(1, batch_keys).ok());
+    ASSERT_TRUE(ssi.OnReadRange(1, KeyCodec::EncodeTablePrefix(60),
+                                KeyCodec::PrefixUpperBound(
+                                    KeyCodec::EncodeTablePrefix(60)))
+                    .ok());
+    EXPECT_TRUE(ssi.Snapshot().empty());
+
+    // Subsequent OLTP writers commit and immediately prune to 0 retained
+    // committed records even while RO_SAFE OLAP txn 1 stays open!
+    for (uint64_t i = 0; i < 10; ++i) {
+      const uint64_t wid = 100 + i;
+      const uint64_t cts = 2 + i;
+      ssi.RegisterTxn(wid, 400, /*read_ts=*/cts - 1, false, false);
+      SsiPreparedCommit prep;
+      ASSERT_TRUE(ssi.ValidateCommit(wid, cts, MakeWriteSet(60, {kx}), &prep)
+                      .ok());
+      ssi.FinalizeCommit(wid, cts, MakeWriteSet(60, {kx}), prep);
+    }
+    EXPECT_EQ(ssi.TrackedTxnCount(), 1u);  // Only active RO_SAFE txn 1!
+    EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 0u);
+
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(1, /*current_global_ts=*/20).ok());
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // 2. Delayed promotion across harmless RW outcomes:
+  //    - W1 commits with commit_ts <= R.read_ts (pipelined commit: harmless!)
+  //    - W2 commits with commit_ts > R.read_ts and min_out_ts > R.read_ts
+  //    - W3 aborts
+  //    - W4 commits read-only via OnReadOnlyCommit
+  //    Once all 4 finish, R promotes to RO_SAFE, drops all SIRead locks, and
+  //    unpins active_read_ts_counts so retained commits prune!
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(1, 301, /*read_ts=*/5, false, false);  // W1
+    ssi.RegisterTxn(2, 302, /*read_ts=*/5, false, false);  // W2
+    ssi.RegisterTxn(3, 303, /*read_ts=*/5, false, false);  // W3
+    ssi.RegisterTxn(4, 304, /*read_ts=*/5, false, false);  // W4
+
+    // R starts at read_ts = 10 while W1..W4 are active RW.
+    ssi.RegisterTxn(50, 350, /*read_ts=*/10, /*declared_read_only=*/true,
+                    /*deferrable=*/false);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(50));
+    ASSERT_TRUE(ssi.OnReadPoint(50, kx).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(50, ky).ok());
+    EXPECT_EQ(ssi.Snapshot().size(), 2u);
+
+    // W1 commits with commit_ts = 9 <= R.read_ts (10) -> unconditionally
+    // harmless even if W1 had an out_conflict <= 10!
+    SsiPreparedCommit prep1;
+    ASSERT_TRUE(ssi.ValidateCommit(1, 9, MakeWriteSet(60, {kz}), &prep1).ok());
+    ssi.FinalizeCommit(1, 9, MakeWriteSet(60, {kz}), prep1);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(50));
+
+    // W2 commits at ts = 12 > 10 with zero out_conflicts -> harmless.
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(ssi.ValidateCommit(2, 12, MakeWriteSet(60, {kz}), &prep2).ok());
+    ssi.FinalizeCommit(2, 12, MakeWriteSet(60, {kz}), prep2);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(50));
+
+    // W3 aborts -> harmless.
+    ssi.OnAbort(3);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(50));
+    EXPECT_EQ(ssi.Snapshot().size(), 2u);
+
+    // W4 commits with zero writes -> last possible unsafe RW finishes!
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(4, /*current_global_ts=*/12).ok());
+    EXPECT_TRUE(ssi.IsReadOnlySafe(50));
+    // All SIRead predicate locks for R were shed immediately on promotion!
+    EXPECT_TRUE(ssi.Snapshot().empty());
+    // Unpinning R's read_ts allowed W1, W2, W4 to prune cleanly!
+    EXPECT_EQ(ssi.TrackedTxnCount(), 1u);
+
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(50, /*current_global_ts=*/12).ok());
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // 3. NO promotion when a concurrent RW commits with `out_conflict <=
+  //    R.read_ts`: Fekete read-only anomaly MUST still abort with 40001!
+  {
+    SsiManager ssi;
+    ssi.RegisterTxn(2, 302, /*read_ts=*/1, false, false);  // T2
+    ssi.RegisterTxn(3, 303, /*read_ts=*/1, false, false);  // T3
+    ASSERT_TRUE(ssi.OnReadPoint(2, kx).ok());
+
+    SsiPreparedCommit prep3;
+    ASSERT_TRUE(ssi.ValidateCommit(3, 2, MakeWriteSet(60, {kx}), &prep3).ok());
+    ssi.FinalizeCommit(3, 2, MakeWriteSet(60, {kx}), prep3);
+
+    // R1 starts while T2 is active, then T2 commits at ts = 3 with
+    // min_committed_out_ts = 2 <= R1.read_ts (2) -> R1 MUST NOT promote!
+    ssi.RegisterTxn(10, 310, /*read_ts=*/2, /*declared_read_only=*/true, false);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(10));
+
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(ssi.ValidateCommit(2, 3, MakeWriteSet(60, {ky}), &prep2).ok());
+    ssi.FinalizeCommit(2, 3, MakeWriteSet(60, {ky}), prep2);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(10));
+
+    // R2 registers AFTER T2 already committed (read_ts = 2 < T2.commit_ts = 3,
+    // T2.min_committed_out_ts = 2 <= 2) -> R2 MUST ALSO NOT promote!
+    ssi.RegisterTxn(11, 311, /*read_ts=*/2, /*declared_read_only=*/true, false);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(11));
+
+    EXPECT_EQ(ssi.OnReadPoint(10, ky).sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
+    EXPECT_EQ(ssi.OnReadPoint(11, ky).sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(10);
+    ssi.OnAbort(11);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+}
+
+TEST(SsiManagerTest, UpdateTxnModesReadOnlySafeTransitionsAndPinParity) {
+  SsiManager ssi;
+  const std::string k1 = MakeRowKey(61, 1);
+
+  // 1. `READ_ONLY` (promoted RO_SAFE, unpinned) -> `READ_WRITE` (with refresh):
+  //    clears `ro_safe` and re-pins `active_read_ts_counts` cleanly without
+  //    double-decrementing on refresh or exit.
+  {
+    ssi.RegisterTxn(1, 401, /*read_ts=*/5, /*declared_read_only=*/true, false);
+    EXPECT_TRUE(ssi.IsReadOnlySafe(1));
+
+    const std::function<uint64_t()> refresh_to_10 = []() { return uint64_t{10}; };
+    ssi.UpdateTxnModes(1, /*declared_read_only=*/false, /*deferrable=*/false,
+                       &refresh_to_10);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(1));
+
+    // Commit a writer at ts = 11 (> 10): because txn 1 was re-pinned in
+    // `active_read_ts_counts` at 10, writer 2 MUST be retained until txn 1 ends.
+    ssi.RegisterTxn(2, 402, /*read_ts=*/10, false, false);
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(ssi.ValidateCommit(2, 11, MakeWriteSet(61, {k1}), &prep2).ok());
+    ssi.FinalizeCommit(2, 11, MakeWriteSet(61, {k1}), prep2);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 2u);
+
+    ssi.OnAbort(1);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // 2. `READ_WRITE` -> `READ_ONLY` WITHOUT refresh keeps older snapshot and
+  //    MUST NOT falsely promote to RO_SAFE, while still unblocking other RO
+  //    txns waiting on it!
+  {
+    ssi.RegisterTxn(10, 410, /*read_ts=*/1, false, false);  // RW -> RO (no refresh)
+    ssi.RegisterTxn(11, 411, /*read_ts=*/5, /*declared_read_only=*/true, false);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(11));
+
+    ssi.UpdateTxnModes(10, /*declared_read_only=*/true, /*deferrable=*/false,
+                       /*refresh_read_ts_fn=*/nullptr);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(10));  // No refresh -> must NOT promote!
+    EXPECT_TRUE(ssi.IsReadOnlySafe(11));   // Dependent 11 promoted cleanly!
+
+    // Now refresh txn 10's snapshot -> eligible and promoted!
+    const std::function<uint64_t()> refresh_to_6 = []() { return uint64_t{6}; };
+    ssi.UpdateTxnModes(10, /*declared_read_only=*/true, /*deferrable=*/false,
+                       &refresh_to_6);
+    EXPECT_TRUE(ssi.IsReadOnlySafe(10));
+
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(10, 6).ok());
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(11, 6).ok());
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // 3. `READ_WRITE` -> `READ_ONLY` WITH refresh promotes immediately when no
+  //    active RW remains, and `RO_SAFE` -> refreshed `READ_ONLY` revokes
+  //    `ro_safe` when a new RW txn is active at the refreshed timestamp.
+  {
+    ssi.RegisterTxn(20, 420, /*read_ts=*/1, false, false);
+    const std::function<uint64_t()> refresh_to_10 = []() { return uint64_t{10}; };
+    ssi.UpdateTxnModes(20, /*declared_read_only=*/true, /*deferrable=*/false,
+                       &refresh_to_10);
+    EXPECT_TRUE(ssi.IsReadOnlySafe(20));
+
+    // A new RW txn 21 starts; refreshing txn 20's snapshot to ts = 12 must
+    // revoke `ro_safe` until txn 21 finishes!
+    ssi.RegisterTxn(21, 421, /*read_ts=*/10, false, false);
+    const std::function<uint64_t()> refresh_to_12 = []() { return uint64_t{12}; };
+    ssi.UpdateTxnModes(20, /*declared_read_only=*/true, /*deferrable=*/false,
+                       &refresh_to_12);
+    EXPECT_FALSE(ssi.IsReadOnlySafe(20));
+
+    ssi.OnAbort(21);
+    EXPECT_TRUE(ssi.IsReadOnlySafe(20));
+
+    ASSERT_TRUE(ssi.OnReadOnlyCommit(20, 12).ok());
     EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
   }
 }

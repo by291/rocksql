@@ -304,7 +304,7 @@ bool SsiManager::HasPendingEdgeToCommittingPeerLocked(
     return true;
   }
 
-  return !reader.safe_snapshot_exempt &&
+  return !reader.safe_snapshot_exempt && !reader.ro_safe &&
          reader.read_ts < committing_writer.pending_commit_ts &&
          HasPredicateOverlapShardedLocked(
              state, reader.txn_id, committing_writer.pending_written_by_table,
@@ -335,14 +335,183 @@ uint64_t SsiManager::EffectiveMinOutTsLocked(const State& state,
   return eff_out;
 }
 
+void SsiManager::ReleasePredLocksForTxnLocked(State& state, SsiTxn& txn) {
+  std::vector<uint32_t> read_tables;
+  std::vector<size_t> shard_indices;
+  {
+    std::lock_guard<std::mutex> tl_lock(txn.touched_tables_mu);
+    if (txn.touched_read_tables.empty()) {
+      return;
+    }
+    read_tables.reserve(txn.touched_read_tables.size());
+    shard_indices.reserve(txn.touched_read_tables.size());
+    for (uint32_t tid : txn.touched_read_tables) {
+      read_tables.push_back(tid);
+      shard_indices.push_back(TableShardIndex(tid));
+    }
+    txn.touched_read_tables.clear();
+  }
+
+  auto shard_locks = LockTableShards(state, std::move(shard_indices));
+  for (uint32_t tid : read_tables) {
+    TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
+    if (const auto t_it = shard.readers_by_table.find(tid);
+        t_it != shard.readers_by_table.end()) {
+      t_it->second.erase(txn.txn_id);
+      if (t_it->second.empty()) {
+        shard.readers_by_table.erase(t_it);
+      }
+    }
+  }
+}
+
+void SsiManager::PromoteReadOnlySafeLocked(State& state, SsiTxn& r) {
+  if (r.ro_safe) {
+    return;
+  }
+
+  r.ro_safe = true;
+  ro_safe_promotions_.fetch_add(1, std::memory_order_relaxed);
+
+  // Immediately drop all `SIRead` predicate locks across touched table shards
+  // so subsequent OLTP commits never probe this long-running reader.
+  ReleasePredLocksForTxnLocked(state, r);
+
+  // Clean any harmless `out_conflicts` recorded prior to promotion so no
+  // residual graph edges remain pointing at `r`.
+  for (uint64_t out_id : r.out_conflicts) {
+    if (SsiTxn* peer = FindTxnLocked(state, out_id)) {
+      peer->in_conflicts.erase(r.txn_id);
+    }
+  }
+  r.out_conflicts.clear();
+  r.min_committed_out_ts = std::numeric_limits<uint64_t>::max();
+
+  // Unpin `r.read_ts` from `active_read_ts_counts` so an `RO_SAFE` OLAP query
+  // no longer pins `committed_txns` memory (caller runs
+  // `CleanupCommittedLocked` once the enclosing operation completes).
+  if (r.pinned_in_active_read_ts) {
+    UntrackActiveReadTsLocked(state, r.read_ts);
+    r.pinned_in_active_read_ts = false;
+  }
+}
+
+void SsiManager::DetachFromPossibleUnsafeRwLocked(State& state, SsiTxn& r) {
+  if (r.possible_unsafe_rw_txns.empty()) {
+    return;
+  }
+  for (uint64_t w_id : r.possible_unsafe_rw_txns) {
+    if (const auto w_it = state.active_txns.find(w_id);
+        w_it != state.active_txns.end()) {
+      w_it->second->ro_dependents.erase(r.txn_id);
+    }
+  }
+  r.possible_unsafe_rw_txns.clear();
+}
+
+void SsiManager::InitializeReadOnlySafetyLocked(State& state, SsiTxn& r) {
+  r.ro_safe = false;
+  r.ro_safe_eligible = true;
+  r.has_unsafe_committed_rw = false;
+
+  // Check whether any already-committed RW transaction `C` overlapping `r`'s
+  // snapshot (`C.commit_ts > r.read_ts`) already carries an `out_conflict` to
+  // a transaction committed `<= r.read_ts` (`C.min_committed_out_ts <=
+  // r.read_ts`). If so, `r` can still hit a Fekete read-only anomaly against
+  // `C` and can never be promoted to `RO_SAFE`.
+  for (const auto& [c_id, c_ptr] : state.committed_txns) {
+    (void)c_id;
+    const SsiTxn& c = *c_ptr;
+    if (!IsReadOnly(c) && c.commit_ts > r.read_ts &&
+        c.min_committed_out_ts != std::numeric_limits<uint64_t>::max() &&
+        c.min_committed_out_ts <= r.read_ts) {
+      r.has_unsafe_committed_rw = true;
+      return;
+    }
+  }
+
+  // Track every currently active RW transaction (including any RW txn currently
+  // in `committing_txn_ids`, which remains in `active_txns` until
+  // `FinalizeCommitLocked`). Any RW transaction starting AFTER `r` samples a
+  // monotonic `read_ts >= r.read_ts`, so it already sees every commit `<=
+  // r.read_ts` and can never form an `out_conflict` to a transaction committed
+  // `<= r.read_ts`.
+  for (const auto& [w_id, w_ptr] : state.active_txns) {
+    if (w_id == r.txn_id) {
+      continue;
+    }
+    SsiTxn& w = *w_ptr;
+    if (!w.declared_read_only && !w.safe_snapshot_exempt) {
+      r.possible_unsafe_rw_txns.insert(w_id);
+      w.ro_dependents.insert(r.txn_id);
+    }
+  }
+
+  if (r.possible_unsafe_rw_txns.empty()) {
+    PromoteReadOnlySafeLocked(state, r);
+  }
+}
+
+bool SsiManager::NotifyRoDependentsHarmlessLocked(
+    State& state, uint64_t w_id, std::vector<uint64_t> dependents) {
+  bool promoted_any = false;
+  for (uint64_t r_id : dependents) {
+    const auto r_it = state.active_txns.find(r_id);
+    if (r_it == state.active_txns.end()) {
+      continue;
+    }
+    SsiTxn& r = *r_it->second;
+    r.possible_unsafe_rw_txns.erase(w_id);
+    if (r.ro_safe_eligible && !r.ro_safe && !r.has_unsafe_committed_rw &&
+        r.possible_unsafe_rw_txns.empty()) {
+      PromoteReadOnlySafeLocked(state, r);
+      promoted_any = true;
+    }
+  }
+  return promoted_any;
+}
+
+void SsiManager::RegisterTxnLocked(State& state, uint64_t txn_id,
+                                   uint32_t session_pid, uint64_t read_ts,
+                                   bool declared_read_only, bool deferrable) {
+  if (state.active_txns.contains(txn_id)) {
+    EraseTxnAndCleanEdgesLocked(state, txn_id);
+  }
+
+  auto txn = std::make_unique<SsiTxn>();
+  txn->txn_id = txn_id;
+  txn->session_pid = session_pid;
+  txn->read_ts = read_ts;
+  txn->declared_read_only = declared_read_only;
+  txn->deferrable = deferrable;
+  txn->pinned_in_active_read_ts = true;
+  txn->state = SsiTxn::State::ACTIVE;
+
+  SsiTxn* raw_txn = txn.get();
+  state.active_txns.emplace(txn_id, std::move(txn));
+  TrackActiveReadTsLocked(state, read_ts);
+
+  if (declared_read_only) {
+    InitializeReadOnlySafetyLocked(state, *raw_txn);
+  }
+}
+
 void SsiManager::EraseTxnAndCleanEdgesLocked(State& state, uint64_t txn_id) {
   std::unique_ptr<SsiTxn> owned;
+  std::vector<uint64_t> ro_dependents_to_notify;
   if (const auto a_it = state.active_txns.find(txn_id);
       a_it != state.active_txns.end()) {
     owned = std::move(a_it->second);
     state.active_txns.erase(a_it);
-    if (!owned->safe_snapshot_exempt) {
+    if (owned->pinned_in_active_read_ts) {
       UntrackActiveReadTsLocked(state, owned->read_ts);
+      owned->pinned_in_active_read_ts = false;
+    }
+    DetachFromPossibleUnsafeRwLocked(state, *owned);
+    if (!owned->ro_dependents.empty()) {
+      ro_dependents_to_notify.assign(owned->ro_dependents.begin(),
+                                     owned->ro_dependents.end());
+      owned->ro_dependents.clear();
     }
     ClearPendingFieldsLocked(state, *owned);
   } else if (const auto c_it = state.committed_txns.find(txn_id);
@@ -387,112 +556,137 @@ void SsiManager::EraseTxnAndCleanEdgesLocked(State& state, uint64_t txn_id) {
     }
   }
 
-  if (shard_indices.empty()) {
-    return;
-  }
-
-  auto shard_locks = LockTableShards(state, std::move(shard_indices));
-  {
-    std::lock_guard<std::mutex> tl_lock(owned->touched_tables_mu);
-    for (uint32_t tid : owned->touched_read_tables) {
-      TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
-      if (const auto t_it = shard.readers_by_table.find(tid);
-          t_it != shard.readers_by_table.end()) {
-        t_it->second.erase(txn_id);
-        if (t_it->second.empty()) {
-          shard.readers_by_table.erase(t_it);
+  if (!shard_indices.empty()) {
+    auto shard_locks = LockTableShards(state, std::move(shard_indices));
+    {
+      std::lock_guard<std::mutex> tl_lock(owned->touched_tables_mu);
+      for (uint32_t tid : owned->touched_read_tables) {
+        TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
+        if (const auto t_it = shard.readers_by_table.find(tid);
+            t_it != shard.readers_by_table.end()) {
+          t_it->second.erase(txn_id);
+          if (t_it->second.empty()) {
+            shard.readers_by_table.erase(t_it);
+          }
         }
       }
     }
-  }
 
-  for (uint32_t tid : owned->touched_write_tables) {
-    TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
-    if (const auto w_it = shard.writers_by_table.find(tid);
-        w_it != shard.writers_by_table.end()) {
-      auto& writers = w_it->second;
-      for (const CommittedTableWrite& w : writers) {
-        if (w.txn_id != txn_id) {
-          continue;
-        }
-        if (w.writes.table_write_lock) {
-          if (const auto tlw_it = shard.table_lock_writers_by_table.find(tid);
-              tlw_it != shard.table_lock_writers_by_table.end()) {
-            std::erase_if(tlw_it->second, [&](const CommittedKeyWriter& cw) {
-              return cw.txn_id == txn_id;
-            });
-            if (tlw_it->second.empty()) {
-              shard.table_lock_writers_by_table.erase(tlw_it);
-            }
+    for (uint32_t tid : owned->touched_write_tables) {
+      TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
+      if (const auto w_it = shard.writers_by_table.find(tid);
+          w_it != shard.writers_by_table.end()) {
+        auto& writers = w_it->second;
+        for (const CommittedTableWrite& w : writers) {
+          if (w.txn_id != txn_id) {
+            continue;
           }
-        } else if (const auto km_it = shard.writers_by_key_by_table.find(tid);
-                   km_it != shard.writers_by_key_by_table.end()) {
-          for (const std::string& k : w.writes.keys) {
-            if (const auto kv_it = km_it->second.find(k);
-                kv_it != km_it->second.end()) {
-              std::erase_if(kv_it->second, [&](const CommittedKeyWriter& cw) {
+          if (w.writes.table_write_lock) {
+            if (const auto tlw_it = shard.table_lock_writers_by_table.find(tid);
+                tlw_it != shard.table_lock_writers_by_table.end()) {
+              std::erase_if(tlw_it->second, [&](const CommittedKeyWriter& cw) {
                 return cw.txn_id == txn_id;
               });
-              if (kv_it->second.empty()) {
-                km_it->second.erase(kv_it);
+              if (tlw_it->second.empty()) {
+                shard.table_lock_writers_by_table.erase(tlw_it);
               }
             }
-          }
-          if (km_it->second.empty()) {
-            shard.writers_by_key_by_table.erase(km_it);
+          } else if (const auto km_it = shard.writers_by_key_by_table.find(tid);
+                     km_it != shard.writers_by_key_by_table.end()) {
+            for (const std::string& k : w.writes.keys) {
+              if (const auto kv_it = km_it->second.find(k);
+                  kv_it != km_it->second.end()) {
+                std::erase_if(kv_it->second, [&](const CommittedKeyWriter& cw) {
+                  return cw.txn_id == txn_id;
+                });
+                if (kv_it->second.empty()) {
+                  km_it->second.erase(kv_it);
+                }
+              }
+            }
+            if (km_it->second.empty()) {
+              shard.writers_by_key_by_table.erase(km_it);
+            }
           }
         }
-      }
 
-      std::erase_if(writers, [&](const CommittedTableWrite& w) {
-        return w.txn_id == txn_id;
-      });
-      if (writers.empty()) {
-        shard.writers_by_table.erase(w_it);
+        std::erase_if(writers, [&](const CommittedTableWrite& w) {
+          return w.txn_id == txn_id;
+        });
+        if (writers.empty()) {
+          shard.writers_by_table.erase(w_it);
+        }
+      }
+    }
+
+    for (uint32_t tid : owned->dropped_table_ids) {
+      if (tid == 0) {
+        continue;
+      }
+      TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
+      if (const auto d_it = shard.dropped_by_table.find(tid);
+          d_it != shard.dropped_by_table.end()) {
+        std::erase_if(d_it->second, [&](const DroppedTableWrite& d) {
+          return d.txn_id == txn_id;
+        });
+        if (d_it->second.empty()) {
+          shard.dropped_by_table.erase(d_it);
+        }
       }
     }
   }
 
-  for (uint32_t tid : owned->dropped_table_ids) {
-    if (tid == 0) {
-      continue;
-    }
-    TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
-    if (const auto d_it = shard.dropped_by_table.find(tid);
-        d_it != shard.dropped_by_table.end()) {
-      std::erase_if(d_it->second, [&](const DroppedTableWrite& d) {
-        return d.txn_id == txn_id;
-      });
-      if (d_it->second.empty()) {
-        shard.dropped_by_table.erase(d_it);
-      }
-    }
+  // Notify any active `READ ONLY` transactions waiting on this aborted/erased
+  // RW transaction AFTER releasing all `TableSsiShard` locks so promotion can
+  // cleanly acquire the dependent's shards inside `ReleasePredLocksForTxnLocked`.
+  if (!ro_dependents_to_notify.empty()) {
+    NotifyRoDependentsHarmlessLocked(state, txn_id,
+                                     std::move(ro_dependents_to_notify));
   }
 }
 
 void SsiManager::CleanupCommittedLocked(State& state) {
-  // O(1) fast exits: never prune while a `DEFERRABLE` waiter is inspecting
-  // `wait_set` or when no committed records are queued.
-  if (state.active_deferrable_waiters > 0 || state.cleanup_min_heap.empty()) {
+  if (state.cleanup_min_heap.empty()) {
     return;
   }
 
-  // O(1) oldest active snapshot lookup via `active_read_ts_counts`.
-  const uint64_t min_active_read_ts =
+  // Compute the scoped pruning floor across BOTH active SSI transactions and
+  // any sleeping `READ ONLY DEFERRABLE` safe-snapshot waiters, allowing older
+  // unpinned committed transactions to be reclaimed continuously even while a
+  // deferrable reader blocks.
+  uint64_t prune_floor =
       state.active_read_ts_counts.empty()
           ? std::numeric_limits<uint64_t>::max()
           : state.active_read_ts_counts.begin()->first;
+  if (!state.deferrable_waiter_read_ts_counts.empty()) {
+    prune_floor = std::min(
+        prune_floor, state.deferrable_waiter_read_ts_counts.begin()->first);
+  }
 
-  // Pop and prune strictly obsolete committed records in O(K log N) where K is
-  // the number of actually prunable transactions (O(1) when pinned by OLAP).
+  // Pop and prune strictly obsolete unpinned committed records in O(K log N).
+  // Any committed transaction explicitly pinned in a sleeping waiter's
+  // `wait_set` (`deferrable_wait_pinned_txns`) is re-queued onto the heap so
+  // pipelined commits with `commit_ts <= candidate_s` remain visible to
+  // `AcquireSafeSnapshot()` until the waiter wakes and unpins them.
+  std::vector<CleanupHeapEntry> deferred_pinned;
   while (!state.cleanup_min_heap.empty()) {
     const CleanupHeapEntry top = state.cleanup_min_heap.top();
-    if (min_active_read_ts != std::numeric_limits<uint64_t>::max() &&
-        top.finished_ts > min_active_read_ts) {
+    if (prune_floor != std::numeric_limits<uint64_t>::max() &&
+        top.finished_ts > prune_floor) {
       break;
     }
     state.cleanup_min_heap.pop();
+    if (state.deferrable_wait_pinned_txns.contains(top.txn_id)) {
+      if (state.committed_txns.contains(top.txn_id)) {
+        deferred_pinned.push_back(top);
+      }
+      continue;
+    }
     EraseTxnAndCleanEdgesLocked(state, top.txn_id);
+  }
+
+  for (const CleanupHeapEntry& entry : deferred_pinned) {
+    state.cleanup_min_heap.push(entry);
   }
 }
 
@@ -500,20 +694,8 @@ void SsiManager::RegisterTxn(uint64_t txn_id, uint32_t session_pid,
                              uint64_t read_ts, bool declared_read_only,
                              bool deferrable) {
   std::unique_lock<std::shared_mutex> lk(state_->graph_mu);
-  if (state_->active_txns.contains(txn_id)) {
-    EraseTxnAndCleanEdgesLocked(*state_, txn_id);
-  }
-
-  auto txn = std::make_unique<SsiTxn>();
-  txn->txn_id = txn_id;
-  txn->session_pid = session_pid;
-  txn->read_ts = read_ts;
-  txn->declared_read_only = declared_read_only;
-  txn->deferrable = deferrable;
-  txn->state = SsiTxn::State::ACTIVE;
-
-  state_->active_txns.emplace(txn_id, std::move(txn));
-  TrackActiveReadTsLocked(*state_, read_ts);
+  RegisterTxnLocked(*state_, txn_id, session_pid, read_ts, declared_read_only,
+                    deferrable);
 }
 
 void SsiManager::RegisterTxnWithSnapshot(
@@ -523,22 +705,9 @@ void SsiManager::RegisterTxnWithSnapshot(
   // (`SsiManager::graph_mu -> ActiveTxnRegistry::Shard::mu`) so `Begin` and
   // `FinalizeCommit` serialize cleanly against `visible_ts_` publication.
   std::unique_lock<std::shared_mutex> lk(state_->graph_mu);
-  if (state_->active_txns.contains(txn_id)) {
-    EraseTxnAndCleanEdgesLocked(*state_, txn_id);
-  }
-
   const uint64_t read_ts = sample_read_ts_fn ? sample_read_ts_fn() : 0;
-
-  auto txn = std::make_unique<SsiTxn>();
-  txn->txn_id = txn_id;
-  txn->session_pid = session_pid;
-  txn->read_ts = read_ts;
-  txn->declared_read_only = declared_read_only;
-  txn->deferrable = deferrable;
-  txn->state = SsiTxn::State::ACTIVE;
-
-  state_->active_txns.emplace(txn_id, std::move(txn));
-  TrackActiveReadTsLocked(*state_, read_ts);
+  RegisterTxnLocked(*state_, txn_id, session_pid, read_ts, declared_read_only,
+                    deferrable);
 }
 
 void SsiManager::UpdateTxnModes(
@@ -553,21 +722,89 @@ void SsiManager::UpdateTxnModes(
     }
 
     SsiTxn& txn = *it->second;
-    const bool was_rw = !txn.declared_read_only;
+    const bool was_ro = txn.declared_read_only;
+    const bool was_rw = !was_ro;
+    const uint64_t old_read_ts = txn.read_ts;
+
     txn.declared_read_only = declared_read_only;
     txn.deferrable = deferrable;
 
-    if (refresh_read_ts_fn != nullptr && *refresh_read_ts_fn) {
-      const uint64_t old_read_ts = txn.read_ts;
+    const bool has_refresh =
+        (refresh_read_ts_fn != nullptr && *refresh_read_ts_fn);
+    bool should_cleanup = false;
+
+    if (has_refresh) {
       const uint64_t new_read_ts = (*refresh_read_ts_fn)();
       if (new_read_ts != old_read_ts) {
-        if (!txn.safe_snapshot_exempt) {
+        if (txn.pinned_in_active_read_ts && !txn.safe_snapshot_exempt) {
           UntrackActiveReadTsLocked(*state_, old_read_ts);
           TrackActiveReadTsLocked(*state_, new_read_ts);
         }
         txn.read_ts = new_read_ts;
-        CleanupCommittedLocked(*state_);
+        should_cleanup = true;
       }
+    }
+
+    if (!declared_read_only) {
+      // `READ_ONLY -> READ_WRITE` (or `READ_WRITE -> READ_WRITE`): revoke any
+      // `RO_SAFE` state, detach from tracked RW peers, and re-pin `read_ts` in
+      // `active_read_ts_counts` if previously unpinned upon `RO_SAFE`.
+      if (was_ro) {
+        DetachFromPossibleUnsafeRwLocked(*state_, txn);
+        txn.ro_safe = false;
+        txn.ro_safe_eligible = false;
+        txn.has_unsafe_committed_rw = false;
+        if (!txn.pinned_in_active_read_ts && !txn.safe_snapshot_exempt) {
+          TrackActiveReadTsLocked(*state_, txn.read_ts);
+          txn.pinned_in_active_read_ts = true;
+        }
+      }
+    } else if (was_rw) {
+      // `READ_WRITE -> READ_ONLY`: this transaction can no longer write, so
+      // notify any active RO dependents as harmless. Only evaluate `RO_SAFE`
+      // eligibility when the snapshot was refreshed to the latest `VisibleTs()`
+      // (`has_refresh`); keeping an older unrefreshed snapshot must NEVER
+      // falsely promote to `RO_SAFE`.
+      if (!txn.ro_dependents.empty()) {
+        std::vector<uint64_t> deps(txn.ro_dependents.begin(),
+                                   txn.ro_dependents.end());
+        txn.ro_dependents.clear();
+        if (NotifyRoDependentsHarmlessLocked(*state_, txn_id,
+                                             std::move(deps))) {
+          should_cleanup = true;
+        }
+      }
+
+      if (has_refresh && !txn.safe_snapshot_exempt) {
+        InitializeReadOnlySafetyLocked(*state_, txn);
+        if (txn.ro_safe) {
+          should_cleanup = true;
+        }
+      } else {
+        txn.ro_safe = false;
+        txn.ro_safe_eligible = false;
+        txn.has_unsafe_committed_rw = false;
+      }
+    } else if (has_refresh && txn.read_ts != old_read_ts &&
+               !txn.safe_snapshot_exempt) {
+      // `READ_ONLY -> READ_ONLY` with refreshed snapshot: re-evaluate `RO_SAFE`
+      // against the new snapshot timestamp.
+      DetachFromPossibleUnsafeRwLocked(*state_, txn);
+      if (txn.ro_safe) {
+        txn.ro_safe = false;
+        if (!txn.pinned_in_active_read_ts) {
+          TrackActiveReadTsLocked(*state_, txn.read_ts);
+          txn.pinned_in_active_read_ts = true;
+        }
+      }
+      InitializeReadOnlySafetyLocked(*state_, txn);
+      if (txn.ro_safe) {
+        should_cleanup = true;
+      }
+    }
+
+    if (should_cleanup) {
+      CleanupCommittedLocked(*state_);
     }
 
     should_notify = was_rw && declared_read_only;
@@ -587,7 +824,8 @@ Status SsiManager::RecordReadMatchesAndCheckPatternB(
 
   std::unique_lock<std::shared_mutex> g_write(state_->graph_mu);
   const auto r_it = state_->active_txns.find(reader_id);
-  if (r_it == state_->active_txns.end() || r_it->second->safe_snapshot_exempt) {
+  if (r_it == state_->active_txns.end() || r_it->second->safe_snapshot_exempt ||
+      r_it->second->ro_safe) {
     return Status::Ok();
   }
 
@@ -644,7 +882,8 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key,
   {
     std::shared_lock<std::shared_mutex> g_read(state_->graph_mu);
     const auto it = state_->active_txns.find(txn_id);
-    if (it == state_->active_txns.end() || it->second->safe_snapshot_exempt) {
+    if (it == state_->active_txns.end() || it->second->safe_snapshot_exempt ||
+        it->second->ro_safe) {
       return Status::Ok();
     }
 
@@ -770,7 +1009,8 @@ Status SsiManager::OnReadPoints(
   {
     std::shared_lock<std::shared_mutex> g_read(state_->graph_mu);
     const auto it = state_->active_txns.find(txn_id);
-    if (it == state_->active_txns.end() || it->second->safe_snapshot_exempt) {
+    if (it == state_->active_txns.end() || it->second->safe_snapshot_exempt ||
+        it->second->ro_safe) {
       return Status::Ok();
     }
 
@@ -885,7 +1125,8 @@ Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
   {
     std::shared_lock<std::shared_mutex> g_read(state_->graph_mu);
     const auto it = state_->active_txns.find(txn_id);
-    if (it == state_->active_txns.end() || it->second->safe_snapshot_exempt) {
+    if (it == state_->active_txns.end() || it->second->safe_snapshot_exempt ||
+        it->second->ro_safe) {
       return Status::Ok();
     }
 
@@ -980,6 +1221,18 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
   }
 
   SsiTxn& txn = *it->second;
+  if (txn.ro_safe) {
+    // Already promoted to `RO_SAFE`: holds zero `SIRead` locks, is unpinned
+    // from `active_read_ts_counts`, and cannot participate in any
+    // serialization anomaly. Remove immediately without retaining in
+    // `committed_txns`.
+    EraseTxnAndCleanEdgesLocked(*state_, txn_id);
+    CleanupCommittedLocked(*state_);
+    lk.unlock();
+    state_->cv.notify_all();
+    return Status::Ok();
+  }
+
   if (txn.doomed) {
     EraseTxnAndCleanEdgesLocked(*state_, txn_id);
     CleanupCommittedLocked(*state_);
@@ -1061,9 +1314,22 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
   }
 
   // Transition `ACTIVE -> COMMITTED` (read-only), untrack from
-  // `active_read_ts_counts`, move pointer-stably into `committed_txns`, and
-  // enqueue for O(1) lazy pruning.
-  UntrackActiveReadTsLocked(*state_, txn.read_ts);
+  // `active_read_ts_counts`, detach from any tracked RW peers, notify any
+  // active `READ ONLY` dependents that this zero-write transaction finished
+  // harmlessly, move pointer-stably into `committed_txns`, and enqueue for
+  // O(1) lazy pruning.
+  if (txn.pinned_in_active_read_ts) {
+    UntrackActiveReadTsLocked(*state_, txn.read_ts);
+    txn.pinned_in_active_read_ts = false;
+  }
+  DetachFromPossibleUnsafeRwLocked(*state_, txn);
+  std::vector<uint64_t> ro_dependents_to_notify;
+  if (!txn.ro_dependents.empty()) {
+    ro_dependents_to_notify.assign(txn.ro_dependents.begin(),
+                                   txn.ro_dependents.end());
+    txn.ro_dependents.clear();
+  }
+
   txn.state = SsiTxn::State::COMMITTED;
   txn.committed_read_only = true;
   txn.finished_at_global_ts = std::max(current_global_ts, txn.read_ts);
@@ -1073,6 +1339,11 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
   state_->committed_txns.emplace(txn_id, std::move(owned_txn));
   state_->cleanup_min_heap.push(
       CleanupHeapEntry{txn.finished_at_global_ts, txn_id});
+
+  if (!ro_dependents_to_notify.empty()) {
+    NotifyRoDependentsHarmlessLocked(*state_, txn_id,
+                                     std::move(ro_dependents_to_notify));
+  }
 
   CleanupCommittedLocked(*state_);
   lk.unlock();
@@ -1203,7 +1474,7 @@ Status SsiManager::ValidateCommit(
           }
           const SsiTxn* r_txn = FindTxnLocked(*state_, r_id);
           if (r_txn == nullptr || r_txn->state == SsiTxn::State::ABORTED ||
-              r_txn->safe_snapshot_exempt ||
+              r_txn->safe_snapshot_exempt || r_txn->ro_safe ||
               r_txn->read_ts >= candidate_commit_ts) {
             continue;
           }
@@ -1342,7 +1613,7 @@ Status SsiManager::ValidateCommit(
           }
           const SsiTxn* r_txn = FindTxnLocked(*state_, r_id);
           if (r_txn == nullptr || r_txn->state == SsiTxn::State::ABORTED ||
-              r_txn->safe_snapshot_exempt ||
+              r_txn->safe_snapshot_exempt || r_txn->ro_safe ||
               r_txn->read_ts >= t2->pending_commit_ts) {
             continue;
           }
@@ -1463,7 +1734,8 @@ void SsiManager::FinalizeCommitLocked(
               continue;
             }
             SsiTxn& r_txn = *a_it->second;
-            if (r_txn.safe_snapshot_exempt || r_txn.read_ts >= commit_ts) {
+            if (r_txn.safe_snapshot_exempt || r_txn.ro_safe ||
+                r_txn.read_ts >= commit_ts) {
               continue;
             }
             const bool overlaps =
@@ -1529,9 +1801,32 @@ void SsiManager::FinalizeCommitLocked(
     }
   }
 
+  // Snapshot the conservative minimum committed `out_conflict` timestamp
+  // before clearing pending fields, plus the active `READ ONLY` dependents
+  // waiting on this RW transaction's commit outcome.
+  //
+  // Stage-3 Ascending `commit_ts` Invariant:
+  //   `FinalizeCommitBatch` always executes `FinalizeCommitLocked` in strictly
+  //   ascending `commit_ts` order (and `TxnManager` serializes overlapping SSI
+  //   batches via `in_flight_ssi_batches_`). Therefore, for every active
+  //   `READ ONLY` dependent `R` with `R.read_ts < commit_ts`, EVERY transaction
+  //   `T0` with `T0.commit_ts <= R.read_ts < commit_ts` has ALREADY completed
+  //   `FinalizeCommitLocked` before `txn` runs here, so any `txn --rw--> T0`
+  //   edge is already reflected in `final_min_out_ts`.
+  const uint64_t final_min_out_ts =
+      std::min(txn.min_committed_out_ts, txn.pending_min_committed_out_ts);
+  std::vector<uint64_t> ro_dependents_to_notify;
+  if (!txn.ro_dependents.empty()) {
+    ro_dependents_to_notify.assign(txn.ro_dependents.begin(),
+                                   txn.ro_dependents.end());
+    txn.ro_dependents.clear();
+  }
+  DetachFromPossibleUnsafeRwLocked(state, txn);
+
   ClearPendingFieldsLocked(state, txn);
-  if (!txn.safe_snapshot_exempt) {
+  if (txn.pinned_in_active_read_ts) {
     UntrackActiveReadTsLocked(state, txn.read_ts);
+    txn.pinned_in_active_read_ts = false;
   }
   txn.state = SsiTxn::State::COMMITTED;
   txn.committed_read_only = false;
@@ -1542,6 +1837,32 @@ void SsiManager::FinalizeCommitLocked(
   state.active_txns.erase(it);
   state.committed_txns.emplace(txn_id, std::move(owned_txn));
   state.cleanup_min_heap.push(CleanupHeapEntry{commit_ts, txn_id});
+
+  // Notify every active `READ ONLY` dependent AFTER releasing all shard locks
+  // so `PromoteReadOnlySafeLocked` can safely release predicate locks.
+  for (uint64_t r_id : ro_dependents_to_notify) {
+    const auto r_it = state.active_txns.find(r_id);
+    if (r_it == state.active_txns.end()) {
+      continue;
+    }
+    SsiTxn& r = *r_it->second;
+    r.possible_unsafe_rw_txns.erase(txn_id);
+    if (commit_ts <= r.read_ts) {
+      // `txn` committed at or before `r.read_ts` (`r` observes all of `txn`'s
+      // writes; common under pipelined commit publication) -> unconditionally
+      // harmless!
+    } else if (final_min_out_ts != std::numeric_limits<uint64_t>::max() &&
+               final_min_out_ts <= r.read_ts) {
+      // `txn` committed after `r.read_ts` with an `out_conflict` to a
+      // transaction committed `<= r.read_ts` -> potential Fekete anomaly; `r`
+      // must NOT be promoted to `RO_SAFE`.
+      r.has_unsafe_committed_rw = true;
+    }
+    if (r.ro_safe_eligible && !r.ro_safe && !r.has_unsafe_committed_rw &&
+        r.possible_unsafe_rw_txns.empty()) {
+      PromoteReadOnlySafeLocked(state, r);
+    }
+  }
 }
 
 void SsiManager::FinalizeCommit(
@@ -1656,25 +1977,55 @@ Status SsiManager::AcquireSafeSnapshot(
     return Status::Ok();
   }
 
-  struct WaiterPinGuard {
+  // RAII scope guard for one `AcquireSafeSnapshot()` wait iteration. Registers
+  // `candidate_s` in `deferrable_waiter_read_ts_counts` AND pins every `w_id`
+  // in `wait_set` in `deferrable_wait_pinned_txns` so `CleanupCommittedLocked`
+  // can continue pruning unrelated older committed records while guaranteeing
+  // no `wait_set` entry (even one committing with `commit_ts <= candidate_s`
+  // under pipelined commit publication) is pruned before this waiter wakes.
+  struct DeferrableIterationPinGuard {
     State& state;
-    bool active = true;
-    explicit WaiterPinGuard(State& s) : state(s) {
-      ++state.active_deferrable_waiters;
-    }
-    void ReleaseLocked() noexcept {
-      if (active) {
-        --state.active_deferrable_waiters;
-        active = false;
+    uint64_t candidate_s = 0;
+    const std::vector<uint64_t>& wait_set;
+    bool active = false;
+
+    DeferrableIterationPinGuard(State& s, uint64_t ts,
+                                const std::vector<uint64_t>& ws)
+        : state(s), candidate_s(ts), wait_set(ws), active(true) {
+      ++state.deferrable_waiter_read_ts_counts[candidate_s];
+      for (uint64_t wid : wait_set) {
+        ++state.deferrable_wait_pinned_txns[wid];
       }
     }
-    ~WaiterPinGuard() { ReleaseLocked(); }
-  } pin_guard(*state_);
+
+    void ReleaseLocked() noexcept {
+      if (!active) {
+        return;
+      }
+      if (const auto ts_it =
+              state.deferrable_waiter_read_ts_counts.find(candidate_s);
+          ts_it != state.deferrable_waiter_read_ts_counts.end()) {
+        if (--ts_it->second == 0) {
+          state.deferrable_waiter_read_ts_counts.erase(ts_it);
+        }
+      }
+      for (uint64_t wid : wait_set) {
+        if (const auto w_it = state.deferrable_wait_pinned_txns.find(wid);
+            w_it != state.deferrable_wait_pinned_txns.end()) {
+          if (--w_it->second == 0) {
+            state.deferrable_wait_pinned_txns.erase(w_it);
+          }
+        }
+      }
+      active = false;
+    }
+
+    ~DeferrableIterationPinGuard() { ReleaseLocked(); }
+  };
 
   while (true) {
     if (activity != nullptr) {
       if (Status st = activity->CheckCancelled(); !st.ok()) {
-        pin_guard.ReleaseLocked();
         CleanupCommittedLocked(*state_);
         return st;
       }
@@ -1685,9 +2036,19 @@ Status SsiManager::AcquireSafeSnapshot(
         self_it != state_->active_txns.end()) {
       SsiTxn& self = *self_it->second;
       if (self.read_ts != candidate_s) {
-        if (!self.safe_snapshot_exempt) {
+        if (self.pinned_in_active_read_ts && !self.safe_snapshot_exempt) {
           UntrackActiveReadTsLocked(*state_, self.read_ts);
           TrackActiveReadTsLocked(*state_, candidate_s);
+        } else if (self.ro_safe && !self.safe_snapshot_exempt) {
+          // If this deferrable session had been promoted to `RO_SAFE` at an
+          // earlier `BEGIN` timestamp before a fresh `candidate_s` was
+          // sampled, reset `ro_safe` and re-pin `candidate_s` cleanly.
+          self.ro_safe = false;
+          self.ro_safe_eligible = false;
+          if (!self.pinned_in_active_read_ts) {
+            TrackActiveReadTsLocked(*state_, candidate_s);
+            self.pinned_in_active_read_ts = true;
+          }
         }
         self.read_ts = candidate_s;
       }
@@ -1703,7 +2064,11 @@ Status SsiManager::AcquireSafeSnapshot(
       }
     }
 
+    bool retry = false;
     if (!wait_set.empty()) {
+      DeferrableIterationPinGuard pin_guard(*state_, candidate_s, wait_set);
+      CleanupCommittedLocked(*state_);
+
       auto wake_pred = [&]() {
         if (activity != nullptr && !activity->CheckCancelled().ok()) {
           return true;
@@ -1733,37 +2098,40 @@ Status SsiManager::AcquireSafeSnapshot(
           state_->cv.wait_until(lk, deadline_tp, wake_pred);
         }
       }
-    }
 
-    if (activity != nullptr) {
-      if (Status st = activity->CheckCancelled(); !st.ok()) {
-        pin_guard.ReleaseLocked();
-        CleanupCommittedLocked(*state_);
-        return st;
+      if (activity != nullptr) {
+        if (Status st = activity->CheckCancelled(); !st.ok()) {
+          pin_guard.ReleaseLocked();
+          CleanupCommittedLocked(*state_);
+          return st;
+        }
       }
-    }
 
-    bool retry = false;
-    for (uint64_t wid : wait_set) {
-      const auto wit = state_->committed_txns.find(wid);
-      if (wit == state_->committed_txns.end()) {
-        continue;
+      for (uint64_t wid : wait_set) {
+        const auto wit = state_->committed_txns.find(wid);
+        if (wit == state_->committed_txns.end()) {
+          continue;
+        }
+        const SsiTxn& waited = *wit->second;
+        if (!waited.committed_read_only && !waited.declared_read_only &&
+            waited.min_committed_out_ts !=
+                std::numeric_limits<uint64_t>::max() &&
+            waited.min_committed_out_ts <= candidate_s) {
+          retry = true;
+          break;
+        }
       }
-      const SsiTxn& waited = *wit->second;
-      if (!waited.committed_read_only && !waited.declared_read_only &&
-          waited.min_committed_out_ts != std::numeric_limits<uint64_t>::max() &&
-          waited.min_committed_out_ts <= candidate_s) {
-        retry = true;
-        break;
-      }
+
+      // Always unpin `candidate_s` and `wait_set` before retrying or exiting.
+      pin_guard.ReleaseLocked();
     }
 
     if (retry) {
+      CleanupCommittedLocked(*state_);
       continue;
     }
 
     EraseTxnAndCleanEdgesLocked(*state_, txn_id);
-    pin_guard.ReleaseLocked();
     CleanupCommittedLocked(*state_);
     return Status::Ok();
   }
@@ -1785,7 +2153,7 @@ std::vector<SsiLockSnapshotEntry> SsiManager::Snapshot() const {
         for (const auto& [txn_id, pred] : readers) {
           const SsiTxn* txn = FindTxnLocked(*state_, txn_id);
           if (txn == nullptr || txn->state == SsiTxn::State::ABORTED ||
-              txn->safe_snapshot_exempt) {
+              txn->safe_snapshot_exempt || txn->ro_safe) {
             continue;
           }
 
@@ -1841,7 +2209,18 @@ size_t SsiManager::TrackedTxnCount() const {
 
 size_t SsiManager::DeferrableWaiterCount() const {
   std::shared_lock<std::shared_mutex> lk(state_->graph_mu);
-  return state_->active_deferrable_waiters;
+  size_t total = 0;
+  for (const auto& [ts, count] : state_->deferrable_waiter_read_ts_counts) {
+    (void)ts;
+    total += count;
+  }
+  return total;
+}
+
+bool SsiManager::IsReadOnlySafe(uint64_t txn_id) const {
+  std::shared_lock<std::shared_mutex> lk(state_->graph_mu);
+  const auto it = state_->active_txns.find(txn_id);
+  return it != state_->active_txns.end() && it->second->ro_safe;
 }
 
 size_t SsiManager::IndexedWriterKeyCountForTest() const {

@@ -44,6 +44,7 @@
 // =============================================================================
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -233,6 +234,18 @@ class SsiManager {
   // `AcquireSafeSnapshot()`'s wait loop.
   [[nodiscard]] size_t DeferrableWaiterCount() const;
 
+  // Returns true if `txn_id` is currently active and has been promoted to
+  // `RO_SAFE` (provably exempt from all future SSI conflict checks and
+  // `SIRead` predicate locks).
+  [[nodiscard]] bool IsReadOnlySafe(uint64_t txn_id) const;
+
+  // Cumulative count of `SERIALIZABLE READ ONLY` transactions promoted to
+  // `RO_SAFE` (either immediately upon registration or once all overlapping
+  // active RW transactions finished harmlessly).
+  [[nodiscard]] uint64_t ro_safe_promotions() const noexcept {
+    return ro_safe_promotions_.load(std::memory_order_relaxed);
+  }
+
   // Test-only introspection helper returning the total number of distinct
   // `(table_id, key)` entries plus escalated table-writer entries currently
   // retained in the per-key committed-writer secondary indexes across all 64
@@ -311,10 +324,24 @@ class SsiManager {
     bool committed_read_only = false;
     bool deferrable = false;
     bool safe_snapshot_exempt = false;
+    bool ro_safe = false;
+    bool ro_safe_eligible = false;
+    bool has_unsafe_committed_rw = false;
+    bool pinned_in_active_read_ts = true;
     bool doomed = false;
     bool committing = false;
     State state = State::ACTIVE;
     uint64_t pending_commit_ts = 0;
+
+    // For eligible active `READ ONLY` transactions: active RW transactions
+    // whose eventual commit could establish an `out_conflict` <= `read_ts`
+    // and prevent `RO_SAFE` promotion.
+    TxnIdSet possible_unsafe_rw_txns;
+
+    // For active RW transactions: active `READ ONLY` transactions currently
+    // tracking this RW transaction in `possible_unsafe_rw_txns` (O(1) lookup
+    // for promotion notification on commit, abort, or RW -> RO mode switch).
+    TxnIdSet ro_dependents;
 
     // Tables where this transaction inserted a `TablePredLocks` entry in
     // `TableSsiShard::readers_by_table`. Guarded by leaf `touched_tables_mu`
@@ -385,16 +412,27 @@ class SsiManager {
         committed_txns;
     TxnIdSet committing_txn_ids;
 
-    // Ordered multiset of `read_ts` over all `ACTIVE && !safe_snapshot_exempt`
-    // transactions for O(1) `min_active_read_ts` computation.
+    // Ordered multiset of `read_ts` over all `ACTIVE` transactions whose
+    // `pinned_in_active_read_ts == true` for O(1) `min_active_read_ts` lookup.
     std::map<uint64_t, uint32_t> active_read_ts_counts;
+
+    // Ordered multiset of candidate snapshot timestamps `candidate_s` held by
+    // `READ ONLY DEFERRABLE` sessions currently sleeping in
+    // `AcquireSafeSnapshot()`. Constrains `CleanupCommittedLocked()`'s prune
+    // floor without globally halting pruning of older committed records.
+    std::map<uint64_t, uint32_t> deferrable_waiter_read_ts_counts;
+
+    // Reference-counted set of `wait_set` transaction IDs currently pinned by
+    // sleeping `AcquireSafeSnapshot()` waiters so a waited-on RW transaction
+    // that commits with `commit_ts <= candidate_s` under pipelined commit
+    // publication is never prematurely pruned before the waiter inspects it.
+    ankerl::unordered_dense::map<uint64_t, uint32_t>
+        deferrable_wait_pinned_txns;
 
     // Lazy min-heap of `(finished_at_global_ts, txn_id)` for O(1) pruning exit.
     std::priority_queue<CleanupHeapEntry, std::vector<CleanupHeapEntry>,
                         std::greater<CleanupHeapEntry>>
         cleanup_min_heap;
-
-    uint32_t active_deferrable_waiters = 0;
 
     // 64 table-sharded inverted predicate/writer indexes (`table_id & 63`).
     std::array<TableSsiShard, kNumTableShards> table_shards;
@@ -420,6 +458,41 @@ class SsiManager {
 
   static void TrackActiveReadTsLocked(State& state, uint64_t read_ts);
   static void UntrackActiveReadTsLocked(State& state, uint64_t read_ts);
+
+  // Immediately removes all `SIRead` predicate locks held by `txn` across the
+  // `TableSsiShard`s it touched (caller holds `unique_lock(graph_mu)` with
+  // ZERO `TableSsiShard` locks held).
+  static void ReleasePredLocksForTxnLocked(State& state, SsiTxn& txn);
+
+  // Promotes an eligible active `SERIALIZABLE READ ONLY` transaction `r` to
+  // `RO_SAFE`: sheds all `SIRead` predicate locks and `out_conflicts`,
+  // unpins `r.read_ts` from `active_read_ts_counts`, and bumps
+  // `ro_safe_promotions_` (caller holds `unique_lock(graph_mu)` with ZERO
+  // `TableSsiShard` locks held).
+  void PromoteReadOnlySafeLocked(State& state, SsiTxn& r);
+
+  // Detaches an active `READ ONLY` transaction from every RW transaction's
+  // `ro_dependents` set and clears `r.possible_unsafe_rw_txns`.
+  static void DetachFromPossibleUnsafeRwLocked(State& state, SsiTxn& r);
+
+  // Evaluates `RO_SAFE` eligibility for an active `READ ONLY` transaction `r`
+  // against current `committed_txns` and `active_txns`, promoting `r`
+  // immediately if no unsafe committed RW exists and no RW txns are active.
+  void InitializeReadOnlySafetyLocked(State& state, SsiTxn& r);
+
+  // Registers a new active `SERIALIZABLE` transaction under
+  // `unique_lock(graph_mu)` and runs `RO_SAFE` initialization when
+  // `declared_read_only == true`.
+  void RegisterTxnLocked(State& state, uint64_t txn_id, uint32_t session_pid,
+                         uint64_t read_ts, bool declared_read_only,
+                         bool deferrable);
+
+  // Notifies all active `READ ONLY` dependents of an RW transaction `w` that
+  // `w` finished harmlessly (aborted, committed read-only, or switched to
+  // `READ ONLY`), promoting any dependent whose `possible_unsafe_rw_txns`
+  // becomes empty. Returns true if at least one dependent was promoted.
+  bool NotifyRoDependentsHarmlessLocked(State& state, uint64_t w_id,
+                                        std::vector<uint64_t> dependents);
 
   // Sorts and deduplicates `shard_indices` and locks each `TableSsiShard::mu`
   // in strictly ascending index order (preventing same-shard self-deadlocks).
@@ -473,15 +546,17 @@ class SsiManager {
   // conflict edges, and removes its predicate/writer entries from the touched
   // `TableSsiShard`s (caller holds `unique_lock(graph_mu)` with ZERO
   // `TableSsiShard` locks held on entry).
-  static void EraseTxnAndCleanEdgesLocked(State& state, uint64_t txn_id);
+  void EraseTxnAndCleanEdgesLocked(State& state, uint64_t txn_id);
 
-  // O(1)-fast-exit lazy pruning of committed records whose
-  // `finished_at_global_ts <= min_active_read_ts` (caller holds
-  // `unique_lock(graph_mu)` with ZERO `TableSsiShard` locks held on entry).
-  static void CleanupCommittedLocked(State& state);
+  // O(1)-fast-exit lazy pruning of unpinned committed records whose
+  // `finished_at_global_ts <= min(min_active_read_ts, min_deferrable_wait_ts)`
+  // (caller holds `unique_lock(graph_mu)` with ZERO `TableSsiShard` locks held
+  // on entry).
+  void CleanupCommittedLocked(State& state);
 
   size_t max_pred_locks_per_table_ = kDefaultMaxPredLocksPerTable;
   size_t max_write_locks_per_table_ = kDefaultMaxWriteLocksPerTable;
+  std::atomic<uint64_t> ro_safe_promotions_{0};
   std::shared_ptr<State> state_;
 };
 
