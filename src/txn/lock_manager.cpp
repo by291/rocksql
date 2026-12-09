@@ -512,6 +512,52 @@ void LockManager::RestoreTableDataIntentLocked(
   }
 }
 
+void LockManager::ReleaseEscalatedTableLockLocked(
+    State& state, TxnLockState& txn, uint64_t txn_id, uint32_t table_id,
+    std::vector<ContendedKeyRef>* contended_keys,
+    std::vector<size_t>* strong_decrements) {
+  const std::string table_data_key = EncodeTableDataLockKey(table_id);
+  const size_t shard_idx = KeyShardIndex(table_data_key);
+  KeyShard& key_shard = state.key_shards[shard_idx];
+
+  if (const auto held_it = txn.held_locks.find(table_data_key);
+      held_it != txn.held_locks.end()) {
+    if (held_it->second.has_strong_ref) {
+      RecordStrongBucketDecrementLocked(
+          txn, StrongLockBucketIndex(table_data_key), strong_decrements);
+    }
+    txn.held_locks.erase(held_it);
+  } else if (auto fp_idx = txn.FindFastPathSlotIndex(table_data_key);
+             fp_idx.has_value()) {
+    txn.EraseFastPathSlot(*fp_idx);
+  }
+
+  {
+    std::lock_guard<std::mutex> key_lock(key_shard.mu);
+    if (const auto bucket_it = key_shard.table.find(table_data_key);
+        bucket_it != key_shard.table.end()) {
+      bucket_it->second.holders.erase(txn_id);
+      if (!bucket_it->second.waiters.empty()) {
+        contended_keys->push_back(ContendedKeyRef{table_data_key, shard_idx});
+      } else if (bucket_it->second.holders.empty()) {
+        key_shard.table.erase(bucket_it);
+      }
+    }
+  }
+
+  if (const auto info_it = txn.row_locks_by_table.find(table_id);
+      info_it != txn.row_locks_by_table.end()) {
+    info_it->second.escalated_mode_mask = 0;
+    info_it->second.intent_mask = 0;
+    info_it->second.next_retry_at = 0;
+    info_it->second.has_stmt_escalation = false;
+    info_it->second.stmt_escalation_base_mark = 0;
+    if (info_it->second.count == 0) {
+      txn.row_locks_by_table.erase(info_it);
+    }
+  }
+}
+
 bool LockManager::GrantLockLocked(State& state, TxnShard& txn_shard,
                                   LockBucket& bucket, uint64_t txn_id,
                                   uint32_t session_pid, uint32_t table_id,
@@ -698,48 +744,6 @@ void LockManager::UndoEntryLocked(
   // Tuple undo entries superseded by a row-to-table escalation are marked
   // `skipped = true` in-place so all raw undo marks remain exact.
   if (entry.skipped) {
-    return;
-  }
-
-  // Single-statement escalation undo entry: release the escalated table data
-  // lock ONLY when no committed statements or savepoints depend on it.
-  if (entry.is_escalation_entry) {
-    const auto info_it = txn.row_locks_by_table.find(entry.intent_table_id);
-    if (info_it == txn.row_locks_by_table.end() ||
-        info_it->second.retain_escalated_for_txn) {
-      return;
-    }
-
-    const size_t shard_idx = KeyShardIndex(entry.key);
-    KeyShard& key_shard = state.key_shards[shard_idx];
-    if (const auto held_it = txn.held_locks.find(entry.key);
-        held_it != txn.held_locks.end()) {
-      if (held_it->second.has_strong_ref) {
-        RecordStrongBucketDecrementLocked(
-            txn, StrongLockBucketIndex(entry.key), strong_decrements);
-      }
-      txn.held_locks.erase(held_it);
-    }
-
-    {
-      std::lock_guard<std::mutex> key_lock(key_shard.mu);
-      if (const auto bucket_it = key_shard.table.find(entry.key);
-          bucket_it != key_shard.table.end()) {
-        bucket_it->second.holders.erase(txn_id);
-        if (!bucket_it->second.waiters.empty()) {
-          contended_keys->push_back(ContendedKeyRef{entry.key, shard_idx});
-        } else if (bucket_it->second.holders.empty()) {
-          key_shard.table.erase(bucket_it);
-        }
-      }
-    }
-
-    info_it->second.escalated_mode_mask = 0;
-    info_it->second.intent_mask = 0;
-    info_it->second.next_retry_at = 0;
-    if (info_it->second.count == 0) {
-      txn.row_locks_by_table.erase(info_it);
-    }
     return;
   }
 
@@ -971,25 +975,31 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
     // Non-destructive undo: mark all superseded tuple undo entries for
     // `table_id` as `skipped = true` in-place so raw offsets in
     // `stmt_undo_mark`, `savepoint_undo_marks`, and `CaptureUndoMark()` never
-    // shift.
-    for (LockUndoEntry& ue : txn.undo_log) {
-      if (!ue.skipped && !ue.is_escalation_entry &&
-          ue.tuple_table_id == table_id) {
+    // shift, and capture the earliest superseded `undo_log` index so partial
+    // `RollbackToUndoMark(mark)` (`mark > first_superseded_idx`) preserves the
+    // escalated lock while full rollback (`mark <= first_superseded_idx`)
+    // releases it cleanly.
+    size_t first_superseded_idx = txn.undo_log.size();
+    for (size_t idx = 0; idx < txn.undo_log.size(); ++idx) {
+      LockUndoEntry& ue = txn.undo_log[idx];
+      if (!ue.skipped && ue.tuple_table_id == table_id) {
+        if (first_superseded_idx == txn.undo_log.size()) {
+          first_superseded_idx = idx;
+        }
         ue.skipped = true;
       }
     }
 
-    // When escalation occurred strictly inside a single uncommitted statement
-    // with zero prior committed/savepointed locks on `table_id`, record an
-    // escalation undo entry so `RollbackStatement()` can release it cleanly.
     if (!info.retain_escalated_for_txn) {
-      LockUndoEntry esc_undo;
-      esc_undo.key = table_data_key;
-      esc_undo.prev_mask = 0;
-      esc_undo.is_escalation_entry = true;
-      esc_undo.intent_table_id = table_id;
-      esc_undo.prev_intent_mask = 0;
-      txn.undo_log.push_back(std::move(esc_undo));
+      if (!info.has_stmt_escalation) {
+        info.has_stmt_escalation = true;
+        info.stmt_escalation_base_mark = first_superseded_idx;
+      } else {
+        info.stmt_escalation_base_mark =
+            std::min(info.stmt_escalation_base_mark, first_superseded_idx);
+      }
+    } else {
+      info.has_stmt_escalation = false;
     }
 
     // Collect every held `TUPLE` lock belonging to `table_id` and remove them
@@ -1695,6 +1705,7 @@ void LockManager::CommitStatement(uint64_t txn_id) {
     info.committed_stmt_count = info.count;
     if (info.escalated_mode_mask != 0) {
       info.retain_escalated_for_txn = true;
+      info.has_stmt_escalation = false;
     }
   }
 
@@ -1727,6 +1738,24 @@ void LockManager::RollbackToUndoMarkLocked(
     UndoEntryLocked(state, txn, txn_id, rec, contended_keys, strong_decrements);
   }
 
+  // Release any non-retained single-statement escalated table data lock ONLY
+  // when `effective_mark` unwound to or past the earliest tuple entry it
+  // replaced (`effective_mark <= stmt_escalation_base_mark`). Partial undo
+  // marks (`effective_mark > stmt_escalation_base_mark`) preserve the escalated
+  // lock so earlier accepted rows remain protected until full statement
+  // rollback or transaction end.
+  std::vector<uint32_t> escalated_tables_to_release;
+  for (const auto& [table_id, info] : txn.row_locks_by_table) {
+    if (info.has_stmt_escalation && !info.retain_escalated_for_txn &&
+        effective_mark <= info.stmt_escalation_base_mark) {
+      escalated_tables_to_release.push_back(table_id);
+    }
+  }
+  for (uint32_t table_id : escalated_tables_to_release) {
+    ReleaseEscalatedTableLockLocked(state, txn, txn_id, table_id,
+                                    contended_keys, strong_decrements);
+  }
+
   if (txn.IsEmpty()) {
     txn_shard.txns.erase(it);
   }
@@ -1752,8 +1781,17 @@ void LockManager::Savepoint(uint64_t txn_id) {
 
   // Always create `TxnLockState` so `savepoint_undo_marks` stays in 1:1
   // index lockstep with `TxnWriteBuffer::savepoints_`, even before any lock
-  // has been acquired.
+  // has been acquired. Any table already escalated before this savepoint is
+  // promoted to transaction-lifetime retention so subsequent rollbacks cannot
+  // drop it.
   TxnLockState& txn = txn_shard.txns[txn_id];
+  for (auto& [table_id, info] : txn.row_locks_by_table) {
+    (void)table_id;
+    if (info.escalated_mode_mask != 0) {
+      info.retain_escalated_for_txn = true;
+      info.has_stmt_escalation = false;
+    }
+  }
   txn.savepoint_undo_marks.push_back(txn.undo_log.size());
 }
 
@@ -1827,7 +1865,6 @@ void LockManager::RollbackUncommittedLock(uint64_t txn_id,
     TxnLockState& txn = it->second;
     if (!txn.undo_log.empty() && txn.undo_log.size() > txn.stmt_undo_mark &&
         !txn.undo_log.back().skipped &&
-        !txn.undo_log.back().is_escalation_entry &&
         txn.undo_log.back().key == logical_key) {
       LockUndoEntry rec = std::move(txn.undo_log.back());
       txn.undo_log.pop_back();

@@ -285,16 +285,17 @@ class LockManager {
     uint8_t intent_mask = 0;
     uint8_t escalated_mode_mask = 0;
     bool retain_escalated_for_txn = false;
+    bool has_stmt_escalation = false;
+    size_t stmt_escalation_base_mark = 0;
   };
 
   struct LockUndoEntry {
     std::string key;
     uint8_t prev_mask = 0;  // 0 => newly acquired lock; non-zero => downgrade
     bool skipped = false;   // Marked in-place when replaced by escalation
-    bool is_escalation_entry = false;  // Unwinds single-stmt escalated lock
-    uint32_t tuple_table_id = 0;       // Non-zero for TUPLE row-lock entries
-    uint32_t intent_table_id = 0;      // Table whose intent changed on acquire
-    uint8_t prev_intent_mask = 0;      // Prior `TableRowLockInfo::intent_mask`
+    uint32_t tuple_table_id = 0;   // Non-zero for TUPLE row-lock entries
+    uint32_t intent_table_id = 0;  // Table whose intent changed on acquire
+    uint8_t prev_intent_mask = 0;  // Prior `TableRowLockInfo::intent_mask`
   };
 
   struct TxnLockState {
@@ -520,6 +521,15 @@ class LockManager {
   static void RestoreTableDataIntentLocked(
       State& state, TxnLockState& txn, uint64_t txn_id, uint32_t table_id,
       uint8_t prev_intent_mask, std::vector<ContendedKeyRef>* contended_keys,
+      std::vector<size_t>* strong_decrements);
+
+  // Releases a non-retained single-statement escalated table data lock on
+  // `table_id` while caller holds `TxnShard::mu` (L1), queuing any strong-lock
+  // bucket decrement and contended-waiter notification for execution after L1
+  // unlocks.
+  static void ReleaseEscalatedTableLockLocked(
+      State& state, TxnLockState& txn, uint64_t txn_id, uint32_t table_id,
+      std::vector<ContendedKeyRef>* contended_keys,
       std::vector<size_t>* strong_decrements);
 
   // Grants `mode` into `bucket` and `txn_state` (caller holds `TxnShard::mu`

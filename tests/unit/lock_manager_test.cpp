@@ -2512,4 +2512,127 @@ TEST(LockManagerTest,
   }
 }
 
+TEST(LockManagerTest,
+     PartialRollbackToUndoMarkPreservesEscalatedLockWhileFullMarkReleasesIt) {
+  // Case 1: Single statement locks rows `1 .. threshold - 1` on table 10,
+  // captures `mark`, locks row `threshold` (triggering escalation), and calls
+  // `RollbackToUndoMark(mark)`. Because rows `1 .. threshold - 1` remain
+  // accepted by the statement without individual tuple locks, the escalated
+  // table lock MUST remain held until full `RollbackStatement()` runs.
+  {
+    constexpr int kThreshold = 4;
+    LockManager lm(LockManagerConfig{
+        .row_lock_escalation_threshold = static_cast<size_t>(kThreshold)});
+
+    for (int i = 1; i < kThreshold; ++i) {
+      ASSERT_TRUE(lm.Acquire(1, 101, 10, MakeRowKey(10, i),
+                             RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+                      .ok());
+    }
+    const size_t mark_before_last = lm.CaptureUndoMark(1);
+
+    ASSERT_TRUE(lm.Acquire(1, 101, 10, MakeRowKey(10, kThreshold),
+                           RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+                    .ok());
+    EXPECT_EQ(lm.GetStats().row_lock_escalations, 1u);
+    EXPECT_EQ(lm.GetStats().row_lock_count, 0u);
+
+    // Partial rollback to `mark_before_last` (> first superseded index 0) MUST
+    // keep table 10's escalated lock intact, blocking a concurrent writer on
+    // row 1!
+    lm.RollbackToUndoMark(1, mark_before_last);
+    {
+      auto snap = lm.Snapshot();
+      ASSERT_EQ(snap.size(), 1u);
+      EXPECT_EQ(snap[0].txn_id, 1u);
+      EXPECT_EQ(snap[0].table_id, 10u);
+      EXPECT_EQ(snap[0].kind, LockResourceKind::RELATION);
+      EXPECT_EQ(snap[0].mode, RowLockMode::ACCESS_EXCLUSIVE);
+      EXPECT_TRUE(snap[0].granted);
+    }
+    EXPECT_EQ(lm.Acquire(2, 102, 10, MakeRowKey(10, 1), RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::NOWAIT)
+                  .status()
+                  .sql_state(),
+              SqlState::LOCK_NOT_AVAILABLE);
+
+    // Full `RollbackStatement()` unwinds to `0 <= stmt_escalation_base_mark`
+    // and MUST release the escalated table lock and decrement
+    // `strong_lock_counts_` cleanly.
+    lm.RollbackStatement(1);
+    EXPECT_TRUE(lm.Snapshot().empty());
+    EXPECT_EQ(lm.GetStats().row_lock_count, 0u);
+    EXPECT_EQ(lm.GetStats().row_lock_memory_bytes, 0u);
+
+    // Concurrent writer T2 now acquires row 1 via fast-path intent cleanly.
+    const uint64_t fp_before = lm.GetStats().fast_path_acquires;
+    ASSERT_TRUE(lm.Acquire(2, 102, 10, MakeRowKey(10, 1),
+                           RowLockMode::EXCLUSIVE, LockWaitPolicy::NOWAIT)
+                    .ok());
+    EXPECT_EQ(lm.GetStats().fast_path_acquires, fp_before + 1);
+    lm.ReleaseAll(2);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+
+  // Case 2: Single statement acquires `mdl_other`, captures `mark`, then locks
+  // rows `1 .. threshold` on table 10 (triggering escalation), and calls
+  // `RollbackToUndoMark(mark)`. Because `mark <= first_superseded_idx`, table
+  // 10's escalated lock IS released while `mdl_other` remains held.
+  {
+    constexpr int kThreshold = 4;
+    LockManager lm(LockManagerConfig{
+        .row_lock_escalation_threshold = static_cast<size_t>(kThreshold)});
+    const std::string mdl_other =
+        LockManager::EncodeTableMdlKey("public", "other_tbl");
+
+    ASSERT_TRUE(lm.Acquire(1, 101, 20, mdl_other, RowLockMode::ACCESS_EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, nullptr, 0,
+                           LockResourceKind::RELATION)
+                    .ok());
+    const size_t mark_after_mdl = lm.CaptureUndoMark(1);
+
+    for (int i = 1; i <= kThreshold; ++i) {
+      ASSERT_TRUE(lm.Acquire(1, 101, 10, MakeRowKey(10, i),
+                             RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+                      .ok());
+    }
+    EXPECT_EQ(lm.GetStats().row_lock_escalations, 1u);
+    EXPECT_EQ(lm.Snapshot().size(), 2u);
+
+    lm.RollbackToUndoMark(1, mark_after_mdl);
+
+    // Only `mdl_other` remains in `Snapshot()`; table 10's escalated lock was
+    // released completely.
+    {
+      auto snap = lm.Snapshot();
+      ASSERT_EQ(snap.size(), 1u);
+      EXPECT_EQ(snap[0].txn_id, 1u);
+      EXPECT_EQ(snap[0].table_id, 20u);
+      EXPECT_EQ(snap[0].kind, LockResourceKind::RELATION);
+      EXPECT_EQ(snap[0].mode, RowLockMode::ACCESS_EXCLUSIVE);
+      EXPECT_TRUE(snap[0].granted);
+    }
+
+    // T2 can immediately lock rows on table 10 (with fast-path intent active)
+    // while `mdl_other` still blocks T2.
+    const uint64_t fp_before = lm.GetStats().fast_path_acquires;
+    ASSERT_TRUE(lm.Acquire(2, 102, 10, MakeRowKey(10, 1),
+                           RowLockMode::EXCLUSIVE, LockWaitPolicy::NOWAIT)
+                    .ok());
+    EXPECT_EQ(lm.GetStats().fast_path_acquires, fp_before + 1);
+    EXPECT_EQ(lm.Acquire(2, 102, 20, mdl_other, RowLockMode::ACCESS_SHARE,
+                         LockWaitPolicy::NOWAIT, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .status()
+                  .sql_state(),
+              SqlState::LOCK_NOT_AVAILABLE);
+
+    lm.ReleaseAll(2);
+    lm.ReleaseAll(1);
+    EXPECT_EQ(lm.GetStats().row_lock_count, 0u);
+    EXPECT_EQ(lm.GetStats().row_lock_memory_bytes, 0u);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+}
+
 }  // namespace
