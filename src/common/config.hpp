@@ -9,6 +9,7 @@
 // `rocksql-server` CLI flags, environment variables, or `--config` files).
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -120,6 +121,20 @@ struct TxnBufferConfig {
   std::string spill_dir;
 };
 
+// Row-to-table lock escalation threshold bounds shared by `LockManagerConfig`,
+// `DbConfig`, CLI parsing, and `Database::Open`: default `5000`, range
+// `[0, 10'000'000]` (`0` disables row-to-table escalation).
+inline constexpr uint64_t kDefaultLockEscalationThreshold = 5000;
+inline constexpr uint64_t kMaxLockEscalationThreshold = 10'000'000;
+
+// Configuration knobs controlling `LockManager` row-to-table escalation.
+struct LockManagerConfig {
+  // Per-(transaction, table) held row-lock count at which `LockManager`
+  // attempts a non-blocking row-to-table data-lock escalation. `0` disables
+  // escalation.
+  size_t row_lock_escalation_threshold = kDefaultLockEscalationThreshold;
+};
+
 struct DbConfig {
   // Filesystem directory holding the single RocksDB instance (`cf_meta` +
   // `cf_data`).
@@ -183,6 +198,11 @@ struct DbConfig {
   // `LockManager`, failing with SQLSTATE `55P03` on expiration.
   // Sessions may override this via `SET [LOCAL] lock_timeout`.
   uint64_t lock_timeout_ms = 0;
+
+  // Per-(transaction, table) row-lock count threshold forwarded to
+  // `LockManager` before attempting non-blocking row-to-table escalation
+  // (`0` disables escalation; range `[0, 10'000'000]`, default `5000`).
+  uint64_t lock_escalation_threshold = kDefaultLockEscalationThreshold;
 
   // Group-commit WAL coalescing parameters forwarded to `TxnManager`.
   // `group_commit_delay_us` in [0, 1000000] (0 disables artificial delay),

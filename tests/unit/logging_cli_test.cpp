@@ -102,6 +102,8 @@ class ScopedClearRocksqlEnv {
         stmt_timeout_("ROCKSQL_STATEMENT_TIMEOUT_MS", nullptr),
         idle_in_txn_timeout_("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS", nullptr),
         lock_timeout_("ROCKSQL_LOCK_TIMEOUT_MS", nullptr),
+        lock_escalation_threshold_("ROCKSQL_LOCK_ESCALATION_THRESHOLD",
+                                   nullptr),
         gc_delay_us_("ROCKSQL_GROUP_COMMIT_DELAY_US", nullptr),
         gc_max_batch_size_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_SIZE", nullptr),
         gc_max_batch_bytes_("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES", nullptr),
@@ -140,6 +142,7 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar stmt_timeout_;
   ScopedEnvVar idle_in_txn_timeout_;
   ScopedEnvVar lock_timeout_;
+  ScopedEnvVar lock_escalation_threshold_;
   ScopedEnvVar gc_delay_us_;
   ScopedEnvVar gc_max_batch_size_;
   ScopedEnvVar gc_max_batch_bytes_;
@@ -230,6 +233,7 @@ TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
   EXPECT_EQ(cfg.statement_timeout_ms, 0u);
   EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 300000u);
   EXPECT_EQ(cfg.lock_timeout_ms, 0u);
+  EXPECT_EQ(cfg.lock_escalation_threshold, 5000u);
   EXPECT_EQ(cfg.group_commit_delay_us, 0u);
   EXPECT_EQ(cfg.group_commit_max_batch_size, 64u);
   EXPECT_EQ(cfg.group_commit_max_batch_bytes, 4ULL * 1024ULL * 1024ULL);
@@ -1261,6 +1265,75 @@ TEST(CliConfigHtapDefaults, OlapMaxCoresFlagAndLegacyFlagRejection) {
     const CliParseResult res =
         RunCli({"rocksql-server", "--parallel-query-threads=4"}, &cfg);
     EXPECT_EQ(res.status, CliParseStatus::ERROR);
+  }
+}
+
+TEST(LoggingCliTest, LockEscalationThresholdDefaultsEnvAndBounds) {
+  ScopedClearRocksqlEnv clear_env;
+
+  const LockManagerConfig lm_defaults;
+  EXPECT_EQ(lm_defaults.row_lock_escalation_threshold, 5000u);
+
+  {
+    DbConfig help_cfg;
+    const CliParseResult help_res =
+        RunCli({"rocksql-server", "--help"}, &help_cfg);
+    EXPECT_EQ(help_res.status, CliParseStatus::EXIT_OK);
+    EXPECT_NE(help_res.message.find("--lock-escalation-threshold"),
+              std::string::npos);
+  }
+
+  // `0` disables escalation; upper bound `10'000'000` is accepted.
+  {
+    DbConfig cfg;
+    ASSERT_EQ(RunCli({"rocksql-server", "--lock-escalation-threshold=0"}, &cfg)
+                  .status,
+              CliParseStatus::OK);
+    EXPECT_EQ(cfg.lock_escalation_threshold, 0u);
+  }
+
+  {
+    DbConfig cfg;
+    ASSERT_EQ(RunCli({"rocksql-server", "--lock-escalation-threshold",
+                      "10000000"},
+                     &cfg)
+                  .status,
+              CliParseStatus::OK);
+    EXPECT_EQ(cfg.lock_escalation_threshold, 10000000u);
+  }
+
+  // Env fallback and CLI override precedence.
+  {
+    ScopedEnvVar env_thresh("ROCKSQL_LOCK_ESCALATION_THRESHOLD", "12345");
+    DbConfig cfg;
+    ASSERT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::OK);
+    EXPECT_EQ(cfg.lock_escalation_threshold, 12345u);
+
+    DbConfig overridden;
+    ASSERT_EQ(RunCli({"rocksql-server", "--lock-escalation-threshold=250"},
+                     &overridden)
+                  .status,
+              CliParseStatus::OK);
+    EXPECT_EQ(overridden.lock_escalation_threshold, 250u);
+  }
+
+  // Out-of-range CLI and env values fail startup.
+  {
+    DbConfig cfg;
+    EXPECT_EQ(RunCli({"rocksql-server", "--lock-escalation-threshold",
+                      "10000001"},
+                     &cfg)
+                  .status,
+              CliParseStatus::ERROR);
+    EXPECT_EQ(RunCli({"rocksql-server", "--lock-escalation-threshold=-1"}, &cfg)
+                  .status,
+              CliParseStatus::ERROR);
+  }
+
+  {
+    ScopedEnvVar bad_env("ROCKSQL_LOCK_ESCALATION_THRESHOLD", "10000001");
+    DbConfig cfg;
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
   }
 }
 

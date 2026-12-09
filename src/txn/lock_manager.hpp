@@ -50,6 +50,7 @@
 // =============================================================================
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -63,6 +64,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/config.hpp"
 #include "common/hash_utils.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
@@ -82,12 +84,24 @@ struct LockSnapshotEntry {
   LockResourceKind kind = LockResourceKind::TUPLE;
 };
 
+// Point-in-time telemetry snapshot of `LockManager` fast-path activity, live
+// row-lock memory footprint, and row-to-table escalation counters.
+struct LockManagerStats {
+  uint64_t fast_path_acquires = 0;
+  uint64_t fast_path_transfers = 0;
+  uint64_t row_lock_count = 0;
+  uint64_t row_lock_memory_bytes = 0;
+  uint64_t row_lock_escalations = 0;
+  uint64_t row_lock_escalation_skips = 0;
+};
+
 class LockManager {
  public:
   static constexpr size_t kNumKeyShards = 64;
   static constexpr size_t kNumTxnShards = 64;
 
-  LockManager() : state_(std::make_shared<State>()) {}
+  explicit LockManager(LockManagerConfig config = {})
+      : state_(std::make_shared<State>(config)) {}
   ~LockManager() = default;
 
   LockManager(const LockManager&) = delete;
@@ -129,6 +143,21 @@ class LockManager {
   // `"\x00mdl:sch:" + schema_name`.
   [[nodiscard]] static std::string EncodeSchemaMdlKey(
       std::string_view schema_name);
+
+  // Encodes a canonical internal table data-lock key used for row-lock intent
+  // tracking and row-to-table escalation:
+  // `"\x00row:tbl:" + 4-byte big-endian table_id`.
+  //
+  // Strictly disjoint from `KeyCodec::kTablePrefix (0x01)`,
+  // `KeyCodec::kIndexPrefix (0x02)`, and `"\x00mdl:..."` metadata lock keys.
+  [[nodiscard]] static std::string EncodeTableDataLockKey(uint32_t table_id);
+
+  // Returns true iff `key` was encoded by `EncodeTableDataLockKey`.
+  [[nodiscard]] static bool IsTableDataLockKey(std::string_view key) noexcept;
+
+  // Returns a lock-free telemetry snapshot of fast-path, row-lock accounting,
+  // and row-to-table escalation counters.
+  [[nodiscard]] LockManagerStats GetStats() const noexcept;
 
   // Acquires a row or metadata lock in `mode` on `logical_key` (belonging to
   // `table_id`, or `0` for not-yet-resolved/not-yet-created MDL targets) on
@@ -256,6 +285,17 @@ class LockManager {
   // Strict 3-Level Lock Hierarchy (NEVER invert):
   //   `wfg_mu` (L0) -> `txn_shards[0..63].mu` (L1, asc) -> `key_shards[0..63].mu` (L2, asc)
   struct State {
+    explicit State(LockManagerConfig cfg = {}) : config(cfg) {}
+
+    LockManagerConfig config;
+
+    std::atomic<uint64_t> stat_fast_path_acquires{0};
+    std::atomic<uint64_t> stat_fast_path_transfers{0};
+    std::atomic<uint64_t> stat_row_lock_count{0};
+    std::atomic<uint64_t> stat_row_lock_memory_bytes{0};
+    std::atomic<uint64_t> stat_row_lock_escalations{0};
+    std::atomic<uint64_t> stat_row_lock_escalation_skips{0};
+
     mutable std::mutex wfg_mu;
     ankerl::unordered_dense::map<uint64_t, TxnIdSet> wait_for;
 

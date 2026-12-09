@@ -88,7 +88,8 @@ class TxnManager {
                       TxnBufferConfig txn_buffer_config = {},
                       RootMemoryPool* memory_pool = nullptr,
                       SpillEngine* spill_engine = nullptr,
-                      ChangeStreamConfig change_stream_config = {});
+                      ChangeStreamConfig change_stream_config = {},
+                      LockManagerConfig lock_manager_config = {});
 
   ~TxnManager() = default;
 

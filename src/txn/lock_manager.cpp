@@ -155,6 +155,43 @@ std::string LockManager::EncodeSchemaMdlKey(std::string_view schema_name) {
   return key;
 }
 
+std::string LockManager::EncodeTableDataLockKey(uint32_t table_id) {
+  // Leading '\0' + "row:tbl:" + 4B big-endian `table_id` stays strictly
+  // disjoint from `0x01`/`0x02` KV keys and `"\x00mdl:..."` MDL keys.
+  std::string key;
+  key.reserve(1 + 8 + 4);
+  key.push_back('\0');
+  key.append("row:tbl:");
+  key.push_back(static_cast<char>((table_id >> 24) & 0xFFu));
+  key.push_back(static_cast<char>((table_id >> 16) & 0xFFu));
+  key.push_back(static_cast<char>((table_id >> 8) & 0xFFu));
+  key.push_back(static_cast<char>(table_id & 0xFFu));
+  return key;
+}
+
+bool LockManager::IsTableDataLockKey(std::string_view key) noexcept {
+  constexpr std::string_view kPrefix("\0row:tbl:", 9);
+  return key.size() == kPrefix.size() + 4 && key.starts_with(kPrefix);
+}
+
+LockManagerStats LockManager::GetStats() const noexcept {
+  return LockManagerStats{
+      .fast_path_acquires =
+          state_->stat_fast_path_acquires.load(std::memory_order_relaxed),
+      .fast_path_transfers =
+          state_->stat_fast_path_transfers.load(std::memory_order_relaxed),
+      .row_lock_count =
+          state_->stat_row_lock_count.load(std::memory_order_relaxed),
+      .row_lock_memory_bytes =
+          state_->stat_row_lock_memory_bytes.load(std::memory_order_relaxed),
+      .row_lock_escalations =
+          state_->stat_row_lock_escalations.load(std::memory_order_relaxed),
+      .row_lock_escalation_skips =
+          state_->stat_row_lock_escalation_skips.load(
+              std::memory_order_relaxed),
+  };
+}
+
 bool LockManager::CanGrantLocked(const LockBucket& bucket, uint64_t txn_id,
                                  RowLockMode mode) {
   const auto held_it = bucket.holders.find(txn_id);

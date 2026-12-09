@@ -359,15 +359,24 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
                    kMaxTxnCommitChunkBytes);
   }
 
+  normalized.lock_escalation_threshold =
+      std::min(normalized.lock_escalation_threshold,
+               kMaxLockEscalationThreshold);
+
   const TxnBufferConfig txn_buffer_config{
       .spill_bytes = normalized.txn_buffer_spill_bytes,
       .max_write_bytes = normalized.txn_max_write_bytes,
       .commit_chunk_bytes = normalized.txn_commit_chunk_bytes,
       .spill_dir = spill_dir,
   };
+  const LockManagerConfig lock_manager_config{
+      .row_lock_escalation_threshold =
+          static_cast<size_t>(normalized.lock_escalation_threshold),
+  };
   auto txn_manager = std::make_unique<TxnManager>(
       engine.get(), normalized.sync_wal, group_commit_config, txn_buffer_config,
-      memory_pool.get(), spill_engine.get());
+      memory_pool.get(), spill_engine.get(), ChangeStreamConfig{},
+      lock_manager_config);
   if (!txn_manager->init_status().ok()) {
     return txn_manager->init_status();
   }

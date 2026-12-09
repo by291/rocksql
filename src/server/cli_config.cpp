@@ -222,6 +222,15 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
           ->capture_default_str();
 
+  CLI::Option* opt_lock_escalation_threshold =
+      app.add_option(
+             "--lock-escalation-threshold", cfg.lock_escalation_threshold,
+             "Per-(txn, table) row-lock count before non-blocking row-to-table "
+             "escalation (0 disables, max 10000000)")
+          ->envname("ROCKSQL_LOCK_ESCALATION_THRESHOLD")
+          ->check(CLI::Range(uint64_t{0}, kMaxLockEscalationThreshold))
+          ->capture_default_str();
+
   // Group-commit bounds keep WAL batching responsive and memory-bounded:
   //   - delay_us in [0, 1_000_000]: caps single-commit coalescing wait at 1 s.
   //   - max_batch_size in [1, 10_000]: prevents degenerate 0-sized batches or
@@ -468,11 +477,10 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
 
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
       {opt_port, opt_log_level, opt_max_worker_threads, opt_statement_timeout,
-       opt_idle_in_txn_timeout, opt_lock_timeout, opt_gc_delay,
-       opt_gc_batch_size, opt_gc_batch_bytes, opt_txn_spill_bytes,
+       opt_idle_in_txn_timeout, opt_lock_timeout, opt_lock_escalation_threshold,
+       opt_gc_delay, opt_gc_batch_size, opt_gc_batch_bytes, opt_txn_spill_bytes,
        opt_txn_max_write_bytes, opt_txn_commit_chunk_bytes, opt_work_mem,
-       opt_max_query_memory,
-       opt_total_memory_budget, opt_auto_analyze_interval,
+       opt_max_query_memory, opt_total_memory_budget, opt_auto_analyze_interval,
        opt_auto_analyze_threshold, opt_auto_analyze_scale,
        opt_block_cache_bytes, opt_rocksdb_write_buffer_bytes,
        opt_rocksdb_background_jobs, opt_rocksdb_rate_limit, opt_olap_max_cores,
