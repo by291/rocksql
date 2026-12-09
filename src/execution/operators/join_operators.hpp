@@ -827,7 +827,8 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
       const ExecContext* exec_ctx = nullptr,
       detail::PipelineTelemetryTable* telemetry = nullptr,
       const PhysicalPlanNode* inner_plan_node = nullptr,
-      std::optional<ScanReadOptions> inner_read_opts_override = std::nullopt);
+      std::optional<ScanReadOptions> inner_read_opts_override = std::nullopt,
+      std::vector<RuntimeFilterProbeSpec> inner_rf_probes = {});
 
   ~IndexNestedLoopProbeOp() override;
 
@@ -935,7 +936,8 @@ class AdaptiveInljProbeOp final : public PhysicalOperator {
       detail::PipelineTelemetryTable* telemetry,
       const PhysicalPlanNode* inlj_plan_node,
       const PhysicalPlanNode* inner_plan_node,
-      AdaptiveJoinCostSpec cost_spec = {});
+      AdaptiveJoinCostSpec cost_spec = {},
+      std::vector<RuntimeFilterProbeSpec> inner_rf_probes = {});
 
   ~AdaptiveInljProbeOp() override;
 
@@ -973,6 +975,7 @@ class AdaptiveInljProbeOp final : public PhysicalOperator {
   const PhysicalPlanNode* inlj_plan_node_ = nullptr;
   const PhysicalPlanNode* inner_plan_node_ = nullptr;
   AdaptiveJoinCostSpec cost_spec_;
+  std::vector<RuntimeFilterProbeSpec> inner_rf_probes_;
 
   bool decided_ = false;
   bool switched_to_hash_join_ = false;

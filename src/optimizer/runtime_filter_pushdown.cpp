@@ -39,6 +39,8 @@ struct RfTargetScanT {
   NodeT* scan_node = nullptr;
   uint32_t probe_col_idx = 0;
   uint32_t table_col_idx = 0;
+  double loop_scale = 1.0;
+  bool is_inlj_inner = false;
 
   bool operator==(const RfTargetScanT& o) const noexcept {
     return scan_node == o.scan_node && probe_col_idx == o.probe_col_idx &&
@@ -87,8 +89,10 @@ bool WindowSpecHasVolatileOrSubquery(const PhysicalWindowSpec& w) noexcept {
 template <typename NodeT>
 void AppendUniqueTarget(std::vector<RfTargetScanT<NodeT>>* out,
                         const RfTargetScanT<NodeT>& target) {
-  for (const RfTargetScanT<NodeT>& existing : *out) {
+  for (RfTargetScanT<NodeT>& existing : *out) {
     if (existing == target) {
+      existing.loop_scale = std::max(existing.loop_scale, target.loop_scale);
+      existing.is_inlj_inner = existing.is_inlj_inner || target.is_inlj_inner;
       return;
     }
   }
@@ -119,7 +123,9 @@ void AttachProbeSpecToScan(PhysicalPlanNode* scan_node,
 template <typename NodeT>
 void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
                              const LogicalType& expected_type,
-                             std::vector<RfTargetScanT<NodeT>>* out) {
+                             std::vector<RfTargetScanT<NodeT>>* out,
+                             double loop_scale = 1.0,
+                             bool inside_inlj_inner = false) {
   if (node == nullptr) {
     return;
   }
@@ -132,7 +138,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
             out, RfTargetScanT<NodeT>{node, col_idx,
-                                      scan.projected_col_indices[col_idx]});
+                                      scan.projected_col_indices[col_idx],
+                                      loop_scale, inside_inlj_inner});
       }
       return;
     }
@@ -144,7 +151,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
             out, RfTargetScanT<NodeT>{node, col_idx,
-                                      scan.projected_col_indices[col_idx]});
+                                      scan.projected_col_indices[col_idx],
+                                      loop_scale, inside_inlj_inner});
       }
       return;
     }
@@ -156,7 +164,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
             out, RfTargetScanT<NodeT>{node, col_idx,
-                                      scan.projected_col_indices[col_idx]});
+                                      scan.projected_col_indices[col_idx],
+                                      loop_scale, inside_inlj_inner});
       }
       return;
     }
@@ -168,7 +177,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
         return;
       }
       TraceProbeColumnToScans<NodeT>(filt.children[0].get(), col_idx,
-                                     expected_type, out);
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
       return;
     }
 
@@ -188,7 +198,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           static_cast<const PhysicalColumnRefExpr&>(*proj.expressions[col_idx])
               .col_idx;
       TraceProbeColumnToScans<NodeT>(proj.children[0].get(), child_col,
-                                     expected_type, out);
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
       return;
     }
 
@@ -204,7 +215,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
         }
       }
       TraceProbeColumnToScans<NodeT>(s.children[0].get(), col_idx,
-                                     expected_type, out);
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
       return;
     }
 
@@ -215,7 +227,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
         return;
       }
       TraceProbeColumnToScans<NodeT>(node->children[0].get(), col_idx,
-                                     expected_type, out);
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
       return;
     }
 
@@ -239,7 +252,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           static_cast<const PhysicalColumnRefExpr&>(*agg.group_by[col_idx])
               .col_idx;
       TraceProbeColumnToScans<NodeT>(agg.children[0].get(), child_col,
-                                     expected_type, out);
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
       return;
     }
 
@@ -263,7 +277,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           static_cast<const PhysicalColumnRefExpr&>(*agg.group_by[col_idx])
               .col_idx;
       TraceProbeColumnToScans<NodeT>(agg.children[0].get(), child_col,
-                                     expected_type, out);
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
       return;
     }
 
@@ -301,7 +316,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
         }
       }
       TraceProbeColumnToScans<NodeT>(win.children[0].get(), col_idx,
-                                     expected_type, out);
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
       return;
     }
 
@@ -330,7 +346,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
         }
       }
       TraceProbeColumnToScans<NodeT>(ptn.children[0].get(), col_idx,
-                                     expected_type, out);
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
       return;
     }
 
@@ -392,7 +409,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           return;
         }
         TraceProbeColumnToScans<NodeT>(hj.children[0].get(), child_col,
-                                       expected_type, out);
+                                       expected_type, out, loop_scale,
+                                       inside_inlj_inner);
       } else {
         if (hj.join_type != JoinType::INNER &&
             hj.join_type != JoinType::RIGHT &&
@@ -400,7 +418,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           return;
         }
         TraceProbeColumnToScans<NodeT>(hj.children[1].get(), child_col,
-                                       expected_type, out);
+                                       expected_type, out, loop_scale,
+                                       inside_inlj_inner);
       }
 
       // Downward-only transitive cross-side propagation:
@@ -435,10 +454,12 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
               static_cast<const PhysicalColumnRefExpr&>(*pk).col_idx;
           if (trace_build && bcol == child_col) {
             TraceProbeColumnToScans<NodeT>(hj.children[1].get(), pcol,
-                                           expected_type, out);
+                                           expected_type, out, loop_scale,
+                                           inside_inlj_inner);
           } else if (!trace_build && pcol == child_col) {
             TraceProbeColumnToScans<NodeT>(hj.children[0].get(), bcol,
-                                           expected_type, out);
+                                           expected_type, out, loop_scale,
+                                           inside_inlj_inner);
           }
         }
       }
@@ -483,14 +504,16 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           return;
         }
         TraceProbeColumnToScans<NodeT>(mj.children[0].get(), child_col,
-                                       expected_type, out);
+                                       expected_type, out, loop_scale,
+                                       inside_inlj_inner);
       } else {
         if (mj.join_type != JoinType::INNER &&
             mj.join_type != JoinType::RIGHT) {
           return;
         }
         TraceProbeColumnToScans<NodeT>(mj.children[1].get(), child_col,
-                                       expected_type, out);
+                                       expected_type, out, loop_scale,
+                                       inside_inlj_inner);
       }
 
       const bool allow_cross =
@@ -515,10 +538,172 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
               static_cast<const PhysicalColumnRefExpr&>(*rk).col_idx;
           if (trace_left && lcol == child_col) {
             TraceProbeColumnToScans<NodeT>(mj.children[1].get(), rcol,
-                                           expected_type, out);
+                                           expected_type, out, loop_scale,
+                                           inside_inlj_inner);
           } else if (!trace_left && rcol == child_col) {
             TraceProbeColumnToScans<NodeT>(mj.children[0].get(), lcol,
-                                           expected_type, out);
+                                           expected_type, out, loop_scale,
+                                           inside_inlj_inner);
+          }
+        }
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& inlj =
+          static_cast<const PhysicalIndexNestedLoopJoinNode&>(*node);
+      if (inlj.children.size() != 2 || inlj.children[0] == nullptr ||
+          inlj.children[1] == nullptr) {
+        return;
+      }
+      if (inlj.join_type != JoinType::INNER &&
+          inlj.join_type != JoinType::LEFT &&
+          inlj.join_type != JoinType::SEMI &&
+          inlj.join_type != JoinType::ANTI) {
+        return;
+      }
+      if (ExprIsVolatileOrHasSubquery(inlj.inner_residual_filter.get()) ||
+          ExprIsVolatileOrHasSubquery(inlj.residual_condition.get())) {
+        return;
+      }
+
+      if (inlj.children[1]->kind == PhysicalPlanKind::INDEX_SCAN) {
+        const auto& inner_scan =
+            static_cast<const PhysicalIndexScanNode&>(*inlj.children[1]);
+        for (const PhysicalIndexScanRange& rng : inner_scan.spec.ranges) {
+          for (const auto& eq_expr : rng.eq_prefix_exprs) {
+            if (ExprIsVolatileOrHasSubquery(eq_expr.get())) {
+              return;
+            }
+          }
+          if (rng.range_low.has_value() &&
+              ExprIsVolatileOrHasSubquery(rng.range_low->expr.get())) {
+            return;
+          }
+          if (rng.range_high.has_value() &&
+              ExprIsVolatileOrHasSubquery(rng.range_high->expr.get())) {
+            return;
+          }
+        }
+      }
+
+      const size_t outer_cols = inlj.children[0]->schema.size();
+      const size_t inner_cols = inlj.children[1]->schema.size();
+
+      bool trace_outer = false;
+      uint32_t child_col = 0;
+
+      if (inlj.join_type == JoinType::SEMI ||
+          inlj.join_type == JoinType::ANTI) {
+        if (col_idx >= outer_cols) {
+          return;
+        }
+        trace_outer = true;
+        child_col = col_idx;
+      } else if (inlj.output_outer_first) {
+        if (col_idx < outer_cols) {
+          trace_outer = true;
+          child_col = col_idx;
+        } else if (col_idx < outer_cols + inner_cols) {
+          trace_outer = false;
+          child_col = static_cast<uint32_t>(col_idx - outer_cols);
+        } else {
+          return;
+        }
+      } else {
+        if (col_idx < inner_cols) {
+          trace_outer = false;
+          child_col = col_idx;
+        } else if (col_idx < inner_cols + outer_cols) {
+          trace_outer = true;
+          child_col = static_cast<uint32_t>(col_idx - inner_cols);
+        } else {
+          return;
+        }
+      }
+
+      const double inner_loop_scale =
+          loop_scale * std::max(1.0, inlj.children[0]->estimated_rows);
+
+      // Strict outer/anti-join null-supplying safety:
+      //   - Into Outer (`children[0]`): sound for `INNER`, `LEFT`, `SEMI`,
+      //     `ANTI` (outer rows are preserved directly).
+      //   - Into Inner (`children[1]`): sound strictly for `INNER` (never push
+      //     into the nullable inner side of `LEFT` or matching side of `ANTI`).
+      if (trace_outer) {
+        TraceProbeColumnToScans<NodeT>(inlj.children[0].get(), child_col,
+                                       expected_type, out, loop_scale,
+                                       inside_inlj_inner);
+      } else {
+        if (inlj.join_type != JoinType::INNER) {
+          return;
+        }
+        TraceProbeColumnToScans<NodeT>(inlj.children[1].get(), child_col,
+                                       expected_type, out, inner_loop_scale,
+                                       /*inside_inlj_inner=*/true);
+      }
+
+      // Downward-only transitive cross-side propagation across single-range
+      // equi-prefix lookup keys:
+      //   - `INNER`: outer <-> inner.
+      //   - `SEMI`: outer -> inner only.
+      //   - NEVER cross-propagate on `LEFT` or `ANTI`.
+      const bool allow_cross =
+          (inlj.join_type == JoinType::INNER) ||
+          (trace_outer && inlj.join_type == JoinType::SEMI);
+      if (allow_cross &&
+          inlj.children[1]->kind == PhysicalPlanKind::INDEX_SCAN) {
+        const auto& inner_scan =
+            static_cast<const PhysicalIndexScanNode&>(*inlj.children[1]);
+        if (inner_scan.table != nullptr && inner_scan.spec.ranges.size() == 1) {
+          const PhysicalIndexScanRange& rng = inner_scan.spec.ranges[0];
+          const size_t n_keys = rng.eq_prefix_exprs.size();
+          for (size_t k = 0; k < n_keys; ++k) {
+            const PhysicalExpr* eq_expr = rng.eq_prefix_exprs[k].get();
+            if (eq_expr == nullptr ||
+                eq_expr->kind != PhysicalExprKind::COLUMN_REF ||
+                eq_expr->return_type != expected_type) {
+              continue;
+            }
+            const uint32_t outer_col =
+                static_cast<const PhysicalColumnRefExpr&>(*eq_expr).col_idx;
+
+            uint32_t inner_tbl_col = UINT32_MAX;
+            if (inner_scan.spec.index.has_value()) {
+              if (k < inner_scan.spec.index->key_columns.size()) {
+                inner_tbl_col = inner_scan.spec.index->key_columns[k].col_idx;
+              }
+            } else if (k < inner_scan.table->pk_col_indices.size()) {
+              inner_tbl_col = inner_scan.table->pk_col_indices[k];
+            }
+            if (inner_tbl_col == UINT32_MAX) {
+              continue;
+            }
+
+            uint32_t inner_proj_col = UINT32_MAX;
+            for (size_t p = 0; p < inner_scan.projected_col_indices.size() &&
+                               p < inner_scan.schema.size();
+                 ++p) {
+              if (inner_scan.projected_col_indices[p] == inner_tbl_col &&
+                  inner_scan.schema[p].type == expected_type) {
+                inner_proj_col = static_cast<uint32_t>(p);
+                break;
+              }
+            }
+            if (inner_proj_col == UINT32_MAX) {
+              continue;
+            }
+
+            if (trace_outer && outer_col == child_col) {
+              TraceProbeColumnToScans<NodeT>(
+                  inlj.children[1].get(), inner_proj_col, expected_type, out,
+                  inner_loop_scale, /*inside_inlj_inner=*/true);
+            } else if (!trace_outer && inner_proj_col == child_col) {
+              TraceProbeColumnToScans<NodeT>(inlj.children[0].get(), outer_col,
+                                             expected_type, out, loop_scale,
+                                             inside_inlj_inner);
+            }
           }
         }
       }
@@ -539,15 +724,20 @@ namespace {
 // zero-I/O short-circuiting.
 inline constexpr double kMinRfProbeRows = 256.0;
 
+template <typename NodeT>
 [[nodiscard]] bool ShouldSkipRuntimeFilterForTarget(
-    const PhysicalPlanNode* scan_node, double build_est_rows) noexcept {
+    const RfTargetScanT<NodeT>& target, double build_est_rows) noexcept {
+  const PhysicalPlanNode* scan_node = target.scan_node;
   if (scan_node == nullptr) {
     return true;
   }
 
-  // Single-key and small multi-key point lookups never benefit from a runtime
-  // Bloom/bitset filter.
-  if (scan_node->kind == PhysicalPlanKind::INDEX_SCAN) {
+  // Standalone single-key and small multi-key point lookups never benefit from
+  // a runtime Bloom/bitset filter. Parameterized INLJ inner scans execute once
+  // per outer row (potentially thousands of loops or AQE-2 SeqScan fallback),
+  // so they are gated by total scaled probe cardinality instead.
+  if (!target.is_inlj_inner &&
+      scan_node->kind == PhysicalPlanKind::INDEX_SCAN) {
     const auto& idx_scan = static_cast<const PhysicalIndexScanNode&>(*scan_node);
     if (idx_scan.spec.AllPointLookups() &&
         idx_scan.spec.ranges.size() < kMinParallelIndexPointKeys) {
@@ -557,7 +747,10 @@ inline constexpr double kMinRfProbeRows = 256.0;
 
   // Preserve empty-build `IsAlwaysFalse()` short-circuiting even on small
   // analyzed probe tables; otherwise skip RF below `kMinRfProbeRows`.
-  if (build_est_rows >= 1.0 && scan_node->estimated_rows < kMinRfProbeRows) {
+  const double effective_probe_rows =
+      target.is_inlj_inner ? (scan_node->estimated_rows * target.loop_scale)
+                           : scan_node->estimated_rows;
+  if (build_est_rows >= 1.0 && effective_probe_rows < kMinRfProbeRows) {
     return true;
   }
 
@@ -621,7 +814,7 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         std::vector<RfTargetScan> targets;
         targets.reserve(traced_targets.size());
         for (const RfTargetScan& t : traced_targets) {
-          if (!ShouldSkipRuntimeFilterForTarget(t.scan_node, build_est_rows)) {
+          if (!ShouldSkipRuntimeFilterForTarget(t, build_est_rows)) {
             targets.push_back(t);
           }
         }
@@ -800,11 +993,17 @@ double EstimatePhysicalHashJoinRfSavings(
     double target_scan_cost = 0.0;
     ankerl::unordered_dense::set<const PhysicalPlanNode*> seen_scans;
     for (const ConstRfTargetScan& t : traced_targets) {
-      if (ShouldSkipRuntimeFilterForTarget(t.scan_node, build_rows)) {
+      if (ShouldSkipRuntimeFilterForTarget(t, build_rows)) {
         continue;
       }
       if (seen_scans.insert(t.scan_node).second) {
-        target_scan_cost += std::max(0.0, t.scan_node->estimated_cost);
+        const double scan_cost =
+            t.is_inlj_inner
+                ? std::min(std::max(0.0, probe_node.estimated_cost),
+                           std::max(0.0, t.scan_node->estimated_cost *
+                                             t.loop_scale))
+                : std::max(0.0, t.scan_node->estimated_cost);
+        target_scan_cost += scan_cost;
       }
     }
     if (target_scan_cost <= 0.0) {

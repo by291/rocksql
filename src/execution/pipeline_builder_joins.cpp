@@ -532,7 +532,7 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
                                     : nullptr,
             inlj.children[0]->estimated_rows, std::move(outer_row_count_fn),
             ctx.txn, ctx.exec_ctx, ctx.telemetry, &node, inlj.children[1].get(),
-            inlj.cost_spec));
+            inlj.cost_spec, inner_scan_node.rf_probes));
       } else {
         const bool cold_inner_read =
             inlj.estimated_rows >= scan_detail::kColdScanCacheBypassRows ||
@@ -553,7 +553,8 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
             ctx.txn, ctx.exec_ctx, ctx.telemetry, inlj.children[1].get(),
             cold_inner_read
                 ? std::optional<ScanReadOptions>(kOlapScanReadOptions)
-                : std::nullopt));
+                : std::nullopt,
+            inner_scan_node.rf_probes));
       }
       out.op_plans.push_back(&node);
       return out;

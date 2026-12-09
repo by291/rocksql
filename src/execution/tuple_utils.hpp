@@ -62,6 +62,11 @@ void EncodeTupleKey(const DataChunk& chunk, size_t row_idx, std::string* out);
 void EncodeVectorTupleKey(std::span<const Vector> cols, size_t row_idx,
                           std::string* out);
 
+// Zero-allocation pointer-span overload of `EncodeVectorTupleKey` for
+// non-contiguous `DataChunk` column subsets (e.g., composite Runtime Filters).
+void EncodeVectorTupleKey(std::span<const Vector* const> cols, size_t row_idx,
+                          std::string* out);
+
 // -----------------------------------------------------------------------------
 // Row & `DataChunk` Materialization / Transfer Helpers
 // -----------------------------------------------------------------------------

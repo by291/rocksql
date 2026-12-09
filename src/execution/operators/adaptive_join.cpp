@@ -60,7 +60,8 @@ AdaptiveInljProbeOp::AdaptiveInljProbeOp(
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* inlj_plan_node,
     const PhysicalPlanNode* inner_plan_node,
-    AdaptiveJoinCostSpec cost_spec)
+    AdaptiveJoinCostSpec cost_spec,
+    std::vector<RuntimeFilterProbeSpec> inner_rf_probes)
     : join_type_(join_type),
       output_outer_first_(output_outer_first),
       outer_types_(std::move(outer_types)),
@@ -78,7 +79,8 @@ AdaptiveInljProbeOp::AdaptiveInljProbeOp(
       telemetry_(telemetry),
       inlj_plan_node_(inlj_plan_node),
       inner_plan_node_(inner_plan_node),
-      cost_spec_(cost_spec) {}
+      cost_spec_(cost_spec),
+      inner_rf_probes_(std::move(inner_rf_probes)) {}
 
 AdaptiveInljProbeOp::~AdaptiveInljProbeOp() { Close(); }
 
@@ -192,7 +194,8 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
         residual_condition_ ? residual_condition_->Clone() : nullptr, txn_,
         exec_ctx_, telemetry_, inner_plan_node_,
         cold_inner_read ? std::optional<ScanReadOptions>(kOlapScanReadOptions)
-                        : std::nullopt);
+                        : std::nullopt,
+        inner_rf_probes_);
     return Status::Ok();
   }
 
@@ -285,10 +288,10 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
   }
 
   std::unique_ptr<PhysicalSource> build_src = std::make_unique<PhysicalSeqScan>(
-      inner_table_, inner_scan_cols, txn_, std::vector<RuntimeFilterProbeSpec>{},
-      active_build_ctx, telemetry_, inlj_plan_node_,
-      /*pushed_filter=*/nullptr, /*filter_plan_node=*/nullptr,
-      /*preserve_order=*/false, /*max_batch_rows=*/0, kOlapScanReadOptions);
+      inner_table_, inner_scan_cols, txn_, inner_rf_probes_, active_build_ctx,
+      telemetry_, inlj_plan_node_, /*pushed_filter=*/nullptr,
+      /*filter_plan_node=*/nullptr, /*preserve_order=*/false,
+      /*max_batch_rows=*/0, kOlapScanReadOptions);
   std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
   std::vector<const PhysicalPlanNode*> build_op_plans;
   if (inner_residual_filter_ != nullptr) {

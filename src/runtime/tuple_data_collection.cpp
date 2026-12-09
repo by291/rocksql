@@ -1129,6 +1129,27 @@ uint64_t RowLayout::HashVectorTuple(std::span<const Vector> vecs,
   return HashFinalize(h, seed);
 }
 
+uint64_t RowLayout::HashVectorTuple(std::span<const Vector* const> vecs,
+                                    size_t row_idx, uint64_t seed,
+                                    std::string* jsonb_scratch) const {
+  assert(vecs.size() <= types_.size());
+  uint64_t h = HashInit(seed);
+
+  for (size_t i = 0; i < vecs.size(); ++i) {
+    const Vector* vec = vecs[i];
+    if (vec == nullptr || types_[i].id == TypeId::SQL_NULL ||
+        vec->IsNull(row_idx)) {
+      MixNull(&h, i);
+      continue;
+    }
+
+    MixU64(&h, kNonNullMixTag);
+    MixVectorCell(&h, types_[i], *vec, row_idx, jsonb_scratch);
+  }
+
+  return HashFinalize(h, seed);
+}
+
 void RowLayout::HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
                                      uint64_t seed, uint64_t* out_hashes,
                                      std::string* jsonb_scratch,

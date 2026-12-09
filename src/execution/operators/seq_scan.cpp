@@ -496,6 +496,31 @@ bool ResolveActiveRuntimeFilters(
   return false;
 }
 
+void RunRuntimeFilterCascadeMask(
+    const DataChunk& chunk, std::span<const ActiveRuntimeFilter> active_rfs,
+    SelectionVector* out_sel, uint32_t* out_count,
+    std::string* jsonb_scratch) {
+  out_sel->clear();
+  const size_t row_count = chunk.size();
+  if (row_count == 0 || active_rfs.empty()) {
+    *out_count = static_cast<uint32_t>(row_count);
+    return;
+  }
+
+  SelectionVector sel_a;
+  SelectionVector sel_b;
+  const SelectionVector* cur_sel = nullptr;
+  const size_t cur_count = RunRuntimeFilterCascade(
+      active_rfs, chunk, row_count, &sel_a, &sel_b, &cur_sel, jsonb_scratch);
+
+  if (cur_sel == &sel_a) {
+    *out_sel = std::move(sel_a);
+  } else if (cur_sel == &sel_b) {
+    *out_sel = std::move(sel_b);
+  }
+  *out_count = static_cast<uint32_t>(cur_count);
+}
+
 bool ApplyRuntimeFiltersToChunk(std::span<const ActiveRuntimeFilter> active_rfs,
                                 DataChunk* chunk, std::string* jsonb_scratch,
                                 uint64_t* out_filtered_rows) {
@@ -507,11 +532,10 @@ bool ApplyRuntimeFiltersToChunk(std::span<const ActiveRuntimeFilter> active_rfs,
   }
 
   const size_t row_count = chunk->size();
-  SelectionVector sel_a;
-  SelectionVector sel_b;
-  const SelectionVector* cur_sel = nullptr;
-  const size_t cur_count = RunRuntimeFilterCascade(
-      active_rfs, *chunk, row_count, &sel_a, &sel_b, &cur_sel, jsonb_scratch);
+  SelectionVector sel;
+  uint32_t cur_count = 0;
+  RunRuntimeFilterCascadeMask(*chunk, active_rfs, &sel, &cur_count,
+                              jsonb_scratch);
 
   if (out_filtered_rows != nullptr) {
     *out_filtered_rows += static_cast<uint64_t>(row_count - cur_count);
@@ -521,8 +545,8 @@ bool ApplyRuntimeFiltersToChunk(std::span<const ActiveRuntimeFilter> active_rfs,
     chunk->Reset();
     return false;
   }
-  if (cur_count < row_count && cur_sel != nullptr) {
-    chunk->Slice(*cur_sel, cur_count);
+  if (cur_count < row_count) {
+    chunk->Slice(sel, cur_count);
   }
   return true;
 }

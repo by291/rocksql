@@ -113,6 +113,18 @@ void EncodeVectorTupleKey(std::span<const Vector> cols, size_t row_idx,
   }
 }
 
+void EncodeVectorTupleKey(std::span<const Vector* const> cols, size_t row_idx,
+                          std::string* out) {
+  out->clear();
+  for (const Vector* col : cols) {
+    if (col == nullptr) {
+      KeyCodec::KeyBuilder(out).AppendNull();
+    } else {
+      AppendCanonicalVectorKey(*col, row_idx, out);
+    }
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Row & `DataChunk` Materialization / Transfer Helpers
 // -----------------------------------------------------------------------------

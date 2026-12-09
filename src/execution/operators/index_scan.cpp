@@ -1043,13 +1043,17 @@ void PhysicalIndexScan::Close() noexcept {
   point_keys_.clear();
   std::vector<std::string>().swap(point_keys_);
   keys_res_.Reset();
+  active_rfs_.clear();
+  rf_resolved_ = false;
+  rf_always_false_ = false;
   FlushIndexScanProfile(telemetry_, plan_node_, &perf_accum_);
 }
 
 bool PhysicalIndexScan::IsSinglePointLookupSpec() const noexcept {
   // BKA probing batches a whole outer chunk against one unique full-key lookup
-  // with no Runtime Filters attached (BKA only applies to INLJ inner scans).
-  if (table_ == nullptr || !rf_probes_.empty()) {
+  // (preserving BKA even when Runtime Filters are attached by evaluating them
+  // via non-slicing mask remapping inside `BatchPointLookup()`).
+  if (table_ == nullptr) {
     return false;
   }
 
@@ -1142,6 +1146,18 @@ Status PhysicalIndexScan::BatchPointLookup(
   }
 
   if (outer_count == 0) {
+    return Status::Ok();
+  }
+
+  // 1b. Resolve attached Runtime Filters lazily once per scan lifecycle. If
+  //     any filter is proven `AlwaysFalse` (empty / all-NULL build side),
+  //     short-circuit before issuing any RocksDB `MultiGet` lookups.
+  if (!rf_probes_.empty() && !rf_resolved_) {
+    rf_always_false_ = scan_detail::ResolveActiveRuntimeFilters(
+        rf_probes_, output_types_.size(), exec_ctx_, &active_rfs_);
+    rf_resolved_ = true;
+  }
+  if (rf_always_false_) {
     return Status::Ok();
   }
 
@@ -1239,9 +1255,30 @@ Status PhysicalIndexScan::BatchPointLookup(
 
   out_inner_chunk->SetCardinality(inner_row_count);
 
+  // 3b. Evaluate active Runtime Filters over `out_inner_chunk` WITHOUT slicing
+  //     in-place so `unique_to_inner` / `out_outer_to_inner_row` indices stay
+  //     1:1 aligned with `out_inner_chunk` and `inner_filter_passed_`.
+  std::vector<uint8_t> inner_rf_passed;
+  if (!active_rfs_.empty() && inner_row_count > 0) {
+    SelectionVector rf_sel;
+    uint32_t surviving_count = 0;
+    scan_detail::RunRuntimeFilterCascadeMask(
+        *out_inner_chunk, active_rfs_, &rf_sel, &surviving_count,
+        &rf_jsonb_scratch_);
+    inner_rf_passed.assign(inner_row_count, 0u);
+    for (uint32_t i = 0; i < surviving_count; ++i) {
+      const uint32_t idx = rf_sel.indices[i];
+      if (idx < inner_row_count) {
+        inner_rf_passed[idx] = 1u;
+      }
+    }
+  }
+
   // 4. Map every outer row to its deduplicated inner row slot and compute the
-  //    exact pre-dedup hit count for `EXPLAIN ANALYZE` `actual_rows` parity.
+  //    exact pre-dedup hit count for `EXPLAIN ANALYZE` `actual_rows` parity,
+  //    remapping any RF-rejected inner row to `kNoMatch`.
   uint64_t total_hits = 0;
+  uint64_t rf_filtered_hits = 0;
   for (size_t r = 0; r < outer_count; ++r) {
     const uint32_t u = outer_to_unique[r];
     if (u == kNoMatch) {
@@ -1249,9 +1286,18 @@ Status PhysicalIndexScan::BatchPointLookup(
     }
     const uint32_t inner_row = unique_to_inner[u];
     if (inner_row != kNoMatch) {
+      if (!inner_rf_passed.empty() && inner_rf_passed[inner_row] == 0u) {
+        (*out_outer_to_inner_row)[r] = kNoMatch;
+        ++rf_filtered_hits;
+        continue;
+      }
       (*out_outer_to_inner_row)[r] = inner_row;
       ++total_hits;
     }
+  }
+
+  if (rf_filtered_hits > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
+    telemetry_->AddRfFilteredRows(plan_node_, rf_filtered_hits);
   }
 
   if (out_total_hits != nullptr) {
@@ -1277,6 +1323,8 @@ void PhysicalIndexScan::ResetForResolvedRanges(
   scan_ranges_.clear();
   range_cursor_ = 0;
   active_rfs_.clear();
+  rf_resolved_ = false;
+  rf_always_false_ = false;
   initialized_ = false;
   resolved_ranges_ = std::move(ranges);
   bounds_evaluated_ = true;

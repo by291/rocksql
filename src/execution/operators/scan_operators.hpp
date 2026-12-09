@@ -108,6 +108,16 @@ inline constexpr double kColdScanCacheBypassRows = 1000.0;
     const ExecContext* exec_ctx,
     std::vector<ActiveRuntimeFilter>* out_active_rfs);
 
+// Evaluates all active single-column and composite Runtime Filters over `chunk`
+// WITHOUT slicing or mutating `chunk`. Writes surviving row indices into
+// `*out_sel` and the surviving row count into `*out_count`. When
+// `active_rfs.empty()` or `chunk.size() == 0`, clears `*out_sel` and sets
+// `*out_count = chunk.size()`.
+void RunRuntimeFilterCascadeMask(
+    const DataChunk& chunk, std::span<const ActiveRuntimeFilter> active_rfs,
+    SelectionVector* out_sel, uint32_t* out_count,
+    std::string* jsonb_scratch = nullptr);
+
 // Applies all active single-column and composite Runtime Filters to `chunk`
 // in-place. Accumulates the count of eliminated rows into `*out_filtered_rows`
 // when non-null so parallel workers stay lock-free and flush once in `Close()`.
@@ -625,9 +635,9 @@ class PhysicalIndexScan final : public PhysicalSource {
   static constexpr uint32_t kNoMatch = UINT32_MAX;
 
   // Returns true iff `spec_` is a single-range full-key point lookup (PK
-  // without hidden `_rowid` or unique secondary index without range bounds)
-  // carrying no Runtime Filter probes (`rf_probes_.empty()`), making it
-  // eligible for chunk-level BKA `Transaction::MultiGet` probing.
+  // without hidden `_rowid` or unique secondary index without range bounds),
+  // making it eligible for chunk-level BKA `Transaction::MultiGet` probing
+  // (including when Runtime Filter probes are attached).
   [[nodiscard]] bool IsSinglePointLookupSpec() const noexcept;
 
   // Executes a chunk-level BKA batched point lookup for `eq_key_vecs`
@@ -673,6 +683,8 @@ class PhysicalIndexScan final : public PhysicalSource {
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
   std::vector<ActiveRuntimeFilter> active_rfs_;
+  bool rf_resolved_ = false;
+  bool rf_always_false_ = false;
   std::string rf_jsonb_scratch_;
 
   std::vector<ResolvedRange> resolved_ranges_;

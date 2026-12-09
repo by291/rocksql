@@ -260,6 +260,13 @@ class RowLayout {
       std::span<const Vector> vecs, size_t row_idx, uint64_t seed = 0,
       std::string* jsonb_scratch = nullptr) const;
 
+  // Pointer-span overload of `HashVectorTuple` allowing callers (such as
+  // composite Runtime Filter probes) to hash arbitrary non-contiguous columns
+  // directly from a `DataChunk` without allocating temporary `Vector` wrappers.
+  [[nodiscard]] uint64_t HashVectorTuple(
+      std::span<const Vector* const> vecs, size_t row_idx, uint64_t seed = 0,
+      std::string* jsonb_scratch = nullptr) const;
+
   // Column-major vectorized counterpart of `HashVectorTuple`: computes
   // bit-for-bit identical 64-bit SplitMix64-avalanched canonical PG hashes for
   // rows `[0 .. count)` into `out_hashes[0 .. count)`.

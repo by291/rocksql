@@ -26,6 +26,7 @@
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/physical_expr_lowering.hpp"
 #include "optimizer/physical_lowering_helpers.hpp"
+#include "optimizer/physical_optimizer_internal.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
@@ -1215,4 +1216,166 @@ TEST(OptimizerTest, BoundSubqueryExprCompilationMemoizationHitsAndMisses) {
   sess.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
+}
+
+TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
+  auto outer_tbl = std::make_shared<TableCatalogEntry>();
+  outer_tbl->table_id = 301;
+  outer_tbl->schema_name = "public";
+  outer_tbl->table_name = "rf_inlj_outer";
+  outer_tbl->columns = {
+      ColumnDef(0, "ok", LogicalType{TypeId::INT4}, false),
+      ColumnDef(1, "og", LogicalType{TypeId::INT4}, false),
+  };
+  outer_tbl->pk_col_indices = {0};
+
+  auto inner_tbl = std::make_shared<TableCatalogEntry>();
+  inner_tbl->table_id = 302;
+  inner_tbl->schema_name = "public";
+  inner_tbl->table_name = "rf_inlj_inner";
+  inner_tbl->columns = {
+      ColumnDef(0, "ik", LogicalType{TypeId::INT4}, false),
+      ColumnDef(1, "itag", LogicalType{TypeId::INT4}, false),
+  };
+  inner_tbl->pk_col_indices = {0};
+
+  auto dim_tbl = std::make_shared<TableCatalogEntry>();
+  dim_tbl->table_id = 303;
+  dim_tbl->schema_name = "public";
+  dim_tbl->table_name = "rf_inlj_dim";
+  dim_tbl->columns = {
+      ColumnDef(0, "dk", LogicalType{TypeId::INT4}, false),
+  };
+  dim_tbl->pk_col_indices = {0};
+
+  auto build_plan = [&](JoinType inlj_jt, uint32_t probe_col_idx,
+                        PhysicalSeqScanNode** out_outer_scan,
+                        PhysicalIndexScanNode** out_inner_scan) {
+    auto outer_scan = std::make_unique<PhysicalSeqScanNode>(
+        outer_tbl, std::vector<uint32_t>{0u, 1u},
+        std::vector<ColumnSchema>{
+            ColumnSchema{"ok", LogicalType{TypeId::INT4}},
+            ColumnSchema{"og", LogicalType{TypeId::INT4}},
+        });
+    outer_scan->estimated_rows = 1000.0;
+    *out_outer_scan = outer_scan.get();
+
+    PhysicalIndexScanSpec inner_spec;
+    PhysicalIndexScanRange rng;
+    rng.is_point_lookup = true;
+    rng.eq_prefix_exprs.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    inner_spec.ranges.push_back(std::move(rng));
+
+    auto inner_scan = std::make_unique<PhysicalIndexScanNode>(
+        inner_tbl, std::move(inner_spec), std::vector<uint32_t>{0u, 1u},
+        std::vector<ColumnSchema>{
+            ColumnSchema{"ik", LogicalType{TypeId::INT4}},
+            ColumnSchema{"itag", LogicalType{TypeId::INT4}},
+        });
+    inner_scan->estimated_rows = 1.0;  // per-probe estimate
+    *out_inner_scan = inner_scan.get();
+
+    std::vector<ColumnSchema> inlj_schema;
+    if (inlj_jt == JoinType::SEMI || inlj_jt == JoinType::ANTI) {
+      inlj_schema = outer_scan->schema;
+    } else {
+      inlj_schema = outer_scan->schema;
+      inlj_schema.insert(inlj_schema.end(), inner_scan->schema.begin(),
+                         inner_scan->schema.end());
+    }
+    auto inlj = std::make_unique<PhysicalIndexNestedLoopJoinNode>(
+        inlj_jt, /*output_outer_first=*/true, nullptr, nullptr, inlj_schema,
+        std::move(outer_scan), std::move(inner_scan));
+    inlj->estimated_rows = 1000.0;
+
+    auto dim_scan = std::make_unique<PhysicalSeqScanNode>(
+        dim_tbl, std::vector<uint32_t>{0u},
+        std::vector<ColumnSchema>{
+            ColumnSchema{"dk", LogicalType{TypeId::INT4}},
+        });
+    dim_scan->estimated_rows = 10.0;
+
+    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+    bkeys.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+    pkeys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        probe_col_idx, LogicalType{TypeId::INT4}));
+
+    std::vector<ColumnSchema> hj_schema = dim_scan->schema;
+    hj_schema.insert(hj_schema.end(), inlj_schema.begin(), inlj_schema.end());
+
+    return std::make_unique<PhysicalHashJoinNode>(
+        JoinType::INNER, std::move(bkeys), std::move(pkeys), nullptr,
+        /*build_first=*/true, hj_schema, std::move(dim_scan), std::move(inlj),
+        std::vector<bool>{false});
+  };
+
+  // 1. INNER INLJ: probe on inner column `itag` (slot 3) pushes directly into
+  //    inner `PhysicalIndexScanNode` (despite single-point spec & per-probe
+  //    estimated_rows == 1.0!).
+  {
+    PhysicalSeqScanNode* outer = nullptr;
+    PhysicalIndexScanNode* inner = nullptr;
+    auto root = build_plan(JoinType::INNER, /*probe_col_idx=*/3u, &outer, &inner);
+    physical_opt_detail::AttachRuntimeFilters(root.get());
+    EXPECT_TRUE(outer->rf_probes.empty());
+    ASSERT_EQ(inner->rf_probes.size(), 1u);
+    EXPECT_EQ(inner->rf_probes[0].probe_col_idx, 1u);
+    EXPECT_EQ(inner->rf_probes[0].table_col_idx, 1u);
+  }
+
+  // 2. INNER INLJ: probe on outer join key `ok` (slot 0) pushes into outer AND
+  //    cross-propagates onto inner `ik` (slot 0)!
+  {
+    PhysicalSeqScanNode* outer = nullptr;
+    PhysicalIndexScanNode* inner = nullptr;
+    auto root = build_plan(JoinType::INNER, /*probe_col_idx=*/0u, &outer, &inner);
+    physical_opt_detail::AttachRuntimeFilters(root.get());
+    ASSERT_EQ(outer->rf_probes.size(), 1u);
+    ASSERT_EQ(inner->rf_probes.size(), 1u);
+    EXPECT_EQ(inner->rf_probes[0].probe_col_idx, 0u);
+  }
+
+  // 3. LEFT INLJ: probe on nullable inner column `itag` (slot 3) MUST NOT push
+  //    into inner; probe on outer `ok` (slot 0) pushes ONLY into outer!
+  {
+    PhysicalSeqScanNode* outer = nullptr;
+    PhysicalIndexScanNode* inner = nullptr;
+    auto root = build_plan(JoinType::LEFT, /*probe_col_idx=*/3u, &outer, &inner);
+    physical_opt_detail::AttachRuntimeFilters(root.get());
+    EXPECT_TRUE(outer->rf_probes.empty());
+    EXPECT_TRUE(inner->rf_probes.empty());
+  }
+  {
+    PhysicalSeqScanNode* outer = nullptr;
+    PhysicalIndexScanNode* inner = nullptr;
+    auto root = build_plan(JoinType::LEFT, /*probe_col_idx=*/0u, &outer, &inner);
+    physical_opt_detail::AttachRuntimeFilters(root.get());
+    ASSERT_EQ(outer->rf_probes.size(), 1u);
+    EXPECT_TRUE(inner->rf_probes.empty());
+  }
+
+  // 4. SEMI INLJ: probe on outer join key `ok` (slot 0) pushes into outer AND
+  //    cross-propagates onto inner `ik`.
+  {
+    PhysicalSeqScanNode* outer = nullptr;
+    PhysicalIndexScanNode* inner = nullptr;
+    auto root = build_plan(JoinType::SEMI, /*probe_col_idx=*/0u, &outer, &inner);
+    physical_opt_detail::AttachRuntimeFilters(root.get());
+    ASSERT_EQ(outer->rf_probes.size(), 1u);
+    ASSERT_EQ(inner->rf_probes.size(), 1u);
+  }
+
+  // 5. ANTI INLJ: probe on outer join key `ok` (slot 0) pushes ONLY into outer
+  //    and NEVER into inner (filtering inner would corrupt NOT EXISTS!).
+  {
+    PhysicalSeqScanNode* outer = nullptr;
+    PhysicalIndexScanNode* inner = nullptr;
+    auto root = build_plan(JoinType::ANTI, /*probe_col_idx=*/0u, &outer, &inner);
+    physical_opt_detail::AttachRuntimeFilters(root.get());
+    ASSERT_EQ(outer->rf_probes.size(), 1u);
+    EXPECT_TRUE(inner->rf_probes.empty());
+  }
 }

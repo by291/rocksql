@@ -642,11 +642,12 @@ TEST(StorageExecBkaTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutp
     PhysicalIndexScan eligible_pk(tbl, pk_pt.Clone(), {0, 3}, txn.get());
     EXPECT_TRUE(eligible_pk.IsSinglePointLookupSpec());
 
-    // Runtime filter probe disables BKA eligibility.
+    // Runtime filter probe preserves BKA eligibility (evaluated via
+    // non-slicing mask remapping inside `BatchPointLookup()`).
     std::vector<RuntimeFilterProbeSpec> rf{RuntimeFilterProbeSpec{1, 0, 0}};
     PhysicalIndexScan rf_scan(tbl, pk_pt.Clone(), {0, 3}, txn.get(), nullptr,
                               rf);
-    EXPECT_FALSE(rf_scan.IsSinglePointLookupSpec());
+    EXPECT_TRUE(rf_scan.IsSinglePointLookupSpec());
 
     // Non-unique secondary index is NOT eligible for single-point BKA.
     PhysicalIndexScanSpec non_uniq = pk_pt.Clone();
@@ -1392,6 +1393,314 @@ TEST(StorageExecBkaTest, IndexScanRangeScanCancellationCleansUpIterator) {
 
   scan.Close();
   activity.EndStatementExecution();
+  ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
+}
+
+TEST(StorageExecBkaTest,
+     BatchPointLookupAndAdaptiveInljRuntimeFilterPropagation) {
+  ScopedTestTempDir tmp("bka_inlj_rf_prop");
+  auto eng_res = RocksEngine::Open(tmp.path());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+  TxnManager txn_mgr(engine.get());
+
+  // Inner table: (id INT PRIMARY KEY, grp INT, tag INT)
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 63;
+  tbl->schema_name = "public";
+  tbl->table_name = "bka_rf_inner";
+  tbl->columns = {
+      ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
+      ColumnDef(1, "grp", LogicalType{TypeId::INT4}, false),
+      ColumnDef(2, "tag", LogicalType{TypeId::INT4}, false),
+  };
+  tbl->pk_col_indices = {0};
+  tbl->has_hidden_rowid = false;
+
+  {
+    auto wtxn = txn_mgr.Begin();
+    for (int32_t id = 1; id <= 20; ++id) {
+      const std::vector<Value> pk{Value::MakeInt4(id)};
+      const std::vector<Value> row{
+          Value::MakeInt4(id),
+          Value::MakeInt4(id % 4),    // grp in {0, 1, 2, 3}
+          Value::MakeInt4(id * 10),   // tag
+      };
+      ASSERT_TRUE(
+          wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
+                          RowCodec::EncodeLiveRow(1, row), WriteIntent::INSERT)
+              .ok());
+    }
+    ASSERT_TRUE(wtxn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+  }
+
+  auto rtxn = txn_mgr.Begin();
+
+  auto make_pk_spec = []() {
+    PhysicalIndexScanSpec spec;
+    PhysicalIndexScanRange rng;
+    rng.is_point_lookup = true;
+    rng.eq_prefix_exprs.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    spec.ranges.push_back(std::move(rng));
+    return spec;
+  };
+
+  // Build RF #10: single-column filter allowing `grp == 1` (slot 1, table col 1).
+  // Build RF #11: composite filter allowing `(grp, tag) == (1, 50)` or `(1, 90)`.
+  // Build RF #12: AlwaysFalse (empty build).
+  auto registry = std::make_shared<RuntimeFilterRegistry>();
+  {
+    auto rf_single =
+        std::make_shared<RuntimeFilterState>(10, LogicalType{TypeId::INT4});
+    rf_single->BeginIncrementalSpilled(kDefaultWorkMemBytes);
+    const std::vector<LogicalType> single_type{LogicalType{TypeId::INT4}};
+    RowLayout single_lay(single_type);
+    DataChunk one_row;
+    one_row.Initialize(single_type, 1);
+    one_row.data(0).SetInt4(0, 1);
+    one_row.SetCardinality(1);
+    rf_single->AddIncrementalKey(Value::MakeInt4(1),
+                                 single_lay.HashChunkRow(one_row, 0, 0));
+    rf_single->total_build_rows = 1;
+    rf_single->FinalizeExactOrBitset();
+    rf_single->published = true;
+    registry->Publish(10, rf_single);
+
+    const std::vector<LogicalType> c_types{LogicalType{TypeId::INT4},
+                                           LogicalType{TypeId::INT4}};
+    auto rf_comp = std::make_shared<RuntimeFilterState>(11, c_types);
+    RowLayout comp_lay(c_types);
+    TupleDataCollection comp_tc(comp_lay);
+    DataChunk comp_chunk;
+    comp_chunk.Initialize(c_types, 2);
+    comp_chunk.data(0).SetInt4(0, 1);
+    comp_chunk.data(1).SetInt4(0, 50);
+    comp_chunk.data(0).SetInt4(1, 1);
+    comp_chunk.data(1).SetInt4(1, 90);
+    comp_chunk.SetCardinality(2);
+    comp_tc.AppendChunk(comp_chunk);
+    const std::vector<size_t> bcols{0u, 1u};
+    rf_comp->BuildCompositeFromInMemoryBuild(comp_lay, comp_tc, bcols, 2, 2,
+                                             {false, false}, 2,
+                                             kDefaultWorkMemBytes);
+    registry->Publish(11, rf_comp);
+
+    auto rf_empty =
+        std::make_shared<RuntimeFilterState>(12, LogicalType{TypeId::INT4});
+    rf_empty->total_build_rows = 0;
+    rf_empty->has_non_null_key = false;
+    rf_empty->published = true;
+    registry->Publish(12, rf_empty);
+  }
+
+  ExecContext ctx;
+  ctx.state.runtime_filters = registry;
+
+  // 1. Direct `BatchPointLookup()` with composite RF and duplicate/NULL keys:
+  //    outer keys = [1, 5, NULL, 5, 9, 13]
+  //    - id=1  (grp=1, tag=10)  -> rejected by composite RF
+  //    - id=5  (grp=1, tag=50)  -> passes (rows 1 and 3 share the same slot!)
+  //    - NULL                   -> kNoMatch
+  //    - id=9  (grp=1, tag=90)  -> passes
+  //    - id=13 (grp=1, tag=130) -> rejected by composite RF
+  {
+    std::vector<RuntimeFilterProbeSpec> probes{
+        RuntimeFilterProbeSpec{10, 1, 1},
+        RuntimeFilterProbeSpec{11, 1, 1, {1u, 2u}, {1u, 2u}},
+    };
+    PhysicalIndexScan bka_scan(tbl, make_pk_spec(), {0, 1, 2}, rtxn.get(), &ctx,
+                               std::move(probes));
+    EXPECT_TRUE(bka_scan.IsSinglePointLookupSpec());
+
+    Vector key_vec(LogicalType{TypeId::INT4}, 6);
+    key_vec.SetValue(0, Value::MakeInt4(1));
+    key_vec.SetValue(1, Value::MakeInt4(5));
+    key_vec.SetNull(2);
+    key_vec.SetValue(3, Value::MakeInt4(5));
+    key_vec.SetValue(4, Value::MakeInt4(9));
+    key_vec.SetValue(5, Value::MakeInt4(13));
+    std::vector<Vector> key_vecs;
+    key_vecs.push_back(std::move(key_vec));
+
+    DataChunk inner_chunk;
+    inner_chunk.Initialize(bka_scan.OutputTypes(), kStandardVectorSize);
+    std::vector<uint32_t> mapping;
+    uint64_t total_hits = 0;
+    ASSERT_TRUE(
+        bka_scan
+            .BatchPointLookup(key_vecs, 6, &inner_chunk, &mapping, &total_hits)
+            .ok());
+
+    // `inner_chunk` is NOT sliced in place so all unique indices remain valid.
+    EXPECT_EQ(inner_chunk.size(), 4u);
+    EXPECT_EQ(total_hits, 3u);
+    ASSERT_EQ(mapping.size(), 6u);
+    EXPECT_EQ(mapping[0], PhysicalIndexScan::kNoMatch);
+    ASSERT_NE(mapping[1], PhysicalIndexScan::kNoMatch);
+    EXPECT_EQ(mapping[2], PhysicalIndexScan::kNoMatch);
+    EXPECT_EQ(mapping[3], mapping[1]);
+    ASSERT_NE(mapping[4], PhysicalIndexScan::kNoMatch);
+    EXPECT_EQ(mapping[5], PhysicalIndexScan::kNoMatch);
+    EXPECT_EQ(inner_chunk.data(0).GetInt4(mapping[1]), 5);
+    EXPECT_EQ(inner_chunk.data(0).GetInt4(mapping[4]), 9);
+  }
+
+  // 2. Direct `BatchPointLookup()` with AlwaysFalse RF short-circuits cleanly.
+  {
+    std::vector<RuntimeFilterProbeSpec> probes{
+        RuntimeFilterProbeSpec{12, 1, 1}};
+    PhysicalIndexScan bka_scan(tbl, make_pk_spec(), {0, 1, 2}, rtxn.get(), &ctx,
+                               std::move(probes));
+    Vector key_vec(LogicalType{TypeId::INT4}, 2);
+    key_vec.SetValue(0, Value::MakeInt4(1));
+    key_vec.SetValue(1, Value::MakeInt4(5));
+    std::vector<Vector> key_vecs;
+    key_vecs.push_back(std::move(key_vec));
+
+    DataChunk inner_chunk;
+    inner_chunk.Initialize(bka_scan.OutputTypes(), kStandardVectorSize);
+    std::vector<uint32_t> mapping;
+    uint64_t total_hits = 99;
+    ASSERT_TRUE(
+        bka_scan
+            .BatchPointLookup(key_vecs, 2, &inner_chunk, &mapping, &total_hits)
+            .ok());
+    EXPECT_EQ(total_hits, 0u);
+    EXPECT_EQ(inner_chunk.size(), 0u);
+    ASSERT_EQ(mapping.size(), 2u);
+    EXPECT_EQ(mapping[0], PhysicalIndexScan::kNoMatch);
+    EXPECT_EQ(mapping[1], PhysicalIndexScan::kNoMatch);
+  }
+
+  // 3. `IndexNestedLoopProbeOp` and BOTH branches of `AdaptiveInljProbeOp`
+  //    (staying on BKA-INLJ vs switching to HashJoin SeqScan) propagate
+  //    `inner_rf_probes` identically across INNER, LEFT, SEMI, and ANTI!
+  const std::vector<LogicalType> outer_types{LogicalType{TypeId::INT4}};
+  const std::vector<LogicalType> inner_types{
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT4}};
+  const std::vector<RuntimeFilterProbeSpec> single_rf{
+      RuntimeFilterProbeSpec{10, 1, 1}};  // grp == 1 -> ids {1, 5, 9, 13, 17}
+
+  DataChunk outer_chunk;
+  outer_chunk.Initialize(outer_types, 6);
+  const std::vector<int32_t> outer_ids{1, 2, 5, 6, 9, 99};
+  for (size_t i = 0; i < outer_ids.size(); ++i) {
+    outer_chunk.data(0).SetInt4(i, outer_ids[i]);
+  }
+  outer_chunk.SetCardinality(outer_ids.size());
+
+  auto run_op = [&](PhysicalOperator* op) {
+    std::vector<std::vector<Value>> rows;
+    DataChunk out;
+    out.Initialize(op->OutputTypes(), kStandardVectorSize);
+    while (true) {
+      auto res = op->Execute(outer_chunk, &out);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        std::vector<Value> row;
+        for (size_t c = 0; c < out.column_count(); ++c) {
+          row.push_back(out.data(c).GetValue(r));
+        }
+        rows.push_back(std::move(row));
+      }
+      if (!res.ok() || res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+        break;
+      }
+    }
+    while (true) {
+      out.Reset();
+      auto res = op->Drain(&out);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        std::vector<Value> row;
+        for (size_t c = 0; c < out.column_count(); ++c) {
+          row.push_back(out.data(c).GetValue(r));
+        }
+        rows.push_back(std::move(row));
+      }
+      if (!res.ok() || res.value() == OperatorResult::FINISHED) {
+        break;
+      }
+    }
+    op->Close();
+    return rows;
+  };
+
+  for (JoinType jt :
+       {JoinType::INNER, JoinType::LEFT, JoinType::SEMI, JoinType::ANTI}) {
+    const std::vector<LogicalType> out_types =
+        (jt == JoinType::SEMI || jt == JoinType::ANTI)
+            ? outer_types
+            : std::vector<LogicalType>{
+                  LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                  LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}};
+
+    // (a) Direct `IndexNestedLoopProbeOp` (BKA-INLJ with RF).
+    IndexNestedLoopProbeOp direct_inlj(
+        jt, /*output_outer_first=*/true, outer_types, inner_types, out_types,
+        tbl, make_pk_spec(), {0, 1, 2}, nullptr, nullptr, rtxn.get(), &ctx,
+        nullptr, nullptr, std::nullopt, single_rf);
+    auto direct_rows = run_op(&direct_inlj);
+
+    // (b) `AdaptiveInljProbeOp` staying on INLJ branch (`actual_outer == 6`).
+    AdaptiveInljProbeOp adaptive_stay(
+        jt, /*output_outer_first=*/true, outer_types, inner_types, out_types,
+        tbl, make_pk_spec(), {0, 1, 2}, nullptr, nullptr,
+        /*estimated_outer_rows=*/6.0,
+        []() -> std::optional<uint64_t> { return 6u; }, rtxn.get(), &ctx,
+        nullptr, nullptr, nullptr, AdaptiveJoinCostSpec{}, single_rf);
+    auto stay_rows = run_op(&adaptive_stay);
+
+    // (c) `AdaptiveInljProbeOp` switching to HashJoin fallback (`actual_outer =
+    //     10000` vs `estimated = 1.0`, forcing SeqScan build with `single_rf`).
+    AdaptiveInljProbeOp adaptive_hj(
+        jt, /*output_outer_first=*/true, outer_types, inner_types, out_types,
+        tbl, make_pk_spec(), {0, 1, 2}, nullptr, nullptr,
+        /*estimated_outer_rows=*/1.0,
+        []() -> std::optional<uint64_t> { return 10000u; }, rtxn.get(), &ctx,
+        nullptr, nullptr, nullptr, AdaptiveJoinCostSpec{}, single_rf);
+    auto hj_rows = run_op(&adaptive_hj);
+
+    auto sort_by_outer_id = [](std::vector<std::vector<Value>>* rows) {
+      std::sort(rows->begin(), rows->end(),
+                [](const std::vector<Value>& a, const std::vector<Value>& b) {
+                  return a[0].GetInt4() < b[0].GetInt4();
+                });
+    };
+    sort_by_outer_id(&direct_rows);
+    sort_by_outer_id(&stay_rows);
+    sort_by_outer_id(&hj_rows);
+
+    EXPECT_EQ(direct_rows, stay_rows);
+    EXPECT_EQ(direct_rows, hj_rows);
+
+    if (jt == JoinType::INNER || jt == JoinType::SEMI) {
+      // Only ids {1, 5, 9} have grp == 1 and survive the RF!
+      ASSERT_EQ(direct_rows.size(), 3u);
+      EXPECT_EQ(direct_rows[0][0].GetInt4(), 1);
+      EXPECT_EQ(direct_rows[1][0].GetInt4(), 5);
+      EXPECT_EQ(direct_rows[2][0].GetInt4(), 9);
+    } else if (jt == JoinType::LEFT) {
+      // All 6 outer rows emitted; ids {2, 6, 99} have NULL inner columns.
+      ASSERT_EQ(direct_rows.size(), 6u);
+      EXPECT_FALSE(direct_rows[0][1].IsNull());
+      EXPECT_TRUE(direct_rows[1][1].IsNull());
+      EXPECT_FALSE(direct_rows[2][1].IsNull());
+      EXPECT_TRUE(direct_rows[3][1].IsNull());
+      EXPECT_FALSE(direct_rows[4][1].IsNull());
+      EXPECT_TRUE(direct_rows[5][1].IsNull());
+    } else if (jt == JoinType::ANTI) {
+      // Outer rows {2, 6, 99} have no surviving match.
+      ASSERT_EQ(direct_rows.size(), 3u);
+      EXPECT_EQ(direct_rows[0][0].GetInt4(), 2);
+      EXPECT_EQ(direct_rows[1][0].GetInt4(), 6);
+      EXPECT_EQ(direct_rows[2][0].GetInt4(), 99);
+    }
+  }
+
   ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 

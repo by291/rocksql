@@ -5,6 +5,7 @@
 #include "execution/runtime_filter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1332,34 +1333,47 @@ size_t RuntimeFilterState::FilterChunkComposite(
     return 0;
   }
 
+  // Bind direct column pointers without allocating temporary `Vector` buffers
+  // per chunk; stack-allocate up to 16 composite key columns and spill to a
+  // tiny pointer vector strictly for wider keys.
   const size_t k = probe_col_indices.size();
-  std::vector<Vector> probe_vecs;
-  probe_vecs.reserve(k);
-  for (size_t c = 0; c < k; ++c) {
-    const Vector& src = chunk.data(probe_col_indices[c]);
-    if (src.type().id == TypeId::SQL_NULL) {
-      return 0;
-    }
-    probe_vecs.emplace_back(src.type());
-    probe_vecs.back().Reference(src);
-  }
+  constexpr size_t kInlineCompositeCols = 16;
+  std::array<const Vector*, kInlineCompositeCols> stack_vecs{};
+  std::vector<const Vector*> heap_vecs;
+  std::span<const Vector* const> probe_vecs;
 
-  auto release_refs = [&]() noexcept {
-    for (Vector& v : probe_vecs) {
-      v.ReleaseSharedRef();
+  if (k <= kInlineCompositeCols) {
+    for (size_t c = 0; c < k; ++c) {
+      const Vector& src = chunk.data(probe_col_indices[c]);
+      if (src.type().id == TypeId::SQL_NULL) {
+        return 0;
+      }
+      stack_vecs[c] = &src;
     }
-  };
+    probe_vecs = std::span<const Vector* const>(stack_vecs.data(), k);
+  } else {
+    heap_vecs.resize(k);
+    for (size_t c = 0; c < k; ++c) {
+      const Vector& src = chunk.data(probe_col_indices[c]);
+      if (src.type().id == TypeId::SQL_NULL) {
+        return 0;
+      }
+      heap_vecs[c] = &src;
+    }
+    probe_vecs = std::span<const Vector* const>(heap_vecs.data(), k);
+  }
 
   out_sel->reserve(in_count);
 
   if (exact_in_list_enabled) {
-    std::string enc_key;
+    std::string local_key;
+    std::string* enc_key = (scratch != nullptr) ? scratch : &local_key;
     for (size_t i = 0; i < in_count; ++i) {
       const uint32_t row =
           (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
       bool any_null = false;
       for (size_t c = 0; c < k; ++c) {
-        if (probe_vecs[c].IsNull(row)) {
+        if (probe_vecs[c]->IsNull(row)) {
           any_null = true;
           break;
         }
@@ -1367,13 +1381,12 @@ size_t RuntimeFilterState::FilterChunkComposite(
       if (any_null) {
         continue;
       }
-      EncodeVectorTupleKey(probe_vecs, row, &enc_key);
+      EncodeVectorTupleKey(probe_vecs, row, enc_key);
       if (std::binary_search(exact_composite_keys.begin(),
-                             exact_composite_keys.end(), enc_key)) {
+                             exact_composite_keys.end(), *enc_key)) {
         out_sel->indices.push_back(row);
       }
     }
-    release_refs();
     return out_sel->size();
   }
 
@@ -1383,7 +1396,7 @@ size_t RuntimeFilterState::FilterChunkComposite(
         (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
     bool any_null = false;
     for (size_t c = 0; c < k; ++c) {
-      if (probe_vecs[c].IsNull(row)) {
+      if (probe_vecs[c]->IsNull(row)) {
         any_null = true;
         break;
       }
@@ -1401,7 +1414,6 @@ size_t RuntimeFilterState::FilterChunkComposite(
     out_sel->indices.push_back(row);
   }
 
-  release_refs();
   return out_sel->size();
 }
 

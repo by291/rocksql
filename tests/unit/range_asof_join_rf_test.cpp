@@ -1324,5 +1324,209 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
   EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }
 
+TEST(RangeAsOfJoinRfTest, ZeroAllocCompositeRuntimeFilterAndInljEndToEnd) {
+  // 1. Zero-allocation `FilterChunkComposite()` across BOTH the stack-allocated
+  //    `<= 16` column path and the `> 16` fallback path, covering exact IN-list
+  //    mode, Bloom mode (> kMaxExactRfKeys), non-contiguous `probe_col_indices`,
+  //    input `SelectionVector`, and NULL cells.
+  {
+    RootMemoryPool mem_mgr;
+
+    // 1a. Stack path (3 non-contiguous probe columns out of 5, Bloom mode with
+    //     200 distinct tuples + input SelectionVector + NULL cells).
+    const std::vector<LogicalType> k3_types{LogicalType{TypeId::INT4},
+                                            LogicalType{TypeId::INT4},
+                                            LogicalType{TypeId::TEXT}};
+    RuntimeFilterState bloom_rf(21, k3_types, &mem_mgr);
+    RowLayout k3_lay(k3_types);
+    TupleDataCollection k3_tc(k3_lay);
+    DataChunk bchunk;
+    bchunk.Initialize(k3_types, 200);
+    for (int32_t i = 0; i < 200; ++i) {
+      bchunk.data(0).SetInt4(i, i);
+      bchunk.data(1).SetInt4(i, i * 10);
+      bchunk.data(2).SetValue(i, Value::MakeText("k_" + std::to_string(i)));
+    }
+    bchunk.SetCardinality(200);
+    k3_tc.AppendChunk(bchunk);
+
+    const std::vector<size_t> bcols{0u, 1u, 2u};
+    bloom_rf.BuildCompositeFromInMemoryBuild(k3_lay, k3_tc, bcols, 200, 200,
+                                             {false, false, false}, 3,
+                                             kDefaultWorkMemBytes);
+    EXPECT_FALSE(bloom_rf.exact_in_list_enabled);
+    EXPECT_TRUE(bloom_rf.bloom.enabled());
+
+    // Probe chunk has 5 columns; composite key sits at non-contiguous [4, 1, 3].
+    const std::vector<LogicalType> p5_types{
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT},
+        LogicalType{TypeId::INT4}};
+    DataChunk pchunk;
+    pchunk.Initialize(p5_types, 6);
+    // Row 0: (42, 420, "k_42") -> HIT
+    pchunk.data(4).SetInt4(0, 42);
+    pchunk.data(1).SetInt4(0, 420);
+    pchunk.data(3).SetValue(0, Value::MakeText("k_42"));
+    // Row 1: (42, 430, "k_42") -> cross-pair MISS
+    pchunk.data(4).SetInt4(1, 42);
+    pchunk.data(1).SetInt4(1, 430);
+    pchunk.data(3).SetValue(1, Value::MakeText("k_42"));
+    // Row 2: (NULL, 100, "k_10") -> NULL MISS
+    pchunk.data(4).SetNull(2);
+    pchunk.data(1).SetInt4(2, 100);
+    pchunk.data(3).SetValue(2, Value::MakeText("k_10"));
+    // Row 3: (199, 1990, "k_199") -> HIT (excluded by in_sel below)
+    pchunk.data(4).SetInt4(3, 199);
+    pchunk.data(1).SetInt4(3, 1990);
+    pchunk.data(3).SetValue(3, Value::MakeText("k_199"));
+    // Row 4: (7, 70, "k_7") -> HIT
+    pchunk.data(4).SetInt4(4, 7);
+    pchunk.data(1).SetInt4(4, 70);
+    pchunk.data(3).SetValue(4, Value::MakeText("k_7"));
+    // Row 5: (7, 70, NULL) -> NULL MISS
+    pchunk.data(4).SetInt4(5, 7);
+    pchunk.data(1).SetInt4(5, 70);
+    pchunk.data(3).SetNull(5);
+    pchunk.SetCardinality(6);
+
+    SelectionVector in_sel;
+    in_sel.indices = {0u, 1u, 2u, 4u, 5u};
+    SelectionVector out_sel;
+    std::string scratch;
+    const std::vector<uint32_t> pcols{4u, 1u, 3u};
+    const size_t hits = bloom_rf.FilterChunkComposite(pchunk, pcols, &in_sel,
+                                                      in_sel.size(), &out_sel,
+                                                      &scratch);
+    ASSERT_GE(hits, 2u);
+    EXPECT_TRUE(std::find(out_sel.indices.begin(), out_sel.indices.end(), 0u) !=
+                out_sel.indices.end());
+    EXPECT_TRUE(std::find(out_sel.indices.begin(), out_sel.indices.end(), 4u) !=
+                out_sel.indices.end());
+    // NULL rows (2, 5) and excluded row (3) MUST never pass.
+    EXPECT_TRUE(std::find(out_sel.indices.begin(), out_sel.indices.end(), 2u) ==
+                out_sel.indices.end());
+    EXPECT_TRUE(std::find(out_sel.indices.begin(), out_sel.indices.end(), 3u) ==
+                out_sel.indices.end());
+    EXPECT_TRUE(std::find(out_sel.indices.begin(), out_sel.indices.end(), 5u) ==
+                out_sel.indices.end());
+
+    // 1b. Wide key path (`k = 18 > 16`, heap pointer-vector fallback) in exact
+    //     IN-list mode with zero cross-pair false positives.
+    constexpr size_t kWideCols = 18;
+    std::vector<LogicalType> wide_types(kWideCols, LogicalType{TypeId::INT4});
+    RuntimeFilterState wide_rf(22, wide_types, &mem_mgr);
+    RowLayout wide_lay(wide_types);
+    TupleDataCollection wide_tc(wide_lay);
+    DataChunk wide_build;
+    wide_build.Initialize(wide_types, 2);
+    for (size_t c = 0; c < kWideCols; ++c) {
+      wide_build.data(c).SetInt4(0, static_cast<int32_t>(c + 1));
+      wide_build.data(c).SetInt4(1, static_cast<int32_t>(c + 101));
+    }
+    wide_build.SetCardinality(2);
+    wide_tc.AppendChunk(wide_build);
+
+    std::vector<size_t> wide_bcols(kWideCols);
+    std::vector<uint32_t> wide_pcols(kWideCols);
+    std::vector<bool> wide_ns(kWideCols, false);
+    for (size_t c = 0; c < kWideCols; ++c) {
+      wide_bcols[c] = c;
+      wide_pcols[c] = static_cast<uint32_t>(c);
+    }
+    wide_rf.BuildCompositeFromInMemoryBuild(wide_lay, wide_tc, wide_bcols, 2, 2,
+                                            wide_ns, kWideCols,
+                                            kDefaultWorkMemBytes);
+    EXPECT_TRUE(wide_rf.exact_in_list_enabled);
+
+    DataChunk wide_probe;
+    wide_probe.Initialize(wide_types, 3);
+    for (size_t c = 0; c < kWideCols; ++c) {
+      wide_probe.data(c).SetInt4(0, static_cast<int32_t>(c + 1));    // hit
+      wide_probe.data(c).SetInt4(1, static_cast<int32_t>(c + 1));    // miss at c=17
+      wide_probe.data(c).SetInt4(2, static_cast<int32_t>(c + 101));  // hit
+    }
+    wide_probe.data(kWideCols - 1).SetInt4(1, 999);
+    wide_probe.SetCardinality(3);
+
+    out_sel.clear();
+    const size_t wide_hits = wide_rf.FilterChunkComposite(
+        wide_probe, wide_pcols, nullptr, 3, &out_sel, &scratch);
+    ASSERT_EQ(wide_hits, 2u);
+    EXPECT_EQ(out_sel.indices[0], 0u);
+    EXPECT_EQ(out_sel.indices[1], 2u);
+  }
+
+  // 2. End-to-end SQL verification of RuntimeFilter pushdown through
+  //    `PhysicalIndexNestedLoopJoin` across `INNER`, `LEFT`, `SEMI`, and `ANTI`
+  //    joins (checking exact result parity between RF enabled and disabled).
+  TempDbDir dir("rocksql_inlj_rf_e2e");
+  DbConfig cfg;
+  cfg.data_dir = dir.path().string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE rf_o (id INT PRIMARY KEY, k INT, grp INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE rf_i (k INT PRIMARY KEY, tag INT, val INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE rf_dim (tag INT PRIMARY KEY, lbl TEXT)")
+          .ok());
+
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO rf_o "
+                    "SELECT g, g, g % 10 FROM generate_series(1, 400) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO rf_i "
+                    "SELECT g, g % 20, g * 3 FROM generate_series(1, 300) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO rf_dim VALUES (3, 'a'), (7, 'b')").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE rf_o").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE rf_i").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE rf_dim").ok());
+
+  const std::vector<std::string> queries{
+      // INNER INLJ probe below HashJoin on inner column `i.tag`:
+      "SELECT o.id, i.val, d.lbl "
+      "FROM rf_o o INNER JOIN rf_i i ON o.k = i.k "
+      "INNER JOIN rf_dim d ON i.tag = d.tag "
+      "ORDER BY o.id",
+      // LEFT INLJ below HashJoin on outer column `o.grp` (must preserve
+      // unmatched outer rows with NULL inner columns!):
+      "SELECT o.id, i.val "
+      "FROM rf_o o LEFT JOIN rf_i i ON o.k = i.k "
+      "INNER JOIN rf_dim d ON o.grp = d.tag "
+      "ORDER BY o.id",
+      // SEMI INLJ below HashJoin on outer column:
+      "SELECT o.id "
+      "FROM rf_o o INNER JOIN rf_dim d ON o.grp = d.tag "
+      "WHERE EXISTS (SELECT 1 FROM rf_i i WHERE i.k = o.k) "
+      "ORDER BY o.id",
+      // ANTI INLJ below HashJoin on outer column:
+      "SELECT o.id "
+      "FROM rf_o o INNER JOIN rf_dim d ON o.grp = d.tag "
+      "WHERE NOT EXISTS (SELECT 1 FROM rf_i i WHERE i.k = o.k) "
+      "ORDER BY o.id",
+  };
+
+  for (const std::string& sql : queries) {
+    ASSERT_TRUE(sess->Execute("SET enable_runtime_filter = off").ok());
+    const auto baseline = ExecRows(sess.get(), sql);
+
+    ASSERT_TRUE(sess->Execute("SET enable_runtime_filter = on").ok());
+    const auto with_rf = ExecRows(sess.get(), sql);
+
+    EXPECT_EQ(with_rf, baseline) << "Mismatch on SQL: " << sql;
+    EXPECT_FALSE(with_rf.empty()) << "Expected non-empty rows for: " << sql;
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
