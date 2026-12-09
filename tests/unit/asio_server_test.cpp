@@ -1796,5 +1796,552 @@ TEST(AsioServerTest,
   tracker->WaitDrained();
 }
 
+// -----------------------------------------------------------------------------
+// BufferedAsyncStream & Fused Bind + [Describe('P')] + Execute(0) + Sync Tests
+// -----------------------------------------------------------------------------
+
+namespace {
+
+std::string EncodeFrontendPacketBytes(char type, std::string_view body) {
+  std::string out;
+  out.reserve(5u + body.size());
+  out.push_back(type);
+  AppendBe32(&out, static_cast<uint32_t>(4u + body.size()));
+  out.append(body.data(), body.size());
+  return out;
+}
+
+std::string EncodeBindFrameBytes(
+    std::string_view portal_name, std::string_view stmt_name,
+    const std::vector<int16_t>& param_formats,
+    const std::vector<std::optional<std::string>>& param_values,
+    const std::vector<int16_t>& result_formats) {
+  std::string body;
+  AppendCString(&body, portal_name);
+  AppendCString(&body, stmt_name);
+  AppendBe16(&body, static_cast<int16_t>(param_formats.size()));
+  for (int16_t fmt : param_formats) {
+    AppendBe16(&body, fmt);
+  }
+  AppendBe16(&body, static_cast<int16_t>(param_values.size()));
+  for (const auto& val : param_values) {
+    if (!val.has_value()) {
+      AppendBeI32(&body, -1);
+    } else {
+      AppendBeI32(&body, static_cast<int32_t>(val->size()));
+      body.append(*val);
+    }
+  }
+  AppendBe16(&body, static_cast<int16_t>(result_formats.size()));
+  for (int16_t fmt : result_formats) {
+    AppendBe16(&body, fmt);
+  }
+  return EncodeFrontendPacketBytes('B', body);
+}
+
+std::string EncodeDescribeFrameBytes(char target, std::string_view name) {
+  std::string body;
+  body.push_back(target);
+  AppendCString(&body, name);
+  return EncodeFrontendPacketBytes('D', body);
+}
+
+std::string EncodeExecuteFrameBytes(std::string_view portal_name,
+                                    int32_t max_rows) {
+  std::string body;
+  AppendCString(&body, portal_name);
+  AppendBeI32(&body, max_rows);
+  return EncodeFrontendPacketBytes('E', body);
+}
+
+std::string EncodeSyncFrameBytes() { return EncodeFrontendPacketBytes('S', ""); }
+
+std::string EncodeFlushFrameBytes() { return EncodeFrontendPacketBytes('H', ""); }
+
+std::string EncodeSimpleQueryBytes(std::string_view sql) {
+  std::string body(sql);
+  body.push_back('\0');
+  return EncodeFrontendPacketBytes('Q', body);
+}
+
+std::vector<std::optional<std::string>> DecodeDataRowValues(
+    const std::vector<uint8_t>& body) {
+  std::vector<std::optional<std::string>> cols;
+  if (body.size() < 2u) {
+    return cols;
+  }
+  uint16_t net_cols = 0;
+  std::memcpy(&net_cols, body.data(), 2);
+  const uint16_t num_cols = ntohs(net_cols);
+  cols.reserve(num_cols);
+  size_t pos = 2;
+  for (uint16_t i = 0; i < num_cols && pos + 4 <= body.size(); ++i) {
+    const int32_t len = static_cast<int32_t>(ReadBeU32(body.data() + pos));
+    pos += 4;
+    if (len == -1) {
+      cols.emplace_back(std::nullopt);
+    } else if (len >= 0 && pos + static_cast<size_t>(len) <= body.size()) {
+      cols.emplace_back(std::in_place,
+                        reinterpret_cast<const char*>(body.data() + pos),
+                        static_cast<size_t>(len));
+      pos += static_cast<size_t>(len);
+    }
+  }
+  return cols;
+}
+
+std::string DecodeCommandTag(const std::vector<uint8_t>& body) {
+  size_t len = body.size();
+  while (len > 0 && body[len - 1] == 0) {
+    --len;
+  }
+  return std::string(reinterpret_cast<const char*>(body.data()), len);
+}
+
+}  // namespace
+
+TEST(AsioServerTest, BufferedWireFusesBindExecuteSyncIntoOneHopAndOneWrite) {
+  ScopedTempDir tmp("buffered_wire_fusion_1hop");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  {
+    auto setup = db->CreateSession();
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE kv (id INT PRIMARY KEY, val TEXT)").ok());
+    ASSERT_TRUE(setup->Execute(
+                         "INSERT INTO kv VALUES (1, 'alice'), (2, 'bob'), "
+                         "(3, 'charlie')")
+                    .ok());
+  }
+
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/16);
+
+  SocketPairGuard sp;
+  std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 8101); });
+
+  SendStartupV3(sp.fds[0], "fusion_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  // Prepare the point-lookup statement once.
+  SendParseFrame(sp.fds[0], "s_pt", "SELECT id, val FROM kv WHERE id = $1",
+                 {23u});
+  SendSyncFrame(sp.fds[0]);
+  char txn_status = '\0';
+  DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  // 1. Pattern A: Pipelined `Bind + Execute(max_rows=0) + Sync` sent in a
+  //    single write MUST fuse into 1 scheduler hop, 1 read, and 1 write.
+  {
+    const WireIoStats before = server.GetWireIoStats();
+
+    std::string pipeline;
+    pipeline += EncodeBindFrameBytes("", "s_pt", {0}, {"2"}, {0});
+    pipeline += EncodeExecuteFrameBytes("", 0);
+    pipeline += EncodeSyncFrameBytes();
+    WriteAll(sp.fds[0], pipeline.data(), pipeline.size());
+
+    std::vector<char> types;
+    std::vector<std::optional<std::string>> row_vals;
+    std::string cmd_tag;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      types.push_back(pkt.type);
+      if (pkt.type == 'D') {
+        row_vals = DecodeDataRowValues(pkt.body);
+      } else if (pkt.type == 'C') {
+        cmd_tag = DecodeCommandTag(pkt.body);
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+
+    const WireIoStats after = server.GetWireIoStats();
+    EXPECT_EQ(types, (std::vector<char>{'2', 'D', 'C', 'Z'}));
+    ASSERT_EQ(row_vals.size(), 2u);
+    EXPECT_EQ(row_vals[0], std::optional<std::string>("2"));
+    EXPECT_EQ(row_vals[1], std::optional<std::string>("bob"));
+    EXPECT_EQ(cmd_tag, "SELECT 1");
+    EXPECT_EQ(txn_status, 'I');
+    EXPECT_EQ(after.scheduler_hops - before.scheduler_hops, 1u);
+    EXPECT_EQ(after.fused_pipeline_hops - before.fused_pipeline_hops, 1u);
+    EXPECT_EQ(after.write_syscalls - before.write_syscalls, 1u);
+    EXPECT_EQ(after.read_syscalls - before.read_syscalls, 1u);
+  }
+
+  // 2. Pattern B: Pipelined `Bind + Describe('P') + Execute(max_rows=0) + Sync`
+  //    sent in a single write MUST ALSO fuse into 1 scheduler hop & 1 write.
+  {
+    const WireIoStats before = server.GetWireIoStats();
+
+    std::string pipeline;
+    pipeline += EncodeBindFrameBytes("", "s_pt", {0}, {"3"}, {0});
+    pipeline += EncodeDescribeFrameBytes('P', "");
+    pipeline += EncodeExecuteFrameBytes("", 0);
+    pipeline += EncodeSyncFrameBytes();
+    WriteAll(sp.fds[0], pipeline.data(), pipeline.size());
+
+    std::vector<char> types;
+    std::vector<std::optional<std::string>> row_vals;
+    std::string cmd_tag;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      types.push_back(pkt.type);
+      if (pkt.type == 'D') {
+        row_vals = DecodeDataRowValues(pkt.body);
+      } else if (pkt.type == 'C') {
+        cmd_tag = DecodeCommandTag(pkt.body);
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+
+    const WireIoStats after = server.GetWireIoStats();
+    EXPECT_EQ(types, (std::vector<char>{'2', 'T', 'D', 'C', 'Z'}));
+    ASSERT_EQ(row_vals.size(), 2u);
+    EXPECT_EQ(row_vals[0], std::optional<std::string>("3"));
+    EXPECT_EQ(row_vals[1], std::optional<std::string>("charlie"));
+    EXPECT_EQ(cmd_tag, "SELECT 1");
+    EXPECT_EQ(txn_status, 'I');
+    EXPECT_EQ(after.scheduler_hops - before.scheduler_hops, 1u);
+    EXPECT_EQ(after.fused_pipeline_hops - before.fused_pipeline_hops, 1u);
+    EXPECT_EQ(after.write_syscalls - before.write_syscalls, 1u);
+    EXPECT_EQ(after.read_syscalls - before.read_syscalls, 1u);
+  }
+
+  // 3. Single-statement Simple Query (`'Q'`) also coalesces `'T' + 'D' + 'C' +
+  //    'Z'` into 1 scheduler hop and 1 `async_write` syscall.
+  {
+    const WireIoStats before = server.GetWireIoStats();
+
+    const std::string q = EncodeSimpleQueryBytes(
+        "SELECT id, val FROM kv WHERE id = 1");
+    WriteAll(sp.fds[0], q.data(), q.size());
+
+    std::vector<char> types;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      types.push_back(pkt.type);
+      if (pkt.type == 'Z') {
+        break;
+      }
+    }
+
+    const WireIoStats after = server.GetWireIoStats();
+    EXPECT_EQ(types, (std::vector<char>{'T', 'D', 'C', 'Z'}));
+    EXPECT_EQ(after.scheduler_hops - before.scheduler_hops, 1u);
+    EXPECT_EQ(after.write_syscalls - before.write_syscalls, 1u);
+  }
+
+  SendTerminate(sp.fds[0]);
+  srv.join();
+}
+
+TEST(AsioServerTest,
+     FusedBindExecuteSyncHandlesErrorsFragmentedReadsAndStreamingFallback) {
+  ScopedTempDir tmp("buffered_wire_fusion_edges");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  constexpr size_t kBigRows = 5000;
+  {
+    auto setup = db->CreateSession();
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE kv (id INT PRIMARY KEY, val TEXT)").ok());
+    ASSERT_TRUE(
+        setup->Execute("INSERT INTO kv VALUES (1, 'alice'), (2, 'bob')").ok());
+    ASSERT_TRUE(setup->Execute(
+                         "CREATE TABLE big_fused "
+                         "(id INT PRIMARY KEY, pad TEXT)")
+                    .ok());
+    ASSERT_TRUE(setup->Execute(
+                         "INSERT INTO big_fused "
+                         "SELECT g, repeat('x', 32) "
+                         "FROM generate_series(1, 5000) AS g")
+                    .ok());
+  }
+
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/16);
+
+  SocketPairGuard sp;
+  std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 8102); });
+
+  SendStartupV3(sp.fds[0], "edge_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  SendParseFrame(sp.fds[0], "s_pt", "SELECT id, val FROM kv WHERE id = $1",
+                 {23u});
+  SendParseFrame(sp.fds[0], "s_div", "SELECT 100 / $1", {23u});
+  SendParseFrame(sp.fds[0], "s_big",
+                 "SELECT id, pad FROM big_fused WHERE id >= $1", {23u});
+  SendSyncFrame(sp.fds[0]);
+  char txn_status = '\0';
+  DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+  ASSERT_EQ(txn_status, 'I');
+
+  // 1. Fragmented 1-byte-at-a-time delivery of `Bind + Execute(0) + Sync`
+  //    decodes cleanly without corruption.
+  {
+    std::string pipeline;
+    pipeline += EncodeBindFrameBytes("", "s_pt", {0}, {"1"}, {0});
+    pipeline += EncodeExecuteFrameBytes("", 0);
+    pipeline += EncodeSyncFrameBytes();
+
+    std::thread trickle([&]() {
+      for (char ch : pipeline) {
+        WriteAll(sp.fds[0], &ch, 1);
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      }
+    });
+
+    std::vector<char> types;
+    std::vector<std::optional<std::string>> row_vals;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      types.push_back(pkt.type);
+      if (pkt.type == 'D') {
+        row_vals = DecodeDataRowValues(pkt.body);
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+    trickle.join();
+
+    EXPECT_EQ(types, (std::vector<char>{'2', 'D', 'C', 'Z'}));
+    ASSERT_EQ(row_vals.size(), 2u);
+    EXPECT_EQ(row_vals[0], std::optional<std::string>("1"));
+    EXPECT_EQ(row_vals[1], std::optional<std::string>("alice"));
+    EXPECT_EQ(txn_status, 'I');
+  }
+
+  // 2. `Bind` error (`22P02`) inside fused `Bind + Execute(0) + Sync` emits
+  //    `ErrorResponse` + `ReadyForQuery` and leaves the connection healthy.
+  {
+    const WireIoStats before = server.GetWireIoStats();
+    std::string bad_bind;
+    bad_bind += EncodeBindFrameBytes("", "s_pt", {0}, {"not_an_int"}, {0});
+    bad_bind += EncodeExecuteFrameBytes("", 0);
+    bad_bind += EncodeSyncFrameBytes();
+    WriteAll(sp.fds[0], bad_bind.data(), bad_bind.size());
+
+    std::vector<char> types;
+    std::string sqlstate;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      types.push_back(pkt.type);
+      if (pkt.type == 'E') {
+        sqlstate = DecodeErrorFields(pkt.body)['C'];
+      } else if (pkt.type == 'Z') {
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+    const WireIoStats after = server.GetWireIoStats();
+    EXPECT_EQ(types, (std::vector<char>{'E', 'Z'}));
+    EXPECT_EQ(sqlstate, "22P02");
+    EXPECT_EQ(txn_status, 'I');
+    EXPECT_EQ(after.fused_pipeline_hops - before.fused_pipeline_hops, 1u);
+
+    // Follow-up valid fused query succeeds immediately on the same connection.
+    std::string good;
+    good += EncodeBindFrameBytes("", "s_pt", {0}, {"2"}, {0});
+    good += EncodeExecuteFrameBytes("", 0);
+    good += EncodeSyncFrameBytes();
+    WriteAll(sp.fds[0], good.data(), good.size());
+
+    std::vector<std::optional<std::string>> row_vals;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      if (pkt.type == 'D') {
+        row_vals = DecodeDataRowValues(pkt.body);
+      } else if (pkt.type == 'E') {
+        ADD_FAILURE() << "unexpected error after Bind failure recovery";
+      } else if (pkt.type == 'Z') {
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+    ASSERT_EQ(row_vals.size(), 2u);
+    EXPECT_EQ(row_vals[1], std::optional<std::string>("bob"));
+    EXPECT_EQ(txn_status, 'I');
+  }
+
+  // 3. `Execute` runtime error (`22012` div-by-zero) inside fused
+  //    `Bind + Execute(0) + Sync` emits `BindComplete` + `ErrorResponse` +
+  //    `ReadyForQuery` cleanly.
+  {
+    const WireIoStats before = server.GetWireIoStats();
+    std::string div_zero;
+    div_zero += EncodeBindFrameBytes("", "s_div", {0}, {"0"}, {0});
+    div_zero += EncodeExecuteFrameBytes("", 0);
+    div_zero += EncodeSyncFrameBytes();
+    WriteAll(sp.fds[0], div_zero.data(), div_zero.size());
+
+    std::vector<char> types;
+    std::string sqlstate;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      types.push_back(pkt.type);
+      if (pkt.type == 'E') {
+        sqlstate = DecodeErrorFields(pkt.body)['C'];
+      } else if (pkt.type == 'Z') {
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+    const WireIoStats after = server.GetWireIoStats();
+    EXPECT_EQ(types, (std::vector<char>{'2', 'E', 'Z'}));
+    EXPECT_EQ(sqlstate, "22012");
+    EXPECT_EQ(txn_status, 'I');
+    EXPECT_EQ(after.fused_pipeline_hops - before.fused_pipeline_hops, 1u);
+
+    // Follow-up division succeeds cleanly.
+    std::string div_ok;
+    div_ok += EncodeBindFrameBytes("", "s_div", {0}, {"5"}, {0});
+    div_ok += EncodeExecuteFrameBytes("", 0);
+    div_ok += EncodeSyncFrameBytes();
+    WriteAll(sp.fds[0], div_ok.data(), div_ok.size());
+
+    std::vector<std::optional<std::string>> row_vals;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      if (pkt.type == 'D') {
+        row_vals = DecodeDataRowValues(pkt.body);
+      } else if (pkt.type == 'Z') {
+        break;
+      }
+    }
+    ASSERT_EQ(row_vals.size(), 1u);
+    EXPECT_EQ(row_vals[0], std::optional<std::string>("20"));
+  }
+
+  // 4. Multi-batch streaming `Execute` (> 4,096 rows) inside fused
+  //    `Bind + Describe('P') + Execute(0) + Sync` flushes batch 1 immediately,
+  //    streams batches 2..N, and emits `CommandComplete` + `ReadyForQuery`.
+  {
+    const WireIoStats before = server.GetWireIoStats();
+    std::string big_pipe;
+    big_pipe += EncodeBindFrameBytes("", "s_big", {0}, {"1"}, {0});
+    big_pipe += EncodeDescribeFrameBytes('P', "");
+    big_pipe += EncodeExecuteFrameBytes("", 0);
+    big_pipe += EncodeSyncFrameBytes();
+    WriteAll(sp.fds[0], big_pipe.data(), big_pipe.size());
+
+    bool saw_bind = false;
+    bool saw_row_desc = false;
+    size_t row_count = 0;
+    std::string cmd_tag;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      if (pkt.type == '2') {
+        saw_bind = true;
+      } else if (pkt.type == 'T') {
+        saw_row_desc = true;
+      } else if (pkt.type == 'D') {
+        ++row_count;
+      } else if (pkt.type == 'C') {
+        cmd_tag = DecodeCommandTag(pkt.body);
+      } else if (pkt.type == 'E') {
+        auto fields = DecodeErrorFields(pkt.body);
+        ADD_FAILURE() << "unexpected multi-batch error sqlstate=" << fields['C']
+                      << " msg=" << fields['M'];
+      } else if (pkt.type == 'Z') {
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+    const WireIoStats after = server.GetWireIoStats();
+    EXPECT_TRUE(saw_bind);
+    EXPECT_TRUE(saw_row_desc);
+    EXPECT_EQ(row_count, kBigRows);
+    EXPECT_EQ(cmd_tag, "SELECT 5000");
+    EXPECT_EQ(txn_status, 'I');
+    EXPECT_EQ(after.fused_pipeline_hops - before.fused_pipeline_hops, 1u);
+    EXPECT_GE(after.scheduler_hops - before.scheduler_hops, 2u);
+    EXPECT_GE(after.write_syscalls - before.write_syscalls, 2u);
+  }
+
+  // 5. `FlushMsg` ('H') flushes buffered Extended Query replies immediately
+  //    without waiting for `SyncMsg`.
+  {
+    SendParseFrame(sp.fds[0], "s_flush", "SELECT 42", {});
+    SendDescribeFrame(sp.fds[0], 'S', "s_flush");
+    const std::string flush_pkt = EncodeFlushFrameBytes();
+    WriteAll(sp.fds[0], flush_pkt.data(), flush_pkt.size());
+
+    WirePacket p1, p2, p3;
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &p1));
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &p2));
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &p3));
+    EXPECT_EQ(p1.type, '1');
+    EXPECT_EQ(p2.type, 't');
+    EXPECT_EQ(p3.type, 'T');
+
+    SendSyncFrame(sp.fds[0]);
+    WirePacket pz;
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pz));
+    EXPECT_EQ(pz.type, 'Z');
+    ASSERT_EQ(pz.body.size(), 1u);
+    EXPECT_EQ(static_cast<char>(pz.body[0]), 'I');
+  }
+
+  // 6. `idle_in_transaction_session_timeout` fires cleanly with `FATAL 25P03`
+  //    (and NO trailing `ReadyForQuery`) when sitting idle on
+  //    `BufferedAsyncStream` after a fused Extended Query inside `BEGIN`.
+  {
+    SendSimpleQuery(sp.fds[0],
+                    "SET idle_in_transaction_session_timeout = '80ms'; BEGIN;");
+    DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+    ASSERT_EQ(txn_status, 'T');
+
+    std::string in_txn_pipe;
+    in_txn_pipe += EncodeBindFrameBytes("", "s_pt", {0}, {"1"}, {0});
+    in_txn_pipe += EncodeExecuteFrameBytes("", 0);
+    in_txn_pipe += EncodeSyncFrameBytes();
+    WriteAll(sp.fds[0], in_txn_pipe.data(), in_txn_pipe.size());
+    DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+    ASSERT_EQ(txn_status, 'T');
+
+    WirePacket fatal_pkt;
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &fatal_pkt));
+    EXPECT_EQ(fatal_pkt.type, 'E');
+    auto fields = DecodeErrorFields(fatal_pkt.body);
+    EXPECT_EQ(fields['S'], "FATAL");
+    EXPECT_EQ(fields['V'], "FATAL");
+    EXPECT_EQ(fields['C'], "25P03");
+
+    WirePacket trailing;
+    EXPECT_FALSE(TryReadBackendPacket(sp.fds[0], &trailing));
+  }
+
+  srv.join();
+}
+
 }  // namespace
 }  // namespace rocksql

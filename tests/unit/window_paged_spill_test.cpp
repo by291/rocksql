@@ -542,7 +542,7 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
       });
 
       EXPECT_TRUE(
-          wire_test::RunOnFd(fds[1], [&](wire_async::AsyncStream& s) {
+          wire_test::RunOnFd(fds[1], [&](wire_async::BufferedAsyncStream& s) {
             return wire_async::SendQueryResult(s, qr, tz.get());
           }).ok());
       ::shutdown(fds[1], SHUT_WR);

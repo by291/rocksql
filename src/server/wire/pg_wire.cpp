@@ -21,7 +21,6 @@
 #include <arpa/inet.h>
 #include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
-#include <asio/read.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 #include <sys/socket.h>
@@ -32,6 +31,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -54,7 +54,6 @@ using wire_detail::PacketBuffer;
 using wire_detail::PayloadReader;
 
 constexpr auto kAsTuple = asio::as_tuple(asio::use_awaitable);
-constexpr size_t kFlushThresholdBytes = 64u * 1024u;
 
 // -----------------------------------------------------------------------------
 // Shared Pure-Memory Backend Frame Builders
@@ -94,8 +93,8 @@ int16_t PgTypeSize(const LogicalType& type) noexcept {
 //   For each column:
 //     [name\0][int32 table_oid=0][int16 col_attr=0][int32 type_oid]
 //     [int16 type_size][int32 type_mod=-1][int16 format_code=0 (text)]
-void AppendRowDescription(PacketBuffer* buf,
-                          const std::vector<ColumnSchema>& columns) {
+void AppendRowDescriptionToBuffer(PacketBuffer* buf,
+                                  const std::vector<ColumnSchema>& columns) {
   const size_t rd_frame = buf->BeginFrame('T');
   buf->AppendUInt16(static_cast<uint16_t>(columns.size()));
 
@@ -111,16 +110,14 @@ void AppendRowDescription(PacketBuffer* buf,
   buf->FinishFrame(rd_frame);
 }
 
-PacketBuffer BuildStartupOkPacket(uint32_t backend_pid, uint32_t secret_key,
-                                  std::string_view timezone = "UTC") {
-  PacketBuffer buf;
-  buf.Reserve(256);
-
+void AppendStartupOkToBuffer(PacketBuffer* buf, uint32_t backend_pid,
+                             uint32_t secret_key,
+                             std::string_view timezone = "UTC") {
   // 1. AuthenticationOk ('R'): [type='R'][len=8][auth_status=0]
   {
-    const size_t f = buf.BeginFrame('R');
-    buf.AppendInt32(0);
-    buf.FinishFrame(f);
+    const size_t f = buf->BeginFrame('R');
+    buf->AppendInt32(0);
+    buf->FinishFrame(f);
   }
 
   // 2. ParameterStatus ('S'): [type='S'][len][name\0][value\0]
@@ -136,10 +133,10 @@ PacketBuffer BuildStartupOkPacket(uint32_t backend_pid, uint32_t secret_key,
       }};
 
   for (const auto& [key, val] : kStartupParams) {
-    const size_t f = buf.BeginFrame('S');
-    buf.AppendCString(key);
-    buf.AppendCString(val);
-    buf.FinishFrame(f);
+    const size_t f = buf->BeginFrame('S');
+    buf->AppendCString(key);
+    buf->AppendCString(val);
+    buf->FinishFrame(f);
   }
 
   // 3. BackendKeyData ('K'): [type='K'][len=12][int32 pid][int32 secret_key]
@@ -148,31 +145,27 @@ PacketBuffer BuildStartupOkPacket(uint32_t backend_pid, uint32_t secret_key,
   const uint32_t effective_secret =
       (secret_key != 0) ? secret_key : (backend_pid ^ 0x524f434bU);  // "ROCK"
   {
-    const size_t f = buf.BeginFrame('K');
-    buf.AppendUInt32(backend_pid);
-    buf.AppendUInt32(effective_secret);
-    buf.FinishFrame(f);
+    const size_t f = buf->BeginFrame('K');
+    buf->AppendUInt32(backend_pid);
+    buf->AppendUInt32(effective_secret);
+    buf->FinishFrame(f);
   }
 
   // 4. ReadyForQuery ('Z'): [type='Z'][len=5]['I']
   {
-    const size_t f = buf.BeginFrame('Z');
-    buf.AppendByte('I');
-    buf.FinishFrame(f);
+    const size_t f = buf->BeginFrame('Z');
+    buf->AppendByte('I');
+    buf->FinishFrame(f);
   }
-
-  return buf;
 }
 
-PacketBuffer BuildEmptyFramePacket(char type) {
-  PacketBuffer buf;
-  const size_t f = buf.BeginFrame(type);
-  buf.FinishFrame(f);
-  return buf;
+void AppendEmptyFrameToBuffer(PacketBuffer* buf, char type) {
+  const size_t f = buf->BeginFrame(type);
+  buf->FinishFrame(f);
 }
 
-Result<PacketBuffer> BuildParameterDescriptionPacket(
-    const std::vector<LogicalType>& param_types) {
+Status AppendParameterDescriptionToBuffer(
+    PacketBuffer* buf, const std::vector<LogicalType>& param_types) {
   if (param_types.size() >
       static_cast<size_t>(std::numeric_limits<int16_t>::max())) {
     return Status::Error(
@@ -180,43 +173,34 @@ Result<PacketBuffer> BuildParameterDescriptionPacket(
         "too many parameters for PostgreSQL ParameterDescription");
   }
 
-  PacketBuffer buf;
-  buf.Reserve(8u + param_types.size() * 4u);
-
-  const size_t f = buf.BeginFrame('t');
-  buf.AppendInt16(static_cast<int16_t>(param_types.size()));
+  const size_t f = buf->BeginFrame('t');
+  buf->AppendInt16(static_cast<int16_t>(param_types.size()));
   for (const LogicalType& t : param_types) {
-    buf.AppendUInt32(t.PgOid());
+    buf->AppendUInt32(t.PgOid());
   }
-  buf.FinishFrame(f);
-  return buf;
+  buf->FinishFrame(f);
+  return Status::Ok();
 }
 
-PacketBuffer BuildErrorResponsePacket(const Status& err,
-                                      std::string_view severity = "ERROR") {
-  PacketBuffer buf;
-  buf.Reserve(128);
-
-  const size_t f = buf.BeginFrame('E');
-  buf.AppendByte('S');
-  buf.AppendCString(severity);
-  buf.AppendByte('V');
-  buf.AppendCString(severity);
-  buf.AppendByte('C');
-  buf.AppendCString(SqlStateCode(err.sql_state()));
-  buf.AppendByte('M');
-  buf.AppendCString(err.message());
-  buf.AppendByte('\0');
-  buf.FinishFrame(f);
-  return buf;
+void AppendErrorResponseToBuffer(PacketBuffer* buf, const Status& err,
+                                 std::string_view severity = "ERROR") {
+  const size_t f = buf->BeginFrame('E');
+  buf->AppendByte('S');
+  buf->AppendCString(severity);
+  buf->AppendByte('V');
+  buf->AppendCString(severity);
+  buf->AppendByte('C');
+  buf->AppendCString(SqlStateCode(err.sql_state()));
+  buf->AppendByte('M');
+  buf->AppendCString(err.message());
+  buf->AppendByte('\0');
+  buf->FinishFrame(f);
 }
 
-PacketBuffer BuildReadyForQueryPacket(char txn_status) {
-  PacketBuffer buf;
-  const size_t f = buf.BeginFrame('Z');
-  buf.AppendByte(txn_status);
-  buf.FinishFrame(f);
-  return buf;
+void AppendReadyForQueryToBuffer(PacketBuffer* buf, char txn_status) {
+  const size_t f = buf->BeginFrame('Z');
+  buf->AppendByte(txn_status);
+  buf->FinishFrame(f);
 }
 
 // -----------------------------------------------------------------------------
@@ -448,8 +432,43 @@ Result<FrontendMessage> DecodeExtendedPayload(char msg_type,
   }
 }
 
+// Decodes any already-framed PostgreSQL v3 frontend message from its tag byte
+// and payload slice. Shared identically by `BufferedAsyncStream::TryReadBufferedMessage`
+// and `wire_async::ReadMessage`.
+Result<FrontendMessage> DecodeFrontendFrame(char msg_type,
+                                            std::string_view payload) {
+  if (msg_type == 'Q') {
+    std::string sql(payload);
+    if (!sql.empty() && sql.back() == '\0') {
+      sql.pop_back();
+    }
+    return FrontendMessage{SimpleQueryMsg{std::move(sql)}};
+  }
+
+  if (msg_type == 'P' || msg_type == 'B' || msg_type == 'D' ||
+      msg_type == 'E' || msg_type == 'C') {
+    return DecodeExtendedPayload(msg_type, payload);
+  }
+
+  if (msg_type == 'H' || msg_type == 'S') {
+    if (!payload.empty()) {
+      return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
+                            "unexpected payload in PostgreSQL {} message",
+                            msg_type == 'H' ? "Flush" : "Sync");
+    }
+    return (msg_type == 'H') ? FrontendMessage{FlushMsg{}}
+                             : FrontendMessage{SyncMsg{}};
+  }
+
+  if (msg_type == 'X') {
+    return FrontendMessage{TerminateMsg{}};
+  }
+
+  return FrontendMessage{UnknownMsg{msg_type}};
+}
+
 // -----------------------------------------------------------------------------
-// Async Asio Stream Primitives (used by `wire_async::*`)
+// Async Asio Error Formatting & Oversized Frame Reader
 // -----------------------------------------------------------------------------
 
 Status AsioError(std::string_view context, const asio::error_code& ec) {
@@ -461,61 +480,59 @@ Status AsioError(std::string_view context, const asio::error_code& ec) {
                         ec.message());
 }
 
-asio::awaitable<Status> AsyncReadExact(wire_async::AsyncStream& stream,
-                                       void* dst, size_t len) {
-  if (len == 0) {
-    co_return Status::Ok();
+// Reads and decodes a frontend message body whose 5-byte header has already
+// been consumed (used for large payloads exceeding `kReadBufferBytes`).
+asio::awaitable<Result<FrontendMessage>> ReadOversizedMessageBody(
+    wire_async::BufferedAsyncStream& stream, char msg_type, size_t body_len) {
+  if (msg_type == 'Q') {
+    std::string sql(body_len, '\0');
+    if (body_len > 0) {
+      if (Status st = co_await stream.ReadExact(sql.data(), body_len);
+          !st.ok()) {
+        co_return st;
+      }
+    }
+    if (!sql.empty() && sql.back() == '\0') {
+      sql.pop_back();
+    }
+    co_return FrontendMessage{SimpleQueryMsg{std::move(sql)}};
   }
-  auto [ec, n] =
-      co_await asio::async_read(stream, asio::buffer(dst, len), kAsTuple);
-  (void)n;
-  if (ec) {
-    co_return AsioError("socket read failed", ec);
-  }
-  co_return Status::Ok();
-}
 
-asio::awaitable<Status> AsyncWriteAll(wire_async::AsyncStream& stream,
-                                      const void* src, size_t len) {
-  if (len == 0) {
-    co_return Status::Ok();
+  if (msg_type == 'P' || msg_type == 'B' || msg_type == 'D' ||
+      msg_type == 'E' || msg_type == 'C') {
+    std::string payload(body_len, '\0');
+    if (body_len > 0) {
+      if (Status st = co_await stream.ReadExact(payload.data(), body_len);
+          !st.ok()) {
+        co_return st;
+      }
+    }
+    co_return DecodeExtendedPayload(msg_type, payload);
   }
-  auto [ec, n] =
-      co_await asio::async_write(stream, asio::buffer(src, len), kAsTuple);
-  (void)n;
-  if (ec) {
-    co_return AsioError("socket write failed", ec);
+
+  if (msg_type == 'H' || msg_type == 'S') {
+    if (body_len > 0) {
+      if (Status st = co_await stream.DrainBytes(body_len); !st.ok()) {
+        co_return st;
+      }
+      co_return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
+                               "unexpected payload in PostgreSQL {} message",
+                               msg_type == 'H' ? "Flush" : "Sync");
+    }
+    co_return (msg_type == 'H') ? FrontendMessage{FlushMsg{}}
+                                : FrontendMessage{SyncMsg{}};
   }
-  co_return Status::Ok();
-}
 
-asio::awaitable<Status> AsyncFlushPacket(wire_async::AsyncStream& stream,
-                                         PacketBuffer* buf) {
-  if (buf->empty()) {
-    co_return Status::Ok();
-  }
-  Status st =
-      co_await AsyncWriteAll(stream, buf->data().data(), buf->data().size());
-  buf->Clear();
-  co_return st;
-}
-
-asio::awaitable<Status> AsyncDrainBytes(wire_async::AsyncStream& stream,
-                                        size_t len) {
-  std::array<uint8_t, 4096> scratch{};
-  size_t remaining = len;
-
-  while (remaining > 0) {
-    const size_t chunk =
-        remaining < scratch.size() ? remaining : scratch.size();
-    if (Status st = co_await AsyncReadExact(stream, scratch.data(), chunk);
-        !st.ok()) {
+  if (body_len > 0) {
+    if (Status st = co_await stream.DrainBytes(body_len); !st.ok()) {
       co_return st;
     }
-    remaining -= chunk;
   }
 
-  co_return Status::Ok();
+  if (msg_type == 'X') {
+    co_return FrontendMessage{TerminateMsg{}};
+  }
+  co_return FrontendMessage{UnknownMsg{msg_type}};
 }
 
 }  // namespace
@@ -700,19 +717,299 @@ Status PgWire::DisableSigpipe(int fd) {
 }
 
 // -----------------------------------------------------------------------------
-// Asynchronous `wire_async` Coroutine Entry Points (used by `PgConnection`)
+// Buffered Asynchronous `wire_async` Stream & Coroutine Entry Points
 // -----------------------------------------------------------------------------
 
 namespace wire_async {
 
+BufferedAsyncStream::BufferedAsyncStream(
+    std::shared_ptr<AsyncStream> stream,
+    std::shared_ptr<WireIoCounters> counters)
+    : stream_(std::move(stream)), counters_(std::move(counters)) {
+  write_buf_.Reserve(kWriteFlushThresholdBytes);
+}
+
+asio::awaitable<Result<size_t>> BufferedAsyncStream::AppendToReadBuffer() {
+  if (read_pos_ == read_end_) {
+    read_pos_ = 0;
+    read_end_ = 0;
+  } else if (read_pos_ > 0) {
+    const size_t avail = read_end_ - read_pos_;
+    std::memmove(read_buf_.data(), read_buf_.data() + read_pos_, avail);
+    read_pos_ = 0;
+    read_end_ = avail;
+  }
+
+  const size_t free_space = read_buf_.size() - read_end_;
+  if (free_space == 0) {
+    co_return size_t{0};
+  }
+
+  auto [ec, n] = co_await stream_->async_read_some(
+      asio::buffer(read_buf_.data() + read_end_, free_space), kAsTuple);
+
+  // Increment read syscall counters strictly upon completion (when data arrived
+  // or EOF settled) so idle parked reads never distort per-query deltas.
+  if (n > 0) {
+    ++read_syscalls_;
+    if (counters_ != nullptr) {
+      counters_->read_syscalls.fetch_add(1, std::memory_order_relaxed);
+    }
+    read_end_ += n;
+    co_return n;
+  }
+
+  if (ec == asio::error::eof) {
+    co_return size_t{0};
+  }
+  if (ec) {
+    co_return AsioError("socket read failed", ec);
+  }
+  co_return size_t{0};
+}
+
+asio::awaitable<Status> BufferedAsyncStream::ReadExact(void* dst, size_t len) {
+  auto* out = static_cast<uint8_t*>(dst);
+  size_t remaining = len;
+
+  while (remaining > 0) {
+    // 1. Drain any already-buffered bytes first (zero syscalls).
+    if (read_pos_ < read_end_) {
+      const size_t take = std::min(remaining, read_end_ - read_pos_);
+      std::memcpy(out, read_buf_.data() + read_pos_, take);
+      read_pos_ += take;
+      if (read_pos_ == read_end_) {
+        read_pos_ = 0;
+        read_end_ = 0;
+      }
+      out += take;
+      remaining -= take;
+      continue;
+    }
+
+    // 2. When `read_buf_` is empty and `remaining >= kReadBufferBytes`, read
+    //    directly into `out` to avoid an unnecessary intermediate copy.
+    if (remaining >= kReadBufferBytes) {
+      auto [ec, n] = co_await stream_->async_read_some(
+          asio::buffer(out, remaining), kAsTuple);
+      if (n > 0) {
+        ++read_syscalls_;
+        if (counters_ != nullptr) {
+          counters_->read_syscalls.fetch_add(1, std::memory_order_relaxed);
+        }
+        out += n;
+        remaining -= n;
+        continue;
+      }
+      if (ec) {
+        co_return AsioError("socket read failed", ec);
+      }
+      co_return AsioError("socket read failed", asio::error::eof);
+    }
+
+    // 3. Otherwise refill `read_buf_` to batch small pipelined frames.
+    auto n_res = co_await AppendToReadBuffer();
+    if (!n_res.ok()) {
+      co_return n_res.status();
+    }
+    if (n_res.value() == 0) {
+      co_return AsioError("socket read failed", asio::error::eof);
+    }
+  }
+
+  co_return Status::Ok();
+}
+
+asio::awaitable<Status> BufferedAsyncStream::DrainBytes(size_t len) {
+  size_t remaining = len;
+
+  while (remaining > 0) {
+    if (read_pos_ < read_end_) {
+      const size_t skip = std::min(remaining, read_end_ - read_pos_);
+      read_pos_ += skip;
+      if (read_pos_ == read_end_) {
+        read_pos_ = 0;
+        read_end_ = 0;
+      }
+      remaining -= skip;
+      continue;
+    }
+
+    auto n_res = co_await AppendToReadBuffer();
+    if (!n_res.ok()) {
+      co_return n_res.status();
+    }
+    if (n_res.value() == 0) {
+      co_return AsioError("socket read failed", asio::error::eof);
+    }
+  }
+
+  co_return Status::Ok();
+}
+
+void BufferedAsyncStream::PeekBufferedHeader(char* out_type,
+                                             uint32_t* out_len) const noexcept {
+  *out_type = static_cast<char>(read_buf_[read_pos_]);
+  uint32_t net_len = 0;
+  std::memcpy(&net_len, read_buf_.data() + read_pos_ + 1u, sizeof(net_len));
+  *out_len = ntohl(net_len);
+}
+
+void BufferedAsyncStream::ConsumeBufferedBytes(size_t n) noexcept {
+  read_pos_ += n;
+  if (read_pos_ == read_end_) {
+    read_pos_ = 0;
+    read_end_ = 0;
+  }
+}
+
+std::optional<Result<FrontendMessage>>
+BufferedAsyncStream::TryReadBufferedMessage() {
+  const size_t avail = read_end_ - read_pos_;
+  if (avail < 5u) {
+    return std::nullopt;
+  }
+
+  char msg_type = '\0';
+  uint32_t msg_len = 0;
+  PeekBufferedHeader(&msg_type, &msg_len);
+
+  if (msg_len < 4u || msg_len > PgWire::kMaxMessageLen) {
+    ConsumeBufferedBytes(5u);
+    return Result<FrontendMessage>(Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "invalid PostgreSQL frontend message length: {}", msg_len));
+  }
+
+  const size_t body_len = static_cast<size_t>(msg_len - 4u);
+  if (avail - 5u < body_len) {
+    // Frame is incomplete in `read_buf_`; leave `read_pos_` untouched.
+    return std::nullopt;
+  }
+
+  const std::string_view payload(
+      reinterpret_cast<const char*>(read_buf_.data() + read_pos_ + 5u),
+      body_len);
+  ConsumeBufferedBytes(5u + body_len);
+  return DecodeFrontendFrame(msg_type, payload);
+}
+
+asio::awaitable<Status> BufferedAsyncStream::Flush() {
+  if (write_buf_.empty()) {
+    co_return Status::Ok();
+  }
+
+  // Increment write syscall counters immediately before `asio::async_write()`
+  // so clients reading the flushed bytes immediately observe the updated count.
+  ++write_syscalls_;
+  if (counters_ != nullptr) {
+    counters_->write_syscalls.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  auto [ec, n] = co_await asio::async_write(
+      *stream_, asio::buffer(write_buf_.data().data(), write_buf_.size()),
+      kAsTuple);
+  (void)n;
+  write_buf_.Clear();
+  if (ec) {
+    co_return AsioError("socket write failed", ec);
+  }
+  co_return Status::Ok();
+}
+
+asio::awaitable<Status> BufferedAsyncStream::FlushIfAboveThreshold() {
+  if (write_buf_.size() < kWriteFlushThresholdBytes) {
+    co_return Status::Ok();
+  }
+  co_return co_await Flush();
+}
+
+void BufferedAsyncStream::CancelSocket() noexcept {
+  if (stream_) {
+    asio::error_code ec;
+    stream_->cancel(ec);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Zero-Syscall Frame Appenders
+// -----------------------------------------------------------------------------
+
+void AppendStartupOk(BufferedAsyncStream& stream, uint32_t backend_pid,
+                     uint32_t secret_key, std::string_view timezone) {
+  AppendStartupOkToBuffer(&stream.write_buf(), backend_pid, secret_key,
+                          timezone);
+}
+
+void AppendParameterStatus(BufferedAsyncStream& stream, std::string_view key,
+                           std::string_view val) {
+  PacketBuffer& buf = stream.write_buf();
+  const size_t f = buf.BeginFrame('S');
+  buf.AppendCString(key);
+  buf.AppendCString(val);
+  buf.FinishFrame(f);
+}
+
+void AppendRawBytes(BufferedAsyncStream& stream, std::string_view bytes) {
+  if (!bytes.empty()) {
+    stream.write_buf().AppendBytes(bytes);
+  }
+}
+
+void AppendParseComplete(BufferedAsyncStream& stream) {
+  AppendEmptyFrameToBuffer(&stream.write_buf(), '1');
+}
+
+void AppendBindComplete(BufferedAsyncStream& stream) {
+  AppendEmptyFrameToBuffer(&stream.write_buf(), '2');
+}
+
+void AppendCloseComplete(BufferedAsyncStream& stream) {
+  AppendEmptyFrameToBuffer(&stream.write_buf(), '3');
+}
+
+Status AppendParameterDescription(BufferedAsyncStream& stream,
+                                  const std::vector<LogicalType>& param_types) {
+  return AppendParameterDescriptionToBuffer(&stream.write_buf(), param_types);
+}
+
+void AppendRowDescription(BufferedAsyncStream& stream,
+                          const std::vector<ColumnSchema>& columns) {
+  AppendRowDescriptionToBuffer(&stream.write_buf(), columns);
+}
+
+void AppendNoData(BufferedAsyncStream& stream) {
+  AppendEmptyFrameToBuffer(&stream.write_buf(), 'n');
+}
+
+void AppendEmptyQueryResponse(BufferedAsyncStream& stream) {
+  AppendEmptyFrameToBuffer(&stream.write_buf(), 'I');
+}
+
+void AppendErrorResponse(BufferedAsyncStream& stream, const Status& err) {
+  AppendErrorResponseToBuffer(&stream.write_buf(), err, "ERROR");
+}
+
+void AppendFatalErrorResponse(BufferedAsyncStream& stream, const Status& err) {
+  AppendErrorResponseToBuffer(&stream.write_buf(), err, "FATAL");
+}
+
+void AppendReadyForQuery(BufferedAsyncStream& stream, char txn_status) {
+  AppendReadyForQueryToBuffer(&stream.write_buf(), txn_status);
+}
+
+// -----------------------------------------------------------------------------
+// Buffered Async Coroutine Read / Write Primitives
+// -----------------------------------------------------------------------------
+
 asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
-    AsyncStream& stream) {
+    BufferedAsyncStream& stream) {
   bool saw_ssl_request = false;
   bool saw_gss_request = false;
 
   for (int attempt = 0; attempt < 4; ++attempt) {
     uint32_t net_len = 0;
-    if (Status st = co_await AsyncReadExact(stream, &net_len, sizeof(net_len));
+    if (Status st = co_await stream.ReadExact(&net_len, sizeof(net_len));
         !st.ok()) {
       co_return st;
     }
@@ -725,8 +1022,7 @@ asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
     }
 
     uint32_t net_code = 0;
-    if (Status st =
-            co_await AsyncReadExact(stream, &net_code, sizeof(net_code));
+    if (Status st = co_await stream.ReadExact(&net_code, sizeof(net_code));
         !st.ok()) {
       co_return st;
     }
@@ -738,8 +1034,8 @@ asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
                                 "duplicate SSLRequest in startup handshake");
       }
       saw_ssl_request = true;
-      const char decline = 'N';
-      if (Status st = co_await AsyncWriteAll(stream, &decline, 1); !st.ok()) {
+      stream.write_buf().AppendByte('N');
+      if (Status st = co_await stream.Flush(); !st.ok()) {
         co_return st;
       }
       continue;
@@ -751,8 +1047,8 @@ asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
                                 "duplicate GSSENCRequest in startup handshake");
       }
       saw_gss_request = true;
-      const char decline = 'N';
-      if (Status st = co_await AsyncWriteAll(stream, &decline, 1); !st.ok()) {
+      stream.write_buf().AppendByte('N');
+      if (Status st = co_await stream.Flush(); !st.ok()) {
         co_return st;
       }
       continue;
@@ -764,15 +1060,14 @@ asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
       // PG v3 CancelRequest frames are strictly 16 bytes:
       // [int32 len=16][int32 code=80877102][uint32 pid][uint32 secret_key].
       if (packet_len != 16u) {
-        (void)co_await AsyncDrainBytes(stream, payload_len);
+        (void)co_await stream.DrainBytes(payload_len);
         co_return Status::Errorf(
             SqlState::INTERNAL_ERROR,
             "invalid PostgreSQL CancelRequest packet length: {}", packet_len);
       }
 
       std::string payload(payload_len, '\0');
-      if (Status st =
-              co_await AsyncReadExact(stream, payload.data(), payload_len);
+      if (Status st = co_await stream.ReadExact(payload.data(), payload_len);
           !st.ok()) {
         co_return st;
       }
@@ -780,7 +1075,7 @@ asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
     }
 
     if (code != PgWire::kProtocolV3) {
-      (void)co_await AsyncDrainBytes(stream, payload_len);
+      (void)co_await stream.DrainBytes(payload_len);
       co_return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
                                "unsupported PostgreSQL protocol version: {}",
                                code);
@@ -788,8 +1083,7 @@ asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
 
     std::string payload(payload_len, '\0');
     if (payload_len > 0) {
-      if (Status st =
-              co_await AsyncReadExact(stream, payload.data(), payload_len);
+      if (Status st = co_await stream.ReadExact(payload.data(), payload_len);
           !st.ok()) {
         co_return st;
       }
@@ -807,110 +1101,61 @@ asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
                           "too many negotiation probes before StartupMessage");
 }
 
-asio::awaitable<Status> SendStartupOk(AsyncStream& stream, uint32_t backend_pid,
-                                      uint32_t secret_key,
+asio::awaitable<Status> SendStartupOk(BufferedAsyncStream& stream,
+                                      uint32_t backend_pid, uint32_t secret_key,
                                       std::string_view timezone) {
-  PacketBuffer buf = BuildStartupOkPacket(backend_pid, secret_key, timezone);
-  co_return co_await AsyncFlushPacket(stream, &buf);
+  AppendStartupOk(stream, backend_pid, secret_key, timezone);
+  co_return co_await stream.Flush();
 }
 
-asio::awaitable<Status> SendParameterStatus(AsyncStream& stream,
+asio::awaitable<Status> SendParameterStatus(BufferedAsyncStream& stream,
                                             std::string_view key,
                                             std::string_view val) {
-  PacketBuffer buf;
-  const size_t f = buf.BeginFrame('S');
-  buf.AppendCString(key);
-  buf.AppendCString(val);
-  buf.FinishFrame(f);
-  co_return co_await AsyncFlushPacket(stream, &buf);
+  AppendParameterStatus(stream, key, val);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Result<FrontendMessage>> ReadMessage(AsyncStream& stream) {
-  uint8_t raw_type = 0;
-  auto [ec, n] =
-      co_await asio::async_read(stream, asio::buffer(&raw_type, 1), kAsTuple);
-  if (ec == asio::error::eof && n == 0) {
-    co_return FrontendMessage{EofMsg{}};
-  }
-  if (ec) {
-    co_return AsioError("socket read failed", ec);
-  }
-  const char msg_type = static_cast<char>(raw_type);
+asio::awaitable<Result<FrontendMessage>> ReadMessage(
+    BufferedAsyncStream& stream) {
+  while (true) {
+    if (auto buffered = stream.TryReadBufferedMessage(); buffered.has_value()) {
+      co_return std::move(*buffered);
+    }
 
-  uint32_t net_len = 0;
-  if (Status st = co_await AsyncReadExact(stream, &net_len, sizeof(net_len));
-      !st.ok()) {
-    co_return st;
-  }
-  const uint32_t msg_len = ntohl(net_len);
-
-  if (msg_len < 4u || msg_len > PgWire::kMaxMessageLen) {
-    co_return Status::Errorf(SqlState::INTERNAL_ERROR,
-                             "invalid PostgreSQL frontend message length: {}",
-                             msg_len);
-  }
-
-  const size_t body_len = static_cast<size_t>(msg_len - 4u);
-
-  if (msg_type == 'Q') {
-    std::string sql(body_len, '\0');
-    if (body_len > 0) {
-      if (Status st = co_await AsyncReadExact(stream, sql.data(), body_len);
-          !st.ok()) {
-        co_return st;
+    // If a valid 5-byte header is already buffered and the complete frame
+    // cannot fit inside the `8 KiB` read buffer, consume the header and stream
+    // the oversized body directly into the destination string (or drain it).
+    if (stream.BufferedInputBytes() >= 5u) {
+      char msg_type = '\0';
+      uint32_t msg_len = 0;
+      stream.PeekBufferedHeader(&msg_type, &msg_len);
+      const size_t body_len = static_cast<size_t>(msg_len - 4u);
+      if (5u + body_len > BufferedAsyncStream::kReadBufferBytes) {
+        stream.ConsumeBufferedBytes(5u);
+        co_return co_await ReadOversizedMessageBody(stream, msg_type, body_len);
       }
     }
-    if (!sql.empty() && sql.back() == '\0') {
-      sql.pop_back();
-    }
-    co_return FrontendMessage{SimpleQueryMsg{std::move(sql)}};
-  }
 
-  if (msg_type == 'P' || msg_type == 'B' || msg_type == 'D' ||
-      msg_type == 'E' || msg_type == 'C') {
-    std::string payload(body_len, '\0');
-    if (body_len > 0) {
-      if (Status st = co_await AsyncReadExact(stream, payload.data(), body_len);
-          !st.ok()) {
-        co_return st;
+    auto n_res = co_await stream.AppendToReadBuffer();
+    if (!n_res.ok()) {
+      co_return n_res.status();
+    }
+    if (n_res.value() == 0) {
+      if (!stream.HasBufferedInput()) {
+        co_return FrontendMessage{EofMsg{}};
       }
-    }
-    co_return DecodeExtendedPayload(msg_type, payload);
-  }
-
-  if (msg_type == 'H' || msg_type == 'S') {
-    if (body_len > 0) {
-      if (Status st = co_await AsyncDrainBytes(stream, body_len); !st.ok()) {
-        co_return st;
-      }
-      co_return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
-                               "unexpected payload in PostgreSQL {} message",
-                               msg_type == 'H' ? "Flush" : "Sync");
-    }
-    co_return (msg_type == 'H') ? FrontendMessage{FlushMsg{}}
-                                : FrontendMessage{SyncMsg{}};
-  }
-
-  if (body_len > 0) {
-    if (Status st = co_await AsyncDrainBytes(stream, body_len); !st.ok()) {
-      co_return st;
+      co_return AsioError("socket read failed", asio::error::eof);
     }
   }
-
-  if (msg_type == 'X') {
-    co_return FrontendMessage{TerminateMsg{}};
-  }
-  co_return FrontendMessage{UnknownMsg{msg_type}};
 }
 
-asio::awaitable<Status> SendQueryResult(AsyncStream& stream,
+asio::awaitable<Status> SendQueryResult(BufferedAsyncStream& stream,
                                         const QueryResult& res,
                                         const TimeZoneSpec* tz) {
-  PacketBuffer buf;
-  buf.Reserve(256);
+  PacketBuffer& buf = stream.write_buf();
 
   if (!res.columns.empty()) {
-    AppendRowDescription(&buf, res.columns);
+    AppendRowDescriptionToBuffer(&buf, res.columns);
 
     if (!res.chunks.empty()) {
       // Zero-copy columnar encoding path: emit `DataRow` frames directly from
@@ -923,10 +1168,8 @@ asio::awaitable<Status> SendQueryResult(AsyncStream& stream,
           wire_detail::AppendDataChunkRows(&buf, chunk, off, end, tz);
           off = end;
 
-          if (buf.size() >= kFlushThresholdBytes) {
-            if (Status st = co_await AsyncFlushPacket(stream, &buf); !st.ok()) {
-              co_return st;
-            }
+          if (Status st = co_await stream.FlushIfAboveThreshold(); !st.ok()) {
+            co_return st;
           }
         }
       }
@@ -934,85 +1177,81 @@ asio::awaitable<Status> SendQueryResult(AsyncStream& stream,
       for (const std::vector<Value>& row : res.rows) {
         AppendDataRow(&buf, row, tz);
 
-        if (buf.size() >= kFlushThresholdBytes) {
-          if (Status st = co_await AsyncFlushPacket(stream, &buf); !st.ok()) {
-            co_return st;
-          }
+        if (Status st = co_await stream.FlushIfAboveThreshold(); !st.ok()) {
+          co_return st;
         }
       }
     }
   }
 
   AppendCommandComplete(&buf, res.command_tag);
-  co_return co_await AsyncFlushPacket(stream, &buf);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Status> SendRawBytes(AsyncStream& stream,
+asio::awaitable<Status> SendRawBytes(BufferedAsyncStream& stream,
                                      std::string_view bytes) {
   if (bytes.empty()) {
     co_return Status::Ok();
   }
-  co_return co_await AsyncWriteAll(stream, bytes.data(), bytes.size());
+  AppendRawBytes(stream, bytes);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Status> SendParseComplete(AsyncStream& stream) {
-  PacketBuffer buf = BuildEmptyFramePacket('1');
-  co_return co_await AsyncFlushPacket(stream, &buf);
+asio::awaitable<Status> SendParseComplete(BufferedAsyncStream& stream) {
+  AppendParseComplete(stream);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Status> SendBindComplete(AsyncStream& stream) {
-  PacketBuffer buf = BuildEmptyFramePacket('2');
-  co_return co_await AsyncFlushPacket(stream, &buf);
+asio::awaitable<Status> SendBindComplete(BufferedAsyncStream& stream) {
+  AppendBindComplete(stream);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Status> SendCloseComplete(AsyncStream& stream) {
-  PacketBuffer buf = BuildEmptyFramePacket('3');
-  co_return co_await AsyncFlushPacket(stream, &buf);
+asio::awaitable<Status> SendCloseComplete(BufferedAsyncStream& stream) {
+  AppendCloseComplete(stream);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
 asio::awaitable<Status> SendParameterDescription(
-    AsyncStream& stream, const std::vector<LogicalType>& param_types) {
-  auto buf_res = BuildParameterDescriptionPacket(param_types);
-  if (!buf_res.ok()) {
-    co_return buf_res.status();
+    BufferedAsyncStream& stream, const std::vector<LogicalType>& param_types) {
+  if (Status st = AppendParameterDescription(stream, param_types); !st.ok()) {
+    co_return st;
   }
-  co_return co_await AsyncFlushPacket(stream, &buf_res.value());
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
 asio::awaitable<Status> SendRowDescription(
-    AsyncStream& stream, const std::vector<ColumnSchema>& columns) {
-  PacketBuffer buf;
-  buf.Reserve(64u + columns.size() * 32u);
-  AppendRowDescription(&buf, columns);
-  co_return co_await AsyncFlushPacket(stream, &buf);
+    BufferedAsyncStream& stream, const std::vector<ColumnSchema>& columns) {
+  AppendRowDescription(stream, columns);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Status> SendNoData(AsyncStream& stream) {
-  PacketBuffer buf = BuildEmptyFramePacket('n');
-  co_return co_await AsyncFlushPacket(stream, &buf);
+asio::awaitable<Status> SendNoData(BufferedAsyncStream& stream) {
+  AppendNoData(stream);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Status> SendEmptyQueryResponse(AsyncStream& stream) {
-  PacketBuffer buf = BuildEmptyFramePacket('I');
-  co_return co_await AsyncFlushPacket(stream, &buf);
+asio::awaitable<Status> SendEmptyQueryResponse(BufferedAsyncStream& stream) {
+  AppendEmptyQueryResponse(stream);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Status> SendErrorResponse(AsyncStream& stream,
+asio::awaitable<Status> SendErrorResponse(BufferedAsyncStream& stream,
                                           const Status& err) {
-  PacketBuffer buf = BuildErrorResponsePacket(err, "ERROR");
-  co_return co_await AsyncFlushPacket(stream, &buf);
+  AppendErrorResponse(stream, err);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
-asio::awaitable<Status> SendFatalErrorResponse(AsyncStream& stream,
+asio::awaitable<Status> SendFatalErrorResponse(BufferedAsyncStream& stream,
                                                const Status& err) {
-  PacketBuffer buf = BuildErrorResponsePacket(err, "FATAL");
-  co_return co_await AsyncFlushPacket(stream, &buf);
+  AppendFatalErrorResponse(stream, err);
+  co_return co_await stream.Flush();
 }
 
-asio::awaitable<Status> SendReadyForQuery(AsyncStream& stream,
+asio::awaitable<Status> SendReadyForQuery(BufferedAsyncStream& stream,
                                           char txn_status) {
-  PacketBuffer buf = BuildReadyForQueryPacket(txn_status);
-  co_return co_await AsyncFlushPacket(stream, &buf);
+  AppendReadyForQuery(stream, txn_status);
+  co_return co_await stream.FlushIfAboveThreshold();
 }
 
 }  // namespace wire_async

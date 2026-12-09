@@ -294,10 +294,9 @@ TEST(PgWireTest, ReadMessageHandlesQueryUnsupportedTerminateEofAndPartial) {
   // 3. Terminate ('X')
   SendFrontendPacket(sp.fds[0], 'X', "");
 
+  wire_test::BufferedTestStream reader(sp.fds[1]);
   auto read_msg = [&]() {
-    return wire_test::RunOnFd(sp.fds[1], [](auto& s) {
-      return wire_async::ReadMessage(s);
-    });
+    return reader.Run([](auto& s) { return wire_async::ReadMessage(s); });
   };
 
   auto m1 = read_msg();

@@ -265,7 +265,8 @@ struct PgServer::Impl {
 
               co_await PgConnection::Serve(
                   stream, backend_pid, secret_key, std::move(peer_addr), db_,
-                  *scheduler_, stop_requested_, inflight_tracker_);
+                  *scheduler_, stop_requested_, inflight_tracker_,
+                  io_counters_);
             },
             asio::detached);
       } catch (const std::exception& ex) {
@@ -331,6 +332,8 @@ struct PgServer::Impl {
   std::optional<WorkGuard> work_guard_;
   std::optional<asio::ip::tcp::acceptor> acceptor_;
   std::shared_ptr<InflightWireTaskTracker> inflight_tracker_;
+  std::shared_ptr<wire_async::WireIoCounters> io_counters_ =
+      std::make_shared<wire_async::WireIoCounters>();
   std::thread io_thread_;
 
   // Runs exclusively on `io_thread_`. Generates a non-zero 32-bit secret key
@@ -536,7 +539,7 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
 
         co_await PgConnection::Serve(stream, backend_pid, secret_key,
                                      "socketpair", impl_->db_, *sched,
-                                     test_stop, tracker);
+                                     test_stop, tracker, impl_->io_counters_);
       },
       asio::detached);
 
@@ -567,6 +570,22 @@ CooperativeSchedulerStats PgServer::GetSchedulerStats() const noexcept {
     return CooperativeSchedulerStats{};
   }
   return impl_->db_->scheduler()->GetStats();
+}
+
+WireIoStats PgServer::GetWireIoStats() const noexcept {
+  if (!impl_->io_counters_) {
+    return WireIoStats{};
+  }
+  return WireIoStats{
+      .read_syscalls =
+          impl_->io_counters_->read_syscalls.load(std::memory_order_relaxed),
+      .write_syscalls =
+          impl_->io_counters_->write_syscalls.load(std::memory_order_relaxed),
+      .scheduler_hops =
+          impl_->io_counters_->scheduler_hops.load(std::memory_order_relaxed),
+      .fused_pipeline_hops = impl_->io_counters_->fused_pipeline_hops.load(
+          std::memory_order_relaxed),
+  };
 }
 
 }  // namespace rocksql

@@ -27,6 +27,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -81,14 +82,16 @@ class PgConnection {
       std::shared_ptr<wire_async::AsyncStream> stream, uint32_t backend_pid,
       uint32_t secret_key, std::string peer_addr, Database* db,
       CooperativeScheduler& scheduler, const std::atomic<bool>& stop_requested,
-      std::shared_ptr<InflightWireTaskTracker> inflight_tracker = nullptr);
+      std::shared_ptr<InflightWireTaskTracker> inflight_tracker = nullptr,
+      std::shared_ptr<wire_async::WireIoCounters> io_counters = nullptr);
 
  private:
   PgConnection(
-      std::shared_ptr<wire_async::AsyncStream> stream, uint32_t conn_id,
+      std::shared_ptr<wire_async::BufferedAsyncStream> stream, uint32_t conn_id,
       std::string peer_addr, std::unique_ptr<Session> session,
       CooperativeScheduler& scheduler,
-      std::shared_ptr<InflightWireTaskTracker> inflight_tracker) noexcept;
+      std::shared_ptr<InflightWireTaskTracker> inflight_tracker,
+      std::shared_ptr<wire_async::WireIoCounters> io_counters) noexcept;
 
   // Classifies the connection's next `Session` call for `CooperativeScheduler`:
   // active/aborted explicit transactions (`IN_TXN` / `FAILED_TXN`) may hold
@@ -165,12 +168,20 @@ class PgConnection {
   [[nodiscard]] asio::awaitable<bool> Handle(const SyncMsg& msg);
   [[nodiscard]] asio::awaitable<bool> Handle(const UnknownMsg& msg);
 
-  std::shared_ptr<wire_async::AsyncStream> stream_;
+  // Attempts to execute a buffered pipelined
+  // `Bind + [Describe('P')] + Execute(max_rows=0) + Sync` sequence in a single
+  // `CooperativeScheduler` hop and coalesced outbound write.
+  [[nodiscard]] asio::awaitable<bool> ExecuteFusedBindExecuteSync(
+      const BindMsg& msg, bool with_describe);
+
+  std::shared_ptr<wire_async::BufferedAsyncStream> stream_;
   uint32_t conn_id_ = 0;
   std::string peer_addr_;
   std::unique_ptr<Session> session_;
   CooperativeScheduler& scheduler_;
   std::shared_ptr<InflightWireTaskTracker> inflight_tracker_;
+  std::shared_ptr<wire_async::WireIoCounters> io_counters_;
+  std::deque<Result<FrontendMessage>> lookahead_;
   bool in_extended_error_ = false;
   std::string last_reported_timezone_ = "UTC";
   std::string_view disconnect_reason_ = "io_error";

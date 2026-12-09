@@ -501,7 +501,7 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
       Value::ParseFromText(LogicalType{TypeId::TIMESTAMP}, "2026-11-27 10:00:00").value(),
   }};
   ASSERT_TRUE(
-      wire_test::RunOnFd(fds[1], [&](wire_async::AsyncStream& s) {
+      wire_test::RunOnFd(fds[1], [&](wire_async::BufferedAsyncStream& s) {
         return wire_async::SendQueryResult(s, qr);
       }).ok());
 

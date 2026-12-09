@@ -42,6 +42,15 @@ namespace rocksql {
 
 class Database;
 
+// Aggregate asynchronous wire I/O and scheduler-hop counters across all
+// connections served by a `PgServer` instance.
+struct WireIoStats {
+  uint64_t read_syscalls = 0;
+  uint64_t write_syscalls = 0;
+  uint64_t scheduler_hops = 0;
+  uint64_t fused_pipeline_hops = 0;
+};
+
 class PgServer {
  public:
   // `worker_threads == 0` auto-selects `max(4, hardware_concurrency)`.
@@ -81,6 +90,7 @@ class PgServer {
   [[nodiscard]] uint32_t max_connections() const noexcept;
   [[nodiscard]] bool is_running() const noexcept;
   [[nodiscard]] CooperativeSchedulerStats GetSchedulerStats() const noexcept;
+  [[nodiscard]] WireIoStats GetWireIoStats() const noexcept;
 
  private:
   struct Impl;
