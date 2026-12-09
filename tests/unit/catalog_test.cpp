@@ -2065,3 +2065,95 @@ TEST(CatalogTest, StorageIdAndStorageHistoryMvccResolutionAndProtobufRoundTrip) 
   diff.storage_history[0].replaced_commit_ts = 51;
   EXPECT_FALSE(diff == tbl);
 }
+
+TEST(CatalogTest, CreateUniqueIndexStreamingSpilledMergeDedupSuccessAndCleanup) {
+  auto tmp = FreshTestDir("rocksql_catalog_unique_merge_dedup_test");
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  // Configure a tiny `spill_bytes` (512 B) so 200 non-NULL unique rows + 15
+  // NULL rows spill multiple sorted runs into `SortedSpillFile` and K-way
+  // merge via `SpillMergeCursor` without random per-row `pread()` probes.
+  TxnBufferConfig buf_cfg;
+  buf_cfg.spill_bytes = 512;
+  buf_cfg.spill_dir = (tmp / "spill").string();
+
+  TxnManager mgr(eng.get(), /*sync_wal=*/false, GroupCommitConfig{}, buf_cfg);
+  auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
+
+  CreateTableRequest treq;
+  treq.table_name = "merge_u";
+  treq.columns = {{0, "id", {TypeId::INT4}, false},
+                  {1, "k", {TypeId::TEXT}, true}};
+  treq.pk_column_names = {"id"};
+  const uint32_t tid =
+      test_helpers::TestCreateTable(cat.get(), &mgr, treq).value()->table_id;
+
+  // Insert 200 distinct non-NULL keys in scrambled order + 15 NULL rows
+  // (PostgreSQL treats multiple NULLs as distinct in UNIQUE indexes).
+  {
+    auto txn = mgr.Begin();
+    for (int32_t i = 1; i <= 200; ++i) {
+      const int32_t scrambled = ((i * 73) % 200) + 1;
+      const std::string key_str =
+          "uniq_" + std::to_string(scrambled) + "_padding_to_trigger_spills";
+      const std::string pk = KeyCodec::EncodeTableLogicalKey(
+          tid, std::vector<Value>{Value::MakeInt4(i)});
+      const std::string row_val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i), Value::MakeText(key_str)});
+      ASSERT_TRUE(txn->BufferPut(pk, row_val, WriteIntent::INSERT).ok());
+    }
+    for (int32_t i = 201; i <= 215; ++i) {
+      const std::string pk = KeyCodec::EncodeTableLogicalKey(
+          tid, std::vector<Value>{Value::MakeInt4(i)});
+      const std::string row_val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i),
+                                Value::Null(LogicalType{TypeId::TEXT})});
+      ASSERT_TRUE(txn->BufferPut(pk, row_val, WriteIntent::INSERT).ok());
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(txn.get()).ok());
+  }
+
+  // 1. Clean spilled UNIQUE backfill succeeds and indexes all 215 rows (200
+  //    non-NULL + 15 NULL) with zero orphaned `.spill` files remaining.
+  uint32_t idx_id = 0;
+  {
+    auto txn = mgr.Begin();
+    CreateIndexRequest ireq{"public", "idx_merge_u_k", "merge_u", true, false,
+                            {{1, false}}};
+    auto res = cat->CreateIndexInTxn(ireq, txn.get());
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    idx_id = res.value().index_id;
+    ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+  }
+
+  // Verify every single one of the 215 index entries was persisted cleanly.
+  {
+    auto txn = mgr.Begin();
+    const std::string pfx = KeyCodec::EncodeIndexPrefix(tid, idx_id);
+    auto iter = txn->ScanPrefix(pfx);
+    ASSERT_TRUE(iter != nullptr);
+    size_t count = 0;
+    for (; iter->Valid(); iter->Next()) {
+      ++count;
+    }
+    EXPECT_TRUE(iter->status().ok());
+    EXPECT_EQ(count, 215u);
+    iter.reset();
+    mgr.Abort(txn.get());
+  }
+
+  // Verify zero orphaned `.spill` files remain in `buf_cfg.spill_dir`.
+  if (std::filesystem::exists(buf_cfg.spill_dir)) {
+    size_t leftover_files = 0;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(buf_cfg.spill_dir)) {
+      if (entry.is_regular_file()) {
+        ++leftover_files;
+      }
+    }
+    EXPECT_EQ(leftover_files, 0u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}

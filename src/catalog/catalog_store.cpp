@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <set>
@@ -35,6 +36,7 @@
 #include "catalog/sequence_manager.hpp"
 #include "catalog/stats_manager.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "common/io/sorted_spill_file.hpp"
 #include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -1835,11 +1837,15 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     return tbl_pb.status();
   }
 
-  // Bounded streaming backfill: probe `txn->HasPendingStatementWrite(idx_key)`
-  // (backed by spillable `stmt_mem_` + `stmt_spill_` under
-  // `RootMemoryPool::TxnWriteBytes()`) instead of maintaining an unbounded in-memory
-  // `std::unordered_set<std::string>` of unique keys, with cooperative
-  // cancellation checks every 256 rows.
+  // Bounded streaming backfill:
+  //   - Non-unique indexes and NULL-containing unique entries (distinct per
+  //     PostgreSQL semantics) stream directly into `txn->BufferPut(...)`.
+  //   - Non-NULL unique index entries accumulate in a bounded in-memory buffer
+  //     (up to `min(txn->spill_config().spill_bytes, 16 MiB)`), sort and
+  //     adjacent-dedup in RAM, spill sorted runs into a local RAII
+  //     `SortedSpillFile` backed by `SpillEngine`, and K-way merge via
+  //     `SpillMergeCursor` to detect cross-run `23505` duplicates sequentially
+  //     without per-row random `pread()` probes.
   std::vector<LogicalType> full_schema;
   full_schema.reserve(old_table_ptr->columns.size());
   for (const ColumnDef& col : old_table_ptr->columns) {
@@ -1876,6 +1882,78 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
         "CatalogStore::CreateIndexInTxn failed to open TxnIterator");
   }
 
+  struct UniqueIndexEntry {
+    std::string key;
+    std::string val;
+  };
+
+  constexpr size_t kMaxUniqueDedupBufferBytes = 16ULL * 1024ULL * 1024ULL;
+  const uint64_t cfg_spill_bytes = txn->spill_config().spill_bytes;
+  const size_t dedup_budget_bytes =
+      (cfg_spill_bytes == 0)
+          ? kMaxUniqueDedupBufferBytes
+          : static_cast<size_t>(
+                std::min<uint64_t>(cfg_spill_bytes, kMaxUniqueDedupBufferBytes));
+
+  std::string spill_dir = txn->spill_config().spill_dir;
+  if (spill_dir.empty() && !engine_->data_dir().empty()) {
+    spill_dir = (std::filesystem::path(engine_->data_dir()) / "tmp").string();
+  }
+
+  std::vector<UniqueIndexEntry> unique_buf;
+  size_t unique_buf_bytes = 0;
+  SortedSpillFile unique_spill;
+  bool unique_spill_configured = false;
+
+  auto make_unique_dup_error = [&]() -> Status {
+    return Status::Error(
+        SqlState::UNIQUE_VIOLATION,
+        "could not create unique index \"" + req.index_name +
+            "\": duplicate key value violates unique constraint");
+  };
+
+  auto sort_and_check_unique_buf = [&]() -> Status {
+    std::sort(unique_buf.begin(), unique_buf.end(),
+              [](const UniqueIndexEntry& a, const UniqueIndexEntry& b) {
+                return a.key < b.key;
+              });
+    for (size_t i = 1; i < unique_buf.size(); ++i) {
+      if (unique_buf[i].key == unique_buf[i - 1].key) {
+        return make_unique_dup_error();
+      }
+    }
+    return Status::Ok();
+  };
+
+  auto flush_unique_run = [&]() -> Status {
+    if (unique_buf.empty()) {
+      return Status::Ok();
+    }
+    if (Status st = sort_and_check_unique_buf(); !st.ok()) {
+      return st;
+    }
+    if (!unique_spill_configured) {
+      const std::string prefix = "uidx_" + std::to_string(txn->txn_id()) +
+                                 "_" + std::to_string(assigned_index_id);
+      unique_spill.Configure(spill_dir, prefix, txn->spill_engine());
+      unique_spill_configured = true;
+    }
+    size_t pos = 0;
+    Status run_st = unique_spill.AppendSortedRun(
+        [&](std::string_view* key_out, std::string_view* val_out) -> bool {
+          if (pos >= unique_buf.size()) {
+            return false;
+          }
+          *key_out = unique_buf[pos].key;
+          *val_out = unique_buf[pos].val;
+          ++pos;
+          return true;
+        });
+    unique_buf.clear();
+    unique_buf_bytes = 0;
+    return run_st;
+  };
+
   Status backfill_st = Status::Ok();
   uint64_t rows_scanned = 0;
   for (; iter->Valid(); iter->Next()) {
@@ -1902,28 +1980,30 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
       bool has_null = false;
       std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
           write_sid, assigned_index_id, idx_vals, is_desc, pk_vals, &has_null);
-      if (!has_null) {
-        auto dup_res = txn->HasPendingStatementWrite(idx_key);
-        if (!dup_res.ok()) {
-          backfill_st = dup_res.status();
-          break;
-        }
-        if (dup_res.value()) {
-          backfill_st = Status::Error(
-              SqlState::UNIQUE_VIOLATION,
-              "could not create unique index \"" + req.index_name +
-                  "\": duplicate key value violates unique constraint");
-          break;
-        }
-      }
-
       std::string idx_val =
           KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/!has_null, pk_vals);
-      if (Status st = txn->BufferPut(std::move(idx_key), std::move(idx_val),
-                                     WriteIntent::INSERT);
-          !st.ok()) {
-        backfill_st = std::move(st);
-        break;
+
+      if (has_null) {
+        // PostgreSQL treats NULLs as distinct in UNIQUE indexes: bypass
+        // sort/merge dedup and buffer directly.
+        if (Status st = txn->BufferPut(std::move(idx_key), std::move(idx_val),
+                                       WriteIntent::INSERT);
+            !st.ok()) {
+          backfill_st = std::move(st);
+          break;
+        }
+        continue;
+      }
+
+      unique_buf_bytes +=
+          sizeof(UniqueIndexEntry) + idx_key.size() + idx_val.size();
+      unique_buf.push_back(
+          UniqueIndexEntry{std::move(idx_key), std::move(idx_val)});
+      if (!spill_dir.empty() && unique_buf_bytes >= dedup_budget_bytes) {
+        if (Status st = flush_unique_run(); !st.ok()) {
+          backfill_st = std::move(st);
+          break;
+        }
       }
     } else {
       std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
@@ -1944,6 +2024,74 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
   }
   // Close `iter` strictly BEFORE `CommitStatement()` / `RollbackStatement()`.
   iter.reset();
+
+  // Finalize sorted merge-dedup for UNIQUE indexes and emit entries into
+  // `txn->BufferPut(...)` in strictly ascending key order.
+  if (backfill_st.ok() && req.is_unique) {
+    if (!unique_spill.HasRuns()) {
+      backfill_st = sort_and_check_unique_buf();
+      uint64_t emitted = 0;
+      for (UniqueIndexEntry& entry : unique_buf) {
+        if (!backfill_st.ok()) {
+          break;
+        }
+        if (activity != nullptr && (++emitted & 0xFFu) == 0) {
+          if (Status cancel_st = activity->CheckCancelled(); !cancel_st.ok()) {
+            backfill_st = std::move(cancel_st);
+            break;
+          }
+        }
+        if (Status st = txn->BufferPut(std::move(entry.key),
+                                       std::move(entry.val),
+                                       WriteIntent::INSERT);
+            !st.ok()) {
+          backfill_st = std::move(st);
+          break;
+        }
+      }
+    } else {
+      backfill_st = flush_unique_run();
+      if (backfill_st.ok()) {
+        SpillMergeCursor cursor(unique_spill, MergeOrder::OLDEST_FIRST);
+        bool has_prev = false;
+        std::string prev_key;
+        uint64_t merged = 0;
+
+        for (; cursor.Valid(); cursor.Next()) {
+          if (activity != nullptr && (++merged & 0xFFu) == 0) {
+            if (Status cancel_st = activity->CheckCancelled();
+                !cancel_st.ok()) {
+              backfill_st = std::move(cancel_st);
+              break;
+            }
+          }
+
+          const std::string_view cur_key = cursor.Key();
+          const std::string_view cur_val = cursor.Value();
+          if (has_prev && cur_key == prev_key) {
+            backfill_st = make_unique_dup_error();
+            break;
+          }
+          prev_key.assign(cur_key.data(), cur_key.size());
+          has_prev = true;
+
+          if (Status st = txn->BufferPut(std::string(cur_key),
+                                         std::string(cur_val),
+                                         WriteIntent::INSERT);
+              !st.ok()) {
+            backfill_st = std::move(st);
+            break;
+          }
+        }
+
+        if (backfill_st.ok() && !cursor.status().ok()) {
+          backfill_st = cursor.status();
+        }
+      }
+    }
+  }
+  // Explicitly unlink any temporary spill file before returning or committing.
+  unique_spill.Reset();
 
   if (!backfill_st.ok()) {
     txn->RollbackStatement();
