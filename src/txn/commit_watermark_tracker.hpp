@@ -81,6 +81,15 @@ class CommitWatermarkTracker {
   // `visible_ts_`.
   uint64_t Complete(uint64_t first_ts, uint64_t count = 1);
 
+  // Atomically marks TWO adjacent in-flight spans
+  // `[first_ts, first_ts + count1 - 1]` and
+  // `[first_ts + count1, first_ts + count1 + count2 - 1]` settled under a
+  // single `mu_` lock and advances `visible_ts_` in ONE `seq_cst` store. Used
+  // by runtime large-txn mid-chunk rollback so readers jump atomically from
+  // `base_ts` to `restore_ts` without ever observing the aborted `commit_ts`.
+  uint64_t CompleteContiguous(uint64_t first_ts, uint64_t count1,
+                              uint64_t count2);
+
   // Rewinds `[first_ts, first_ts + count - 1]` when a tail allocation failed
   // before writing anything to RocksDB (`first_ts - 1 + count == alloc_ts_`),
   // reclaiming those timestamps without advancing `visible_ts_`. If another

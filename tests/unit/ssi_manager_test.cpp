@@ -1752,4 +1752,71 @@ TEST(SsiManagerTest, PerKeyWriterIndexEscalationAndCleanPruning) {
   EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 0u);
 }
 
+TEST(SsiManagerTest, PreEscalatedWriteTablesEnforceWriteSkewWithZeroKeys) {
+  SsiManager ssi(/*max_pred_locks_per_table=*/256,
+                 /*max_write_locks_per_table=*/4);
+  EXPECT_EQ(ssi.max_write_locks_per_table(), 4u);
+
+  constexpr uint32_t kTableA = 41;
+  constexpr uint32_t kTableB = 42;
+  const std::string ka = MakeRowKey(kTableA, 1);
+  const std::string kb = MakeRowKey(kTableB, 1);
+
+  // Two concurrent SERIALIZABLE transactions:
+  //   - T1 reads table A, writes escalated table B (zero individual keys).
+  //   - T2 reads table B, writes escalated table A (zero individual keys).
+  // Both pass reads; T1 commits first with `escalated_write_tables = {kTableB}`,
+  // creating `T2 --rw--> T1`. T2's ValidateCommit with `escalated_write_tables
+  // = {kTableA}` creates `T1 --rw--> T2` and MUST fail with 40001!
+  ssi.RegisterTxn(1, 101, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(2, 102, /*read_ts=*/1, false, false);
+  ASSERT_TRUE(ssi.OnReadPoint(1, ka).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(2, kb).ok());
+
+  SsiPreparedCommit prep1;
+  ASSERT_TRUE(ssi.ValidateCommit(1, 5, /*written_keys_by_table=*/{}, &prep1,
+                                 /*dropped_table_ids=*/{},
+                                 /*escalated_write_tables=*/{kTableB})
+                  .ok());
+  ssi.FinalizeCommit(1, 5, /*written_keys_by_table=*/{}, prep1,
+                     /*dropped_table_ids=*/{},
+                     /*escalated_write_tables=*/{kTableB});
+  EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 1u);
+
+  SsiPreparedCommit prep2;
+  Status st2 = ssi.ValidateCommit(2, 6, /*written_keys_by_table=*/{}, &prep2,
+                                  /*dropped_table_ids=*/{},
+                                  /*escalated_write_tables=*/{kTableA});
+  EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ssi.OnAbort(2);
+
+  // Once all active txns finish, T1's escalated writer index entry is pruned.
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 0u);
+
+  // Also verify `FinalizeCommitBatch` propagates `escalated_write_tables` when
+  // a late active reader reads table B after T3 commits via batch finalization.
+  ssi.RegisterTxn(3, 103, /*read_ts=*/10, false, false);
+  ssi.RegisterTxn(4, 104, /*read_ts=*/10, false, false);
+  ssi.RegisterTxn(5, 105, /*read_ts=*/10, false, false);
+  ASSERT_TRUE(ssi.OnReadPoint(3, ka).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(4, kb).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(5, MakeRowKey(kTableB, 999)).ok());
+
+  SsiPreparedCommit prep3;
+  ASSERT_TRUE(ssi.ValidateCommit(3, 12, {}, &prep3, {}, {kTableB}).ok());
+  std::vector<SsiBatchCommitItem> batch;
+  batch.push_back(SsiBatchCommitItem{3, 12, {}, std::move(prep3), {}, {kTableB}});
+  ssi.FinalizeCommitBatch(std::move(batch));
+
+  // T4 writes escalated table A while holding `T4 --rw--> T3` -> 40001!
+  SsiPreparedCommit prep4;
+  EXPECT_EQ(ssi.ValidateCommit(4, 13, {}, &prep4, {}, {kTableA}).sql_state(),
+            SqlState::SERIALIZATION_FAILURE);
+  ssi.OnAbort(4);
+  ssi.OnAbort(5);
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 0u);
+}
+
 }  // namespace

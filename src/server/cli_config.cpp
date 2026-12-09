@@ -260,8 +260,11 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   //   - txn_buffer_spill_bytes in [0, 1 GiB]: 0 disables automatic spill;
   //     default 16 MiB bounds resident heap while avoiding temp-file syscalls
   //     on small transactions.
-  //   - txn_max_write_bytes in [0, 64 GiB]: 0 disables hard write cap;
-  //     default 256 MiB protects disk and commit-time WriteBatch assembly.
+  //   - txn_max_write_bytes in [0, 64 GiB]: 0 (default) disables the hard
+  //     write cap so large transactions stream in bounded chunks; any explicit
+  //     non-zero value enforces SQLSTATE 53400.
+  //   - txn_commit_chunk_bytes in [64 KiB, 1 GiB]: target WriteBatch chunk
+  //     ceiling for large streaming DML & DDL commits (default 16 MiB).
   constexpr uint64_t kMaxTxnBufferSpillBytes = 1024ULL * 1024ULL * 1024ULL;
   constexpr uint64_t kMaxTxnMaxWriteBytes =
       64ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -282,6 +285,15 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->envname("ROCKSQL_TXN_MAX_WRITE_BYTES")
           ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{0}, kMaxTxnMaxWriteBytes))
+          ->capture_default_str();
+
+  CLI::Option* opt_txn_commit_chunk_bytes =
+      app.add_option("--txn-commit-chunk-bytes", cfg.txn_commit_chunk_bytes,
+                     "Target per-chunk WriteBatch byte limit for large "
+                     "streaming commits (64KiB..1GiB)")
+          ->envname("ROCKSQL_TXN_COMMIT_CHUNK_BYTES")
+          ->transform(CLI::AsSizeValue(false))
+          ->check(CLI::Range(kMinTxnCommitChunkBytes, kMaxTxnCommitChunkBytes))
           ->capture_default_str();
 
   // Query-operator memory governance bounds:
@@ -458,7 +470,8 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       {opt_port, opt_log_level, opt_max_worker_threads, opt_statement_timeout,
        opt_idle_in_txn_timeout, opt_lock_timeout, opt_gc_delay,
        opt_gc_batch_size, opt_gc_batch_bytes, opt_txn_spill_bytes,
-       opt_txn_max_write_bytes, opt_work_mem, opt_max_query_memory,
+       opt_txn_max_write_bytes, opt_txn_commit_chunk_bytes, opt_work_mem,
+       opt_max_query_memory,
        opt_total_memory_budget, opt_auto_analyze_interval,
        opt_auto_analyze_threshold, opt_auto_analyze_scale,
        opt_block_cache_bytes, opt_rocksdb_write_buffer_bytes,

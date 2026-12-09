@@ -264,5 +264,47 @@ TEST(CommitWatermarkTrackerTest, MultiThreadedOutOfOrderStress) {
   EXPECT_EQ(tracker.VisibleTs(), expected);
 }
 
+TEST(CommitWatermarkTrackerTest, CompleteContiguousAdvancesAtomicallyOverBothSpans) {
+  CommitWatermarkTracker tracker(10);
+
+  // Allocate adjacent spans [11, 11] (aborted commit_ts) and [12, 12]
+  // (restore_ts), then spin a reader sampling `VisibleTs()` continuously while
+  // settling both via `CompleteContiguous(11, 1, 1)`: reader MUST NEVER observe
+  // 11 (must jump directly from 10 to 12).
+  auto s1 = tracker.AllocateBatch(1);
+  auto s2 = tracker.AllocateBatch(1);
+  ASSERT_TRUE(s1.ok() && s2.ok());
+  EXPECT_EQ(s1.value(), 11u);
+  EXPECT_EQ(s2.value(), 12u);
+  EXPECT_EQ(tracker.VisibleTs(), 10u);
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> saw_intermediate{false};
+  std::thread reader([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      if (tracker.VisibleTs() == 11u) {
+        saw_intermediate.store(true, std::memory_order_release);
+      }
+    }
+  });
+
+  EXPECT_EQ(tracker.CompleteContiguous(11, 1, 1), 12u);
+  EXPECT_EQ(tracker.VisibleTs(), 12u);
+
+  stop.store(true, std::memory_order_release);
+  reader.join();
+  EXPECT_FALSE(saw_intermediate.load(std::memory_order_acquire));
+
+  // Also verify multi-span drainage when a later span [16, 17] already
+  // completed ahead of contiguous spans [13, 14] and [15, 15].
+  auto a = tracker.AllocateBatch(2);  // [13, 14]
+  auto b = tracker.AllocateBatch(1);  // [15, 15]
+  auto c = tracker.AllocateBatch(2);  // [16, 17]
+  ASSERT_TRUE(a.ok() && b.ok() && c.ok());
+  EXPECT_EQ(tracker.Complete(16, 2), 12u);
+  EXPECT_EQ(tracker.CompleteContiguous(13, 2, 1), 17u);
+  EXPECT_EQ(tracker.VisibleTs(), 17u);
+}
+
 }  // namespace
 }  // namespace rocksql

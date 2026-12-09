@@ -98,6 +98,7 @@ struct SsiBatchCommitItem {
       written_keys_by_table;
   SsiPreparedCommit prepared;
   std::unordered_set<uint32_t> dropped_table_ids;
+  std::unordered_set<uint32_t> escalated_write_tables = {};
 };
 
 class SsiManager {
@@ -121,6 +122,14 @@ class SsiManager {
   // returning `0` for synthetic keys that do not carry a valid codec prefix.
   [[nodiscard]] static uint32_t DecodeKeyTableId(
       std::string_view logical_key) noexcept;
+
+  // Returns the per-table write-key threshold at which write tracking
+  // escalates to a table-level write lock (`O(1)` RAM per table). Used by
+  // `TxnManager` Pass 1 validation to bound memory before calling
+  // `ValidateCommit`.
+  [[nodiscard]] size_t max_write_locks_per_table() const noexcept {
+    return max_write_locks_per_table_;
+  }
 
   // Registers an active `SERIALIZABLE` transaction with an already-sampled
   // `read_ts`.
@@ -166,12 +175,15 @@ class SsiManager {
 
   // Pure Phase-1 read-write commit validation under `[TxnManager Active Leader
   // Role]` BEFORE writing RocksDB. Strictly pure on `40001` failure.
+  // Any table listed in `escalated_write_tables` is treated as a table-level
+  // write lock (`table_write_lock = true`) without requiring individual keys.
   [[nodiscard]] Status ValidateCommit(
       uint64_t txn_id, uint64_t candidate_commit_ts,
       const std::unordered_map<uint32_t, std::vector<std::string>>&
           written_keys_by_table,
       SsiPreparedCommit* prepared,
-      const std::unordered_set<uint32_t>& dropped_table_ids = {});
+      const std::unordered_set<uint32_t>& dropped_table_ids = {},
+      const std::unordered_set<uint32_t>& escalated_write_tables = {});
 
   // Phase-2 single-transaction commit publication strictly AFTER `WriteBatch`
   // succeeds and `visible_ts_` is published.
@@ -180,7 +192,8 @@ class SsiManager {
       std::unordered_map<uint32_t, std::vector<std::string>>
           written_keys_by_table,
       const SsiPreparedCommit& prepared,
-      const std::unordered_set<uint32_t>& dropped_table_ids = {});
+      const std::unordered_set<uint32_t>& dropped_table_ids = {},
+      const std::unordered_set<uint32_t>& escalated_write_tables = {});
 
   // Phase-2 batch commit publication in ascending `commit_ts` order under a
   // single `unique_lock(graph_mu)`.
@@ -403,12 +416,15 @@ class SsiManager {
   [[nodiscard]] static std::vector<std::unique_lock<std::mutex>>
   LockTableShards(State& state, std::vector<size_t> shard_indices);
 
-  // Converts raw per-table write vectors into deduplicated `TableWriteSet`s,
-  // escalating any table with `>= max_write_locks_per_table_` keys to
-  // `table_write_lock = true`.
+  // Converts raw per-table write vectors and pre-escalated table IDs into
+  // deduplicated `TableWriteSet`s, escalating any table with
+  // `>= max_write_locks_per_table_` keys (or listed in
+  // `escalated_write_tables`) to `table_write_lock = true`.
   [[nodiscard]] ankerl::unordered_dense::map<uint32_t, TableWriteSet>
-  BuildWriteSets(const std::unordered_map<uint32_t, std::vector<std::string>>&
-                     written_keys_by_table) const;
+  BuildWriteSets(
+      const std::unordered_map<uint32_t, std::vector<std::string>>&
+          written_keys_by_table,
+      const std::unordered_set<uint32_t>& escalated_write_tables) const;
 
   // Tests whether `reader`'s predicates in already-locked `table_shards`
   // overlap `written_by_table` or `dropped_table_ids`.
@@ -440,7 +456,8 @@ class SsiManager {
       std::unordered_map<uint32_t, std::vector<std::string>>
           written_keys_by_table,
       const SsiPreparedCommit& prepared,
-      const std::unordered_set<uint32_t>& dropped_table_ids);
+      const std::unordered_set<uint32_t>& dropped_table_ids,
+      const std::unordered_set<uint32_t>& escalated_write_tables);
 
   // Erases `txn_id` from `active_txns` or `committed_txns`, cleans incident
   // conflict edges, and removes its predicate/writer entries from the touched

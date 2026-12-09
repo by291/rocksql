@@ -351,9 +351,18 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       .max_batch_size = normalized.group_commit_max_batch_size,
       .max_batch_bytes = normalized.group_commit_max_batch_bytes,
   };
+  if (normalized.txn_commit_chunk_bytes == 0) {
+    normalized.txn_commit_chunk_bytes = kDefaultTxnCommitChunkBytes;
+  } else {
+    normalized.txn_commit_chunk_bytes =
+        std::clamp(normalized.txn_commit_chunk_bytes, kMinTxnCommitChunkBytes,
+                   kMaxTxnCommitChunkBytes);
+  }
+
   const TxnBufferConfig txn_buffer_config{
       .spill_bytes = normalized.txn_buffer_spill_bytes,
       .max_write_bytes = normalized.txn_max_write_bytes,
+      .commit_chunk_bytes = normalized.txn_commit_chunk_bytes,
       .spill_dir = spill_dir,
   };
   auto txn_manager = std::make_unique<TxnManager>(

@@ -89,7 +89,14 @@ struct GroupCommitConfig {
 };
 
 // Configuration knobs controlling per-transaction write-buffer memory
-// governance, automatic spill-to-disk, and hard write-payload limits.
+// governance, automatic spill-to-disk, hard write-payload limits, and
+// streaming chunked pre-write sizing for large commits.
+inline constexpr uint64_t kMinTxnCommitChunkBytes = 64ULL * 1024ULL;
+inline constexpr uint64_t kDefaultTxnCommitChunkBytes =
+    16ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxTxnCommitChunkBytes =
+    1024ULL * 1024ULL * 1024ULL;
+
 struct TxnBufferConfig {
   // Soft in-memory resident-byte threshold per transaction before spilling
   // write-buffer tiers, savepoint undo logs, or PhysicalUpdate slow-path
@@ -97,9 +104,16 @@ struct TxnBufferConfig {
   uint64_t spill_bytes = 16ULL * 1024ULL * 1024ULL;  // 16 MiB
 
   // Hard ceiling on total active write payload (memory + spilled) per
-  // transaction. Exceeding this limit fails only the offending statement with
-  // SQLSTATE 53400 (`configuration_limit_exceeded`). Set to 0 to disable.
-  uint64_t max_write_bytes = 256ULL * 1024ULL * 1024ULL;  // 256 MiB
+  // transaction. Exceeding a non-zero limit fails only the offending statement
+  // with SQLSTATE 53400 (`configuration_limit_exceeded`). Defaults to 0
+  // (unbounded; large transactions commit via bounded-RAM chunked pre-write).
+  uint64_t max_write_bytes = 0;
+
+  // Target per-chunk RocksDB `WriteBatch` byte ceiling when streaming large
+  // transactions (DML or DDL whose `EstimatedWriteBytes() > commit_chunk_bytes`)
+  // in bounded RAM. Set to 0 to disable chunked pre-write in programmatic
+  // callers; CLI/server enforces `[64 KiB, 1 GiB]`, default 16 MiB.
+  uint64_t commit_chunk_bytes = kDefaultTxnCommitChunkBytes;
 
   // Directory for transaction-private temporary `.spill` files. When empty,
   // `TxnManager` defaults to `<engine->data_dir()>/tmp`.
@@ -178,13 +192,17 @@ struct DbConfig {
   uint32_t group_commit_max_batch_size = 64;
   uint64_t group_commit_max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
 
-  // Per-transaction write-buffer spill & hard-ceiling parameters forwarded to
-  // `TxnManager` and `PhysicalUpdate`.
-  // `txn_buffer_spill_bytes` in [0, 1 GiB] (0 disables spilling; default
-  // 16 MiB) and `txn_max_write_bytes` in [0, 64 GiB] (0 disables hard cap;
-  // default 256 MiB, raising SQLSTATE 53400 when exceeded).
+  // Per-transaction write-buffer spill, optional hard-ceiling, and large-txn
+  // chunked pre-write parameters forwarded to `TxnManager` and `PhysicalUpdate`:
+  //   - `txn_buffer_spill_bytes` in [0, 1 GiB] (0 disables spilling; default
+  //     16 MiB).
+  //   - `txn_max_write_bytes` in [0, 64 GiB] (0 = unbounded default; any
+  //     non-zero value raises SQLSTATE 53400 when exceeded).
+  //   - `txn_commit_chunk_bytes` in [64 KiB, 1 GiB] (default 16 MiB; bounds
+  //     RocksDB `WriteBatch` memory during large DML & DDL commits).
   uint64_t txn_buffer_spill_bytes = 16ULL * 1024ULL * 1024ULL;
-  uint64_t txn_max_write_bytes = 256ULL * 1024ULL * 1024ULL;
+  uint64_t txn_max_write_bytes = 0;
+  uint64_t txn_commit_chunk_bytes = kDefaultTxnCommitChunkBytes;
 
   // Per-operator query execution memory budget (`SET work_mem` session default,
   // range [64 KiB, 1 GiB], default 4 MiB). Buffering operators (`Sort`,

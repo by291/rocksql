@@ -79,6 +79,7 @@ struct TxnManager::StagedTxnWrites {
   bool has_surviving_data_writes = false;
   std::vector<StagedMetaWrite> meta_writes;
   std::unordered_map<uint32_t, std::vector<std::string>> written_keys_by_table;
+  std::unordered_set<uint32_t> escalated_write_tables;
   std::unordered_map<uint32_t, uint64_t> table_mutations;
   std::unordered_set<uint32_t> written_table_ids;
   std::vector<std::pair<std::string, bool>> pending_in_batch_updates;
@@ -516,12 +517,15 @@ Status TxnManager::StageAndValidateTxnWrites(
     const TxnDdlJournal* ddl_journal,
     const std::unordered_set<uint32_t>* suppress_auto_analyze_tids,
     bool track_ssi, bool capture_changes, StagedTxnWrites* out) const {
-  assert(batch != nullptr && out != nullptr);
+  assert(out != nullptr);
   *out = StagedTxnWrites{};
 
   constexpr size_t kValidationChunkSize = 256;
   constexpr size_t kBulkTxnCacheBypassWrites = 1000;
   constexpr uint64_t kMaxUdtTs = std::numeric_limits<uint64_t>::max();
+  const size_t ssi_write_escalation_limit =
+      (ssi_manager_ != nullptr) ? ssi_manager_->max_write_locks_per_table()
+                                : SsiManager::kDefaultMaxWriteLocksPerTable;
 
   const size_t max_change_ring_bytes =
       (change_stream_ != nullptr) ? change_stream_->config().max_ring_bytes
@@ -768,21 +772,33 @@ Status TxnManager::StageAndValidateTxnWrites(
       }
     }
 
-    // All entries in `chunk` passed validation: stage directly into `batch`,
-    // collect SSI / mutation tracking metadata, and optionally capture
-    // subscribed `ChangeStream` events.
+    // All entries in `chunk` passed validation: stage directly into `batch`
+    // (when non-null), collect bounded-RAM SSI / mutation tracking metadata,
+    // and optionally capture subscribed `ChangeStream` events.
     for (size_t i = 0; i < chunk.size(); ++i) {
       ChunkEntry& item = chunk[i];
 
-      if (item.write_entry.is_delete) {
-        batch->DeleteUdt(item.logical_key, candidate_ts);
-      } else {
-        batch->PutUdt(item.logical_key, candidate_ts, item.write_entry.value);
+      if (batch != nullptr) {
+        if (item.write_entry.is_delete) {
+          batch->DeleteUdt(item.logical_key, candidate_ts);
+        } else {
+          batch->PutUdt(item.logical_key, candidate_ts, item.write_entry.value);
+        }
       }
 
       if (track_ssi) {
         const uint32_t table_id = SsiManager::DecodeKeyTableId(item.logical_key);
-        out->written_keys_by_table[table_id].push_back(item.logical_key);
+        if (!out->escalated_write_tables.contains(table_id)) {
+          auto& keys = out->written_keys_by_table[table_id];
+          if (keys.size() + 1 >= ssi_write_escalation_limit) {
+            // Escalate early in Pass 1 to bound RAM to O(1) per table even for
+            // multi-million-row SERIALIZABLE transactions.
+            out->written_keys_by_table.erase(table_id);
+            out->escalated_write_tables.insert(table_id);
+          } else {
+            keys.push_back(item.logical_key);
+          }
+        }
       }
 
       if (const auto tid = decode_table_row_tid(item.logical_key);
@@ -834,10 +850,13 @@ Status TxnManager::StageAndValidateTxnWrites(
     return Status::Ok();
   };
 
-  // Mark a `WriteBatch` savepoint so any conflict, I/O error, or subsequent
-  // SSI failure unwinds this transaction's staged writes in O(1) without
-  // disturbing earlier accepted siblings in a coalesced Group Commit batch.
-  batch->SetSavePoint();
+  // Mark a `WriteBatch` savepoint when staging directly so any conflict, I/O
+  // error, or subsequent SSI failure unwinds this transaction's staged writes
+  // in O(1) without disturbing earlier accepted siblings in a coalesced Group
+  // Commit batch. Validate-only mode (`batch == nullptr`) skips WriteBatch ops.
+  if (batch != nullptr) {
+    batch->SetSavePoint();
+  }
 
   Status stage_status = Status::Ok();
   const Status scan_st = txn.write_buffer_.ForEachCommittedWrite(
@@ -895,7 +914,9 @@ Status TxnManager::StageAndValidateTxnWrites(
 
   Status final_st = !stage_status.ok() ? std::move(stage_status) : scan_st;
   if (!final_st.ok()) {
-    (void)batch->RollbackToSavePoint();
+    if (batch != nullptr) {
+      (void)batch->RollbackToSavePoint();
+    }
     return final_st;
   }
 
@@ -1028,6 +1049,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     bool track_ssi = false;
     std::unordered_map<uint32_t, std::vector<std::string>>
         written_keys_by_table;
+    std::unordered_set<uint32_t> escalated_write_tables;
     SsiPreparedCommit ssi_prepared;
   };
 
@@ -1098,7 +1120,8 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     if (track_ssi) {
       if (Status ssi_st = ssi_manager_->ValidateCommit(
               r->txn->txn_id_, candidate_ts, staged.written_keys_by_table,
-              &ssi_prepared);
+              &ssi_prepared, /*dropped_table_ids=*/{},
+              staged.escalated_write_tables);
           !ssi_st.ok()) {
         (void)merged_batch.RollbackToSavePoint();
         r->status = std::move(ssi_st);
@@ -1158,6 +1181,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
         .commit_ts = candidate_ts,
         .track_ssi = track_ssi,
         .written_keys_by_table = std::move(staged.written_keys_by_table),
+        .escalated_write_tables = std::move(staged.escalated_write_tables),
         .ssi_prepared = std::move(ssi_prepared),
     });
   }
@@ -1362,6 +1386,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                 std::move(item.written_keys_by_table),
                 std::move(item.ssi_prepared),
                 {},
+                std::move(item.escalated_write_tables),
             });
           }
         }
@@ -1578,7 +1603,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     if (track_ssi) {
       if (Status ssi_st = ssi_manager_->ValidateCommit(
               txn->txn_id_, commit_ts, staged.written_keys_by_table,
-              &ssi_prepared, dropped_committed_table_ids);
+              &ssi_prepared, dropped_committed_table_ids,
+              staged.escalated_write_tables);
           !ssi_st.ok()) {
         return ssi_st;
       }
@@ -1620,7 +1646,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     if (track_ssi) {
       ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
                                    std::move(staged.written_keys_by_table),
-                                   ssi_prepared, dropped_committed_table_ids);
+                                   ssi_prepared, dropped_committed_table_ids,
+                                   staged.escalated_write_tables);
     }
 
     if (change_stream_ != nullptr) {

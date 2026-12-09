@@ -166,12 +166,21 @@ std::vector<std::unique_lock<std::mutex>> SsiManager::LockTableShards(
 ankerl::unordered_dense::map<uint32_t, SsiManager::TableWriteSet>
 SsiManager::BuildWriteSets(
     const std::unordered_map<uint32_t, std::vector<std::string>>&
-        written_keys_by_table) const {
+        written_keys_by_table,
+    const std::unordered_set<uint32_t>& escalated_write_tables) const {
   ankerl::unordered_dense::map<uint32_t, TableWriteSet> result;
-  result.reserve(written_keys_by_table.size());
+  result.reserve(written_keys_by_table.size() + escalated_write_tables.size());
+
+  // Seed caller-escalated tables directly as table-wide write locks without
+  // materializing per-key hash sets.
+  for (uint32_t table_id : escalated_write_tables) {
+    TableWriteSet ws;
+    ws.table_write_lock = true;
+    result.emplace(table_id, std::move(ws));
+  }
 
   for (const auto& [table_id, keys] : written_keys_by_table) {
-    if (keys.empty()) {
+    if (keys.empty() || result.contains(table_id)) {
       continue;
     }
 
@@ -1003,7 +1012,8 @@ Status SsiManager::ValidateCommit(
     const std::unordered_map<uint32_t, std::vector<std::string>>&
         written_keys_by_table,
     SsiPreparedCommit* prepared,
-    const std::unordered_set<uint32_t>& dropped_table_ids) {
+    const std::unordered_set<uint32_t>& dropped_table_ids,
+    const std::unordered_set<uint32_t>& escalated_write_tables) {
   if (prepared == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -1015,7 +1025,7 @@ Status SsiManager::ValidateCommit(
   // Build escalated `TableWriteSet`s outside `graph_mu` so heavy deduplication
   // never extends critical-section duration.
   ankerl::unordered_dense::map<uint32_t, TableWriteSet> write_sets =
-      BuildWriteSets(written_keys_by_table);
+      BuildWriteSets(written_keys_by_table, escalated_write_tables);
 
   std::unique_lock<std::shared_mutex> lk(state_->graph_mu);
   const auto it = state_->active_txns.find(txn_id);
@@ -1311,7 +1321,8 @@ void SsiManager::FinalizeCommitLocked(
     std::unordered_map<uint32_t, std::vector<std::string>>
         written_keys_by_table,
     const SsiPreparedCommit& prepared,
-    const std::unordered_set<uint32_t>& dropped_table_ids) {
+    const std::unordered_set<uint32_t>& dropped_table_ids,
+    const std::unordered_set<uint32_t>& escalated_write_tables) {
   const auto it = state.active_txns.find(txn_id);
   if (it == state.active_txns.end()) {
     return;
@@ -1341,7 +1352,7 @@ void SsiManager::FinalizeCommitLocked(
   if (txn.committing && !txn.pending_written_by_table.empty()) {
     write_sets = std::move(txn.pending_written_by_table);
   } else {
-    write_sets = BuildWriteSets(written_keys_by_table);
+    write_sets = BuildWriteSets(written_keys_by_table, escalated_write_tables);
   }
 
   // Lock ONLY the `TableSsiShard`s touched by this transaction's writes/drops
@@ -1465,11 +1476,12 @@ void SsiManager::FinalizeCommit(
     std::unordered_map<uint32_t, std::vector<std::string>>
         written_keys_by_table,
     const SsiPreparedCommit& prepared,
-    const std::unordered_set<uint32_t>& dropped_table_ids) {
+    const std::unordered_set<uint32_t>& dropped_table_ids,
+    const std::unordered_set<uint32_t>& escalated_write_tables) {
   std::unique_lock<std::shared_mutex> lk(state_->graph_mu);
   FinalizeCommitLocked(*state_, txn_id, commit_ts,
                        std::move(written_keys_by_table), prepared,
-                       dropped_table_ids);
+                       dropped_table_ids, escalated_write_tables);
   CleanupCommittedLocked(*state_);
 
   lk.unlock();
@@ -1491,7 +1503,7 @@ void SsiManager::FinalizeCommitBatch(std::vector<SsiBatchCommitItem> items) {
   for (auto& item : items) {
     FinalizeCommitLocked(*state_, item.txn_id, item.commit_ts,
                          std::move(item.written_keys_by_table), item.prepared,
-                         item.dropped_table_ids);
+                         item.dropped_table_ids, item.escalated_write_tables);
   }
   CleanupCommittedLocked(*state_);
 
