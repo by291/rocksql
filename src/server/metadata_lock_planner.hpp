@@ -91,19 +91,24 @@ class MetadataLockPlanner {
       const MdlExecContext& ctx) const;
 
   // Bounded peek-sort-lock-verify loop acquiring the full transitive MDL
-  // closure computed by `compute_targets`.
+  // closure computed by `compute_targets`. When `out_verified_ddl_epoch` is
+  // non-null, writes `cat_view.ddl_epoch()` sampled strictly BEFORE the
+  // post-lock `verify` pass so callers can detect any concurrent DDL that
+  // committed during or after verification before snapshot acquisition.
   [[nodiscard]] Status AcquireClosureMdl(
       uint64_t owner_id,
       const std::function<std::vector<MdlLockTarget>(const CatalogView&)>&
           compute_targets,
       std::string_view op_name, const MdlExecContext& ctx,
-      std::vector<MdlLockTarget>* out_locked = nullptr) const;
+      std::vector<MdlLockTarget>* out_locked = nullptr,
+      uint64_t* out_verified_ddl_epoch = nullptr) const;
 
   // Acquires all required MDL locks for any parsed SQL statement `stmt`.
   [[nodiscard]] Status AcquireStatementMdl(
       uint64_t owner_id, const ast::Statement& stmt, const MdlExecContext& ctx,
       bool force_share = false,
-      std::vector<MdlLockTarget>* out_locked = nullptr) const;
+      std::vector<MdlLockTarget>* out_locked = nullptr,
+      uint64_t* out_verified_ddl_epoch = nullptr) const;
 
   // Acquires canonical `SHARE` sequence MDL (`TABLE < SEQUENCE`) for `IDENTITY`
   // and `DEFAULT nextval(...)` sequences referenced by DML target tables and
@@ -113,15 +118,17 @@ class MetadataLockPlanner {
       std::vector<MdlLockTarget>* out_seq_targets = nullptr) const;
 
  private:
-  [[nodiscard]] Status AcquireDropIndexMdl(uint64_t owner_id,
-                                           const ast::DropIndexStmt& stmt,
-                                           const MdlExecContext& ctx) const;
-  [[nodiscard]] Status AcquireDropTableMdl(uint64_t owner_id,
-                                           const ast::DropTableStmt& stmt,
-                                           const MdlExecContext& ctx) const;
-  [[nodiscard]] Status AcquireSequenceMdl(uint64_t owner_id,
-                                          const ast::Statement& stmt,
-                                          const MdlExecContext& ctx) const;
+  [[nodiscard]] Status AcquireDropIndexMdl(
+      uint64_t owner_id, const ast::DropIndexStmt& stmt,
+      const MdlExecContext& ctx,
+      uint64_t* out_verified_ddl_epoch = nullptr) const;
+  [[nodiscard]] Status AcquireDropTableMdl(
+      uint64_t owner_id, const ast::DropTableStmt& stmt,
+      const MdlExecContext& ctx,
+      uint64_t* out_verified_ddl_epoch = nullptr) const;
+  [[nodiscard]] Status AcquireSequenceMdl(
+      uint64_t owner_id, const ast::Statement& stmt, const MdlExecContext& ctx,
+      uint64_t* out_verified_ddl_epoch = nullptr) const;
 
   Catalog* catalog_ = nullptr;
   LockManager* lock_manager_ = nullptr;

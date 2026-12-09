@@ -74,7 +74,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
   // 1-atomic-load post-lock check so concurrent DDL cannot slip in while
   // waiting for lock grants.
   auto acquire_stmt_mdl = [&](uint64_t owner_id, Transaction* viewer_txn,
-                              const MdlExecContext& mdl_ctx) -> Status {
+                              const MdlExecContext& mdl_ctx,
+                              uint64_t* out_verified_ddl_epoch = nullptr)
+      -> Status {
     const CatalogView& cat_view = mdl_ctx.catalog_view;
     const bool mdl_cache_eligible =
         opts.plan_cache != nullptr && !opts.is_ddl &&
@@ -85,7 +87,10 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
          stmt.kind == ast::StmtKind::UPDATE ||
          stmt.kind == ast::StmtKind::DELETE);
     if (!mdl_cache_eligible) {
-      return session->AcquireStatementMdl(owner_id, stmt, mdl_ctx);
+      return session->AcquireStatementMdl(owner_id, stmt, mdl_ctx,
+                                          /*force_share=*/false,
+                                          /*out_locked=*/nullptr,
+                                          out_verified_ddl_epoch);
     }
 
     const std::vector<std::string>& cur_search_path =
@@ -106,10 +111,15 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
         }
 
         // Post-lock verification (1 atomic load on the uncontended path):
-        // guarantees no concurrent table/view/FK/shadowing DDL committed while
-        // this thread waited for MDL grant.
-        if (cat_view.ddl_epoch() == cached.deps.validated_ddl_epoch ||
+        // sample `verified_ddl_epoch` strictly BEFORE `ValidateDependencies`
+        // so any concurrent DDL committing during or after verification is
+        // caught by the caller's post-snapshot epoch check.
+        const uint64_t verified_ddl_epoch = cat_view.ddl_epoch();
+        if (verified_ddl_epoch == cached.deps.validated_ddl_epoch ||
             PlanCacheManager::ValidateDependencies(cat_view, &cached.deps)) {
+          if (out_verified_ddl_epoch != nullptr) {
+            *out_verified_ddl_epoch = verified_ddl_epoch;
+          }
           ++opts.plan_cache->total_mdl_cache_hits;
           return Status::Ok();
         }
@@ -126,7 +136,8 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     const uint64_t pre_lock_ddl_epoch = cat_view.ddl_epoch();
     std::vector<MdlLockTarget> locked_targets;
     if (Status mdl_st = session->AcquireStatementMdl(
-            owner_id, stmt, mdl_ctx, /*force_share=*/false, &locked_targets);
+            owner_id, stmt, mdl_ctx, /*force_share=*/false, &locked_targets,
+            out_verified_ddl_epoch);
         !mdl_st.ok()) {
       return mdl_st;
     }
@@ -177,22 +188,16 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
 
         const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
             /*viewer_txn=*/nullptr, /*use_latest_committed=*/true);
-        if (Status mdl_st =
-                session->AcquireStatementMdl(owner_id, stmt, mdl_ctx);
+        uint64_t verified_ddl_epoch = 0;
+        if (Status mdl_st = session->AcquireStatementMdl(
+                owner_id, stmt, mdl_ctx, /*force_share=*/false,
+                /*out_locked=*/nullptr, &verified_ddl_epoch);
             !mdl_st.ok()) {
           if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
             session->AbortForTermination();
           }
           return mdl_st;
         }
-
-        // Capture `post_mdl_ddl_epoch` strictly AFTER `AcquireStatementMdl`
-        // (whose `AcquireClosureMdl` already verified target stability after
-        // lock grant) and BEFORE `Begin()`, so waiters legitimately unblocked
-        // by a committing DDL never starve while any concurrent DDL slipping in
-        // between MDL grant and `Begin()` triggers a clean retry.
-        const uint64_t post_mdl_ddl_epoch =
-            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
 
         // Every autocommit DDL runs through an implicit `READ_COMMITTED` /
         // `READ_WRITE` transaction adopting `owner_id`, unifying standalone and
@@ -207,7 +212,11 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
         }
         owner_guard.Disarm();
 
-        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+        // Compare against `verified_ddl_epoch` (sampled strictly BEFORE the
+        // post-lock verification pass inside `AcquireClosureMdl`) so any DDL
+        // committing during or after verification triggers a clean retry
+        // without starving waiters unblocked by a committing DDL.
+        if (catalog == nullptr || catalog->ddl_epoch() == verified_ddl_epoch) {
           break;
         }
 
@@ -242,7 +251,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     // `EnsureSafeSnapshot()` FIRST before acquiring MDL so sleeping on
     // `SsiManager::State::cv` holds zero MDL locks and cannot deadlock against
     // concurrent RW DDL. For all other modes, acquire MDL strictly BEFORE
-    // `Begin(..., owner_id)` inside a bounded `pre_mdl_ddl_epoch` recheck loop
+    // `Begin(..., owner_id)` inside a bounded `verified_ddl_epoch` recheck loop
     // so `read_ts_` and MDL targets stay consistent across concurrent DDL.
     std::unique_ptr<Transaction> owned_txn;
     if (lock_free_admin || defer_mdl) {
@@ -274,17 +283,15 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
 
         const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
             /*viewer_txn=*/nullptr, /*use_latest_committed=*/true);
-        if (Status mdl_st =
-                acquire_stmt_mdl(owner_id, /*viewer_txn=*/nullptr, mdl_ctx);
+        uint64_t verified_ddl_epoch = 0;
+        if (Status mdl_st = acquire_stmt_mdl(owner_id, /*viewer_txn=*/nullptr,
+                                             mdl_ctx, &verified_ddl_epoch);
             !mdl_st.ok()) {
           if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
             session->AbortForTermination();
           }
           return mdl_st;
         }
-
-        const uint64_t post_mdl_ddl_epoch =
-            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
 
         owned_txn = txn_mgr->Begin(def_chars.isolation_level,
                                    def_chars.access_mode, def_chars.deferrable,
@@ -296,7 +303,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
         }
         owner_guard.Disarm();
 
-        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+        if (catalog == nullptr || catalog->ddl_epoch() == verified_ddl_epoch) {
           break;
         }
 
@@ -395,8 +402,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
 
       const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
           active_txn, /*use_latest_committed=*/true);
-      if (Status mdl_st =
-              acquire_stmt_mdl(active_txn->txn_id(), active_txn, mdl_ctx);
+      uint64_t verified_ddl_epoch = 0;
+      if (Status mdl_st = acquire_stmt_mdl(active_txn->txn_id(), active_txn,
+                                           mdl_ctx, &verified_ddl_epoch);
           !mdl_st.ok()) {
         active_txn->RollbackStatement();
         if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
@@ -406,13 +414,10 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
         return session->FailInTxn(std::move(mdl_st));
       }
 
-      const uint64_t post_mdl_ddl_epoch =
-          (catalog != nullptr) ? catalog->ddl_epoch() : 0;
-
       active_txn->MarkQueryExecuted();
       txn_mgr->BeginStatement(active_txn);
 
-      if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+      if (catalog == nullptr || catalog->ddl_epoch() == verified_ddl_epoch) {
         acquired = true;
         break;
       }

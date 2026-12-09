@@ -587,10 +587,12 @@ class Session {
   [[nodiscard]] Status AcquireStatementMdl(
       uint64_t owner_id, const ast::Statement& stmt,
       const MdlExecContext& mdl_ctx, bool force_share = false,
-      std::vector<MdlLockTarget>* out_locked = nullptr);
+      std::vector<MdlLockTarget>* out_locked = nullptr,
+      uint64_t* out_verified_ddl_epoch = nullptr);
   [[nodiscard]] Status AcquireStatementMdl(
       uint64_t owner_id, const ast::Statement& stmt, bool force_share = false,
-      std::vector<MdlLockTarget>* out_locked = nullptr);
+      std::vector<MdlLockTarget>* out_locked = nullptr,
+      uint64_t* out_verified_ddl_epoch = nullptr);
   [[nodiscard]] Status AcquirePostBindDmlSequenceMdl(
       uint64_t owner_id, const BoundStatement& bound,
       std::vector<MdlLockTarget>* out_seq_targets = nullptr);

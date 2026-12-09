@@ -615,17 +615,20 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                                     const ast::Statement& stmt,
                                     const MdlExecContext& mdl_ctx,
                                     bool force_share,
-                                    std::vector<MdlLockTarget>* out_locked) {
+                                    std::vector<MdlLockTarget>* out_locked,
+                                    uint64_t* out_verified_ddl_epoch) {
   return mdl_planner_.AcquireStatementMdl(owner_id, stmt, mdl_ctx, force_share,
-                                          out_locked);
+                                          out_locked, out_verified_ddl_epoch);
 }
 
 Status Session::AcquireStatementMdl(uint64_t owner_id,
                                     const ast::Statement& stmt,
                                     bool force_share,
-                                    std::vector<MdlLockTarget>* out_locked) {
+                                    std::vector<MdlLockTarget>* out_locked,
+                                    uint64_t* out_verified_ddl_epoch) {
   return mdl_planner_.AcquireStatementMdl(owner_id, stmt, BuildMdlExecContext(),
-                                          force_share, out_locked);
+                                          force_share, out_locked,
+                                          out_verified_ddl_epoch);
 }
 
 Status Session::AcquirePostBindDmlSequenceMdl(

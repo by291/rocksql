@@ -4600,6 +4600,31 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           "schema \"" + std::string(sch_name) + "\" does not exist");
     };
 
+    auto verify_custom_types_alive = [&](auto&& self,
+                                         const LogicalType& t) -> Status {
+      if (t.id == TypeId::ARRAY && t.extra_info != nullptr) {
+        return self(self, t.ArrayElemType());
+      }
+      if (t.id == TypeId::STRUCT) {
+        const StructTypeInfo* si = t.GetStructInfo();
+        if (si != nullptr) {
+          if (si->type_oid != 0 &&
+              !next_snap->types_by_id.contains(si->type_oid)) {
+            return make_ref_error(
+                SqlState::UNDEFINED_OBJECT,
+                "type with oid " + std::to_string(si->type_oid) +
+                    " does not exist");
+          }
+          for (const StructField& f : si->fields) {
+            if (Status st = self(self, f.type); !st.ok()) {
+              return st;
+            }
+          }
+        }
+      }
+      return Status::Ok();
+    };
+
     ankerl::unordered_dense::set<std::string_view> disappeared_schema_names;
     ankerl::unordered_dense::set<std::string_view> renamed_target_schema_names;
     ankerl::unordered_dense::set<uint32_t> dropped_tids;
@@ -4652,6 +4677,13 @@ Status CatalogStore::ValidateStageAndCommitDdl(
             }
             for (const ExtendedStatDef& ext : d.table->extended_stats) {
               if (Status st = verify_schema_alive(ext.schema_name); !st.ok()) {
+                return st;
+              }
+            }
+            for (const ColumnDef& col : d.table->columns) {
+              if (Status st = verify_custom_types_alive(
+                      verify_custom_types_alive, col.type);
+                  !st.ok()) {
                 return st;
               }
             }
@@ -4735,6 +4767,13 @@ Status CatalogStore::ValidateStageAndCommitDdl(
             if (Status st = verify_schema_alive(d.type->schema_name);
                 !st.ok()) {
               return st;
+            }
+            for (const StructField& field : d.type->fields) {
+              if (Status st = verify_custom_types_alive(
+                      verify_custom_types_alive, field.type);
+                  !st.ok()) {
+                return st;
+              }
             }
           }
           break;
@@ -4871,6 +4910,18 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                     "\" depends on objects in it");
           }
         }
+        if (!renamed_typids.empty()) {
+          for (const ViewColumnDef& vc : view->columns) {
+            for (uint32_t renamed_tid : renamed_typids) {
+              if (LogicalTypeReferencesOid(vc.type, renamed_tid)) {
+                return make_ref_error(
+                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                    "cannot rename schema because view \"" + view->view_name +
+                        "\" depends on objects in it");
+              }
+            }
+          }
+        }
       }
     }
 
@@ -4934,6 +4985,18 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                     "\" depends on it");
           }
         }
+        if (!dropped_typids.empty()) {
+          for (const ViewColumnDef& vc : view->columns) {
+            for (uint32_t doomed_tid : dropped_typids) {
+              if (LogicalTypeReferencesOid(vc.type, doomed_tid)) {
+                return make_ref_error(
+                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                    "cannot drop type because view \"" + view->view_name +
+                        "\" depends on it");
+              }
+            }
+          }
+        }
       }
     }
 
@@ -4950,6 +5013,22 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                   SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
                   "cannot drop type because column \"" + col.name +
                       "\" of table \"" + tbl->table_name + "\" depends on it");
+            }
+          }
+        }
+      }
+      for (const auto& [typid, ct] : next_snap->types_by_id) {
+        (void)typid;
+        if (ct == nullptr) {
+          continue;
+        }
+        for (const StructField& field : ct->fields) {
+          for (uint32_t doomed_tid : dropped_typids) {
+            if (LogicalTypeReferencesOid(field.type, doomed_tid)) {
+              return make_ref_error(
+                  SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                  "cannot drop type because field \"" + field.name +
+                      "\" of type \"" + ct->type_name + "\" depends on it");
             }
           }
         }

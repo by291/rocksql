@@ -371,10 +371,10 @@ Result<QueryResult> Session::ExecuteExplain(
       (explain_ast != nullptr && explain_ast->inner != nullptr &&
        IsLockFreeAdminSelect(*explain_ast->inner));
 
-  // For `IDLE` `EXPLAIN [ANALYZE]`, pre-allocate `owner_id` so MDL locks and
-  // Pre-allocate `owner_id` inside each retry attempt so MDL locks and any
-  // `EXPLAIN ANALYZE` transaction share the exact `LockManager` owner ID
-  // (released automatically on scope exit unless adopted by `Begin`).
+  // For `IDLE` `EXPLAIN [ANALYZE]`, pre-allocate `owner_id` inside each retry
+  // attempt so MDL locks and any `EXPLAIN ANALYZE` transaction share the exact
+  // `LockManager` owner ID (released automatically on scope exit unless
+  // adopted by `Begin`).
   std::optional<ScopedLockOwnerGuard> idle_owner_guard;
   std::unique_ptr<Transaction> owned_txn;
   Transaction* run_txn = active_txn;
@@ -449,16 +449,16 @@ Result<QueryResult> Session::ExecuteExplain(
         const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
         idle_owner_guard.emplace(lm, owner_id);
 
+        uint64_t verified_ddl_epoch = 0;
         if (Status mdl_st = AcquireStatementMdl(
                 owner_id, stmt,
                 BuildMdlExecContext(/*viewer_txn=*/nullptr,
-                                    /*use_latest_committed=*/true));
+                                    /*use_latest_committed=*/true),
+                /*force_share=*/false, /*out_locked=*/nullptr,
+                &verified_ddl_epoch);
             !mdl_st.ok()) {
           return mdl_st;
         }
-
-        const uint64_t post_mdl_ddl_epoch =
-            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
 
         if (ast_analyze) {
           owned_txn = txn_mgr->Begin(def_chars.isolation_level,
@@ -478,7 +478,7 @@ Result<QueryResult> Session::ExecuteExplain(
           snapshot_read_ts = txn_mgr->CurrentTimestamp();
         }
 
-        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+        if (catalog == nullptr || catalog->ddl_epoch() == verified_ddl_epoch) {
           acquired = true;
           break;
         }
@@ -507,21 +507,21 @@ Result<QueryResult> Session::ExecuteExplain(
         const size_t stmt_mdl_undo_mark =
             (lm != nullptr) ? lm->CaptureUndoMark(active_txn->txn_id()) : 0;
 
+        uint64_t verified_ddl_epoch = 0;
         if (Status mdl_st = AcquireStatementMdl(
                 active_txn->txn_id(), stmt,
-                BuildMdlExecContext(active_txn, /*use_latest_committed=*/true));
+                BuildMdlExecContext(active_txn, /*use_latest_committed=*/true),
+                /*force_share=*/false, /*out_locked=*/nullptr,
+                &verified_ddl_epoch);
             !mdl_st.ok()) {
           return mdl_st;
         }
-
-        const uint64_t post_mdl_ddl_epoch =
-            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
 
         active_txn->MarkQueryExecuted();
         txn_mgr->BeginStatement(active_txn);
         snapshot_read_ts = active_txn->read_ts();
 
-        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+        if (catalog == nullptr || catalog->ddl_epoch() == verified_ddl_epoch) {
           acquired = true;
           break;
         }
@@ -555,19 +555,19 @@ Result<QueryResult> Session::ExecuteExplain(
         const size_t stmt_mdl_undo_mark =
             (lm != nullptr) ? lm->CaptureUndoMark(active_txn->txn_id()) : 0;
 
+        uint64_t verified_ddl_epoch = 0;
         if (Status mdl_st = AcquireStatementMdl(
                 active_txn->txn_id(), stmt,
-                BuildMdlExecContext(active_txn, /*use_latest_committed=*/true));
+                BuildMdlExecContext(active_txn, /*use_latest_committed=*/true),
+                /*force_share=*/false, /*out_locked=*/nullptr,
+                &verified_ddl_epoch);
             !mdl_st.ok()) {
           return mdl_st;
         }
 
-        const uint64_t post_mdl_ddl_epoch =
-            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
-
         snapshot_read_ts = txn_mgr->CurrentTimestamp();
 
-        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+        if (catalog == nullptr || catalog->ddl_epoch() == verified_ddl_epoch) {
           acquired = true;
           break;
         }
