@@ -111,6 +111,35 @@ void DeduplicateAndSort(std::vector<T>& vec) {
   vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
 }
 
+// Returns true iff `old_tbl` and `new_tbl` are identical across every
+// persisted field EXCEPT `columnar_replica`. Used as a defense-in-depth guard
+// in `ValidateStageAndCommitDdl` so `schema_epoch` bumping can never be skipped
+// if any non-replica table field changed.
+[[nodiscard]] bool TableDiffersOnlyInColumnarReplica(
+    const TableCatalogEntry& old_tbl,
+    const TableCatalogEntry& new_tbl) noexcept {
+  return old_tbl.table_id == new_tbl.table_id &&
+         old_tbl.schema_name == new_tbl.schema_name &&
+         old_tbl.table_name == new_tbl.table_name &&
+         old_tbl.schema_version == new_tbl.schema_version &&
+         old_tbl.next_col_id == new_tbl.next_col_id &&
+         old_tbl.next_fk_id == new_tbl.next_fk_id &&
+         old_tbl.min_compatible_read_ts == new_tbl.min_compatible_read_ts &&
+         old_tbl.pending_min_compatible_read_ts_stamp ==
+             new_tbl.pending_min_compatible_read_ts_stamp &&
+         old_tbl.pk_constraint_name == new_tbl.pk_constraint_name &&
+         old_tbl.columns == new_tbl.columns &&
+         old_tbl.pk_col_indices == new_tbl.pk_col_indices &&
+         old_tbl.has_hidden_rowid == new_tbl.has_hidden_rowid &&
+         old_tbl.indexes == new_tbl.indexes &&
+         old_tbl.check_constraints == new_tbl.check_constraints &&
+         old_tbl.foreign_keys == new_tbl.foreign_keys &&
+         old_tbl.extended_stats == new_tbl.extended_stats &&
+         old_tbl.schema_history == new_tbl.schema_history &&
+         old_tbl.storage_id == new_tbl.storage_id &&
+         old_tbl.storage_history == new_tbl.storage_history;
+}
+
 [[nodiscard]] Result<std::string> ComputePrefixUpper(std::string_view prefix,
                                                      std::string_view context) {
   std::string upper = KeyCodec::PrefixUpperBound(prefix);
@@ -1413,8 +1442,12 @@ Status CatalogStore::LoadFromDisk() {
   }
   {
     std::lock_guard<std::mutex> rep_lock(replica_id_mu_);
+    const uint64_t next_above_max =
+        (max_replica_id < std::numeric_limits<uint64_t>::max())
+            ? (max_replica_id + 1)
+            : std::numeric_limits<uint64_t>::max();
     next_columnar_replica_id_ =
-        std::max<uint64_t>(persisted_next_replica_id, max_replica_id + 1);
+        std::max<uint64_t>(persisted_next_replica_id, next_above_max);
   }
 
   {
@@ -2397,6 +2430,9 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
     return st;
   }
 
+  txn->ddl_journal().RecordTableEpochMutation(
+      table_id, /*schema_mutated=*/true, /*replica_mutated=*/false);
+
   if (!deferred_ranges.empty()) {
     txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
                                           /*dropped_committed_table_id=*/0);
@@ -2793,6 +2829,10 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     return st;
   }
 
+  txn->ddl_journal().RecordTableEpochMutation(
+      old_table_ptr->table_id, /*schema_mutated=*/true,
+      /*replica_mutated=*/false);
+
   return new_index;
 }
 
@@ -2900,6 +2940,9 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
       !st.ok()) {
     return st;
   }
+
+  txn->ddl_journal().RecordTableEpochMutation(
+      tid, /*schema_mutated=*/true, /*replica_mutated=*/false);
 
   const uint32_t owner_sid = owner->effective_storage_id();
   txn->ddl_journal().RecordDroppedIndexDataPrefix(owner_sid, iid);
@@ -3222,6 +3265,9 @@ Result<uint32_t> CatalogStore::CreateExtendedStatInTxn(
     return st;
   }
 
+  txn->ddl_journal().RecordTableEpochMutation(
+      updated.table_id, /*schema_mutated=*/true, /*replica_mutated=*/false);
+
   return assigned_stat_id;
 }
 
@@ -3264,8 +3310,14 @@ Status CatalogStore::DropExtendedStatInTxn(std::string_view schema_name,
   if (!tbl_pb.ok()) {
     return tbl_pb.status();
   }
-  return txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(tid),
-                           std::move(tbl_pb).value());
+  if (Status st = txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(tid),
+                                    std::move(tbl_pb).value());
+      !st.ok()) {
+    return st;
+  }
+  txn->ddl_journal().RecordTableEpochMutation(
+      tid, /*schema_mutated=*/true, /*replica_mutated=*/false);
+  return Status::Ok();
 }
 
 // =============================================================================
@@ -3861,6 +3913,8 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
           !st.ok()) {
         return st;
       }
+      txn->ddl_journal().RecordTableEpochMutation(
+          tid, /*schema_mutated=*/true, /*replica_mutated=*/false);
     }
   }
 
@@ -4486,23 +4540,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   // in `committed`.
   if (is_snapshot_isolated &&
       (base_snap.get() != committed.get() || base_pruned)) {
-    // Aggregate per-table epoch mutation flags across the transaction so a
-  // multi-action `ALTER TABLE` mixing schema DDL + replica options still bumps
-  // `schema_epoch` alongside `replica_epoch`, while pure replica-option DDL
-  // bumps strictly `replica_epoch`.
-  struct AggEpochMutation {
-    bool schema_mutated = false;
-    bool replica_mutated = false;
-  };
-  ankerl::unordered_dense::map<uint32_t, AggEpochMutation> table_epoch_muts;
-  for (const TxnDdlJournal::TableEpochMutation& mut :
-       ddl_journal.table_epoch_mutations()) {
-    auto& slot = table_epoch_muts[mut.table_id];
-    slot.schema_mutated = slot.schema_mutated || mut.schema_mutated;
-    slot.replica_mutated = slot.replica_mutated || mut.replica_mutated;
-  }
-
-  for (const StagedMetaWrite& mw : meta_writes) {
+    for (const StagedMetaWrite& mw : meta_writes) {
       char kind = 0;
       uint32_t obj_id = 0;
       if (!KeyCodec::DecodeMetaKey(mw.key, &kind, &obj_id) || obj_id == 0) {
@@ -4672,16 +4710,21 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           bumped_table_ids.insert(obj_id);
         } else {
           const auto mut_it = table_epoch_muts.find(obj_id);
+          const auto old_tbl_it = committed->tables_by_id.find(obj_id);
+          const bool has_old_and_new =
+              (old_tbl_it != committed->tables_by_id.end() &&
+               old_tbl_it->second != nullptr && delta.table != nullptr);
+          const bool replica_spec_changed =
+              has_old_and_new && (old_tbl_it->second->columnar_replica !=
+                                  delta.table->columnar_replica);
+          const bool non_replica_changed =
+              !has_old_and_new || !TableDiffersOnlyInColumnarReplica(
+                                      *old_tbl_it->second, *delta.table);
           const bool replica_only =
+              !non_replica_changed &&
               (mut_it != table_epoch_muts.end() &&
                !mut_it->second.schema_mutated &&
                mut_it->second.replica_mutated);
-          const auto old_tbl_it = committed->tables_by_id.find(obj_id);
-          const bool replica_spec_changed =
-              (old_tbl_it != committed->tables_by_id.end() &&
-               old_tbl_it->second != nullptr && delta.table != nullptr &&
-               old_tbl_it->second->columnar_replica !=
-                   delta.table->columnar_replica);
 
           if (replica_only) {
             ++ep_it->second.replica_epoch;

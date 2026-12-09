@@ -3144,6 +3144,48 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
     EXPECT_EQ(cat->GetTableStats(tid, rr_writer.get()), nullptr);
 
     mgr.Abort(rr_writer.get());
+
+    // 3. Combining a `replica_only` `StageTableMutationInTxn` with a direct
+    //    table-mutating DDL (`CreateIndexInTxn`) in the same transaction MUST
+    //    still bump `schema_epoch` (`2 -> 3`) and `replica_epoch` (`3 -> 4`),
+    //    and reject concurrent `REPEATABLE READ` writers with `40001`.
+    auto rr_writer2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+    ASSERT_NE(rr_writer2, nullptr);
+
+    const uint64_t rid3 = cat->AllocateColumnarReplicaId().value();
+    {
+      auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
+      auto rep_upd = std::make_shared<TableCatalogEntry>(*cur);
+      rep_upd->columnar_replica = ColumnarReplicaSpec{
+          .replica_id = rid3,
+          .state = ColumnarReplicaState::READY,
+          .row_group_target_rows = 16384,
+          .compression = ColumnarCompression::NONE,
+      };
+      TableOverlayMutationFlags rep_flags;
+      rep_flags.replica_only = true;
+      ASSERT_TRUE(
+          cat->StageTableMutationInTxn(ddl_txn.get(), rep_upd, rep_flags).ok());
+
+      CreateIndexRequest idx_req;
+      idx_req.schema_name = "public";
+      idx_req.index_name = "idx_t_rep_v";
+      idx_req.table_name = "t_rep";
+      idx_req.is_unique = false;
+      idx_req.key_columns = {IndexColumnDef{1, false}};
+      auto idx_res = cat->CreateIndexInTxn(idx_req, ddl_txn.get());
+      ASSERT_TRUE(idx_res.ok()) << idx_res.status().message();
+      ASSERT_TRUE(mgr.Commit(ddl_txn.get(), cat.get()).ok());
+    }
+
+    EXPECT_EQ(cat->GetTableSchemaEpoch(tid), 3u);
+    EXPECT_EQ(cat->GetTableReplicaEpoch(tid), 4u);
+    Status compat2 = cat->CheckTableWriteCompatible(tid, *rr_writer2);
+    EXPECT_FALSE(compat2.ok());
+    EXPECT_EQ(compat2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+    mgr.Abort(rr_writer2.get());
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
   std::filesystem::remove_all(tmp);
