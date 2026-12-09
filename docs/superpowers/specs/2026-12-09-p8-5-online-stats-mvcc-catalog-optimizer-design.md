@@ -1,6 +1,6 @@
 # Stage 8.5: Zero-Copy Online Statistics, SST Random Sampling, True MVCC Catalog & Optimizer/AQE Cleanup
 
-**Status:** Approved  
+**Status:** Completed  
 **Date:** 2026-12-09  
 **Roadmap Reference:** [Phase 8 HTAP Dual-Engine Roadmap](2026-12-08-phase8-htap-dual-engine-roadmap.md) (Stage 8.5)  
 **Design Selection:** Approach `1A` (Single-Path Incremental Versioned `CatalogSnapshot` History Ring + Incremental Derived Index Maintenance) + Unified Zero-Copy `StatsManager` with Online Incremental Row Deltas / Live Column Bounds & Single-Path SST Range-Sampling `StatsAnalyzer` + Approach `3A` (Retire Parallelism-Blocking AQE-3 `AdaptiveHashJoinSource`, Harden Zero-Copy AQE-2, and Reconcile All Optimizer/Parallel-Scan/Cancellation Defects).

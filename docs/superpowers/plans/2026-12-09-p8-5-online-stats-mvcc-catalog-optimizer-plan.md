@@ -23,12 +23,12 @@
 
 ## Task Checklist
 
-- [ ] **Task 1**: Zero-Copy Immutable `TableStats`, Pre-Encoded Keys, 64-Shard Persistent Mutation Counters & Online Incremental Selectivity
-- [ ] **Task 2**: Shared `KeyCodec::ComputeMidpointKey`, Table-Scoped SST Sampling (`PlanTableSampleRanges`) & Unified `StatsAnalyzer` Range Sampling
-- [ ] **Task 3**: True MVCC Catalog (`committed_history_`, `ApplyObjectDelta`), MDL/PlanCache Integration & `schema_history` Hygiene
-- [ ] **Task 4**: Retire AQE-3 (`AdaptiveHashJoinSource`) & Harden Optimizer, Cost Model, `PartitionedTopN`, `PspDispatcher` & Subquery Memoization
-- [ ] **Task 5**: Zero-Alloc `FilterChunkComposite`, End-to-End INLJ `rf_probes` (`BKA-INLJ`), Parallel Scan Skew/Cliff Fixes & `CheckCancelled()` Gaps
-- [ ] **Task 6**: Final Whole-Branch Review, Multi-Sanitizer Verification (`build`/`build-asan`/`build-tsan`), E2E Gate & Spec/Plan/Roadmap Closure
+- [x] **Task 1**: Zero-Copy Immutable `TableStats`, Pre-Encoded Keys, 64-Shard Persistent Mutation Counters & Online Incremental Selectivity
+- [x] **Task 2**: Shared `KeyCodec::ComputeMidpointKey`, Table-Scoped SST Sampling (`PlanTableSampleRanges`) & Unified `StatsAnalyzer` Range Sampling
+- [x] **Task 3**: True MVCC Catalog (`committed_history_`, `ApplyObjectDelta`), MDL/PlanCache Integration & `schema_history` Hygiene
+- [x] **Task 4**: Retire AQE-3 (`AdaptiveHashJoinSource`) & Harden Optimizer, Cost Model, `PartitionedTopN`, `PspDispatcher` & Subquery Memoization
+- [x] **Task 5**: Zero-Alloc `FilterChunkComposite`, End-to-End INLJ `rf_probes` (`BKA-INLJ`), Parallel Scan Skew/Cliff Fixes & `CheckCancelled()` Gaps
+- [x] **Task 6**: Final Whole-Branch Review, Multi-Sanitizer Verification (`build`/`build-asan`/`build-tsan`), E2E Gate & Spec/Plan/Roadmap Closure
 
 ---
 
