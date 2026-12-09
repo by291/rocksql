@@ -1150,6 +1150,11 @@ Status StreamRewriteNonPkTable(
   const uint32_t read_sid =
       old_tbl.effective_storage_id_for_read_ts(txn->read_ts());
   const uint32_t write_sid = new_tbl.effective_storage_id();
+  // `ALTER TABLE` holds `ACCESS_EXCLUSIVE` MDL and already rejected post-
+  // snapshot writes under RR/SER (while RC refreshed `read_ts` before DDL), so
+  // `read_sid` and `write_sid` always match and `iter->LogicalKey()` writes
+  // directly into `write_sid`'s physical keyspace.
+  assert(read_sid == write_sid);
   txn->RecordStorageTableMapping(read_sid, old_tbl.table_id);
   txn->RecordStorageTableMapping(write_sid, new_tbl.table_id);
 
@@ -1271,6 +1276,11 @@ Status StreamRewritePkChangingTable(
   const uint32_t read_sid =
       old_tbl.effective_storage_id_for_read_ts(txn->read_ts());
   const uint32_t write_sid = new_tbl.effective_storage_id();
+  // `ALTER TABLE` holds `ACCESS_EXCLUSIVE` MDL and already rejected post-
+  // snapshot writes under RR/SER (while RC refreshed `read_ts` before DDL), so
+  // `read_sid` and `write_sid` always match and `iter->LogicalKey()` writes
+  // directly into `write_sid`'s physical keyspace.
+  assert(read_sid == write_sid);
   txn->RecordStorageTableMapping(read_sid, old_tbl.table_id);
   txn->RecordStorageTableMapping(write_sid, new_tbl.table_id);
 

@@ -1491,6 +1491,18 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
       return st;
     }
 
+    // Under `REPEATABLE READ` / `SERIALIZABLE`, if a concurrent `TRUNCATE`
+    // swapped `parent_table`'s `storage_id` after `txn_->read_ts()`, raise
+    // `40001 SERIALIZATION_FAILURE` rather than probing an empty post-truncate
+    // generation and misreporting `23503 FOREIGN_KEY_VIOLATION`.
+    if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
+        parent_table.effective_storage_id_for_read_ts(txn_->read_ts()) !=
+            parent_table.effective_storage_id()) {
+      return Status::Error(
+          SqlState::SERIALIZATION_FAILURE,
+          "could not serialize access due to concurrent update");
+    }
+
     // Losslessly convert child FK values to parent referenced column types.
     std::vector<Value> probe_vals;
     probe_vals.reserve(fk.ref_col_ids.size());
@@ -1710,6 +1722,13 @@ Status FkEnforcer::FinalizeAndVerify() {
                 Catalog::CheckTableSnapshotCompatible(*child_tbl, *txn_);
             !st.ok()) {
           return st;
+        }
+        if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
+            child_tbl->effective_storage_id_for_read_ts(txn_->read_ts()) !=
+                child_tbl->effective_storage_id()) {
+          return Status::Error(
+              SqlState::SERIALIZATION_FAILURE,
+              "could not serialize access due to concurrent update");
         }
 
         FkWaveItem item{parent_tbl, child_tbl, fk, {}, {}};

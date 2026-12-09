@@ -129,22 +129,11 @@ Result<PostLockCheckResult> CheckPostLockRow(
                          "CheckPostLockRow called with null txn");
   }
 
-  // Rows already modified earlier inside this same transaction hold an
-  // EXCLUSIVE lock from that earlier statement, so no concurrent transaction
-  // could have committed a newer version in RocksDB since.
-  auto has_local = txn->HasLocalWrite(logical_key);
-  if (!has_local.ok()) {
-    return has_local.status();
-  }
-  if (has_local.value()) {
-    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
-  }
-
   // If O(1) `TRUNCATE TABLE` swapped `table.storage_id` at a commit timestamp
   // strictly newer than `txn->read_ts()`, every row scanned from the prior
   // storage generation was concurrently deleted:
   //   - `REPEATABLE READ` / `SERIALIZABLE` raise `40001 SERIALIZATION_FAILURE`
-  //     (exact parity with per-row tombstone deletion).
+  //     strictly before consulting `HasLocalWrite` as defense-in-depth.
   //   - `READ COMMITTED` skips the row (`SKIP_ROW`).
   if (table.effective_storage_id_for_read_ts(txn->read_ts()) !=
       table.effective_storage_id()) {
@@ -154,6 +143,17 @@ Result<PostLockCheckResult> CheckPostLockRow(
           "could not serialize access due to concurrent update");
     }
     return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}};
+  }
+
+  // Rows already modified earlier inside this same transaction hold an
+  // EXCLUSIVE lock from that earlier statement, so no concurrent transaction
+  // could have committed a newer version in RocksDB since.
+  auto has_local = txn->HasLocalWrite(logical_key);
+  if (!has_local.ok()) {
+    return has_local.status();
+  }
+  if (has_local.value()) {
+    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
   }
 
   // Fast O(1) conflict-free short-circuit: the upstream scan already confirmed

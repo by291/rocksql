@@ -1377,6 +1377,17 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     return st;
   }
 
+  // Reject writes under `REPEATABLE READ` / `SERIALIZABLE` if a concurrent
+  // `TRUNCATE TABLE` committed strictly after `txn_->read_ts()` (swapping the
+  // physical `storage_id`), preserving snapshot isolation semantics.
+  if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
+      table_->effective_storage_id_for_read_ts(txn_->read_ts()) !=
+          table_->effective_storage_id()) {
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent update");
+  }
+
   const size_t total_cols = table_->columns.size();
   const size_t user_col_count =
       (table_->has_hidden_rowid && total_cols > 0) ? (total_cols - 1)

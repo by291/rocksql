@@ -1763,6 +1763,89 @@ TEST(AlterTruncateCtasFkTest, SerializableWriteSkewAndRepeatableReadDmlAcrossTru
         SqlState::SERIALIZATION_FAILURE);
     P22bTestDb::MustExecOn(rr.get(), "ROLLBACK");
   }
+
+  // Case 4: REPEATABLE READ and SERIALIZABLE `INSERT` (both plain and
+  // `ON CONFLICT DO UPDATE`) on a table truncated after snapshot pin must fail
+  // with `40001 SERIALIZATION_FAILURE`.
+  for (const char* begin_sql :
+       {"BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"}) {
+    env.MustExec("TRUNCATE TABLE ssi_t");
+    env.MustExec("INSERT INTO ssi_t VALUES (1, 10)");
+
+    auto s_plain = env.db->CreateSession();
+    auto s_upsert = env.db->CreateSession();
+    P22bTestDb::MustExecOn(s_plain.get(), begin_sql);
+    P22bTestDb::MustExecOn(s_plain.get(), "SELECT COUNT(*) FROM other_t");
+    P22bTestDb::MustExecOn(s_upsert.get(), begin_sql);
+    P22bTestDb::MustExecOn(s_upsert.get(), "SELECT COUNT(*) FROM other_t");
+
+    env.MustExec("TRUNCATE TABLE ssi_t");
+
+    EXPECT_EQ(
+        P22bTestDb::ExecStatusOn(s_plain.get(), "INSERT INTO ssi_t VALUES (9, 90)")
+            .sql_state(),
+        SqlState::SERIALIZATION_FAILURE);
+    P22bTestDb::MustExecOn(s_plain.get(), "ROLLBACK");
+
+    EXPECT_EQ(P22bTestDb::ExecStatusOn(
+                  s_upsert.get(),
+                  "INSERT INTO ssi_t VALUES (1, 99) "
+                  "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v")
+                  .sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
+    P22bTestDb::MustExecOn(s_upsert.get(), "ROLLBACK");
+  }
+
+  // Case 5: REPEATABLE READ `INSERT` into a child table referencing a parent
+  // table truncated after snapshot pin must fail with `40001` (NOT `23503`):
+  //   5a. `TRUNCATE TABLE parent_fk CASCADE` -> `INSERT INTO child_fk` fails
+  //       with `40001`.
+  //   5b. `TRUNCATE TABLE parent_solo` while `child_in_rr` is created inside
+  //       the RR txn (so `PhysicalInsert` passes on `child_in_rr`) ->
+  //       `FkEnforcer::VerifyChildRowOutgoingFks` rejects the truncated parent
+  //       with `40001` (NOT `23503`)!
+  env.MustExec("CREATE TABLE parent_fk (id INT PRIMARY KEY)");
+  env.MustExec(
+      "CREATE TABLE child_fk (id INT PRIMARY KEY, "
+      "p_id INT REFERENCES parent_fk(id))");
+  env.MustExec("INSERT INTO parent_fk VALUES (1)");
+  env.MustExec("INSERT INTO child_fk VALUES (10, 1)");
+  {
+    auto rr = env.db->CreateSession();
+    P22bTestDb::MustExecOn(rr.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    P22bTestDb::MustExecOn(rr.get(), "SELECT COUNT(*) FROM other_t");
+
+    env.MustExec("TRUNCATE TABLE parent_fk CASCADE");
+
+    Status ins_st = P22bTestDb::ExecStatusOn(
+        rr.get(), "INSERT INTO child_fk VALUES (99, 1)");
+    EXPECT_EQ(ins_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    P22bTestDb::MustExecOn(rr.get(), "ROLLBACK");
+  }
+
+  env.MustExec("CREATE TABLE parent_solo (id INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO parent_solo VALUES (1)");
+  {
+    auto rr = env.db->CreateSession();
+    P22bTestDb::MustExecOn(rr.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    P22bTestDb::MustExecOn(rr.get(), "SELECT COUNT(*) FROM other_t");
+
+    env.MustExec("TRUNCATE TABLE parent_solo");
+
+    P22bTestDb::MustExecOn(
+        rr.get(),
+        "CREATE TABLE child_in_rr ("
+        "  id INT PRIMARY KEY, "
+        "  p_id INT REFERENCES parent_solo(id)"
+        ")");
+    Status fk_st = P22bTestDb::ExecStatusOn(
+        rr.get(), "INSERT INTO child_in_rr VALUES (1, 1)");
+    EXPECT_EQ(fk_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    P22bTestDb::MustExecOn(rr.get(), "ROLLBACK");
+  }
 }
 
 TEST(AlterTruncateCtasFkTest, PointPlanCacheInvalidationMvccAndChangeStreamTruncateEvent) {
@@ -1862,6 +1945,24 @@ TEST(AlterTruncateCtasFkTest, PointPlanCacheInvalidationMvccAndChangeStreamTrunc
   EXPECT_EQ(batches[0].events[0].op, ChangeOp::TRUNCATE);
   EXPECT_EQ(batches[0].events[1].table_id, tid);
   EXPECT_EQ(batches[0].events[1].op, ChangeOp::PUT);
+
+  // Never-committed `CREATE -> TRUNCATE -> DROP` co-committed with another
+  // table's write must NOT emit a phantom `ChangeOp::TRUNCATE` event.
+  auto all_sub = env.db->change_stream()->Subscribe({});
+  env.MustExec("BEGIN");
+  env.MustExec("CREATE TABLE ghost_t (id INT PRIMARY KEY)");
+  env.MustExec("TRUNCATE TABLE ghost_t");
+  env.MustExec("DROP TABLE ghost_t");
+  env.MustExec("INSERT INTO pt_t VALUES (10, 1000, 'co_commit')");
+  env.MustExec("COMMIT");
+
+  batches.clear();
+  EXPECT_EQ(env.db->change_stream()->Poll(&all_sub, /*timeout_ms=*/0, &batches),
+            ChangePollStatus::OK);
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches[0].events.size(), 1u);
+  EXPECT_EQ(batches[0].events[0].table_id, tid);
+  EXPECT_EQ(batches[0].events[0].op, ChangeOp::PUT);
 }
 
 TEST(AlterTruncateCtasFkTest, FullLifecycleOnPostTruncateSwappedStorageIdAcrossReopen) {

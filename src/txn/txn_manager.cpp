@@ -2313,6 +2313,23 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     staged.written_table_ids.insert(tid);
   }
 
+  // Collect all `table_id`s deleted in `staged.meta_writes` (both committed
+  // drops and never-committed `CREATE -> TRUNCATE -> DROP` tables) so we never
+  // emit a phantom `ChangeOp::TRUNCATE` event for a table that does not survive
+  // the transaction.
+  std::unordered_set<uint32_t> deleted_meta_table_ids;
+  for (const StagedMetaWrite& mw : staged.meta_writes) {
+    if (!mw.is_delete) {
+      continue;
+    }
+    char kind = 0;
+    uint32_t obj_id = 0;
+    if (KeyCodec::DecodeMetaKey(mw.key, &kind, &obj_id) &&
+        kind == KeyCodec::kMetaTableKind && obj_id != 0) {
+      deleted_meta_table_ids.insert(obj_id);
+    }
+  }
+
   // Treat every truncated table as a whole-table write in `SsiManager`
   // (alongside dropped committed tables) so `SERIALIZABLE` transactions reading
   // pre-truncate rows from `old_storage_id` detect `rw`-antidependencies
@@ -2330,12 +2347,14 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
       if (tid == 0 || !seen_truncated.insert(tid).second) {
         continue;
       }
+      if (dropped_committed_table_ids.contains(tid) ||
+          deleted_meta_table_ids.contains(tid)) {
+        continue;
+      }
+
       staged.written_table_ids.insert(tid);
       ssi_whole_table_write_ids.insert(tid);
 
-      if (dropped_committed_table_ids.contains(tid)) {
-        continue;
-      }
       if (capture_changes && change_stream_ != nullptr &&
           change_stream_->IsTableSubscribed(tid)) {
         if (!staged.change_events_oversized) {
