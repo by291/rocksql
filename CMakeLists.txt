@@ -814,6 +814,7 @@ if(BUILD_TESTING)
     tests/integration/concurrency_mdl_analyze_integration_test.cpp
     tests/integration/columnar_ddl_test.cpp
     tests/integration/columnar_replica_integration_test.cpp
+    tests/integration/htap_columnar_benchmark_test.cpp
     tests/integration/sigkill_crash_recovery_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
