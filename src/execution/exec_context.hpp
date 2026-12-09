@@ -175,6 +175,11 @@ struct QueryConfig {
   double min_parallel_rows = 4096.0;
   bool enable_hashjoin = true;
   bool enable_seqscan = true;
+
+  // Minimum table-scoped approximate storage size (bytes) at which `ANALYZE`
+  // switches from exact full scan to bounded multi-bucket range sampling.
+  uint64_t analyze_sampling_threshold_bytes =
+      DbConfig::kDefaultAnalyzeSamplingThresholdBytes;
 };
 
 // Mutable per-scope / per-plan execution state shared across operators and

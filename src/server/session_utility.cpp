@@ -213,6 +213,8 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     opts.force_bump_version = true;
     opts.caller_txn = active_txn_.get();
     opts.out_txn_id = &last_txn_id_;
+    opts.sampling_threshold_bytes =
+        analyze_ctx.config.analyze_sampling_threshold_bytes;
 
     auto stats_res = RunTableAnalyzePass(*catalog, *txn_mgr, *table, opts);
     if (!stats_res.ok()) {

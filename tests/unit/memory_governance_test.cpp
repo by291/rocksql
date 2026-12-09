@@ -1437,6 +1437,10 @@ TEST(MemoryBlindSpotsUnit,
     ctx.services.catalog = db->catalog();
     ctx.services.memory_pool = db->memory_pool();
     ctx.config.txn = txn.get();
+    // Force full-scan mode so all 66,000 rows are scanned and exercise the
+    // 65,536 `distinct_capped` memory bound deterministically.
+    ctx.config.analyze_sampling_threshold_bytes =
+        std::numeric_limits<uint64_t>::max();
 
     auto sample_res = ScanAndSampleTable(*txn, *tbl, &ctx);
     ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());

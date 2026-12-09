@@ -58,10 +58,13 @@ struct ColumnStatsAccumulator {
   uint64_t non_null_count = 0;
   uint64_t total_width_bytes = 0;
 
-  // 8-byte `XXH3_64bits` canonical value hashes (zero unbounded varlen
-  // string storage); cleared and shrunk immediately when `distinct_capped`
-  // trips at `kMaxExactNdvSamples`.
-  ankerl::unordered_dense::set<uint64_t> distinct_keys;
+  // Maps 8-byte `XXH3_64bits` canonical value hash -> occurrence count capped
+  // at `2` (`1` = singleton, `2` = repeated) so Phase 2 knows exact sample
+  // distinct count `d` and exact singleton count `f1` for PostgreSQL's
+  // Haas-Stokes NDV estimator without unbounded varlen string storage. Cleared
+  // and shrunk immediately when `distinct_capped` trips at
+  // `kMaxExactNdvSamples`.
+  ankerl::unordered_dense::map<uint64_t, uint8_t> distinct_keys;
   bool distinct_capped = false;
   uint64_t distinct_at_cap = 0;
   uint64_t non_null_at_cap = 0;
@@ -109,6 +112,13 @@ struct TableAnalyzeSample {
   size_t user_col_count = 0;
   uint64_t row_count = 0;
 
+  // Sampling metadata populated when `PlanTableSampleRanges` selects bounded
+  // multi-bucket range sampling (`is_sampled == true`). When `is_sampled ==
+  // false`, `rows_scanned == row_count` and `scale_factor == 1.0`.
+  bool is_sampled = false;
+  uint64_t rows_scanned = 0;
+  double scale_factor = 1.0;
+
   std::vector<ColumnStatsAccumulator> accs;
   std::vector<uint32_t> ext_col_indices;
   std::unordered_map<uint32_t, size_t> col_idx_to_ext_slot;
@@ -134,6 +144,9 @@ struct TableAnalyzeSample {
     table_id = other.table_id;
     user_col_count = other.user_col_count;
     row_count = other.row_count;
+    is_sampled = other.is_sampled;
+    rows_scanned = other.rows_scanned;
+    scale_factor = other.scale_factor;
     accs = std::move(other.accs);
     ext_col_indices = std::move(other.ext_col_indices);
     col_idx_to_ext_slot = std::move(other.col_idx_to_ext_slot);
@@ -144,6 +157,9 @@ struct TableAnalyzeSample {
     other.table_id = 0;
     other.user_col_count = 0;
     other.row_count = 0;
+    other.is_sampled = false;
+    other.rows_scanned = 0;
+    other.scale_factor = 1.0;
     other.tracked_accs_bytes = 0;
     other.tracked_row_sample_bytes = 0;
     other.row_sample_capped = false;
@@ -177,7 +193,8 @@ struct TableAnalyzeSample {
     const Transaction& txn, const TableCatalogEntry& table,
     const ExecContext* exec_ctx = nullptr,
     const std::atomic<bool>* stop_flag = nullptr,
-    QueryExecutionBudget* workload_budget = nullptr);
+    QueryExecutionBudget* workload_budget = nullptr,
+    std::optional<uint64_t> sampling_threshold_bytes = std::nullopt);
 
 // Phase 2: Pure-CPU MCV, equi-depth histogram, and multi-column extended
 // statistics construction from `sample` with zero `Transaction` or storage
@@ -197,7 +214,8 @@ struct TableAnalyzeSample {
     const Transaction& txn, const TableCatalogEntry& table,
     const ExecContext* exec_ctx = nullptr,
     const std::atomic<bool>* stop_flag = nullptr,
-    QueryExecutionBudget* workload_budget = nullptr);
+    QueryExecutionBudget* workload_budget = nullptr,
+    std::optional<uint64_t> sampling_threshold_bytes = std::nullopt);
 
 // Execution options for `RunTableAnalyzePass()`, unifying manual `ANALYZE`
 // (`Session::ExecuteAnalyze`) and background `AUTO-ANALYZE`
@@ -220,6 +238,11 @@ struct AnalyzeRunOptions {
   // Optional out-parameter receiving the short-lived Phase 1 snapshot `txn_id`
   // (used by `Session::ExecuteAnalyze` for `last_txn_id_` telemetry).
   uint64_t* out_txn_id = nullptr;
+
+  // Optional override for table-scoped range-sampling byte threshold. When
+  // unset, inherits `exec_ctx->config.analyze_sampling_threshold_bytes` (or
+  // `DbConfig::kDefaultAnalyzeSamplingThresholdBytes`).
+  std::optional<uint64_t> sampling_threshold_bytes;
 };
 
 // Executes the complete two-phase short-snapshot statistics refresh for one

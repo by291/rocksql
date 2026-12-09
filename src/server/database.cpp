@@ -900,6 +900,8 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
         (resource_scheduler_ != nullptr) ? resource_scheduler_->scheduler()
                                          : nullptr;
     auto_analyze_ctx.config.work_mem_bytes = config_.work_mem_bytes;
+    auto_analyze_ctx.config.analyze_sampling_threshold_bytes =
+        config_.analyze_sampling_threshold_bytes;
     if (memory_pool_ != nullptr) {
       auto_analyze_ctx.state.query_memory_pool =
           std::make_shared<QueryMemoryPool>(memory_pool_.get(),
@@ -917,6 +919,7 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     opts.workload_budget = auto_analyze_ctx.state.workload_budget.get();
     opts.session_pid = 0;
     opts.force_bump_version = false;
+    opts.sampling_threshold_bytes = config_.analyze_sampling_threshold_bytes;
 
     auto stats_res = RunTableAnalyzePass(*catalog_, *txn_manager_, *table, opts);
     if (!stats_res.ok()) {

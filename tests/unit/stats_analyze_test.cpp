@@ -19,10 +19,13 @@
 #include "catalog/catalog_codec.hpp"
 #include "catalog/stats_manager.hpp"
 #include "catalog_test_helpers.hpp"
+#include "execution/stats/stats_analyzer.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
+#include "storage/row_codec.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
@@ -1175,6 +1178,323 @@ TEST(StatsAnalyzeTest,
     ASSERT_EQ(cnt_res.value().size(), 1u);
     ASSERT_EQ(cnt_res.value()[0].rows.size(), 1u);
     EXPECT_EQ(cnt_res.value()[0].rows[0][0].GetInt8(), 1500);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest,
+     SampledAnalyzeMultiSstRowCountHaasStokesNdvMcvHistogramAndExtStats) {
+  auto tmp = FreshTestDir("rocksql_sampled_analyze_multi_sst_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.analyze_sampling_threshold_bytes = 256ULL * 1024ULL;
+
+  auto make_incompressible_ascii = [](uint32_t seed, size_t len) -> std::string {
+    std::string s(len, 'a');
+    uint64_t x = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(seed);
+    for (size_t i = 0; i < len; ++i) {
+      x ^= x >> 12;
+      x ^= x << 25;
+      x ^= x >> 27;
+      s[i] = static_cast<char>(33 + ((x * 0x2545F4914F6CDD1DULL) >> 56) % 90);
+    }
+    return s;
+  };
+
+  {
+    auto db = Database::Open(cfg).value();
+    rocksdb::DB* raw_db = RocksEngineTestAccess::Db(db->engine());
+    ASSERT_NE(raw_db, nullptr);
+    ASSERT_TRUE(raw_db
+                    ->SetOptions(RocksEngineTestAccess::CfData(db->engine()),
+                                 {{"disable_auto_compactions", "true"}})
+                    .ok());
+
+    auto s = db->CreateSession();
+    ASSERT_TRUE(
+        s->Execute(
+             "CREATE TABLE big_metrics ("
+             "  id INT PRIMARY KEY,"
+             "  low_card INT NOT NULL,"
+             "  zipf_col INT NOT NULL,"
+             "  region INT NOT NULL,"
+             "  city INT NOT NULL,"
+             "  nullable_tag TEXT,"
+             "  pad TEXT NOT NULL"
+             ")")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute(
+             "CREATE STATISTICS big_metrics_ext (ndistinct) "
+             "ON region, city FROM big_metrics")
+            .ok());
+
+    auto tbl_res = db->catalog()->GetTable("public", "big_metrics");
+    ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+    auto tbl = tbl_res.value();
+
+    // Populate 60,000 rows across 20 separate flushed SST batches (3,000 rows
+    // per SST x ~220B = ~13 MiB total) with mixed column cardinalities:
+    //   - `id`: unique PK (60,000 distinct)
+    //   - `low_card`: uniform 10 values (exact NDV = 10)
+    //   - `zipf_col`: 50% hot values {1, 2, 3} + 50% tail across 2,000 values
+    //   - `(region, city)`: 20 regions x 5 cities each => 100 correlated pairs
+    //   - `nullable_tag`: 25% NULL, 75% across 5 tags
+    constexpr int32_t kBatches = 20;
+    constexpr int32_t kRowsPerBatch = 3000;
+    constexpr int32_t kTotalRows = kBatches * kRowsPerBatch;
+
+    rocksdb::FlushOptions fo;
+    fo.wait = true;
+
+    for (int32_t b = 0; b < kBatches; ++b) {
+      auto txn = db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
+                                          AccessMode::READ_WRITE);
+      ASSERT_NE(txn, nullptr);
+      for (int32_t i = 0; i < kRowsPerBatch; ++i) {
+        const int32_t id = b * kRowsPerBatch + i + 1;
+        const uint32_t h = static_cast<uint32_t>(id) * 2654435761u;
+        const int32_t low_card = id % 10;
+        const int32_t zipf_col =
+            ((h % 2u) == 0u) ? static_cast<int32_t>((h >> 1) % 3u + 1u)
+                             : static_cast<int32_t>(100u + ((h >> 3) % 2000u));
+        const int32_t region = static_cast<int32_t>((h >> 4) % 20u);
+        const int32_t city = region * 5 + static_cast<int32_t>((h >> 9) % 5u);
+        Value tag = ((id % 4) == 0)
+                        ? Value::Null(TypeId::TEXT)
+                        : Value::MakeText("t_" + std::to_string(id % 5));
+
+        const std::vector<Value> row_vals = {
+            Value::MakeInt4(id),
+            Value::MakeInt4(low_card),
+            Value::MakeInt4(zipf_col),
+            Value::MakeInt4(region),
+            Value::MakeInt4(city),
+            std::move(tag),
+            Value::MakeText(make_incompressible_ascii(id, 180)),
+        };
+
+        std::string lk = KeyCodec::EncodeTableLogicalKey(
+            tbl->effective_storage_id(),
+            std::vector<Value>{Value::MakeInt4(id)});
+        std::string enc = RowCodec::EncodeLiveRow(tbl->schema_version, row_vals);
+        ASSERT_TRUE(txn->BufferPut(std::move(lk), std::move(enc),
+                                   WriteIntent::INSERT)
+                        .ok());
+      }
+      ASSERT_TRUE(txn->CommitStatement().ok());
+      ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+      ASSERT_TRUE(
+          raw_db->Flush(fo, RocksEngineTestAccess::CfData(db->engine())).ok());
+    }
+
+    // 1. Inspect Phase 1 `ScanAndSampleTable` directly to verify bounded
+    //    scanned rows (`rows_scanned < 60,000`) and accurate row extrapolation.
+    {
+      auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                           AccessMode::READ_ONLY);
+      ASSERT_NE(rtxn, nullptr);
+      auto sample_res = ScanAndSampleTable(*rtxn, *tbl, /*exec_ctx=*/nullptr,
+                                           /*stop_flag=*/nullptr,
+                                           /*workload_budget=*/nullptr,
+                                           cfg.analyze_sampling_threshold_bytes);
+      ASSERT_TRUE(db->txn_manager()->Commit(rtxn.get()).ok());
+      ASSERT_TRUE(sample_res.ok()) << sample_res.status().message();
+
+      const TableAnalyzeSample& sample = sample_res.value();
+      EXPECT_TRUE(sample.is_sampled);
+      EXPECT_GT(sample.rows_scanned, 10000u);
+      EXPECT_LT(sample.rows_scanned, static_cast<uint64_t>(kTotalRows));
+      EXPECT_GT(sample.scale_factor, 1.0);
+      EXPECT_GE(sample.row_count, 45000u);
+      EXPECT_LE(sample.row_count, 75000u);
+    }
+
+    // 2. Run end-to-end SQL `ANALYZE big_metrics` and verify persisted stats.
+    auto analyze_res = s->Execute("ANALYZE big_metrics");
+    ASSERT_TRUE(analyze_res.ok()) << analyze_res.status().message();
+
+    auto st = db->catalog()->GetTableStats(tbl->table_id);
+    ASSERT_NE(st, nullptr);
+    EXPECT_GE(st->row_count, 45000u);
+    EXPECT_LE(st->row_count, 75000u);
+    ASSERT_EQ(st->column_stats.size(), 7u);
+
+    // Unique PK (`id`): Haas-Stokes extrapolates near full `row_count` (not
+    // stuck at `rows_scanned`).
+    const ColumnStats& id_cs = st->column_stats[0];
+    EXPECT_GE(id_cs.ndv, static_cast<uint64_t>(st->row_count * 0.85));
+    EXPECT_LE(id_cs.ndv, st->row_count);
+    EXPECT_FALSE(id_cs.histogram_bounds.empty());
+
+    // Low-cardinality column (`low_card`): 0 singletons => exact NDV = 10.
+    const ColumnStats& low_cs = st->column_stats[1];
+    EXPECT_EQ(low_cs.ndv, 10u);
+    EXPECT_EQ(low_cs.mcv.size(), 10u);
+
+    // Zipfian column (`zipf_col`): hot MCVs {1, 2, 3} captured, histogram
+    // populated for tail, and Haas-Stokes NDV near 2,003.
+    const ColumnStats& zipf_cs = st->column_stats[2];
+    EXPECT_GE(zipf_cs.ndv, 1500u);
+    EXPECT_LE(zipf_cs.ndv, 2600u);
+    ASSERT_GE(zipf_cs.mcv.size(), 3u);
+    EXPECT_FALSE(zipf_cs.histogram_bounds.empty());
+    int found_hot = 0;
+    for (size_t i = 0; i < std::min<size_t>(5, zipf_cs.mcv.size()); ++i) {
+      const int32_t v = zipf_cs.mcv[i].value.GetInt4();
+      if (v >= 1 && v <= 3) {
+        ++found_hot;
+        EXPECT_GT(zipf_cs.mcv[i].freq, 0.10);
+      }
+    }
+    EXPECT_EQ(found_hot, 3);
+
+    // Nullable column (`nullable_tag`): `null_frac` stays ~0.25 (divided by
+    // `rows_scanned`, NOT extrapolated `row_count`).
+    const ColumnStats& tag_cs = st->column_stats[5];
+    EXPECT_NEAR(tag_cs.null_frac, 0.25, 0.05);
+    EXPECT_EQ(tag_cs.ndv, 5u);
+
+    // Multi-column extended stats `(region, city)` `ndistinct` stays ~100.
+    ASSERT_EQ(st->extended_stats.size(), 1u);
+    ASSERT_EQ(st->extended_stats[0].ndistinct.size(), 1u);
+    EXPECT_GE(st->extended_stats[0].ndistinct[0].ndv, 85u);
+    EXPECT_LE(st->extended_stats[0].ndistinct[0].ndv, 115u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest,
+     SampledAnalyzeSingleSstFallbackAndZeroApproxSizeDefense) {
+  auto tmp = FreshTestDir("rocksql_sampled_analyze_single_sst_zero_def_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.analyze_sampling_threshold_bytes = 128ULL * 1024ULL;
+
+  auto make_incompressible_ascii = [](uint32_t seed, size_t len) -> std::string {
+    std::string s(len, 'a');
+    uint64_t x = 0x517cc1b727220a95ULL ^ static_cast<uint64_t>(seed);
+    for (size_t i = 0; i < len; ++i) {
+      x ^= x >> 12;
+      x ^= x << 25;
+      x ^= x >> 27;
+      s[i] = static_cast<char>(33 + ((x * 0x2545F4914F6CDD1DULL) >> 56) % 90);
+    }
+    return s;
+  };
+
+  {
+    auto db = Database::Open(cfg).value();
+    rocksdb::DB* raw_db = RocksEngineTestAccess::Db(db->engine());
+    ASSERT_NE(raw_db, nullptr);
+    auto s = db->CreateSession();
+
+    // Part A: Single flushed SST table (40,000 rows, ~6 MiB in 1 SST -> 0
+    // interior SST boundaries -> midpoint-bisection fallback).
+    ASSERT_TRUE(
+        s->Execute(
+             "CREATE TABLE single_sst_t (id INT PRIMARY KEY, grp INT NOT NULL, "
+             "pad TEXT NOT NULL)")
+            .ok());
+    auto t1 = db->catalog()->GetTable("public", "single_sst_t").value();
+    {
+      auto txn = db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
+                                          AccessMode::READ_WRITE);
+      ASSERT_NE(txn, nullptr);
+      for (int32_t id = 1; id <= 40000; ++id) {
+        std::string lk = KeyCodec::EncodeTableLogicalKey(
+            t1->effective_storage_id(),
+            std::vector<Value>{Value::MakeInt4(id)});
+        std::string enc = RowCodec::EncodeLiveRow(
+            t1->schema_version,
+            std::vector<Value>{
+                Value::MakeInt4(id), Value::MakeInt4(id % 12),
+                Value::MakeText(make_incompressible_ascii(id, 140))});
+        ASSERT_TRUE(txn->BufferPut(std::move(lk), std::move(enc),
+                                   WriteIntent::INSERT)
+                        .ok());
+      }
+      ASSERT_TRUE(txn->CommitStatement().ok());
+      ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+
+      rocksdb::FlushOptions fo;
+      fo.wait = true;
+      ASSERT_TRUE(
+          raw_db->Flush(fo, RocksEngineTestAccess::CfData(db->engine())).ok());
+    }
+
+    {
+      auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                           AccessMode::READ_ONLY);
+      auto sample_res = ScanAndSampleTable(*rtxn, *t1, nullptr, nullptr,
+                                           nullptr, 128ULL * 1024ULL);
+      ASSERT_TRUE(db->txn_manager()->Commit(rtxn.get()).ok());
+      ASSERT_TRUE(sample_res.ok()) << sample_res.status().message();
+      EXPECT_TRUE(sample_res.value().is_sampled);
+      EXPECT_LT(sample_res.value().rows_scanned, 40000u);
+      EXPECT_GE(sample_res.value().row_count, 28000u);
+      EXPECT_LE(sample_res.value().row_count, 52000u);
+
+      auto stats_res =
+          BuildTableStatsFromSample(*t1, std::move(sample_res.value()));
+      ASSERT_TRUE(stats_res.ok()) << stats_res.status().message();
+      EXPECT_GE(stats_res.value().column_stats[0].ndv,
+                static_cast<uint64_t>(stats_res.value().row_count * 0.85));
+      EXPECT_EQ(stats_res.value().column_stats[1].ndv, 12u);
+    }
+
+    // Part B: Heavily compressible table flushed + compacted to bottommost
+    // ZSTD SST with tiny sampling threshold (exercises sub-block zero-size
+    // defense so `scale_factor` stays finite and bounded with zero blowup).
+    ASSERT_TRUE(
+        s->Execute(
+             "CREATE TABLE compressed_t (id INT PRIMARY KEY, body TEXT NOT NULL)")
+            .ok());
+    auto t2 = db->catalog()->GetTable("public", "compressed_t").value();
+    const std::string rep_body(512, 'Z');
+    {
+      auto txn = db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
+                                          AccessMode::READ_WRITE);
+      ASSERT_NE(txn, nullptr);
+      for (int32_t id = 1; id <= 4000; ++id) {
+        std::string lk = KeyCodec::EncodeTableLogicalKey(
+            t2->effective_storage_id(),
+            std::vector<Value>{Value::MakeInt4(id)});
+        std::string enc = RowCodec::EncodeLiveRow(
+            t2->schema_version,
+            std::vector<Value>{Value::MakeInt4(id), Value::MakeText(rep_body)});
+        ASSERT_TRUE(txn->BufferPut(std::move(lk), std::move(enc),
+                                   WriteIntent::INSERT)
+                        .ok());
+      }
+      ASSERT_TRUE(txn->CommitStatement().ok());
+      ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+      ASSERT_TRUE(db->engine()->CompactData().ok());
+    }
+
+    {
+      auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                           AccessMode::READ_ONLY);
+      auto sample_res = ScanAndSampleTable(*rtxn, *t2, nullptr, nullptr,
+                                           nullptr, /*threshold=*/1u);
+      ASSERT_TRUE(db->txn_manager()->Commit(rtxn.get()).ok());
+      ASSERT_TRUE(sample_res.ok()) << sample_res.status().message();
+
+      const TableAnalyzeSample& sample = sample_res.value();
+      EXPECT_TRUE(std::isfinite(sample.scale_factor));
+      EXPECT_GE(sample.scale_factor, 1.0);
+      EXPECT_LE(sample.scale_factor, 16.0);
+      EXPECT_GE(sample.row_count, sample.rows_scanned);
+      EXPECT_LE(sample.row_count, 4000u * 4u);
+    }
   }
 
   std::filesystem::remove_all(tmp);

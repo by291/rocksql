@@ -241,9 +241,17 @@ struct DbConfig {
   //   - `auto_analyze_threshold` & `auto_analyze_scale_factor`: a table becomes
   //     due once committed row modifications since its last `ANALYZE` reach
   //     `threshold + floor(scale_factor * baseline_rows)`.
+  //   - `analyze_sampling_threshold_bytes`: minimum table-scoped approximate
+  //     storage footprint (SSTs + MemTables) at which `ANALYZE` switches from
+  //     an exact full scan to bounded multi-bucket range sampling (default
+  //     `4 MiB`).
+  static constexpr uint64_t kDefaultAnalyzeSamplingThresholdBytes =
+      4ULL * 1024ULL * 1024ULL;
   uint64_t auto_analyze_interval_ms = 0;
   uint64_t auto_analyze_threshold = 50;
   double auto_analyze_scale_factor = 0.1;
+  uint64_t analyze_sampling_threshold_bytes =
+      kDefaultAnalyzeSamplingThresholdBytes;
 
   // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
   //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.

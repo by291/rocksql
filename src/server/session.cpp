@@ -546,6 +546,10 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   effective_ctx.config.min_parallel_rows = eff.optimizer.cost.min_parallel_rows;
   effective_ctx.config.enable_hashjoin = eff.optimizer.toggles.enable_hashjoin;
   effective_ctx.config.enable_seqscan = eff.optimizer.toggles.enable_seqscan;
+  if (base_ctx == nullptr && db_ != nullptr) {
+    effective_ctx.config.analyze_sampling_threshold_bytes =
+        db_->config().analyze_sampling_threshold_bytes;
+  }
   return effective_ctx;
 }
 
