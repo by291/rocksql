@@ -924,7 +924,9 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
     const std::shared_ptr<const TableCatalogEntry>& table,
     StorageAccess* storage, const std::string& replica_dir, uint64_t replica_id,
     uint64_t snapshot_ts, uint64_t* next_segment_id_io, uint64_t generation,
-    RootMemoryPool* memory_pool, const std::atomic<bool>* stop_flag) {
+    RootMemoryPool* memory_pool, const std::atomic<bool>* stop_flag,
+    CooperativeScheduler* scheduler,
+    const std::function<Status()>& cancel_check) {
   if (table == nullptr || storage == nullptr || next_segment_id_io == nullptr) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "BuildSnapshotSegmentsToDir: null argument");
@@ -983,6 +985,19 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
           writer->Abort();
         }
         return stop_st;
+      }
+      if (cancel_check) {
+        if (Status cancel_st = cancel_check(); !cancel_st.ok()) {
+          if (writer != nullptr) {
+            writer->Abort();
+          }
+          return cancel_st;
+        }
+      }
+      if (scheduler != nullptr &&
+          scheduler->ShouldYieldFast(WorkloadTier::L2_OLAP)) {
+        scheduler->YieldIfHigherPriorityWaiting(WorkloadTier::L2_OLAP, nullptr,
+                                                stop_flag);
       }
     }
 
@@ -1345,6 +1360,11 @@ Status ColumnarReplica::RebuildFromStorageLocked(
   next_segment_id_ = next_seg_id;
   generation_ = new_gen;
   ++structural_epoch_;
+  // A full storage rebuild materializes only rows live at `snapshot_ts` (losing
+  // rows deleted before `snapshot_ts`), so any historical `REPEATABLE READ` /
+  // `SERIALIZABLE` reader with `read_ts < snapshot_ts` must fall back cleanly
+  // to `RowStoreScanSession`.
+  min_visible_snapshot_ts_ = std::max(min_visible_snapshot_ts_, snapshot_ts);
   auto fresh_delta = std::make_shared<DeltaStore>(memory_pool_);
   const uint64_t new_vis =
       std::max(visible_ts_.load(std::memory_order_acquire), snapshot_ts);

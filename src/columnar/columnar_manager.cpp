@@ -382,6 +382,48 @@ Status ColumnarManager::OnReplicaCommitted(
   return Status::Ok();
 }
 
+Status ColumnarManager::PrebuildReplicaSnapshotToDir(
+    const std::shared_ptr<const TableCatalogEntry>& table_with_spec,
+    uint64_t replica_id, uint64_t snapshot_ts,
+    const std::function<Status()>& cancel_check) {
+  if (table_with_spec == nullptr || replica_id == 0) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "ColumnarManager::PrebuildReplicaSnapshotToDir: invalid argument");
+  }
+  if (storage_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarManager::PrebuildReplicaSnapshotToDir: missing storage");
+  }
+  if (stopped_.load(std::memory_order_acquire)) {
+    return Status::Error(SqlState::ADMIN_SHUTDOWN,
+                         "database is shutting down during columnar backfill");
+  }
+
+  const std::string replica_dir = ReplicaDirPath(replica_id);
+  if (replica_dir.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarManager::PrebuildReplicaSnapshotToDir: empty data_dir");
+  }
+
+  uint64_t next_seg_id = 1;
+  auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
+      table_with_spec, storage_, replica_dir, replica_id, snapshot_ts,
+      &next_seg_id, /*generation=*/1, memory_pool_, &stopped_, scheduler_,
+      cancel_check);
+  if (!segs_res.ok()) {
+    std::error_code ec;
+    fs::remove_all(replica_dir, ec);
+    return segs_res.status();
+  }
+
+  // Release temporary readers cleanly; `ActivatePrebuiltReplica` opens and
+  // pins the segments strictly after the DDL transaction commits.
+  return Status::Ok();
+}
+
 Status ColumnarManager::ActivatePrebuiltReplica(
     const std::shared_ptr<const TableCatalogEntry>& table,
     ChangeStream::Subscription pre_backfill_sub, uint64_t backfill_read_ts,

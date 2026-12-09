@@ -79,6 +79,7 @@ Database::~Database() {
   //    `columnar_manager_` and `change_stream`.
   if (txn_manager_ != nullptr) {
     txn_manager_->SetPostCommitMutationCallback(nullptr);
+    txn_manager_->SetPostCommitColumnarDdlCallback(nullptr);
     txn_manager_->SetPostAbortCallback(nullptr);
   }
   if (catalog_ != nullptr) {
@@ -452,11 +453,92 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
         raw_catalog->RecordCommittedTableMutations(deltas);
         raw_col_mgr->WakeSync();
       });
+  txn_manager->SetPostCommitColumnarDdlCallback(
+      [raw_catalog, raw_col_mgr, raw_txn_mgr](
+          const std::vector<TxnDdlJournal::ColumnarReplicaDdlOp>& ops,
+          uint64_t commit_ts) {
+        if (raw_col_mgr == nullptr || raw_catalog == nullptr || ops.empty()) {
+          return;
+        }
+
+        // Coalesce multi-DDL operations per `table_id` within a single
+        // committed transaction (e.g., `CREATE TABLE ...; TRUNCATE; COMMIT;` or
+        // `CREATE TABLE ...; DROP TABLE; COMMIT;`) strictly AFTER
+        // `ReleaseOrHandoffLeader()`.
+        struct CoalescedTableOp {
+          std::vector<uint64_t> old_replica_ids;
+          uint64_t final_new_replica_id = 0;
+          bool prebuilt_already_activated = false;
+        };
+        std::unordered_map<uint32_t, CoalescedTableOp> by_table;
+        std::vector<uint32_t> table_order;
+        for (const TxnDdlJournal::ColumnarReplicaDdlOp& op : ops) {
+          auto [it, inserted] =
+              by_table.emplace(op.table_id, CoalescedTableOp{});
+          if (inserted) {
+            table_order.push_back(op.table_id);
+          }
+          if (op.old_replica_id != 0) {
+            it->second.old_replica_ids.push_back(op.old_replica_id);
+          }
+          it->second.final_new_replica_id = op.new_replica_id;
+          it->second.prebuilt_already_activated = op.prebuilt_already_activated;
+        }
+
+        for (uint32_t tid : table_order) {
+          const CoalescedTableOp& cop = by_table.at(tid);
+          if (cop.prebuilt_already_activated) {
+            // `Session::ExecuteDdl` owns invoking `ActivatePrebuiltReplica`
+            // directly upon commit return (which atomically replaces and
+            // detaches any prior replica via `RegisterReplica`).
+            continue;
+          }
+
+          for (uint64_t old_rid : cop.old_replica_ids) {
+            if (old_rid != cop.final_new_replica_id) {
+              raw_col_mgr->OnReplicaDisabledOrDropped(tid, old_rid);
+            }
+          }
+
+          if (cop.final_new_replica_id != 0) {
+            // Metadata-only DDL (e.g., O(1) `ADD/DROP COLUMN`) preserves the
+            // active replica without rotating `replica_id`: sync any same-txn
+            // DML events and advance `visible_ts` past `commit_ts` so
+            // immediate scans never stall on the DDL's `TableWriteTsTracker`
+            // timestamp.
+            if (auto existing = raw_col_mgr->GetReplica(tid);
+                existing != nullptr &&
+                existing->replica_id() == cop.final_new_replica_id) {
+              (void)raw_col_mgr->SyncTableNow(tid);
+              if (raw_txn_mgr == nullptr ||
+                  !raw_txn_mgr->HasTableWritesAfter(tid, commit_ts)) {
+                existing->AdvanceVisibleTs(commit_ts);
+              }
+              continue;
+            }
+
+            auto tbl_res = raw_catalog->GetTableById(tid);
+            if (tbl_res.ok() && tbl_res.value() != nullptr &&
+                tbl_res.value()->HasReadyColumnarReplica() &&
+                tbl_res.value()->columnar_replica->replica_id ==
+                    cop.final_new_replica_id) {
+              if (Status st = raw_col_mgr->OnReplicaCommitted(tbl_res.value());
+                  !st.ok()) {
+                spdlog::warn(
+                    "columnar_post_commit_activate_failed table_id={} "
+                    "replica_id={} msg=\"{}\"",
+                    tid, cop.final_new_replica_id, st.message());
+              }
+            }
+          }
+        }
+      });
   txn_manager->SetPostAbortCallback(
       [raw_catalog](uint64_t txn_id) { raw_catalog->OnTxnAborted(txn_id); });
 
   if (Status rec_st = columnar_manager->RecoverOnOpen(); !rec_st.ok()) {
     txn_manager->SetPostCommitMutationCallback(nullptr);
+    txn_manager->SetPostCommitColumnarDdlCallback(nullptr);
     txn_manager->SetPostAbortCallback(nullptr);
     catalog->SetColumnarDropCallback(nullptr);
     catalog->SetOldestActiveReadTsCallback(nullptr);

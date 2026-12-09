@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -95,6 +96,48 @@ Result<uint64_t> ExecuteCtasInsertInTxn(const BoundInsert& ins,
 }
 
 }  // namespace
+
+PrebuiltColumnarBackfill::~PrebuiltColumnarBackfill() noexcept {
+  if (cleanup_on_destroy) {
+    CleanupStagingDirNow();
+  }
+}
+
+PrebuiltColumnarBackfill::PrebuiltColumnarBackfill(
+    PrebuiltColumnarBackfill&& other) noexcept
+    : table_id(std::exchange(other.table_id, 0)),
+      new_replica_id(std::exchange(other.new_replica_id, 0)),
+      old_replica_id(std::exchange(other.old_replica_id, 0)),
+      backfill_read_ts(std::exchange(other.backfill_read_ts, 0)),
+      staging_dir(std::move(other.staging_dir)),
+      pre_backfill_sub(std::move(other.pre_backfill_sub)),
+      cleanup_on_destroy(std::exchange(other.cleanup_on_destroy, false)) {}
+
+PrebuiltColumnarBackfill& PrebuiltColumnarBackfill::operator=(
+    PrebuiltColumnarBackfill&& other) noexcept {
+  if (this != &other) {
+    if (cleanup_on_destroy) {
+      CleanupStagingDirNow();
+    }
+    table_id = std::exchange(other.table_id, 0);
+    new_replica_id = std::exchange(other.new_replica_id, 0);
+    old_replica_id = std::exchange(other.old_replica_id, 0);
+    backfill_read_ts = std::exchange(other.backfill_read_ts, 0);
+    staging_dir = std::move(other.staging_dir);
+    pre_backfill_sub = std::move(other.pre_backfill_sub);
+    cleanup_on_destroy = std::exchange(other.cleanup_on_destroy, false);
+  }
+  return *this;
+}
+
+void PrebuiltColumnarBackfill::CleanupStagingDirNow() noexcept {
+  cleanup_on_destroy = false;
+  if (staging_dir.empty()) {
+    return;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(staging_dir, ec);
+}
 
 Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
                                       const DdlContext& ctx) {

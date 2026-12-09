@@ -15,6 +15,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -25,6 +26,7 @@
 #include "common/value.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "txn/change_stream.hpp"
 
 namespace rocksql {
 
@@ -41,11 +43,42 @@ namespace ddl {
 // loops (`ALTER TABLE` validation/rewrites and `TRUNCATE`).
 inline constexpr uint64_t kDdlCancelCheckStride = 256;
 
+// Prebuilt online columnar replica staging state produced by autocommit
+// `ALTER TABLE ... SET/RESET (columnar_replica ...)`. Owns the pre-backfill
+// `ChangeStream::Subscription` and the staging `<data_dir>/columnar/r_<id>/`
+// directory:
+//   - If the DDL transaction fails or aborts prior to commit, the RAII
+//     destructor removes `staging_dir` immediately (zero orphan directories).
+//   - Once the autocommit DDL commits, `Session::ExecuteDdl` disarms cleanup
+//     and hands `pre_backfill_sub` to `ColumnarManager::ActivatePrebuiltReplica`.
+struct PrebuiltColumnarBackfill {
+  uint32_t table_id = 0;
+  uint64_t new_replica_id = 0;
+  uint64_t old_replica_id = 0;
+  uint64_t backfill_read_ts = 0;
+  std::string staging_dir;
+  ChangeStream::Subscription pre_backfill_sub;
+  bool cleanup_on_destroy = false;
+
+  PrebuiltColumnarBackfill() = default;
+  ~PrebuiltColumnarBackfill() noexcept;
+
+  PrebuiltColumnarBackfill(const PrebuiltColumnarBackfill&) = delete;
+  PrebuiltColumnarBackfill& operator=(const PrebuiltColumnarBackfill&) = delete;
+  PrebuiltColumnarBackfill(PrebuiltColumnarBackfill&& other) noexcept;
+  PrebuiltColumnarBackfill& operator=(
+      PrebuiltColumnarBackfill&& other) noexcept;
+
+  void DisarmCleanup() noexcept { cleanup_on_destroy = false; }
+  void CleanupStagingDirNow() noexcept;
+};
+
 // Narrow result returned by `ddl::ExecuteDdlStatement` and
 // `ddl::ExecuteAlterTableStatement` (wrapped into `QueryResult` by `Session`).
 struct DdlResult {
   std::string command_tag;
   uint64_t rows_affected = 0;
+  std::optional<PrebuiltColumnarBackfill> prebuilt_columnar_backfill;
 };
 
 // Narrow execution context supplied by `Session` to `src/ddl/` entry points.

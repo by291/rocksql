@@ -236,6 +236,15 @@ class TxnManager {
       const std::unordered_map<uint32_t, TableCommitStatsDelta>&)>;
   void SetPostCommitMutationCallback(PostCommitMutationCallback cb);
 
+  // Registers an optional post-commit callback receiving savepoint-survived
+  // `TxnDdlJournal::ColumnarReplicaDdlOp` events strictly AFTER
+  // `ReleaseOrHandoffLeader()` on durable DDL COMMIT (never inside the commit
+  // leader lock, never on ROLLBACK).
+  using PostCommitColumnarDdlCallback = std::function<void(
+      const std::vector<TxnDdlJournal::ColumnarReplicaDdlOp>&,
+      uint64_t commit_ts)>;
+  void SetPostCommitColumnarDdlCallback(PostCommitColumnarDdlCallback cb);
+
   // Registers an optional callback invoked strictly on `Abort()` and RAII
   // `~Transaction()` auto-abort when the transaction had staged `0x03`
   // metadata writes (`HasMetaWrites() == true`). Zero overhead on non-DDL
@@ -392,6 +401,7 @@ class TxnManager {
   std::function<Status(size_t chunk_idx)> large_txn_chunk_hook_;
   std::function<Status(size_t chunk_idx)> recovery_chunk_hook_;
   PostCommitMutationCallback post_commit_mutation_cb_;
+  PostCommitColumnarDdlCallback post_commit_columnar_ddl_cb_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
   // unregisters forgotten transactions and releases row locks without dangling

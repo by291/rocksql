@@ -129,6 +129,18 @@ class ColumnarManager {
   [[nodiscard]] Status OnReplicaCommitted(
       const std::shared_ptr<const TableCatalogEntry>& table);
 
+  // Pre-builds immutable `.pax` segments and atomic `manifest.pb` (`applied_ts
+  // = snapshot_ts`) into `<data_dir>/columnar/r_<replica_id>/` from a
+  // committed RocksDB snapshot at `snapshot_ts` for online non-blocking
+  // `ALTER TABLE SET (columnar_replica = on)` backfill. Uses
+  // `kOlapScanReadOptions`, tracks `COLUMNAR_CACHE` memory, yields
+  // cooperatively on `scheduler_`, honors `cancel_check`, and removes the
+  // partial staging directory on any error or cancellation.
+  [[nodiscard]] Status PrebuildReplicaSnapshotToDir(
+      const std::shared_ptr<const TableCatalogEntry>& table_with_spec,
+      uint64_t replica_id, uint64_t snapshot_ts,
+      const std::function<Status()>& cancel_check = nullptr);
+
   // Activates a replica whose initial `.pax` segments and `manifest.pb`
   // (`applied_ts = backfill_read_ts`) were already written by online non-
   // blocking `ALTER TABLE SET (columnar_replica = on)` backfill, draining

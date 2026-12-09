@@ -2330,6 +2330,18 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     slot.mark_rewritten = slot.mark_rewritten || eff.mark_rewritten;
   }
 
+  // Identify tables whose columnar replica is explicitly preserved without
+  // rotation (e.g., O(1) metadata-only `ADD/DROP COLUMN`): `ChangeStream` must
+  // keep capturing any same-txn DML writes on those tables because post-commit
+  // will NOT rebuild the replica from scratch.
+  std::unordered_map<uint32_t, bool> preserved_replica_by_tid;
+  for (const TxnDdlJournal::ColumnarReplicaDdlOp& op :
+       journal.columnar_replica_ops()) {
+    const bool is_preserve =
+        (op.new_replica_id != 0 && op.new_replica_id == op.old_replica_id);
+    preserved_replica_by_tid[op.table_id] = is_preserve;
+  }
+
   std::unordered_set<uint32_t> suppress_auto_analyze_tids =
       dropped_committed_table_ids;
   std::unordered_set<uint32_t> suppress_change_capture_tids;
@@ -2338,7 +2350,10 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
       suppress_auto_analyze_tids.insert(tid);
     }
     if (eff.mark_rewritten) {
-      suppress_change_capture_tids.insert(tid);
+      const auto pit = preserved_replica_by_tid.find(tid);
+      if (pit == preserved_replica_by_tid.end() || !pit->second) {
+        suppress_change_capture_tids.insert(tid);
+      }
     }
   }
 
@@ -2673,6 +2688,17 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
 
   ReleaseOrHandoffLeader();
 
+  if (!journal.columnar_replica_ops().empty()) {
+    PostCommitColumnarDdlCallback col_cb;
+    {
+      std::lock_guard<std::mutex> lock(test_hook_mu_);
+      col_cb = post_commit_columnar_ddl_cb_;
+    }
+    if (col_cb) {
+      col_cb(journal.columnar_replica_ops(), commit_ts);
+    }
+  }
+
   if (!staged.table_mutations.empty()) {
     PostCommitMutationCallback cb;
     {
@@ -2907,6 +2933,12 @@ void TxnManager::SetStartupRecoveryChunkHookForTest(
 void TxnManager::SetPostCommitMutationCallback(PostCommitMutationCallback cb) {
   std::lock_guard<std::mutex> lock(test_hook_mu_);
   post_commit_mutation_cb_ = std::move(cb);
+}
+
+void TxnManager::SetPostCommitColumnarDdlCallback(
+    PostCommitColumnarDdlCallback cb) {
+  std::lock_guard<std::mutex> lock(test_hook_mu_);
+  post_commit_columnar_ddl_cb_ = std::move(cb);
 }
 
 void TxnManager::SetPostAbortCallback(PostAbortCallback cb) {

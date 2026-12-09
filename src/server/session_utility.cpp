@@ -35,6 +35,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "columnar/columnar_manager.hpp"
 #include "common/status.hpp"
 #include "ddl/ddl_context.hpp"
 #include "ddl/ddl_executor.hpp"
@@ -131,11 +132,53 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
     return scope.Fail(body_res.status());
   }
 
+  ddl::DdlResult ddl_res = std::move(body_res).value();
+
   if (Status commit_st = scope.Commit(); !commit_st.ok()) {
+    // Any `ddl_res.prebuilt_columnar_backfill` RAII destructor immediately
+    // deletes `<data_dir>/columnar/r_<new_replica_id>/` on commit failure.
     return commit_st;
   }
 
-  return WrapDdlResult(std::move(body_res).value());
+  // Activate any prebuilt online columnar backfill strictly AFTER the DDL
+  // transaction committed and released the commit leader lock so the replica
+  // is `READY` immediately upon DDL return!
+  if (ddl_res.prebuilt_columnar_backfill.has_value() && db_ != nullptr &&
+      db_->columnar_manager() != nullptr && db_->catalog() != nullptr &&
+      db_->txn_manager() != nullptr) {
+    ddl::PrebuiltColumnarBackfill& pb = *ddl_res.prebuilt_columnar_backfill;
+    pb.DisarmCleanup();
+
+    auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
+    if (tbl_res.ok() && tbl_res.value() != nullptr &&
+        tbl_res.value()->HasReadyColumnarReplica() &&
+        tbl_res.value()->columnar_replica->replica_id == pb.new_replica_id) {
+      const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
+      Status act_st = db_->columnar_manager()->ActivatePrebuiltReplica(
+          tbl_res.value(), std::move(pb.pre_backfill_sub), pb.backfill_read_ts,
+          commit_ts);
+      if (!act_st.ok()) {
+        if (pb.old_replica_id != 0) {
+          db_->columnar_manager()->OnReplicaDisabledOrDropped(
+              pb.table_id, pb.old_replica_id);
+        }
+        spdlog::warn(
+            "columnar_activate_prebuilt_failed table_id={} replica_id={} "
+            "msg=\"{}\" falling_back_to_post_commit_build=true",
+            pb.table_id, pb.new_replica_id, act_st.message());
+        if (Status fb_st =
+                db_->columnar_manager()->OnReplicaCommitted(tbl_res.value());
+            !fb_st.ok()) {
+          spdlog::warn(
+              "columnar_fallback_build_failed table_id={} replica_id={} "
+              "msg=\"{}\"",
+              pb.table_id, pb.new_replica_id, fb_st.message());
+        }
+      }
+    }
+  }
+
+  return WrapDdlResult(std::move(ddl_res));
 }
 
 Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt,

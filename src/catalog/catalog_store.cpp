@@ -1957,6 +1957,20 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
   }
   new_entry.table_id = tid_res.value();
 
+  uint64_t allocated_columnar_rid = 0;
+  if (req.columnar_replica.has_value()) {
+    auto rid_res = AllocateColumnarReplicaId();
+    if (!rid_res.ok()) {
+      return rid_res.status();
+    }
+    allocated_columnar_rid = rid_res.value();
+    ColumnarReplicaSpec spec = *req.columnar_replica;
+    spec.replica_id = allocated_columnar_rid;
+    spec.state = ColumnarReplicaState::READY;
+    spec.auto_managed = false;
+    new_entry.columnar_replica = spec;
+  }
+
   // 1. Materialize inline/table `UNIQUE` constraint indexes.
   for (const CreateTableUniqueSpec& uq : req.unique_constraints) {
     if (uq.col_names.empty()) {
@@ -2195,6 +2209,12 @@ CatalogStore::CreateTableInTxn(const CreateTableRequest& req,
     return st;
   }
 
+  if (allocated_columnar_rid != 0) {
+    txn->ddl_journal().RecordColumnarReplicaOp(
+        new_entry.table_id, allocated_columnar_rid, /*old_replica_id=*/0,
+        /*prebuilt_already_activated=*/false);
+  }
+
   for (size_t i = 0; i < owned_sequences.size(); ++i) {
     if (Status st = txn->ApplyMetaPut(std::move(seq_pbs[i].first),
                                       std::move(seq_pbs[i].second));
@@ -2333,6 +2353,29 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
                                           dropped_committed_tid,
                                           std::move(deferred_columnar_ids));
   }
+
+  // Record post-commit replica detachment when either the active staged entry
+  // or the pre-existing committed entry carried a columnar replica.
+  const uint64_t target_rid =
+      target->columnar_replica.has_value()
+          ? target->columnar_replica->replica_id
+          : 0u;
+  uint64_t committed_rid = 0;
+  if (const auto cit = committed->tables_by_id.find(tid);
+      cit != committed->tables_by_id.end() && cit->second != nullptr &&
+      cit->second->columnar_replica.has_value()) {
+    committed_rid = cit->second->columnar_replica->replica_id;
+  }
+  if (committed_rid != 0) {
+    txn->ddl_journal().RecordColumnarReplicaOp(
+        tid, /*new_replica_id=*/0, committed_rid,
+        /*prebuilt_already_activated=*/false);
+  }
+  if (target_rid != 0 && target_rid != committed_rid) {
+    txn->ddl_journal().RecordColumnarReplicaOp(
+        tid, /*new_replica_id=*/0, target_rid,
+        /*prebuilt_already_activated=*/false);
+  }
   return Status::Ok();
 }
 
@@ -2387,15 +2430,34 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   }
   updated.RefreshEvolutionLayouts();
 
+  // Rotate `replica_id` alongside the fresh `storage_id` so post-commit
+  // initializes a clean empty replica paired with `new_storage_id`, while the
+  // retired pre-truncate replica directory is reclaimed via `DeferredDropQueue`
+  // once all older snapshots complete.
+  uint64_t old_replica_id = 0;
+  uint64_t new_replica_id = 0;
+  if (old_table->columnar_replica.has_value()) {
+    old_replica_id = old_table->columnar_replica->replica_id;
+    auto new_rid_res = AllocateColumnarReplicaId();
+    if (!new_rid_res.ok()) {
+      return new_rid_res.status();
+    }
+    new_replica_id = new_rid_res.value();
+    updated.columnar_replica->replica_id = new_replica_id;
+    updated.columnar_replica->state = ColumnarReplicaState::READY;
+  }
+
   // When `old_storage_id` is the committed physical generation on disk:
   //   1. Prune obsolete `storage_history` entries already below RocksDB's
   //      `FullHistoryTsLow()` GC watermark so `storage_history` stays bounded.
   //   2. Append `{old_storage_id, 0, pending_commit_ts_stamp = true}` (stamped
   //      to `effective_commit_ts` at COMMIT) so older `REPEATABLE READ`
   //      snapshots continue scanning `old_storage_id` cleanly.
-  //   3. Enqueue `[old_storage_id data + index ranges]` into `DeferredDropQueue`
-  //      so physical space is reclaimed once all older snapshots complete.
+  //   3. Enqueue `[old_storage_id data + index ranges]` (and committed
+  //      `old_replica_id`, if any) into `DeferredDropQueue` so physical space
+  //      is reclaimed once all older snapshots complete.
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
+  std::vector<uint64_t> deferred_columnar_ids;
   const auto cit = committed->tables_by_id.find(table_id);
   if (cit != committed->tables_by_id.end() && cit->second != nullptr &&
       cit->second->effective_storage_id() == old_storage_id) {
@@ -2417,6 +2479,11 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
         !st.ok()) {
       return st;
     }
+    if (cit->second->columnar_replica.has_value() &&
+        cit->second->columnar_replica->replica_id != 0) {
+      deferred_columnar_ids.push_back(
+          cit->second->columnar_replica->replica_id);
+    }
   }
 
   auto tbl_pb = catalog_detail::SerializeTableProto(updated);
@@ -2431,11 +2498,18 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   }
 
   txn->ddl_journal().RecordTableEpochMutation(
-      table_id, /*schema_mutated=*/true, /*replica_mutated=*/false);
+      table_id, /*schema_mutated=*/true,
+      /*replica_mutated=*/new_replica_id != 0);
 
-  if (!deferred_ranges.empty()) {
+  if (!deferred_ranges.empty() || !deferred_columnar_ids.empty()) {
     txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
-                                          /*dropped_committed_table_id=*/0);
+                                          /*dropped_committed_table_id=*/0,
+                                          std::move(deferred_columnar_ids));
+  }
+  if (new_replica_id != 0 || old_replica_id != 0) {
+    txn->ddl_journal().RecordColumnarReplicaOp(
+        table_id, new_replica_id, old_replica_id,
+        /*prebuilt_already_activated=*/false);
   }
   txn->ddl_journal().RecordDroppedTableDataPrefix(old_storage_id);
   txn->ddl_journal().RecordTableWriteEffect(table_id, /*clear_stats=*/true,
@@ -3155,6 +3229,29 @@ Status CatalogStore::StageTableMutationInTxn(
   txn->ddl_journal().RecordTableEpochMutation(
       tid, /*schema_mutated=*/!flags.replica_only,
       /*replica_mutated=*/flags.replica_only || replica_changed);
+
+  const uint64_t old_replica_id =
+      cur->columnar_replica.has_value() ? cur->columnar_replica->replica_id
+                                        : 0u;
+  const uint64_t new_replica_id =
+      updated->columnar_replica.has_value()
+          ? updated->columnar_replica->replica_id
+          : 0u;
+  if (old_replica_id != new_replica_id) {
+    txn->ddl_journal().RecordColumnarReplicaOp(
+        tid, new_replica_id, old_replica_id,
+        flags.prebuilt_columnar_replica_activated);
+  } else if (new_replica_id != 0 &&
+             (flags.clear_stats || flags.row_layout_rewritten)) {
+    // Metadata-only DDL (e.g., O(1) `ADD/DROP COLUMN`) preserves the live
+    // replica without rotating `replica_id`, but records a table write effect
+    // at `commit_ts`. Record a preserve op (`new == old`) so commit keeps
+    // `ChangeStream` capture enabled for any same-txn DML and advances
+    // `visible_ts` past `commit_ts` after `ReleaseOrHandoffLeader()`.
+    txn->ddl_journal().RecordColumnarReplicaOp(
+        tid, new_replica_id, old_replica_id,
+        /*prebuilt_already_activated=*/false);
+  }
 
   return Status::Ok();
 }

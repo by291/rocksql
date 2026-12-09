@@ -87,10 +87,9 @@ struct ReplicaSnapshot {
   uint64_t applied_ts = 0;
   uint64_t generation = 0;
   // Minimum MVCC `read_ts` safely servable by this snapshot. Advanced to
-  // `ev.commit_ts` whenever `ChangeOp::TRUNCATE` clears pre-truncate segments
-  // so older historical `REPEATABLE READ` / `SERIALIZABLE` transactions fall
-  // back cleanly to `RowStoreScanSession` instead of reading empty post-
-  // truncate segments.
+  // `ev.commit_ts` on `ChangeOp::TRUNCATE` and to `snapshot_ts` on full
+  // `RESYNC_REQUIRED` storage rebuilds so older historical `REPEATABLE READ` /
+  // `SERIALIZABLE` transactions fall back cleanly to `RowStoreScanSession`.
   uint64_t min_visible_snapshot_ts = 0;
 };
 
@@ -248,14 +247,18 @@ class ColumnarReplica {
 
   // Static helper building clean `.pax` segment(s) from a RocksDB `cf_data`
   // snapshot at `snapshot_ts` into `replica_dir`, writing atomic `manifest.pb`,
-  // and returning the opened `LiveSegment` vector.
+  // and returning the opened `LiveSegment` vector. Optional `scheduler` and
+  // `cancel_check` enable cooperative `L2_OLAP` yielding and statement
+  // cancellation during online `ALTER TABLE` backfill.
   [[nodiscard]] static Result<std::vector<std::shared_ptr<LiveSegment>>>
   BuildSnapshotSegmentsToDir(
       const std::shared_ptr<const TableCatalogEntry>& table,
       StorageAccess* storage, const std::string& replica_dir,
       uint64_t replica_id, uint64_t snapshot_ts, uint64_t* next_segment_id_io,
       uint64_t generation, RootMemoryPool* memory_pool,
-      const std::atomic<bool>* stop_flag = nullptr);
+      const std::atomic<bool>* stop_flag = nullptr,
+      CooperativeScheduler* scheduler = nullptr,
+      const std::function<Status()>& cancel_check = nullptr);
 
  private:
   [[nodiscard]] Status ApplyEventLocked(const ChangeEvent& ev);

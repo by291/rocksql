@@ -67,6 +67,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "columnar/columnar_manager.hpp"
 #include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -87,6 +88,7 @@
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -1120,6 +1122,27 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
   }
 
   PopulateNewConstraintFlags(old_tbl, new_tbl, flags);
+
+  // Rotate `replica_id` whenever a full-table rewrite mutates a table carrying
+  // a columnar replica: `flags->row_layout_rewritten` suppresses `ChangeStream`
+  // capture for the bulk rewrite so the ring never overflows, the retired
+  // `old_rid` is staged into `DeferredDropQueue`, and post-commit builds a
+  // fresh `.pax` replica from the rewritten committed table via
+  // `ColumnarManager::OnReplicaCommitted`.
+  if (old_tbl.columnar_replica.has_value() &&
+      new_tbl->columnar_replica.has_value()) {
+    const uint64_t old_rid = old_tbl.columnar_replica->replica_id;
+    auto new_rid_res = catalog->AllocateColumnarReplicaId();
+    if (!new_rid_res.ok()) {
+      return new_rid_res.status();
+    }
+    if (old_rid != 0) {
+      flags->retired_columnar_replica_ids.push_back(old_rid);
+    }
+    new_tbl->columnar_replica->replica_id = new_rid_res.value();
+    new_tbl->columnar_replica->state = ColumnarReplicaState::READY;
+  }
+
   return Status::Ok();
 }
 
@@ -3553,6 +3576,257 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   return Status::Ok();
 }
 
+// 13. `ALTER TABLE t SET (...)` / `ALTER TABLE t RESET (...)`
+//     Manages per-table native PAX columnar replica enablement, online
+//     reconfiguration, and disabling:
+//       - Strictly validates options via `Binder::BindTableStorageOptions`
+//         (`22023 INVALID_PARAMETER_VALUE` on unknown/invalid/out-of-range).
+//       - Rejects execution inside an explicit multi-statement transaction
+//         block (`25001 ACTIVE_SQL_TRANSACTION`).
+//       - Pure reloption enable/reconfigure runs non-blocking online backfill:
+//           1. Allocate fresh `new_replica_id` (retaining `old_replica_id`).
+//           2. Subscribe `pre_backfill_sub = change_stream->Subscribe({tid})`
+//              strictly BEFORE opening a fresh `REPEATABLE_READ READ_ONLY`
+//              snapshot txn (`backfill_txn`) so `OldestActiveReadTs` pins
+//              `FullHistoryTsLow() <= backfill_read_ts + 1`.
+//           3. Build immutable `.pax` segments + atomic `manifest.pb`
+//              (`applied_ts = backfill_read_ts`) via
+//              `ColumnarManager::PrebuildReplicaSnapshotToDir`, then close
+//              `backfill_txn`.
+//           4. Stage `columnar_replica` with `replica_only = true` (zero
+//              `schema_epoch` bump -> zero `40001` aborts on concurrent
+//              `REPEATABLE READ` OLTP writers!) and populate `*out_prebuilt`
+//              so `Session::ExecuteDdl` activates it immediately after commit
+//              (or deletes the staging dir on abort).
+//       - Mixed schema-altering + reloption `ALTER TABLE` (already holding
+//         `ACCESS_EXCLUSIVE` MDL) defers `.pax` construction to post-commit
+//         `ColumnarManager::OnReplicaCommitted` so the new replica reflects the
+//         post-DDL committed schema and rows.
+//       - Disable (`columnar_replica = off` / `RESET (columnar_replica)`)
+//         clears `columnar_replica` (`replica_only = true`), enqueues
+//         `old_replica_id` in `DeferredDropQueue`, and detaches on commit
+//         (clean no-op if already disabled).
+Status HandleSetOrResetRelOptions(
+    const TableCatalogEntry& cur, const ast::AlterTableAction& act,
+    const ddl::DdlContext& ctx, bool pure_reloptions_stmt,
+    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx,
+    std::optional<ddl::PrebuiltColumnarBackfill>* out_prebuilt) {
+  const bool is_reset =
+      (act.kind == ast::AlterTableActionKind::RESET_RELOPTIONS);
+
+  auto opts_res =
+      Binder::BindTableStorageOptions(act.storage_options, is_reset);
+  if (!opts_res.ok()) {
+    return opts_res.status();
+  }
+  const BoundTableStorageOptions& opts = opts_res.value();
+
+  if (ctx.in_explicit_txn) {
+    return Status::Error(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
+        "transaction block");
+  }
+
+  const bool currently_enabled = cur.columnar_replica.has_value();
+  const bool target_enabled = opts.columnar_replica.value_or(currently_enabled);
+
+  // Reject conflicting `SET (columnar_replica = off, columnar_compression = ...)`
+  // or configuring columnar parameters on a disabled table without enabling it.
+  if (!is_reset && !target_enabled &&
+      (opts.columnar_compression.has_value() ||
+       opts.columnar_row_group_rows.has_value())) {
+    if (opts.columnar_replica.has_value() && !*opts.columnar_replica) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "cannot set columnar_compression or columnar_row_group_rows while "
+          "disabling columnar_replica");
+    }
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "cannot configure columnar_compression or columnar_row_group_rows "
+        "when columnar_replica is disabled; specify columnar_replica = on");
+  }
+
+  // Case 1: Disable (or no-op when already disabled).
+  if (!target_enabled) {
+    if (!currently_enabled) {
+      return Status::Ok();
+    }
+
+    // If an earlier action in the same statement staged a prebuilt directory,
+    // clean it up immediately since the final state disables the replica.
+    if (out_prebuilt != nullptr && out_prebuilt->has_value()) {
+      (*out_prebuilt)->CleanupStagingDirNow();
+      out_prebuilt->reset();
+    }
+
+    const uint64_t old_rid = cur.columnar_replica->replica_id;
+    TableCatalogEntry updated = cur;
+    updated.columnar_replica.reset();
+
+    TableOverlayMutationFlags flags;
+    flags.replica_only = true;
+    if (old_rid != 0) {
+      flags.retired_columnar_replica_ids.push_back(old_rid);
+    }
+
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+            flags);
+        !st.ok()) {
+      return st;
+    }
+    return txn->CommitStatement();
+  }
+
+  // Case 2: Enable or Re-Configure.
+  const ColumnarCompression target_compression =
+      opts.columnar_compression.value_or(
+          currently_enabled ? cur.columnar_replica->compression
+                            : ColumnarCompression::ZSTD);
+  const uint32_t target_rg_rows =
+      opts.columnar_row_group_rows.value_or(
+          currently_enabled ? cur.columnar_replica->row_group_target_rows
+                            : 65536u);
+
+  if (currently_enabled &&
+      cur.columnar_replica->compression == target_compression &&
+      cur.columnar_replica->row_group_target_rows == target_rg_rows) {
+    return Status::Ok();
+  }
+
+  const uint64_t old_rid =
+      currently_enabled ? cur.columnar_replica->replica_id : 0u;
+  auto new_rid_res = catalog->AllocateColumnarReplicaId();
+  if (!new_rid_res.ok()) {
+    return new_rid_res.status();
+  }
+  const uint64_t new_rid = new_rid_res.value();
+
+  ColumnarReplicaSpec new_spec;
+  new_spec.replica_id = new_rid;
+  new_spec.state = ColumnarReplicaState::READY;
+  new_spec.row_group_target_rows = target_rg_rows;
+  new_spec.compression = target_compression;
+  new_spec.auto_managed = false;
+
+  TableCatalogEntry updated = cur;
+  updated.columnar_replica = new_spec;
+
+  // Determine whether we can perform non-blocking online backfill directly
+  // against a fresh `REPEATABLE_READ READ_ONLY` snapshot (pure reloptions
+  // statement with zero prior uncommitted schema/data mutations in `txn`).
+  const bool can_online_backfill =
+      pure_reloptions_stmt && !txn->HasMetaWrites() &&
+      !txn->HasCommittedDataWrites() && ctx.columnar_manager != nullptr &&
+      ctx.txn_mgr != nullptr && out_prebuilt != nullptr;
+
+  if (can_online_backfill) {
+    // 1. Subscribe `ChangeStream` strictly BEFORE opening `backfill_txn` so
+    //    `backfill_read_ts >= pre_backfill_sub.attached_visible_ts()`.
+    ChangeStream::Subscription pre_backfill_sub;
+    if (ChangeStream* cs = ctx.txn_mgr->change_stream(); cs != nullptr) {
+      pre_backfill_sub = cs->Subscribe({cur.table_id});
+    }
+
+    // 2. Open a fresh `REPEATABLE_READ READ_ONLY` snapshot transaction pinning
+    //    `OldestActiveReadTs <= backfill_read_ts` so RocksDB GC cannot advance
+    //    `FullHistoryTsLow()` past `backfill_read_ts + 1` during backfill.
+    std::unique_ptr<Transaction> backfill_txn = ctx.txn_mgr->Begin(
+        IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
+        /*deferrable=*/false, ctx.conn_id);
+    if (backfill_txn == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ALTER TABLE columnar backfill failed to open snapshot transaction");
+    }
+    const uint64_t backfill_read_ts = backfill_txn->read_ts();
+
+    struct BackfillTxnCloser {
+      TxnManager* mgr = nullptr;
+      std::unique_ptr<Transaction> txn;
+      void CloseNow() noexcept {
+        if (mgr != nullptr && txn != nullptr) {
+          mgr->Abort(txn.get());
+          txn.reset();
+        }
+      }
+      ~BackfillTxnCloser() noexcept { CloseNow(); }
+    } backfill_guard{ctx.txn_mgr, std::move(backfill_txn)};
+
+    // 3. Stream committed rows at `backfill_read_ts` into immutable `.pax`
+    //    segments + atomic `manifest.pb` under `<data_dir>/columnar/r_<new_rid>/`.
+    auto table_for_backfill = std::make_shared<const TableCatalogEntry>(updated);
+    std::function<Status()> cancel_check;
+    if (exec_ctx != nullptr) {
+      cancel_check = [exec_ctx]() { return exec_ctx->CheckCancelled(); };
+    }
+
+    if (Status build_st = ctx.columnar_manager->PrebuildReplicaSnapshotToDir(
+            table_for_backfill, new_rid, backfill_read_ts, cancel_check);
+        !build_st.ok()) {
+      return build_st;
+    }
+
+    // 4. Close `backfill_txn` cleanly now that `manifest.pb` is durably written.
+    backfill_guard.CloseNow();
+
+    ddl::PrebuiltColumnarBackfill prebuilt;
+    prebuilt.table_id = cur.table_id;
+    prebuilt.new_replica_id = new_rid;
+    prebuilt.old_replica_id = old_rid;
+    prebuilt.backfill_read_ts = backfill_read_ts;
+    prebuilt.staging_dir = ctx.columnar_manager->ReplicaDirPath(new_rid);
+    prebuilt.pre_backfill_sub = std::move(pre_backfill_sub);
+    prebuilt.cleanup_on_destroy = true;
+
+    TableOverlayMutationFlags flags;
+    flags.replica_only = true;
+    flags.prebuilt_columnar_replica_activated = true;
+    if (old_rid != 0) {
+      flags.retired_columnar_replica_ids.push_back(old_rid);
+    }
+
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::move(table_for_backfill), flags);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = txn->CommitStatement(); !st.ok()) {
+      return st;
+    }
+
+    *out_prebuilt = std::move(prebuilt);
+    return Status::Ok();
+  }
+
+  // Fallback path (mixed schema+reloption `ALTER TABLE` under
+  // `ACCESS_EXCLUSIVE` or repeated reloptions actions in one statement): clean
+  // up any superseded prebuilt staging dir and let post-commit
+  // `ColumnarManager::OnReplicaCommitted` build the replica once from the
+  // final committed schema and rows.
+  if (out_prebuilt != nullptr && out_prebuilt->has_value()) {
+    (*out_prebuilt)->CleanupStagingDirNow();
+    out_prebuilt->reset();
+  }
+
+  TableOverlayMutationFlags flags;
+  flags.replica_only = pure_reloptions_stmt;
+  flags.prebuilt_columnar_replica_activated = false;
+  if (old_rid != 0) {
+    flags.retired_columnar_replica_ids.push_back(old_rid);
+  }
+
+  if (Status st = catalog->StageTableMutationInTxn(
+          txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+          flags);
+      !st.ok()) {
+    return st;
+  }
+  return txn->CommitStatement();
+}
+
 }  // namespace
 
 // =============================================================================
@@ -3625,6 +3899,16 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
   const uint32_t target_tid = initial_tbl->table_id;
   std::string current_table_name = initial_tbl->table_name;
 
+  bool pure_reloptions_stmt = !stmt.actions.empty();
+  for (const ast::AlterTableAction& act : stmt.actions) {
+    if (act.kind != ast::AlterTableActionKind::SET_RELOPTIONS &&
+        act.kind != ast::AlterTableActionKind::RESET_RELOPTIONS) {
+      pure_reloptions_stmt = false;
+      break;
+    }
+  }
+  std::optional<PrebuiltColumnarBackfill> prebuilt_backfill;
+
   for (const ast::AlterTableAction& act : stmt.actions) {
     if (Status st = effective_ctx.CheckCancelled(); !st.ok()) {
       return st;
@@ -3692,6 +3976,13 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
       case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
         act_st = HandleAlterColumnType(cur, act, catalog, txn, &effective_ctx);
         break;
+
+      case ast::AlterTableActionKind::SET_RELOPTIONS:
+      case ast::AlterTableActionKind::RESET_RELOPTIONS:
+        act_st = HandleSetOrResetRelOptions(cur, act, ctx, pure_reloptions_stmt,
+                                            catalog, txn, &effective_ctx,
+                                            &prebuilt_backfill);
+        break;
     }
 
     if (!act_st.ok()) {
@@ -3699,7 +3990,10 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     }
   }
 
-  return DdlResult{.command_tag = "ALTER TABLE"};
+  DdlResult res;
+  res.command_tag = "ALTER TABLE";
+  res.prebuilt_columnar_backfill = std::move(prebuilt_backfill);
+  return res;
 }
 
 }  // namespace ddl

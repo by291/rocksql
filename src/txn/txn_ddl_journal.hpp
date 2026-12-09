@@ -99,6 +99,18 @@ class TxnDdlJournal {
     bool altered_committed_without_restart = false;
   };
 
+  // Post-commit columnar replica lifecycle event staged by DDL (`CREATE TABLE
+  // ... WITH (columnar_replica = on)`, `ALTER TABLE SET/RESET`, full-table
+  // rewrites, `TRUNCATE`, `DROP TABLE`). Unwound automatically across
+  // `ROLLBACK TO SAVEPOINT` and delivered strictly AFTER
+  // `ReleaseOrHandoffLeader()` on transaction COMMIT (never on ROLLBACK).
+  struct ColumnarReplicaDdlOp {
+    uint32_t table_id = 0;
+    uint64_t new_replica_id = 0;
+    uint64_t old_replica_id = 0;
+    bool prebuilt_already_activated = false;
+  };
+
   TxnDdlJournal() = default;
 
   // Returns true iff no rollbackable DDL side effects and no staged `_rowid`
@@ -107,7 +119,7 @@ class TxnDdlJournal {
     return deferred_drops_.empty() && dropped_data_prefixes_.empty() &&
            table_write_effects_.empty() && table_epoch_mutations_.empty() &&
            truncated_table_ids_.empty() && staged_seq_runtimes_.empty() &&
-           staged_rowid_next_.empty();
+           columnar_replica_ops_.empty() && staged_rowid_next_.empty();
   }
 
   // --- Recording Mutators --------------------------------------------------
@@ -265,6 +277,22 @@ class TxnDdlJournal {
     });
   }
 
+  // Records a savepoint-rollbackable post-commit columnar replica lifecycle
+  // transition for `table_id`.
+  void RecordColumnarReplicaOp(uint32_t table_id, uint64_t new_replica_id,
+                               uint64_t old_replica_id,
+                               bool prebuilt_already_activated = false) {
+    if (table_id == 0 || (new_replica_id == 0 && old_replica_id == 0)) {
+      return;
+    }
+    columnar_replica_ops_.push_back(ColumnarReplicaDdlOp{
+        table_id,
+        new_replica_id,
+        old_replica_id,
+        prebuilt_already_activated,
+    });
+  }
+
   // Allocates and advances the staged monotonic `_rowid` counter for an
   // uncommitted keyless table created in this transaction. Not rewound by
   // `ROLLBACK TO SAVEPOINT`; filtered to surviving `table_id`s on COMMIT.
@@ -382,6 +410,11 @@ class TxnDdlJournal {
     return staged_seq_runtimes_;
   }
 
+  [[nodiscard]] const std::vector<ColumnarReplicaDdlOp>& columnar_replica_ops()
+      const noexcept {
+    return columnar_replica_ops_;
+  }
+
   [[nodiscard]] const std::vector<std::pair<uint32_t, int64_t>>&
   staged_rowid_next() const noexcept {
     return staged_rowid_next_;
@@ -397,6 +430,7 @@ class TxnDdlJournal {
         table_epoch_mutations_.size(),
         truncated_table_ids_.size(),
         staged_seq_runtimes_.size(),
+        columnar_replica_ops_.size(),
     });
   }
 
@@ -411,6 +445,7 @@ class TxnDdlJournal {
     table_epoch_mutations_.resize(wm.table_epoch_mutations_len);
     truncated_table_ids_.resize(wm.truncated_tables_len);
     staged_seq_runtimes_.resize(wm.seq_runtimes_len);
+    columnar_replica_ops_.resize(wm.columnar_replica_ops_len);
     // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
     // inner savepoints created after it.
     savepoints_.resize(sp_idx + 1);
@@ -430,6 +465,7 @@ class TxnDdlJournal {
     table_epoch_mutations_.clear();
     truncated_table_ids_.clear();
     staged_seq_runtimes_.clear();
+    columnar_replica_ops_.clear();
     staged_rowid_next_.clear();
     savepoints_.clear();
   }
@@ -442,6 +478,7 @@ class TxnDdlJournal {
     size_t table_epoch_mutations_len = 0;
     size_t truncated_tables_len = 0;
     size_t seq_runtimes_len = 0;
+    size_t columnar_replica_ops_len = 0;
   };
 
   std::vector<DeferredDropOp> deferred_drops_;
@@ -450,6 +487,7 @@ class TxnDdlJournal {
   std::vector<TableEpochMutation> table_epoch_mutations_;
   std::vector<uint32_t> truncated_table_ids_;
   std::vector<StagedSeqRuntime> staged_seq_runtimes_;
+  std::vector<ColumnarReplicaDdlOp> columnar_replica_ops_;
   std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;
   std::vector<Watermark> savepoints_;
 };
