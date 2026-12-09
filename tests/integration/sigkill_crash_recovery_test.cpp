@@ -46,6 +46,13 @@
 //      Spills >= 2 `.spill` files under an active uncommitted transaction then
 //      receives `SIGKILL`, verifying orphaned `.spill` files remain on disk
 //      immediately after crash and are 100% removed on `Database::Open()`.
+//   7. SigkillMidColumnarWritesAndFlushZeroWalRecovery:
+//      Creates a columnar-replica table (`sync_wal = true`), flushes batch 1
+//      via `VACUUM`, streams concurrent OLTP `INSERT`/`UPDATE`/`DELETE` commits
+//      alongside concurrent `VACUUM` flushes, delivers `SIGKILL` mid-flight,
+//      and verifies zero data loss, zero `.tmp` leftovers, clean Zero-WAL tail
+//      replay, bit-for-bit RowStore vs `ColumnarScan` parity, and `READY` /
+//      `lag_ts = 0` telemetry on reopen.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -73,6 +80,7 @@ extern char** environ;
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -88,6 +96,8 @@ extern char** environ;
 
 #include "catalog/catalog.hpp"
 #include "catalog/deferred_drop_queue.hpp"
+#include "columnar/columnar_manager.hpp"
+#include "columnar/columnar_manifest.hpp"
 #include "common/config.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/status.hpp"
@@ -1658,4 +1668,423 @@ TEST(SigkillCrashRecoveryTest, SigkillOrphanedSpillFilesCleanedUpOnReopen) {
 
   auto sess = db->CreateSession();
   EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM spill_t"), 0);
+}
+
+// =============================================================================
+// Scenario 7: Mid-OLTP-Write + Active Columnar Flush `SIGKILL` & Zero-WAL
+//             Tail Replay Recovery (`manifest.pb` + RocksDB UDT Delta Replay)
+// =============================================================================
+
+namespace {
+
+struct CommittedColumnarOp {
+  // 0 = batch-1 flushed & ready, 1 = INSERT, 2 = UPDATE, 3 = DELETE
+  int32_t kind = 0;
+  int32_t target_id = 0;
+  int64_t val = 0;
+};
+
+size_t CountTmpFilesRecursive(const std::filesystem::path& root) {
+  std::error_code ec;
+  if (!std::filesystem::exists(root, ec) ||
+      !std::filesystem::is_directory(root, ec)) {
+    return 0;
+  }
+  size_t count = 0;
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root, ec)) {
+    if (ec || !entry.is_regular_file(ec)) {
+      continue;
+    }
+    const std::string name = entry.path().filename().string();
+    if (name.find(".tmp") != std::string::npos) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void ExpectColVsRowParity(Session* sess, std::string_view sql) {
+  MustExecOne(sess, "SET enable_columnar_scan = on");
+  QueryResult col_qr = MustExecOne(sess, sql);
+
+  MustExecOne(sess, "SET enable_columnar_scan = off");
+  QueryResult row_qr = MustExecOne(sess, sql);
+
+  MustExecOne(sess, "SET enable_columnar_scan = on");
+
+  ASSERT_EQ(col_qr.rows.size(), row_qr.rows.size()) << sql;
+  for (size_t r = 0; r < col_qr.rows.size(); ++r) {
+    ASSERT_EQ(col_qr.rows[r].size(), row_qr.rows[r].size()) << sql;
+    for (size_t c = 0; c < col_qr.rows[r].size(); ++c) {
+      EXPECT_EQ(col_qr.rows[r][c], row_qr.rows[r][c])
+          << sql << " row=" << r << " col=" << c;
+    }
+  }
+}
+
+}  // namespace
+
+TEST(SigkillCrashRecoveryTest,
+     SigkillMidColumnarWritesAndFlushZeroWalRecovery) {
+  constexpr int kBatch1Rows = 1200;
+
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.auto_analyze_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S7 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+
+    {
+      auto admin = db->CreateSession();
+      ChildMustExec(
+          admin.get(),
+          "CREATE TABLE col_crash ("
+          "  id INT PRIMARY KEY,"
+          "  grp INT NOT NULL,"
+          "  val BIGINT NOT NULL,"
+          "  p1 TEXT NOT NULL, p2 TEXT NOT NULL, p3 TEXT NOT NULL,"
+          "  p4 TEXT NOT NULL, p5 TEXT NOT NULL, p6 TEXT NOT NULL"
+          ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+          "        columnar_row_group_rows = 1024)");
+
+      // Seed Batch 1 (`id = 1..1200`, `val = id * 10`) and flush to immutable
+      // `.pax` + `manifest.pb` via `VACUUM` to establish a durable checkpoint.
+      ChildMustExec(
+          admin.get(),
+          "INSERT INTO col_crash "
+          "SELECT g, g % 16, CAST(g AS BIGINT) * 10, "
+          "  repeat('a', 80), repeat('b', 80), repeat('c', 80), "
+          "  repeat('d', 80), repeat('e', 80), repeat('f', 80) "
+          "FROM generate_series(1, " +
+              std::to_string(kBatch1Rows) + ") AS g");
+      ChildMustExec(admin.get(), "ANALYZE col_crash");
+      auto vac_st = db->RunVacuum();
+      if (!vac_st.ok()) {
+        ChildFail("S7 Batch1 RunVacuum", vac_st.status().message());
+      }
+
+      // Plant a stray `.tmp` artifact inside the replica directory so reopen
+      // deterministically exercises crash-time `.tmp` cleanup in addition to
+      // any live mid-flush temp files.
+      auto tbl_res = db->catalog()->GetTable("public", "col_crash");
+      if (!tbl_res.ok() || !tbl_res.value()->columnar_replica.has_value()) {
+        ChildFail("S7 catalog lookup", "col_crash replica missing");
+      }
+      const std::filesystem::path stray_tmp =
+          std::filesystem::path(db->columnar_manager()->ReplicaDirPath(
+              tbl_res.value()->columnar_replica->replica_id)) /
+          "interrupted_flush.tmp";
+      {
+        std::ofstream ofs(stray_tmp, std::ios::binary | std::ios::trunc);
+        ofs << "partial-uncommitted-flush";
+      }
+    }
+
+    // Notify parent that Batch 1 + initial `VACUUM` checkpoint is on disk.
+    const CommittedColumnarOp ready_marker{0, kBatch1Rows, 0};
+    if (!WriteAll(child_ctx.pipe_fd, &ready_marker, sizeof(ready_marker))) {
+      ChildFail("S7 ready pipe write", "failed sending ready marker");
+    }
+
+    std::atomic<bool> pipe_broken{false};
+    std::mutex pipe_mu;
+
+    // Writer 0: Disjoint committed `INSERT`s (`id >= 2001`).
+    std::thread inserter([&]() {
+      auto sess = db->CreateSession();
+      for (int id = 2001; !pipe_broken.load(std::memory_order_acquire); ++id) {
+        const int64_t val = static_cast<int64_t>(id) * 100;
+        auto res = sess->Execute(
+            "INSERT INTO col_crash VALUES (" + std::to_string(id) + ", " +
+            std::to_string(id % 16) + ", " + std::to_string(val) +
+            ", repeat('i', 80), repeat('i', 80), repeat('i', 80), "
+            "repeat('i', 80), repeat('i', 80), repeat('i', 80))");
+        if (!res.ok()) {
+          ChildFail("S7 INSERT", res.status().message());
+        }
+        const CommittedColumnarOp op{1, id, val};
+        std::lock_guard<std::mutex> lk(pipe_mu);
+        if (!WriteAll(child_ctx.pipe_fd, &op, sizeof(op))) {
+          pipe_broken.store(true, std::memory_order_release);
+          return;
+        }
+      }
+    });
+
+    // Writer 1: Disjoint monotonic `UPDATE`s (`id` in `[1, 200]`, adding `+10`
+    // each commit so durability is strictly monotonic per PK).
+    std::thread updater([&]() {
+      auto sess = db->CreateSession();
+      std::vector<int64_t> cur_vals(201, 0);
+      for (int id = 1; id <= 200; ++id) {
+        cur_vals[id] = static_cast<int64_t>(id) * 10;
+      }
+      for (int step = 0; !pipe_broken.load(std::memory_order_acquire); ++step) {
+        const int id = 1 + (step % 200);
+        const int64_t next_val = cur_vals[id] + 10;
+        auto res = sess->Execute("UPDATE col_crash SET val = " +
+                                 std::to_string(next_val) +
+                                 " WHERE id = " + std::to_string(id));
+        if (!res.ok()) {
+          ChildFail("S7 UPDATE", res.status().message());
+        }
+        cur_vals[id] = next_val;
+        const CommittedColumnarOp op{2, id, next_val};
+        std::lock_guard<std::mutex> lk(pipe_mu);
+        if (!WriteAll(child_ctx.pipe_fd, &op, sizeof(op))) {
+          pipe_broken.store(true, std::memory_order_release);
+          return;
+        }
+      }
+    });
+
+    // Writer 2: Disjoint `DELETE`s (`id` in `[501, 900]`).
+    std::thread deleter([&]() {
+      auto sess = db->CreateSession();
+      for (int id = 501;
+           id <= 900 && !pipe_broken.load(std::memory_order_acquire); ++id) {
+        auto res =
+            sess->Execute("DELETE FROM col_crash WHERE id = " + std::to_string(id));
+        if (!res.ok()) {
+          ChildFail("S7 DELETE", res.status().message());
+        }
+        const CommittedColumnarOp op{3, id, 0};
+        std::lock_guard<std::mutex> lk(pipe_mu);
+        if (!WriteAll(child_ctx.pipe_fd, &op, sizeof(op))) {
+          pipe_broken.store(true, std::memory_order_release);
+          return;
+        }
+      }
+      while (!pipe_broken.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    });
+
+    // Background `VACUUM` / columnar flush & compaction thread running
+    // concurrently so `SIGKILL` hits active flush / manifest swap traffic.
+    std::thread vacuum_flusher([&]() {
+      while (!pipe_broken.load(std::memory_order_acquire)) {
+        (void)db->RunVacuum();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+    });
+
+    inserter.join();
+    updater.join();
+    deleter.join();
+    vacuum_flusher.join();
+    ::_exit(0);
+  }
+
+  // --- Parent Process --------------------------------------------------------
+  ScopedTempDir tmp("rocksql_sigkill_s7_columnar_recovery");
+
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillMidColumnarWritesAndFlushZeroWalRecovery",
+                          tmp.path, "run"));
+
+  // Wait for Batch 1 + initial `VACUUM` flush ready marker.
+  CommittedColumnarOp ready{};
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
+            PipeReadStatus::OK);
+  ASSERT_EQ(ready.kind, 0);
+  ASSERT_EQ(ready.target_id, kBatch1Rows);
+
+  // Stream committed OLTP ops until all 3 DML kinds (`INSERT`, `UPDATE`,
+  // `DELETE`) have logged meaningful committed traffic, then deliver `SIGKILL`
+  // mid-flight!
+  std::map<int32_t, int64_t> acked_inserts;
+  std::map<int32_t, int64_t> acked_updates;
+  std::set<int32_t> acked_deletes;
+  size_t total_inserts = 0;
+  size_t total_updates = 0;
+  size_t total_deletes = 0;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (total_inserts < 15u || total_updates < 15u || total_deletes < 15u) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "Timed out waiting for concurrent columnar OLTP ops: ins="
+        << total_inserts << " upd=" << total_updates
+        << " del=" << total_deletes;
+
+    CommittedColumnarOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 5000);
+    ASSERT_EQ(st, PipeReadStatus::OK);
+    if (op.kind == 1) {
+      acked_inserts[op.target_id] = op.val;
+      ++total_inserts;
+    } else if (op.kind == 2) {
+      acked_updates[op.target_id] = std::max(acked_updates[op.target_id], op.val);
+      ++total_updates;
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.target_id);
+      ++total_deletes;
+    }
+  }
+
+  // Deliver real `SIGKILL` mid-flight while writers + `VACUUM` flusher are live!
+  child.SendSigkill();
+
+  // Drain any remaining already-written records from the kernel pipe buffer.
+  for (;;) {
+    CommittedColumnarOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 2000);
+    if (st != PipeReadStatus::OK) {
+      break;
+    }
+    if (op.kind == 1) {
+      acked_inserts[op.target_id] = op.val;
+    } else if (op.kind == 2) {
+      acked_updates[op.target_id] = std::max(acked_updates[op.target_id], op.val);
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.target_id);
+    }
+  }
+
+  child.ExpectDiedFromSigkill();
+
+  // Verify `.tmp` file exists on disk right after `SIGKILL` (proving unclean
+  // crash without destructors), and confirm durable `manifest.pb` survived
+  // intact across `SIGKILL`.
+  const std::filesystem::path columnar_dir = tmp.path / "columnar";
+  ASSERT_GE(CountTmpFilesRecursive(columnar_dir), 1u);
+
+  ColumnarManifest pre_open_manifest;
+  const Status pre_load_st = ColumnarManifest::Load(
+      (columnar_dir / "r_1").string(), &pre_open_manifest);
+  ASSERT_TRUE(pre_load_st.ok()) << pre_load_st.message();
+  ASSERT_GT(pre_open_manifest.applied_ts, 0u);
+  ASSERT_FALSE(pre_open_manifest.segments.empty());
+
+  // --- Restart Database on Same `data_dir` (Zero-WAL Recovery) ---------------
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // Verify RocksDB's `full_history_ts_low` stayed <= `pre_open_manifest.applied_ts + 1`
+  // so `RecoverOnOpen()` took the Zero-WAL `(applied_ts, recovered_ts]` tail
+  // replay path rather than discarding durable segments!
+  EXPECT_GE(pre_open_manifest.applied_ts + 1, db->engine()->FullHistoryTsLow());
+
+  // 1. Zero leftover `.tmp` files after `RecoverOnOpen()`.
+  EXPECT_EQ(CountTmpFilesRecursive(columnar_dir), 0u);
+
+  auto sess = db->CreateSession();
+
+  // 2. Verify `pg_catalog.rocksql_columnar_replicas` reports `READY` with
+  //    `lag_ts == 0` immediately after Zero-WAL recovery!
+  const int64_t row_count_rowstore = [&]() {
+    MustExecOne(sess.get(), "SET enable_columnar_scan = off");
+    const int64_t n =
+        QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM col_crash");
+    MustExecOne(sess.get(), "SET enable_columnar_scan = on");
+    return n;
+  }();
+
+  QueryResult tel = MustExecOne(
+      sess.get(),
+      "SELECT state, applied_ts, visible_ts, lag_ts, live_rows, delta_rows "
+      "FROM pg_catalog.rocksql_columnar_replicas "
+      "WHERE table_name = 'col_crash'");
+  ASSERT_EQ(tel.rows.size(), 1u);
+  EXPECT_EQ(tel.rows[0][0].GetText(), "READY");
+  EXPECT_GT(tel.rows[0][1].GetInt8(), 0);
+  EXPECT_EQ(tel.rows[0][1].GetInt8(), tel.rows[0][2].GetInt8());
+  EXPECT_EQ(tel.rows[0][3].GetInt8(), 0);  // lag_ts == 0
+  EXPECT_EQ(tel.rows[0][4].GetInt8(), row_count_rowstore);
+  EXPECT_EQ(tel.rows[0][5].GetInt8(), 0);  // delta_rows == 0 after recovery flush
+
+  // 3. Verify `EXPLAIN` selects `ColumnarScan` and bit-for-bit identical SQL
+  //    results between `enable_columnar_scan = on` and `off`!
+  QueryResult ex_qr = MustExecOne(
+      sess.get(),
+      "EXPLAIN SELECT grp, COUNT(*), SUM(val) FROM col_crash "
+      "WHERE grp BETWEEN 2 AND 10 GROUP BY grp ORDER BY grp");
+  std::string ex_text;
+  for (const auto& row : ex_qr.rows) {
+    ex_text += row[0].ToPgText() + "\n";
+  }
+  EXPECT_NE(ex_text.find("ColumnarScan on col_crash [columnar_replica]"),
+            std::string::npos)
+      << ex_text;
+
+  ExpectColVsRowParity(sess.get(), "SELECT id, grp, val FROM col_crash ORDER BY id");
+  ExpectColVsRowParity(
+      sess.get(), "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM col_crash");
+  ExpectColVsRowParity(
+      sess.get(),
+      "SELECT grp, COUNT(*), SUM(val) FROM col_crash "
+      "WHERE grp BETWEEN 2 AND 10 GROUP BY grp ORDER BY grp");
+
+  // 4. Verify zero committed data loss across every acknowledged INSERT,
+  //    UPDATE, DELETE, and untouched Batch-1 row!
+  QueryResult all_rows =
+      MustExecOne(sess.get(), "SELECT id, val FROM col_crash ORDER BY id");
+  std::map<int32_t, int64_t> recovered_map;
+  for (const auto& r : all_rows.rows) {
+    recovered_map[r[0].GetInt4()] = r[1].GetInt8();
+  }
+
+  for (const auto& [id, val] : acked_inserts) {
+    auto it = recovered_map.find(id);
+    ASSERT_NE(it, recovered_map.end()) << "Lost acknowledged INSERT id=" << id;
+    EXPECT_EQ(it->second, val) << "Value mismatch for INSERT id=" << id;
+  }
+
+  for (const auto& [id, min_val] : acked_updates) {
+    auto it = recovered_map.find(id);
+    ASSERT_NE(it, recovered_map.end()) << "Missing updated id=" << id;
+    EXPECT_GE(it->second, min_val)
+        << "Lost acknowledged UPDATE for id=" << id << " expected>=" << min_val
+        << " actual=" << it->second;
+  }
+
+  for (int32_t id : acked_deletes) {
+    EXPECT_EQ(recovered_map.find(id), recovered_map.end())
+        << "Resurrected acknowledged DELETE id=" << id;
+  }
+
+  // Untouched Batch-1 rows (`201..500` and `1001..1200`) must stay intact.
+  for (int32_t id = 201; id <= 500; ++id) {
+    auto it = recovered_map.find(id);
+    ASSERT_NE(it, recovered_map.end()) << "Missing Batch-1 id=" << id;
+    EXPECT_EQ(it->second, static_cast<int64_t>(id) * 10);
+  }
+  for (int32_t id = 1001; id <= 1200; ++id) {
+    auto it = recovered_map.find(id);
+    ASSERT_NE(it, recovered_map.end()) << "Missing Batch-1 id=" << id;
+    EXPECT_EQ(it->second, static_cast<int64_t>(id) * 10);
+  }
+
+  // 5. Verify post-recovery live DML continues syncing with exact parity!
+  MustExecOne(sess.get(),
+              "INSERT INTO col_crash VALUES (999999, 5, 424242, "
+              "repeat('p', 80), repeat('p', 80), repeat('p', 80), "
+              "repeat('p', 80), repeat('p', 80), repeat('p', 80))");
+  MustExecOne(sess.get(), "UPDATE col_crash SET val = val + 7 WHERE id = 201");
+  MustExecOne(sess.get(), "DELETE FROM col_crash WHERE id = 202");
+  ExpectColVsRowParity(
+      sess.get(),
+      "SELECT grp, COUNT(*), SUM(val) FROM col_crash GROUP BY grp ORDER BY grp");
+  ExpectColVsRowParity(sess.get(),
+                       "SELECT id, val FROM col_crash "
+                       "WHERE id IN (201, 202, 999999) ORDER BY id");
 }

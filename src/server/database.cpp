@@ -811,15 +811,25 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // never pins RocksDB GC indefinitely; if RocksDB advances past
   // `applied_ts + 1`, `RecoverOnOpen()` detects the gap and rebuilds cleanly).
   uint64_t safe_gc_ts = oldest_active_read_ts;
+  uint64_t max_columnar_gc_ts_low = std::numeric_limits<uint64_t>::max();
   if (columnar_manager_ != nullptr) {
     const uint64_t min_applied = columnar_manager_->MinDurableAppliedTs();
-    if (min_applied < safe_gc_ts) {
+    if (min_applied < std::numeric_limits<uint64_t>::max()) {
       constexpr uint64_t kColumnarGcLagGuardTs = 100'000;
       const uint64_t min_allowed_gc_ts =
           (oldest_active_read_ts > kColumnarGcLagGuardTs)
               ? (oldest_active_read_ts - kColumnarGcLagGuardTs)
               : 0u;
-      safe_gc_ts = std::max(min_applied, min_allowed_gc_ts);
+      if (min_applied < safe_gc_ts) {
+        safe_gc_ts = std::max(min_applied, min_allowed_gc_ts);
+      }
+      // `RecoverOnOpen()` performs Zero-WAL incremental tail replay whenever
+      // `applied_ts + 1 >= full_history_ts_low`. Cap the final `gc_ts_low`
+      // after `TryAdvanceIdleWatermarkForGc()` so concurrent OLTP commits
+      // advancing `VisibleTs()` mid-`VACUUM` cannot push `full_history_ts_low`
+      // past `min_applied + 1` (while still permitting idle `+1` reclamation
+      // and honoring the `kColumnarGcLagGuardTs` staleness escape valve).
+      max_columnar_gc_ts_low = std::max(min_applied + 1, min_allowed_gc_ts);
     }
   }
 
@@ -890,9 +900,12 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // Because RocksDB's `full_history_ts_low` drops entries strictly `< ts_low`,
   // advance the idle watermark by +1 when no active transaction pins
   // `safe_gc_ts` so tombstones and deferred-drop `DeleteRange`s written at
-  // `ts == safe_gc_ts` are eligible for reclamation immediately.
-  const uint64_t gc_ts_low = txn_manager_->TryAdvanceIdleWatermarkForGc(
-      safe_gc_ts, /*force_bump=*/!reclaim.ranges.empty());
+  // `ts == safe_gc_ts` are eligible for reclamation immediately. Clamp to
+  // `max_columnar_gc_ts_low` so concurrent commits never outrun `applied_ts + 1`.
+  const uint64_t gc_ts_low = std::min(
+      txn_manager_->TryAdvanceIdleWatermarkForGc(
+          safe_gc_ts, /*force_bump=*/!reclaim.ranges.empty()),
+      max_columnar_gc_ts_low);
 
   // Two-mode smart GC:
   //   - `"background"`: advance `full_history_ts_low` ONLY (organic rate-
