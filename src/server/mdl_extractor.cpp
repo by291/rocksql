@@ -368,8 +368,25 @@ class MdlCollector {
         // target table lives in a downstream `search_path` schema).
         const std::string target_schema =
             ResolveLookupSchema(s.schema_name, s.table_name);
+
+        // Pure reloption `ALTER TABLE ... SET/RESET (...)` acquires
+        // `SHARE_UPDATE_EXCLUSIVE` so concurrent OLTP reads (`ACCESS_SHARE`)
+        // and writes (`ROW_EXCLUSIVE`) continue unobstructed during online
+        // columnar backfill. Any mixed schema-altering action escalates to
+        // `EXCLUSIVE` (`ACCESS_EXCLUSIVE`).
+        bool pure_reloptions = !s.actions.empty();
+        for (const ast::AlterTableAction& act : s.actions) {
+          if (act.kind != ast::AlterTableActionKind::SET_RELOPTIONS &&
+              act.kind != ast::AlterTableActionKind::RESET_RELOPTIONS) {
+            pure_reloptions = false;
+            break;
+          }
+        }
+        const RowLockMode table_lock_mode =
+            pure_reloptions ? RowLockMode::SHARE_UPDATE_EXCLUSIVE
+                            : RowLockMode::EXCLUSIVE;
         AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  target_schema, s.table_name, RowLockMode::EXCLUSIVE,
+                  target_schema, s.table_name, table_lock_mode,
                   /*check_virtual_unqualified=*/false);
 
         for (const ast::AlterTableAction& act : s.actions) {

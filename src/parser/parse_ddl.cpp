@@ -747,6 +747,175 @@ Result<ast::ColumnSpec> ParseColumnDef(const PgQuery__ColumnDef& col_def) {
   return spec;
 }
 
+// Parses a PostgreSQL `DefElem` list for table storage options (`CREATE TABLE
+// ... WITH (...)`, `ALTER TABLE ... SET (...)`, and `ALTER TABLE ... RESET
+// (...)`), decoding every `DefElem.arg` node shape produced by `libpg-query`
+// (`String`, `Integer`, `Float`, `Boolean`, `A_Const`, and `arg == nullptr`).
+Result<ast::TableStorageOptions> ParseTableStorageOptions(
+    std::span<PgQuery__Node* const> opt_nodes, bool is_reset) {
+  ast::TableStorageOptions out;
+  out.reserve(opt_nodes.size());
+
+  auto parse_float_or_int = [](std::string_view raw,
+                               ast::TableStorageOption* opt) {
+    int64_t parsed = 0;
+    const auto [ptr, ec] =
+        std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+    if (ec == std::errc{} && ptr == raw.data() + raw.size()) {
+      opt->value_kind = ast::TableStorageOption::ValueKind::INTEGER;
+      opt->int_val = parsed;
+    } else {
+      opt->value_kind = ast::TableStorageOption::ValueKind::FLOAT;
+      opt->str_val = std::string(raw);
+    }
+  };
+
+  for (const PgQuery__Node* node : opt_nodes) {
+    if (node == nullptr || node->node_case != PG_QUERY__NODE__NODE_DEF_ELEM ||
+        node->def_elem == nullptr) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "unexpected table storage option node");
+    }
+
+    const PgQuery__DefElem& de = *node->def_elem;
+    const std::string_view raw_ns = PbStr(de.defnamespace);
+    const std::string_view raw_name = PbStr(de.defname);
+    if (raw_name.empty()) {
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "table storage option name cannot be empty");
+    }
+
+    ast::TableStorageOption opt;
+    if (!raw_ns.empty()) {
+      opt.key = ToLowerAscii(raw_ns) + "." + ToLowerAscii(raw_name);
+    } else {
+      opt.key = ToLowerAscii(raw_name);
+    }
+
+    if (de.arg == nullptr) {
+      opt.value_kind = ast::TableStorageOption::ValueKind::NONE;
+      out.push_back(std::move(opt));
+      continue;
+    }
+
+    if (is_reset) {
+      return Status::Errorf(
+          SqlState::SYNTAX_ERROR,
+          "RESET must not include values for parameters (\"{}\")", opt.key);
+    }
+
+    const PgQuery__Node* arg = de.arg;
+    switch (arg->node_case) {
+      case PG_QUERY__NODE__NODE_STRING: {
+        if (arg->string == nullptr) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid string value for parameter \"{}\"",
+                                opt.key);
+        }
+        opt.value_kind = ast::TableStorageOption::ValueKind::STRING;
+        opt.str_val = std::string(PbStr(arg->string->sval));
+        break;
+      }
+
+      case PG_QUERY__NODE__NODE_INTEGER: {
+        if (arg->integer == nullptr) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid integer value for parameter \"{}\"",
+                                opt.key);
+        }
+        opt.value_kind = ast::TableStorageOption::ValueKind::INTEGER;
+        opt.int_val = static_cast<int64_t>(arg->integer->ival);
+        break;
+      }
+
+      case PG_QUERY__NODE__NODE_FLOAT: {
+        if (arg->float_ == nullptr) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid numeric value for parameter \"{}\"",
+                                opt.key);
+        }
+        parse_float_or_int(PbStr(arg->float_->fval), &opt);
+        break;
+      }
+
+      case PG_QUERY__NODE__NODE_BOOLEAN: {
+        if (arg->boolean == nullptr) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid boolean value for parameter \"{}\"",
+                                opt.key);
+        }
+        opt.value_kind = ast::TableStorageOption::ValueKind::BOOLEAN;
+        opt.bool_val = (arg->boolean->boolval != 0);
+        break;
+      }
+
+      case PG_QUERY__NODE__NODE_A_CONST: {
+        if (arg->a_const == nullptr || arg->a_const->isnull) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid value for parameter \"{}\"", opt.key);
+        }
+        const PgQuery__AConst& c = *arg->a_const;
+        if (c.val_case == PG_QUERY__A__CONST__VAL_SVAL && c.sval != nullptr) {
+          opt.value_kind = ast::TableStorageOption::ValueKind::STRING;
+          opt.str_val = std::string(PbStr(c.sval->sval));
+        } else if (c.val_case == PG_QUERY__A__CONST__VAL_IVAL &&
+                   c.ival != nullptr) {
+          opt.value_kind = ast::TableStorageOption::ValueKind::INTEGER;
+          opt.int_val = static_cast<int64_t>(c.ival->ival);
+        } else if (c.val_case == PG_QUERY__A__CONST__VAL_FVAL &&
+                   c.fval != nullptr) {
+          parse_float_or_int(PbStr(c.fval->fval), &opt);
+        } else if (c.val_case == PG_QUERY__A__CONST__VAL_BOOLVAL &&
+                   c.boolval != nullptr) {
+          opt.value_kind = ast::TableStorageOption::ValueKind::BOOLEAN;
+          opt.bool_val = (c.boolval->boolval != 0);
+        } else {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid value for parameter \"{}\"", opt.key);
+        }
+        break;
+      }
+
+      case PG_QUERY__NODE__NODE_TYPE_NAME: {
+        // PostgreSQL's `def_arg` grammar parses unquoted non-reserved words
+        // (such as `off`, `zstd`, `lz4`, `none`) as a single-identifier
+        // `TypeName` node (mirroring PostgreSQL's `defGetString` handling).
+        if (arg->type_name == nullptr ||
+            !PbNodes(arg->type_name->array_bounds,
+                     arg->type_name->n_array_bounds)
+                 .empty() ||
+            !PbNodes(arg->type_name->typmods, arg->type_name->n_typmods)
+                 .empty()) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid value for parameter \"{}\"", opt.key);
+        }
+        const auto names =
+            PbNodes(arg->type_name->names, arg->type_name->n_names);
+        if (names.size() != 1) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid value for parameter \"{}\"", opt.key);
+        }
+        auto ident_res = ExtractPgStringNode(names[0]);
+        if (!ident_res.ok()) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid value for parameter \"{}\"", opt.key);
+        }
+        opt.value_kind = ast::TableStorageOption::ValueKind::STRING;
+        opt.str_val = std::move(ident_res).value();
+        break;
+      }
+
+      default:
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "invalid value for parameter \"{}\"", opt.key);
+    }
+
+    out.push_back(std::move(opt));
+  }
+
+  return out;
+}
+
 }  // namespace
 
 Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
@@ -768,9 +937,6 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
   if (!PbNodes(stmt.nnconstraints, stmt.n_nnconstraints).empty()) {
     return Unsupported("table-level NOT NULL constraints");
   }
-  if (!PbNodes(stmt.options, stmt.n_options).empty()) {
-    return Unsupported("table storage options (WITH)");
-  }
   if (stmt.oncommit != PG_QUERY__ON_COMMIT_ACTION__ON_COMMIT_ACTION_UNDEFINED &&
       stmt.oncommit != PG_QUERY__ON_COMMIT_ACTION__ONCOMMIT_NOOP) {
     return Unsupported("ON COMMIT actions");
@@ -789,6 +955,13 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
   out->schema_name = std::move(rel.value().schema_name);
   out->table_name = std::move(rel.value().table_name);
   out->if_not_exists = (stmt.if_not_exists != 0);
+
+  const auto opt_nodes = PbNodes(stmt.options, stmt.n_options);
+  if (!opt_nodes.empty()) {
+    auto opts_res = ParseTableStorageOptions(opt_nodes, /*is_reset=*/false);
+    if (!opts_res.ok()) return opts_res.status();
+    out->storage_options = std::move(opts_res).value();
+  }
 
   size_t inline_pk_count = 0;
 
@@ -1351,6 +1524,32 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "Parser: AT_DropConstraint missing name");
         }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_SetRelOptions:
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_ResetRelOptions: {
+        const bool is_reset =
+            (cmd.subtype == PG_QUERY__ALTER_TABLE_TYPE__AT_ResetRelOptions);
+        if (cmd.def == nullptr ||
+            cmd.def->node_case != PG_QUERY__NODE__NODE_LIST ||
+            cmd.def->list == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Parser: AT_SetRelOptions/AT_ResetRelOptions missing option list");
+        }
+        const auto items = PbNodes(cmd.def->list->items, cmd.def->list->n_items);
+        if (items.empty()) {
+          return Status::Error(
+              SqlState::SYNTAX_ERROR,
+              "ALTER TABLE SET/RESET requires at least one storage parameter");
+        }
+        auto opts_res = ParseTableStorageOptions(items, is_reset);
+        if (!opts_res.ok()) return opts_res.status();
+
+        action.kind = is_reset ? ast::AlterTableActionKind::RESET_RELOPTIONS
+                               : ast::AlterTableActionKind::SET_RELOPTIONS;
+        action.storage_options = std::move(opts_res).value();
         break;
       }
 

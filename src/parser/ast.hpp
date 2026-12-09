@@ -610,7 +610,27 @@ struct ColumnSpec {
   std::vector<ForeignKeySpec> foreign_keys;
 };
 
-// `CREATE TABLE [IF NOT EXISTS] [schema.]table (...)`.
+// Single PostgreSQL `DefElem` storage option parsed from `CREATE TABLE ...
+// WITH (...)`, `ALTER TABLE ... SET (...)`, or `ALTER TABLE ... RESET (...)`.
+struct TableStorageOption {
+  enum class ValueKind : uint8_t {
+    NONE,     // No argument (`RESET (key)` or valueless boolean flag)
+    STRING,   // Quoted string literal or bare keyword/identifier
+    INTEGER,  // Signed 64-bit integer literal
+    FLOAT,    // Floating-point or out-of-int64 numeric literal
+    BOOLEAN,  // Explicit boolean constant (`true` / `false`)
+  };
+
+  std::string key;
+  ValueKind value_kind = ValueKind::NONE;
+  std::string str_val;
+  int64_t int_val = 0;
+  bool bool_val = false;
+};
+
+using TableStorageOptions = std::vector<TableStorageOption>;
+
+// `CREATE TABLE [IF NOT EXISTS] [schema.]table (...) [WITH (...)]`.
 // Column-level `PRIMARY KEY` sets `ColumnSpec::is_primary_key`; table-level
 // `PRIMARY KEY (c1, c2, ...)` populates `table_pk_cols` in key order.
 struct CreateTableStmt : Statement {
@@ -622,6 +642,7 @@ struct CreateTableStmt : Statement {
   std::vector<UniqueConstraintSpec> unique_constraints;
   std::vector<CheckConstraintSpec> check_constraints;
   std::vector<ForeignKeySpec> foreign_keys;
+  TableStorageOptions storage_options;
   bool if_not_exists = false;
 
   CreateTableStmt() noexcept : Statement(StmtKind::CREATE_TABLE) {}
@@ -703,6 +724,8 @@ enum class AlterTableActionKind : uint8_t {
   ADD_CHECK,
   ADD_FOREIGN_KEY,
   DROP_CONSTRAINT,
+  SET_RELOPTIONS,
+  RESET_RELOPTIONS,
 };
 
 // Single unbound action inside an `ALTER TABLE` statement (either from
@@ -736,6 +759,9 @@ struct AlterTableAction {
   UniqueConstraintSpec unique_spec;
   CheckConstraintSpec check_spec;
   ForeignKeySpec fk_spec;
+
+  // `SET_RELOPTIONS`, `RESET_RELOPTIONS`
+  TableStorageOptions storage_options;
 };
 
 // `ALTER TABLE [IF EXISTS] [schema.]table <action> [, <action> ...]`.

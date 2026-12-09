@@ -217,6 +217,13 @@ struct TableOverlayMutationFlags {
   // `DeferredDropQueue` at commit so their on-disk directories are unlinked
   // strictly after all older snapshots complete.
   std::vector<uint64_t> retired_columnar_replica_ids;
+
+  // True when an online non-blocking backfill (`ALTER TABLE SET
+  // (columnar_replica = on)`) already pre-built the new replica directory and
+  // will invoke `ColumnarManager::ActivatePrebuiltReplica` directly after the
+  // autocommit DDL transaction commits (suppressing duplicate post-commit
+  // `OnReplicaCommitted` rebuild).
+  bool prebuilt_columnar_replica_activated = false;
 };
 
 // Describes one key column inside an index's ordered key definition.
@@ -710,6 +717,11 @@ struct CreateTableRequest {
   std::vector<CreateTableAutoSeqSpec> auto_sequences;
   std::string pk_constraint_name;
   std::vector<CreateTableForeignKeySpec> foreign_keys;
+
+  // Optional native PAX columnar replica specification requested via
+  // `CREATE TABLE ... WITH (columnar_replica = on [, ...])`. `replica_id` is
+  // allocated monotonically inside `CatalogStore::CreateTableInTxn`.
+  std::optional<ColumnarReplicaSpec> columnar_replica;
 
   // When true (set by SQL `Binder`), standalone `Catalog::CreateTable`
   // strictly enforces that `schema_name` exists under `cache_mu_` (`3F000`).

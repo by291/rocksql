@@ -580,6 +580,35 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     }
   }
 
+  // 6. Validate optional `WITH (...)` table storage parameters.
+  if (!stmt.storage_options.empty()) {
+    auto opts_res =
+        Binder::BindTableStorageOptions(stmt.storage_options, /*is_reset=*/false);
+    if (!opts_res.ok()) {
+      return opts_res.status();
+    }
+    const BoundTableStorageOptions& opts = opts_res.value();
+    const bool enable_replica = opts.columnar_replica.value_or(false);
+    if (!enable_replica) {
+      if (opts.columnar_compression.has_value() ||
+          opts.columnar_row_group_rows.has_value()) {
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "cannot set columnar_compression or columnar_row_group_rows "
+            "without columnar_replica = on");
+      }
+    } else {
+      ColumnarReplicaSpec spec;
+      spec.replica_id = 0;  // Allocated atomically in `CreateTableInTxn`.
+      spec.state = ColumnarReplicaState::READY;
+      spec.row_group_target_rows = opts.columnar_row_group_rows.value_or(65536u);
+      spec.compression =
+          opts.columnar_compression.value_or(ColumnarCompression::ZSTD);
+      spec.auto_managed = false;
+      req.columnar_replica = spec;
+    }
+  }
+
   return std::make_unique<BoundCreateTable>(std::move(req));
 }
 
@@ -1973,6 +2002,138 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindAlterColumnUsingExpr(
   });
 
   return result;
+}
+
+Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
+    const ast::TableStorageOptions& options, bool is_reset) {
+  constexpr int64_t kMinRowGroupRows = 1024;
+  constexpr int64_t kMaxRowGroupRows = 1048576;
+  constexpr uint32_t kDefaultRowGroupRows = 65536;
+
+  auto to_lower_ascii = [](std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+      out.push_back(text_utils::ToLowerAscii(ch));
+    }
+    return out;
+  };
+
+  BoundTableStorageOptions out;
+  std::unordered_set<std::string> seen_keys;
+  seen_keys.reserve(options.size());
+
+  for (const ast::TableStorageOption& opt : options) {
+    const std::string key = to_lower_ascii(opt.key);
+    if (!seen_keys.insert(key).second) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "parameter \"{}\" specified more than once", key);
+    }
+
+    if (key == "columnar_replica") {
+      if (is_reset) {
+        out.columnar_replica = false;
+        continue;
+      }
+
+      switch (opt.value_kind) {
+        case ast::TableStorageOption::ValueKind::NONE:
+          out.columnar_replica = true;
+          break;
+        case ast::TableStorageOption::ValueKind::BOOLEAN:
+          out.columnar_replica = opt.bool_val;
+          break;
+        case ast::TableStorageOption::ValueKind::INTEGER:
+          if (opt.int_val == 1) {
+            out.columnar_replica = true;
+          } else if (opt.int_val == 0) {
+            out.columnar_replica = false;
+          } else {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid value \"{}\" for boolean parameter \"{}\"",
+                opt.int_val, key);
+          }
+          break;
+        case ast::TableStorageOption::ValueKind::STRING: {
+          const std::string val = to_lower_ascii(opt.str_val);
+          if (val == "on" || val == "true" || val == "1") {
+            out.columnar_replica = true;
+          } else if (val == "off" || val == "false" || val == "0") {
+            out.columnar_replica = false;
+          } else {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid value \"{}\" for boolean parameter \"{}\"",
+                opt.str_val, key);
+          }
+          break;
+        }
+        case ast::TableStorageOption::ValueKind::FLOAT:
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value \"{}\" for boolean parameter \"{}\"", opt.str_val,
+              key);
+      }
+      continue;
+    }
+
+    if (key == "columnar_compression") {
+      if (is_reset) {
+        out.columnar_compression = ColumnarCompression::ZSTD;
+        continue;
+      }
+
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected 'zstd', 'lz4', or "
+            "'none'",
+            key);
+      }
+      const std::string val = to_lower_ascii(opt.str_val);
+      if (val == "zstd") {
+        out.columnar_compression = ColumnarCompression::ZSTD;
+      } else if (val == "lz4") {
+        out.columnar_compression = ColumnarCompression::LZ4;
+      } else if (val == "none") {
+        out.columnar_compression = ColumnarCompression::NONE;
+      } else {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value \"{}\" for parameter \"{}\": expected 'zstd', "
+            "'lz4', or 'none'",
+            opt.str_val, key);
+      }
+      continue;
+    }
+
+    if (key == "columnar_row_group_rows") {
+      if (is_reset) {
+        out.columnar_row_group_rows = kDefaultRowGroupRows;
+        continue;
+      }
+
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::INTEGER) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for integer parameter \"{}\"", key);
+      }
+      if (opt.int_val < kMinRowGroupRows || opt.int_val > kMaxRowGroupRows) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "value {} for parameter \"{}\" is out of range [{}, {}]",
+            opt.int_val, key, kMinRowGroupRows, kMaxRowGroupRows);
+      }
+      out.columnar_row_group_rows = static_cast<uint32_t>(opt.int_val);
+      continue;
+    }
+
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "unrecognized parameter \"{}\"", key);
+  }
+
+  return out;
 }
 
 

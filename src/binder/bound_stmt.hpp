@@ -78,6 +78,15 @@ struct BoundStatement {
   BoundStatement& operator=(BoundStatement&&) = delete;
 };
 
+// Validated table storage option updates produced by
+// `Binder::BindTableStorageOptions` for `CREATE TABLE ... WITH (...)`,
+// `ALTER TABLE ... SET (...)`, and `ALTER TABLE ... RESET (...)`.
+struct BoundTableStorageOptions {
+  std::optional<bool> columnar_replica;
+  std::optional<ColumnarCompression> columnar_compression;
+  std::optional<uint32_t> columnar_row_group_rows;
+};
+
 // Bound `CREATE TABLE`: carries a validated `CreateTableRequest` ready for
 // `Catalog::CreateTable` under an exclusive schema lock.
 struct BoundCreateTable : BoundStatement {
