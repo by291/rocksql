@@ -745,6 +745,7 @@ if(BUILD_TESTING)
     tests/integration/oltp_fast_path_integration_test.cpp
     tests/integration/memory_governance_integration_test.cpp
     tests/integration/concurrency_mdl_analyze_integration_test.cpp
+    tests/integration/sigkill_crash_recovery_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE

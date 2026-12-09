@@ -775,6 +775,87 @@ uint64_t RocksEngineTestAccess::GetAtTimestampCalls(
              : 0u;
 }
 
+Status RocksEngineTestAccess::IncreaseSingleCfFullHistoryTsLow(
+    RocksEngine* engine, std::string_view cf_name, uint64_t ts_low) {
+  if (engine == nullptr || engine->impl_ == nullptr ||
+      engine->impl_->db == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngineTestAccess::IncreaseSingleCfFullHistoryTsLow: null engine");
+  }
+
+  rocksdb::ColumnFamilyHandle* cf = nullptr;
+  uint64_t* tracked_cf_low = nullptr;
+  if (cf_name == RocksEngine::kCfDataName) {
+    cf = engine->impl_->cf_data;
+    tracked_cf_low = &engine->data_ts_low_;
+  } else if (cf_name == RocksEngine::kCfIndexName) {
+    cf = engine->impl_->cf_index;
+    tracked_cf_low = &engine->index_ts_low_;
+  } else if (cf_name == RocksEngine::kCfMetaName) {
+    cf = engine->impl_->cf_meta;
+    tracked_cf_low = &engine->meta_ts_low_;
+  } else {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "RocksEngineTestAccess::IncreaseSingleCfFullHistoryTsLow: unknown UDT "
+        "column family '" +
+            std::string(cf_name) + "'");
+  }
+
+  std::lock_guard<std::mutex> lock(engine->ts_low_mu_);
+  std::string ts_buf;
+  rocksdb::EncodeU64Ts(ts_low, &ts_buf);
+
+  const rocksdb::Status st =
+      engine->impl_->db->IncreaseFullHistoryTsLow(cf, ts_buf);
+  if (!st.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngineTestAccess::IncreaseSingleCfFullHistoryTsLow(" +
+            std::string(cf_name) + ") failed: " + st.ToString());
+  }
+
+  *tracked_cf_low = std::max(*tracked_cf_low, ts_low);
+  return Status::Ok();
+}
+
+Result<uint64_t> RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
+    const RocksEngine* engine, std::string_view cf_name) {
+  if (engine == nullptr || engine->impl_ == nullptr ||
+      engine->impl_->db == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngineTestAccess::GetSingleCfFullHistoryTsLow: null engine");
+  }
+
+  rocksdb::ColumnFamilyHandle* cf = nullptr;
+  if (cf_name == RocksEngine::kCfDataName) {
+    cf = engine->impl_->cf_data;
+  } else if (cf_name == RocksEngine::kCfIndexName) {
+    cf = engine->impl_->cf_index;
+  } else if (cf_name == RocksEngine::kCfMetaName) {
+    cf = engine->impl_->cf_meta;
+  } else {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "RocksEngineTestAccess::GetSingleCfFullHistoryTsLow: unknown UDT "
+        "column family '" +
+            std::string(cf_name) + "'");
+  }
+
+  std::string ts_buf;
+  const rocksdb::Status st = engine->impl_->db->GetFullHistoryTsLow(cf, &ts_buf);
+  if (!st.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(" +
+            std::string(cf_name) + ") failed: " + st.ToString());
+  }
+
+  return DecodeTsLowBuffer(ts_buf);
+}
+
 // =============================================================================
 // RocksEngine Lifecycle
 // =============================================================================

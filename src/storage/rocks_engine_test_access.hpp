@@ -15,12 +15,14 @@
 
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
 #include <rocksdb/advanced_cache.h>
 #include <rocksdb/cache.h>
 #include <rocksdb/db.h>
 #include <rocksdb/write_buffer_manager.h>
 
+#include "common/status.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -59,6 +61,18 @@ class RocksEngineTestAccess {
 
   [[nodiscard]] static uint64_t GetAtTimestampCalls(
       const RocksEngine* engine) noexcept;
+
+  // Advances `full_history_ts_low` on a single UDT column family (`"cf_data"`,
+  // `"cf_index"`, or `"cf_meta"`), leaving the other two CFs untouched so
+  // crash-recovery tests can simulate a `SIGKILL` midway through
+  // `RocksEngine::AdvanceFullHistoryTsLow()`.
+  [[nodiscard]] static Status IncreaseSingleCfFullHistoryTsLow(
+      RocksEngine* engine, std::string_view cf_name, uint64_t ts_low);
+
+  // Queries RocksDB's exact MANIFEST-persisted `full_history_ts_low` for a
+  // single UDT column family (`"cf_data"`, `"cf_index"`, or `"cf_meta"`).
+  [[nodiscard]] static Result<uint64_t> GetSingleCfFullHistoryTsLow(
+      const RocksEngine* engine, std::string_view cf_name);
 };
 
 }  // namespace rocksql

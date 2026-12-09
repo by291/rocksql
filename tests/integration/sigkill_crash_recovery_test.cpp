@@ -1,0 +1,1659 @@
+// =============================================================================
+// tests/integration/sigkill_crash_recovery_test.cpp — Real SIGKILL Crash Suite
+// =============================================================================
+//
+// End-to-end crash-recovery integration suite spawning real OS subprocesses
+// (`fork()` + async-signal-safe `execve()` + POSIX `pipe()` + `kill(SIGKILL)` /
+// `raise(SIGKILL)` + `waitpid()`) against real `Database::Open()` instances on
+// temporary disk directories.
+//
+// Why `fork()` + `execve()` self-re-exec instead of raw `fork()`?
+//   `rocksql_integration_tests` links dozens of embedded suites into one binary,
+//   so RocksDB's process-global `Env::Default()` background thread pool is
+//   already running before later tests execute. Performing `fork()` followed
+//   immediately by async-signal-safe `execve()` starts each child with a clean
+//   process image, fresh RocksDB `Env::Default()` thread pool, and zero
+//   inherited mutex/thread-pool state while preserving real `SIGKILL` delivery
+//   and inherited POSIX pipe file descriptors.
+//
+// Scenarios:
+//   1. SigkillMidGroupCommitSyncWalDurabilityAndAtomicity:
+//      8 concurrent writers under `sync_wal = true` transferring balances and
+//      logging committed sequence numbers; parent sends `SIGKILL` mid-flight
+//      and verifies 100% durability of acknowledged commits, exact balance
+//      conservation, and 1:1 PK/secondary-index parity.
+//   2. SigkillMidLargeTxnChunkedPreWriteAndDoubleCrashIdempotentRecovery:
+//      Multi-chunk DML pre-write (`UPDATE` + `DELETE` + `INSERT`) killed via
+//      `raise(SIGKILL)` at Chunk 2, followed by a second `SIGKILL` mid-recovery
+//      at recovery Chunk 1, verifying 100% idempotent restoration of all pre-crash
+//      rows and secondary indexes and complete `pending_large_txn:*` cleanup.
+//   3. SigkillMidTransactionalDdlAndO1TruncateConsistency:
+//      Transactional `CREATE TABLE` + `CREATE INDEX`, O(1) `TRUNCATE TABLE`,
+//      `ALTER TABLE ADD COLUMN` + `UPDATE`, and `DROP TABLE` interrupted mid-
+//      stream by `SIGKILL`, verifying mutual consistency across `cf_meta`,
+//      `cf_data`, `cf_index`, and `cf_sys["gc_drop:*"]` plus clean `VACUUM`
+//      reclamation.
+//   4. SigkillMismatchedFullHistoryTsLowHarmonizesAllThreeUdtCfs:
+//      Advances `full_history_ts_low` on `cf_data` strictly ahead of `cf_index`
+//      and `cf_meta` (and ahead of `meta:last_commit_ts`) then calls
+//      `raise(SIGKILL)`, verifying `RocksEngine::Open()` harmonizes all three
+//      UDT CFs and `TxnManager` recovers `CurrentTimestamp() >= target_ts`.
+//   5. SigkillMidSequenceLeaseRolloverPreservesStrictMonotonicity:
+//      Allocates user `SEQUENCE` values (`nextval`) and keyless table `_rowid`
+//      values across lease boundaries (256 and 1,024) until `SIGKILL`, verifying
+//      strict post-restart monotonicity and zero duplicate IDs or collisions.
+//   6. SigkillOrphanedSpillFilesCleanedUpOnReopen:
+//      Spills >= 2 `.spill` files under an active uncommitted transaction then
+//      receives `SIGKILL`, verifying orphaned `.spill` files remain on disk
+//      immediately after crash and are 100% removed on `Database::Open()`.
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#else
+extern char** environ;
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "catalog/catalog.hpp"
+#include "catalog/deferred_drop_queue.hpp"
+#include "common/config.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/status.hpp"
+#include "common/value.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
+#include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
+#include "txn/txn_manager.hpp"
+
+using namespace rocksql;
+
+namespace {
+
+constexpr const char* kEnvChildFlag = "ROCKSQL_SIGKILL_CHILD";
+constexpr const char* kEnvDataDir = "ROCKSQL_SIGKILL_DIR";
+constexpr const char* kEnvPipeFd = "ROCKSQL_SIGKILL_PIPE_FD";
+constexpr const char* kEnvStage = "ROCKSQL_SIGKILL_STAGE";
+
+// =============================================================================
+// Temporary Directory & POSIX Subprocess / Pipe Helpers
+// =============================================================================
+
+struct ScopedTempDir {
+  std::filesystem::path path;
+
+  explicit ScopedTempDir(const std::string& name)
+      : path(std::filesystem::temp_directory_path() /
+             (name + "_" + std::to_string(static_cast<long>(::getpid())))) {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+
+  ~ScopedTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+struct ChildContext {
+  bool is_child = false;
+  std::filesystem::path data_dir;
+  int pipe_fd = -1;
+  std::string stage;
+};
+
+ChildContext GetChildContext() {
+  ChildContext ctx;
+  const char* flag = std::getenv(kEnvChildFlag);
+  if (flag == nullptr || std::strcmp(flag, "1") != 0) {
+    return ctx;
+  }
+
+  ctx.is_child = true;
+  if (const char* dir = std::getenv(kEnvDataDir); dir != nullptr) {
+    ctx.data_dir = dir;
+  }
+  if (const char* fd_str = std::getenv(kEnvPipeFd); fd_str != nullptr) {
+    ctx.pipe_fd = std::atoi(fd_str);
+  }
+  if (const char* stage = std::getenv(kEnvStage); stage != nullptr) {
+    ctx.stage = stage;
+  }
+  return ctx;
+}
+
+[[noreturn]] void ChildFail(const char* where, const std::string& detail) {
+  std::fprintf(stderr, "[sigkill_child] %s: %s\n", where, detail.c_str());
+  std::fflush(stderr);
+  ::_exit(42);
+}
+
+bool WriteAll(int fd, const void* data, size_t len) {
+  const auto* ptr = static_cast<const uint8_t*>(data);
+  size_t written = 0;
+  while (written < len) {
+    const ssize_t n = ::write(fd, ptr + written, len - written);
+    if (n > 0) {
+      written += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+enum class PipeReadStatus : uint8_t {
+  OK = 0,
+  END_OF_FILE = 1,
+  TIMED_OUT = 2,
+  ERROR = 3,
+};
+
+PipeReadStatus ReadExactWithTimeout(int fd, void* data, size_t len,
+                                    int timeout_ms) {
+  auto* ptr = static_cast<uint8_t*>(data);
+  size_t total = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+  while (total < len) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return PipeReadStatus::TIMED_OUT;
+    }
+    const auto rem_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count());
+
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
+    if (pr < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return PipeReadStatus::ERROR;
+    }
+    if (pr == 0) {
+      return PipeReadStatus::TIMED_OUT;
+    }
+
+    const ssize_t n = ::read(fd, ptr + total, len - total);
+    if (n > 0) {
+      total += static_cast<size_t>(n);
+      continue;
+    }
+    if (n == 0) {
+      return (total == 0) ? PipeReadStatus::END_OF_FILE : PipeReadStatus::ERROR;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return PipeReadStatus::ERROR;
+  }
+
+  return PipeReadStatus::OK;
+}
+
+std::string CurrentExecutablePath() {
+#if defined(__APPLE__)
+  uint32_t size = 0;
+  (void)::_NSGetExecutablePath(nullptr, &size);
+  std::string raw(size, '\0');
+  if (::_NSGetExecutablePath(raw.data(), &size) != 0) {
+    return {};
+  }
+  raw.resize(std::strlen(raw.c_str()));
+  char resolved[PATH_MAX];
+  if (::realpath(raw.c_str(), resolved) != nullptr) {
+    return std::string(resolved);
+  }
+  return raw;
+#else
+  char buf[PATH_MAX];
+  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) {
+    return {};
+  }
+  buf[n] = '\0';
+  return std::string(buf);
+#endif
+}
+
+char** CurrentEnviron() {
+#if defined(__APPLE__)
+  return *::_NSGetEnviron();
+#else
+  return ::environ;
+#endif
+}
+
+// RAII handle owning a spawned subprocess and its parent-side read pipe so any
+// early `ASSERT_*` failure still sends `SIGKILL`, reaps the child, and closes
+// the pipe cleanly with zero leaked orphan processes or file descriptors.
+class SpawnedChild {
+ public:
+  SpawnedChild() = default;
+
+  ~SpawnedChild() { Cleanup(); }
+
+  SpawnedChild(const SpawnedChild&) = delete;
+  SpawnedChild& operator=(const SpawnedChild&) = delete;
+
+  bool Spawn(std::string_view test_name, const std::filesystem::path& data_dir,
+             std::string_view stage) {
+    Cleanup();
+
+    const std::string exe_path = CurrentExecutablePath();
+    if (exe_path.empty()) {
+      return false;
+    }
+
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) != 0) {
+      return false;
+    }
+
+    // Keep the child write end open across `execve()` and mark the parent read
+    // end close-on-exec so only the intended pipe fd crosses into the child.
+    (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(fds[1], F_SETFD, 0);
+
+    const int devnull_fd = ::open("/dev/null", O_WRONLY);
+    if (devnull_fd < 0) {
+      ::close(fds[0]);
+      ::close(fds[1]);
+      return false;
+    }
+
+    // Prepare immutable `argv` and `envp` buffers strictly BEFORE `fork()` so
+    // the child executes only async-signal-safe syscalls between `fork()` and
+    // `execve()`.
+    std::vector<std::string> argv_storage;
+    argv_storage.push_back(exe_path);
+    argv_storage.push_back("--gtest_filter=SigkillCrashRecoveryTest." +
+                           std::string(test_name));
+    argv_storage.push_back("--gtest_brief=1");
+
+    std::vector<char*> argv;
+    argv.reserve(argv_storage.size() + 1);
+    for (std::string& arg : argv_storage) {
+      argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+
+    std::vector<std::string> env_storage;
+    if (char** env = CurrentEnviron(); env != nullptr) {
+      for (char** p = env; *p != nullptr; ++p) {
+        const std::string_view entry(*p);
+        if (entry.starts_with(std::string(kEnvChildFlag) + "=") ||
+            entry.starts_with(std::string(kEnvDataDir) + "=") ||
+            entry.starts_with(std::string(kEnvPipeFd) + "=") ||
+            entry.starts_with(std::string(kEnvStage) + "=")) {
+          continue;
+        }
+        env_storage.emplace_back(entry);
+      }
+    }
+    env_storage.push_back(std::string(kEnvChildFlag) + "=1");
+    env_storage.push_back(std::string(kEnvDataDir) + "=" + data_dir.string());
+    env_storage.push_back(std::string(kEnvPipeFd) + "=" +
+                          std::to_string(fds[1]));
+    env_storage.push_back(std::string(kEnvStage) + "=" + std::string(stage));
+
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (std::string& kv : env_storage) {
+      envp.push_back(kv.data());
+    }
+    envp.push_back(nullptr);
+
+    const pid_t child_pid = ::fork();
+    if (child_pid < 0) {
+      ::close(fds[0]);
+      ::close(fds[1]);
+      ::close(devnull_fd);
+      return false;
+    }
+
+    if (child_pid == 0) {
+      ::close(fds[0]);
+      (void)::dup2(devnull_fd, STDOUT_FILENO);
+      ::close(devnull_fd);
+      ::execve(exe_path.c_str(), argv.data(), envp.data());
+      ::_exit(127);
+    }
+
+    ::close(fds[1]);
+    ::close(devnull_fd);
+
+    pid_ = child_pid;
+    read_fd_ = fds[0];
+    reaped_ = false;
+    return true;
+  }
+
+  [[nodiscard]] pid_t pid() const noexcept { return pid_; }
+  [[nodiscard]] int read_fd() const noexcept { return read_fd_; }
+
+  void SendSigkill() {
+    if (pid_ > 0 && !reaped_) {
+      (void)::kill(pid_, SIGKILL);
+    }
+  }
+
+  void ExpectDiedFromSigkill(int timeout_ms = 30000) {
+    ASSERT_GT(pid_, 0);
+    ASSERT_FALSE(reaped_);
+
+    int status = 0;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+      const pid_t rc = ::waitpid(pid_, &status, WNOHANG);
+      if (rc == pid_) {
+        reaped_ = true;
+        break;
+      }
+      if (rc < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        FAIL() << "waitpid failed with errno=" << errno;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        (void)::kill(pid_, SIGKILL);
+        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+        }
+        reaped_ = true;
+        FAIL() << "Timed out waiting for child pid=" << pid_ << " to terminate";
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    if (WIFEXITED(status)) {
+      FAIL() << "Expected child to die from SIGKILL, but it exited with code "
+             << WEXITSTATUS(status);
+    }
+    ASSERT_TRUE(WIFSIGNALED(status))
+        << "Expected child to be terminated by signal, raw status=" << status;
+    ASSERT_EQ(WTERMSIG(status), SIGKILL)
+        << "Expected SIGKILL (" << SIGKILL << "), got signal "
+        << WTERMSIG(status);
+  }
+
+ private:
+  void Cleanup() {
+    if (read_fd_ >= 0) {
+      ::close(read_fd_);
+      read_fd_ = -1;
+    }
+    if (pid_ > 0 && !reaped_) {
+      (void)::kill(pid_, SIGKILL);
+      int st = 0;
+      while (::waitpid(pid_, &st, 0) < 0 && errno == EINTR) {
+      }
+      reaped_ = true;
+    }
+    pid_ = -1;
+  }
+
+  pid_t pid_ = -1;
+  int read_fd_ = -1;
+  bool reaped_ = false;
+};
+
+// =============================================================================
+// Embedded SQL, Storage & Spill Inspection Helpers
+// =============================================================================
+
+QueryResult MustExecOne(Session* sess, std::string_view sql) {
+  auto res = sess->Execute(sql);
+  EXPECT_TRUE(res.ok()) << sql << " failed: " << res.status().message();
+  if (!res.ok() || res.value().empty()) {
+    return QueryResult{};
+  }
+  return std::move(res.value().back());
+}
+
+int32_t QueryInt4Scalar(Session* sess, std::string_view sql) {
+  QueryResult qr = MustExecOne(sess, sql);
+  if (qr.rows.empty() || qr.rows[0].empty()) {
+    return -1;
+  }
+  return qr.rows[0][0].GetInt4();
+}
+
+int64_t QueryInt8Scalar(Session* sess, std::string_view sql) {
+  QueryResult qr = MustExecOne(sess, sql);
+  if (qr.rows.empty() || qr.rows[0].empty()) {
+    return -1;
+  }
+  return qr.rows[0][0].GetInt8();
+}
+
+std::string QueryTextScalar(Session* sess, std::string_view sql) {
+  QueryResult qr = MustExecOne(sess, sql);
+  if (qr.rows.empty() || qr.rows[0].empty()) {
+    return {};
+  }
+  return qr.rows[0][0].GetText();
+}
+
+void ChildMustExec(Session* sess, std::string_view sql) {
+  auto res = sess->Execute(sql);
+  if (!res.ok()) {
+    ChildFail("ChildMustExec",
+              std::string(sql) + " -> " + res.status().message());
+  }
+}
+
+std::string MakePaddedTag(int id, size_t pad_len, std::string_view prefix) {
+  std::string out(prefix);
+  out += "_" + std::to_string(id) + "_";
+  if (out.size() < pad_len) {
+    out.append(pad_len - out.size(), static_cast<char>('a' + (id % 26)));
+  }
+  return out;
+}
+
+std::string BuildBulkIdGrpValInsertSql(std::string_view table, int start_id,
+                                       int count, int grp_mod, size_t pad_len,
+                                       std::string_view tag_prefix) {
+  std::string sql = "INSERT INTO " + std::string(table) + " VALUES ";
+  sql.reserve(static_cast<size_t>(count) * (pad_len + 32) + 64);
+  for (int i = 0; i < count; ++i) {
+    const int id = start_id + i;
+    if (i > 0) {
+      sql += ", ";
+    }
+    sql += "(" + std::to_string(id) + ", " + std::to_string(id % grp_mod) +
+           ", '" + MakePaddedTag(id, pad_len, tag_prefix) + "')";
+  }
+  return sql;
+}
+
+size_t CountSysKeysWithPrefix(const RocksEngine* engine,
+                              std::string_view prefix) {
+  auto it = engine->NewSysPrefixIterator(prefix);
+  size_t count = 0;
+  for (it->Seek(prefix); it->Valid(); it->Next()) {
+    if (!it->Key().starts_with(prefix)) {
+      break;
+    }
+    ++count;
+  }
+  EXPECT_TRUE(it->status().ok()) << it->status().message();
+  return count;
+}
+
+size_t CountSpillFiles(const std::filesystem::path& tmp_dir) {
+  if (!std::filesystem::exists(tmp_dir)) {
+    return 0;
+  }
+  size_t count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(tmp_dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    if (entry.path().filename().string().ends_with(".spill")) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// =============================================================================
+// Scenario 3 State Verification Helper
+// =============================================================================
+
+// Returns `true` iff table `ddl_t_<cycle>` and index `idx_ddl_<cycle>` match
+// the exact atomic committed state for `step` across `cf_meta`, `cf_data`, and
+// `cf_index` (0 = not yet created, 1 = created + indexed + 3 rows, 2 = O(1)
+// truncated + 2 rows, 3 = altered + updated, 4 = dropped).
+bool MatchesExactDdlStepState(Database* db, Session* sess, int cycle, int step,
+                              std::string* mismatch_reason) {
+  const std::string tbl = "ddl_t_" + std::to_string(cycle);
+  const std::string idx = "idx_ddl_" + std::to_string(cycle);
+
+  auto tbl_meta = db->catalog()->View().GetTable("public", tbl);
+  auto idx_meta = db->catalog()->View().GetIndex("public", idx);
+
+  if (step == 0 || step == 4) {
+    if (tbl_meta.ok()) {
+      *mismatch_reason = tbl + " still present in catalog for step " +
+                         std::to_string(step);
+      return false;
+    }
+    if (idx_meta.ok()) {
+      *mismatch_reason = idx + " still present in catalog for step " +
+                         std::to_string(step);
+      return false;
+    }
+    auto q = sess->Execute("SELECT COUNT(*) FROM " + tbl);
+    if (q.ok() || q.status().sql_state() != SqlState::UNDEFINED_TABLE) {
+      *mismatch_reason =
+          "expected UNDEFINED_TABLE for " + tbl + ", got " + q.status().message();
+      return false;
+    }
+    return true;
+  }
+
+  if (!tbl_meta.ok()) {
+    *mismatch_reason =
+        tbl + " missing from catalog for step " + std::to_string(step);
+    return false;
+  }
+  if (!idx_meta.ok()) {
+    *mismatch_reason =
+        idx + " missing from catalog for step " + std::to_string(step);
+    return false;
+  }
+
+  const auto& entry = *tbl_meta.value();
+  if (step == 1) {
+    if (entry.columns.size() != 3u) {
+      *mismatch_reason = tbl + " step 1 column count mismatch";
+      return false;
+    }
+    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl) != 3) {
+      *mismatch_reason = tbl + " step 1 row count != 3";
+      return false;
+    }
+    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 10") !=
+            2 ||
+        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 20") !=
+            1) {
+      *mismatch_reason = tbl + " step 1 index count mismatch";
+      return false;
+    }
+    if (QueryTextScalar(sess, "SELECT val FROM " + tbl + " WHERE id = 1") !=
+        "a1") {
+      *mismatch_reason = tbl + " step 1 row payload mismatch";
+      return false;
+    }
+    return true;
+  }
+
+  if (step == 2) {
+    if (entry.columns.size() != 3u) {
+      *mismatch_reason = tbl + " step 2 column count mismatch";
+      return false;
+    }
+    if (entry.storage_id == 0 || entry.storage_id == entry.table_id) {
+      *mismatch_reason = tbl + " step 2 missing O(1) swapped storage_id";
+      return false;
+    }
+    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl) != 2) {
+      *mismatch_reason = tbl + " step 2 row count != 2";
+      return false;
+    }
+    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 1") !=
+            1 ||
+        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 2") !=
+            1 ||
+        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 10") !=
+            0) {
+      *mismatch_reason = tbl + " step 2 index parity mismatch after TRUNCATE";
+      return false;
+    }
+    if (QueryTextScalar(sess, "SELECT val FROM " + tbl + " WHERE id = 10") !=
+        "b10") {
+      *mismatch_reason = tbl + " step 2 row payload mismatch";
+      return false;
+    }
+    return true;
+  }
+
+  if (step == 3) {
+    if (entry.columns.size() != 4u) {
+      *mismatch_reason = tbl + " step 3 expected 4 columns after ALTER ADD COLUMN";
+      return false;
+    }
+    if (entry.storage_id == 0 || entry.storage_id == entry.table_id) {
+      *mismatch_reason = tbl + " step 3 missing O(1) swapped storage_id";
+      return false;
+    }
+    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl) != 2) {
+      *mismatch_reason = tbl + " step 3 row count != 2";
+      return false;
+    }
+    if (QueryTextScalar(sess, "SELECT tag FROM " + tbl + " WHERE id = 10") !=
+            "v2" ||
+        QueryTextScalar(sess, "SELECT tag FROM " + tbl + " WHERE id = 20") !=
+            "v1") {
+      *mismatch_reason = tbl + " step 3 altered column values mismatch";
+      return false;
+    }
+    if (QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 11") !=
+            1 ||
+        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 2") !=
+            1 ||
+        QueryInt8Scalar(sess, "SELECT COUNT(*) FROM " + tbl + " WHERE grp = 1") !=
+            0) {
+      *mismatch_reason = tbl + " step 3 index parity mismatch after UPDATE";
+      return false;
+    }
+    return true;
+  }
+
+  *mismatch_reason = "invalid step";
+  return false;
+}
+
+}  // namespace
+
+// =============================================================================
+// Scenario 1: Mid-Group-Commit `SIGKILL` (`sync_wal=true`, 8 Concurrent Writers)
+// =============================================================================
+
+TEST(SigkillCrashRecoveryTest,
+     SigkillMidGroupCommitSyncWalDurabilityAndAtomicity) {
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.group_commit_delay_us = 1000;
+    cfg.group_commit_max_batch_size = 64;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S1 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+
+    {
+      auto admin = db->CreateSession();
+      ChildMustExec(admin.get(),
+                    "CREATE TABLE accounts ("
+                    "id INT PRIMARY KEY, "
+                    "grp INT NOT NULL, "
+                    "bal INT NOT NULL)");
+      ChildMustExec(admin.get(), "CREATE INDEX idx_acc_grp ON accounts (grp)");
+      ChildMustExec(admin.get(),
+                    "CREATE TABLE committed_log (seq INT PRIMARY KEY)");
+
+      std::string seed_sql = "INSERT INTO accounts VALUES ";
+      for (int id = 1; id <= 20; ++id) {
+        if (id > 1) {
+          seed_sql += ", ";
+        }
+        seed_sql += "(" + std::to_string(id) + ", " + std::to_string(id % 5) +
+                    ", 1000)";
+      }
+      ChildMustExec(admin.get(), seed_sql);
+    }
+
+    constexpr int kWriters = 8;
+    std::atomic<int32_t> next_seq{1};
+    std::atomic<bool> pipe_broken{false};
+    std::mutex pipe_mu;
+
+    std::vector<std::thread> workers;
+    workers.reserve(kWriters);
+    for (int w = 0; w < kWriters; ++w) {
+      workers.emplace_back([&, w]() {
+        auto sess = db->CreateSession();
+        std::mt19937 rng(static_cast<uint32_t>(0x9E3779B9u * (w + 1)));
+        std::uniform_int_distribution<int> acct_dist(1, 20);
+
+        for (int iter = 0; !pipe_broken.load(std::memory_order_acquire);
+             ++iter) {
+          // Alternate disjoint thread-owned account pairs and overlapping
+          // cross-thread pairs so writers maintain high pipelined group-commit
+          // velocity while also exercising real concurrent row updates.
+          int a = 0;
+          int b = 0;
+          if ((iter & 1) == 0) {
+            a = w * 2 + 1;
+            b = w * 2 + 2;
+          } else {
+            a = acct_dist(rng);
+            b = acct_dist(rng);
+            if (a == b) {
+              b = (a % 20) + 1;
+            }
+            if (a > b) {
+              std::swap(a, b);
+            }
+          }
+
+          const int32_t seq = next_seq.fetch_add(1, std::memory_order_relaxed);
+          auto r_begin = sess->Execute("BEGIN");
+          if (!r_begin.ok()) {
+            (void)sess->Execute("ROLLBACK");
+            continue;
+          }
+
+          auto r1 = sess->Execute(
+              "UPDATE accounts SET bal = bal - 10, grp = (grp + 1) % 5 "
+              "WHERE id = " +
+              std::to_string(a));
+          if (!r1.ok()) {
+            (void)sess->Execute("ROLLBACK");
+            continue;
+          }
+
+          auto r2 = sess->Execute("UPDATE accounts SET bal = bal + 10 WHERE id = " +
+                                  std::to_string(b));
+          if (!r2.ok()) {
+            (void)sess->Execute("ROLLBACK");
+            continue;
+          }
+
+          auto r3 = sess->Execute("INSERT INTO committed_log VALUES (" +
+                                  std::to_string(seq) + ")");
+          if (!r3.ok()) {
+            (void)sess->Execute("ROLLBACK");
+            continue;
+          }
+
+          auto r_commit = sess->Execute("COMMIT");
+          if (!r_commit.ok()) {
+            if (r_commit.status().sql_state() ==
+                    SqlState::SERIALIZATION_FAILURE ||
+                r_commit.status().sql_state() == SqlState::DEADLOCK_DETECTED) {
+              continue;
+            }
+            ChildFail("S1 COMMIT", r_commit.status().message());
+          }
+
+          // Report `seq` strictly AFTER `COMMIT` returns `OK`.
+          std::lock_guard<std::mutex> lk(pipe_mu);
+          if (!WriteAll(child_ctx.pipe_fd, &seq, sizeof(seq))) {
+            pipe_broken.store(true, std::memory_order_release);
+            break;
+          }
+        }
+      });
+    }
+
+    for (std::thread& t : workers) {
+      t.join();
+    }
+    ::_exit(43);
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_s1_group_commit");
+  SpawnedChild child;
+  ASSERT_TRUE(
+      child.Spawn("SigkillMidGroupCommitSyncWalDurabilityAndAtomicity",
+                  tmp.path, "run"));
+
+  std::vector<int32_t> acked_seqs;
+  constexpr size_t kMinAcksBeforeKill = 40;
+  while (acked_seqs.size() < kMinAcksBeforeKill) {
+    int32_t seq = 0;
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &seq, sizeof(seq), 30000);
+    ASSERT_EQ(st, PipeReadStatus::OK)
+        << "Failed reading committed seq #" << acked_seqs.size()
+        << " from child pipe";
+    acked_seqs.push_back(seq);
+  }
+
+  // Send real `SIGKILL` mid-flight while all 8 writers are actively committing.
+  child.SendSigkill();
+
+  // Drain any final acknowledged `seq`s already written to the kernel pipe
+  // right before `SIGKILL` landed.
+  for (;;) {
+    int32_t seq = 0;
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &seq, sizeof(seq), 5000);
+    if (st == PipeReadStatus::OK) {
+      acked_seqs.push_back(seq);
+      continue;
+    }
+    ASSERT_EQ(st, PipeReadStatus::END_OF_FILE);
+    break;
+  }
+
+  child.ExpectDiedFromSigkill();
+  ASSERT_GE(acked_seqs.size(), kMinAcksBeforeKill);
+
+  // Reopen Database and verify 100% durability, 100% atomicity, and PK/index
+  // parity.
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  QueryResult log_qr = MustExecOne(sess.get(), "SELECT seq FROM committed_log");
+  std::unordered_set<int32_t> durable_seqs;
+  durable_seqs.reserve(log_qr.rows.size());
+  for (const auto& row : log_qr.rows) {
+    ASSERT_EQ(row.size(), 1u);
+    durable_seqs.insert(row[0].GetInt4());
+  }
+
+  for (int32_t ack_seq : acked_seqs) {
+    EXPECT_TRUE(durable_seqs.contains(ack_seq))
+        << "Acknowledged committed seq=" << ack_seq
+        << " was lost after SIGKILL!";
+  }
+
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(bal) FROM accounts"), 20000);
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM accounts"), 20);
+  EXPECT_EQ(
+      QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM accounts WHERE grp >= 0"),
+      20);
+
+  int64_t idx_group_total = 0;
+  for (int g = 0; g < 5; ++g) {
+    idx_group_total += QueryInt8Scalar(
+        sess.get(),
+        "SELECT COUNT(*) FROM accounts WHERE grp = " + std::to_string(g));
+  }
+  EXPECT_EQ(idx_group_total, 20);
+}
+
+// =============================================================================
+// Scenario 2: Mid-Large-Txn Chunked Pre-Write `SIGKILL` & Double-Crash Recovery
+// =============================================================================
+
+TEST(SigkillCrashRecoveryTest,
+     SigkillMidLargeTxnChunkedPreWriteAndDoubleCrashIdempotentRecovery) {
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.txn_buffer_spill_bytes = 32768;
+    cfg.txn_commit_chunk_bytes = 64ULL * 1024ULL;
+    cfg.txn_max_write_bytes = 0;
+
+    if (child_ctx.stage == "chunk_crash") {
+      auto db_res = Database::Open(cfg);
+      if (!db_res.ok()) {
+        ChildFail("S2 chunk_crash Open", db_res.status().message());
+      }
+      auto db = std::move(db_res).value();
+      auto sess = db->CreateSession();
+
+      // Flush Chunks 0 and 1 (mixed UPDATE + DELETE + INSERT +
+      // `pending_large_txn:<ts>:{0,1}` manifests) to disk, then `SIGKILL`
+      // immediately before Chunk 2.
+      db->txn_manager()->SetLargeTxnChunkHook([](size_t chunk_idx) -> Status {
+        if (chunk_idx == 2) {
+          std::raise(SIGKILL);
+        }
+        return Status::Ok();
+      });
+
+      ChildMustExec(sess.get(), "BEGIN");
+      ChildMustExec(
+          sess.get(),
+          "UPDATE t SET grp = grp + 100, val = val || '_u' WHERE id <= 80");
+      ChildMustExec(sess.get(), "DELETE FROM t WHERE id > 80 AND id <= 140");
+      ChildMustExec(
+          sess.get(),
+          BuildBulkIdGrpValInsertSql("t", 201, 200, 10, 600, "ins"));
+      (void)sess->Execute("COMMIT");
+      ChildFail("S2 chunk_crash",
+                "COMMIT returned without triggering chunk_idx == 2 SIGKILL");
+    }
+
+    if (child_ctx.stage == "recovery_crash") {
+      // Sub-scenario 2b: inject a second real `SIGKILL` during startup recovery
+      // at recovery `chunk_idx == 1` (strictly AFTER recovery chunk 0 already
+      // wrote partial restorations into RocksDB).
+      TxnManager::SetStartupRecoveryChunkHookForTest(
+          [](size_t chunk_idx) -> Status {
+            if (chunk_idx == 1) {
+              std::raise(SIGKILL);
+            }
+            return Status::Ok();
+          });
+      auto db_res = Database::Open(cfg);
+      ChildFail("S2 recovery_crash",
+                "Database::Open returned without triggering recovery "
+                "chunk_idx == 1 SIGKILL (status=" +
+                    db_res.status().message() + ")");
+    }
+
+    ChildFail("S2 unknown stage", child_ctx.stage);
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_s2_large_txn_double_crash");
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+  cfg.txn_buffer_spill_bytes = 32768;
+  cfg.txn_commit_chunk_bytes = 64ULL * 1024ULL;
+  cfg.txn_max_write_bytes = 0;
+
+  // Seed 200 initial rows (`v0`) + secondary index `idx_t_grp`, then close DB.
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    MustExecOne(
+        sess.get(),
+        "CREATE TABLE t (id INT PRIMARY KEY, grp INT NOT NULL, val TEXT NOT NULL)");
+    MustExecOne(sess.get(), "CREATE INDEX idx_t_grp ON t (grp)");
+    MustExecOne(sess.get(),
+                BuildBulkIdGrpValInsertSql("t", 1, 200, 10, 600, "v0"));
+    ASSERT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 200);
+  }
+
+  // Child #1: crash via `SIGKILL` midway through multi-chunk pre-write.
+  {
+    SpawnedChild child1;
+    ASSERT_TRUE(child1.Spawn(
+        "SigkillMidLargeTxnChunkedPreWriteAndDoubleCrashIdempotentRecovery",
+        tmp.path, "chunk_crash"));
+    child1.ExpectDiedFromSigkill();
+  }
+
+  // Child #2: double-`SIGKILL` midway through startup recovery rollback.
+  {
+    SpawnedChild child2;
+    ASSERT_TRUE(child2.Spawn(
+        "SigkillMidLargeTxnChunkedPreWriteAndDoubleCrashIdempotentRecovery",
+        tmp.path, "recovery_crash"));
+    child2.ExpectDiedFromSigkill();
+  }
+
+  // Clean reopen: idempotent recovery MUST leave zero `pending_large_txn:*`
+  // keys, exact 200 `v0` rows, exact secondary index counts, and working
+  // subsequent commits.
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    EXPECT_EQ(CountSysKeysWithPrefix(db->engine(), "pending_large_txn:"), 0u);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 200);
+
+    QueryResult rows_qr =
+        MustExecOne(sess.get(), "SELECT id, grp, val FROM t ORDER BY id");
+    ASSERT_EQ(rows_qr.rows.size(), 200u);
+    for (int id = 1; id <= 200; ++id) {
+      const auto& row = rows_qr.rows[static_cast<size_t>(id - 1)];
+      ASSERT_EQ(row.size(), 3u);
+      EXPECT_EQ(row[0].GetInt4(), id);
+      EXPECT_EQ(row[1].GetInt4(), id % 10);
+      EXPECT_EQ(row[2].GetText(), MakePaddedTag(id, 600, "v0"));
+    }
+
+    for (int g = 0; g < 10; ++g) {
+      EXPECT_EQ(QueryInt8Scalar(
+                    sess.get(),
+                    "SELECT COUNT(*) FROM t WHERE grp = " + std::to_string(g)),
+                20);
+    }
+    EXPECT_EQ(
+        QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp >= 100"),
+        0);
+
+    // Subsequent writes commit cleanly after recovery.
+    MustExecOne(sess.get(), "INSERT INTO t VALUES (999, 9, 'post_recovery')");
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 201);
+    EXPECT_EQ(
+        QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 999"),
+        "post_recovery");
+  }
+}
+
+// =============================================================================
+// Scenario 3: Mid-Transactional DDL & O(1) `TRUNCATE` `SIGKILL` Consistency
+// =============================================================================
+
+TEST(SigkillCrashRecoveryTest, SigkillMidTransactionalDdlAndO1TruncateConsistency) {
+  struct DdlAck {
+    int32_t cycle = 0;
+    int32_t step = 0;
+  };
+
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S3 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ChildMustExec(sess.get(),
+                  "CREATE TABLE t0 (id INT PRIMARY KEY, v INT NOT NULL)");
+    ChildMustExec(sess.get(), "INSERT INTO t0 VALUES (1, 100)");
+
+    for (int32_t cycle = 1; cycle <= 200; ++cycle) {
+      const std::string tbl = "ddl_t_" + std::to_string(cycle);
+      const std::string idx = "idx_ddl_" + std::to_string(cycle);
+
+      // Step 1: CREATE TABLE + INSERT + CREATE INDEX in one transaction.
+      ChildMustExec(sess.get(), "BEGIN");
+      ChildMustExec(sess.get(),
+                    "CREATE TABLE " + tbl +
+                        " (id INT PRIMARY KEY, grp INT NOT NULL, "
+                        "val TEXT NOT NULL)");
+      ChildMustExec(
+          sess.get(),
+          "INSERT INTO " + tbl +
+              " VALUES (1, 10, 'a1'), (2, 20, 'a2'), (3, 10, 'a3')");
+      ChildMustExec(sess.get(),
+                    "CREATE INDEX " + idx + " ON " + tbl + " (grp)");
+      ChildMustExec(sess.get(), "COMMIT");
+      {
+        const DdlAck ack{cycle, 1};
+        if (!WriteAll(child_ctx.pipe_fd, &ack, sizeof(ack))) {
+          ::_exit(43);
+        }
+      }
+
+      // Step 2: O(1) `storage_id` swap TRUNCATE + re-INSERT.
+      ChildMustExec(sess.get(), "BEGIN");
+      ChildMustExec(sess.get(), "TRUNCATE TABLE " + tbl);
+      ChildMustExec(sess.get(),
+                    "INSERT INTO " + tbl +
+                        " VALUES (10, 1, 'b10'), (20, 2, 'b20')");
+      ChildMustExec(sess.get(), "COMMIT");
+      {
+        const DdlAck ack{cycle, 2};
+        if (!WriteAll(child_ctx.pipe_fd, &ack, sizeof(ack))) {
+          ::_exit(43);
+        }
+      }
+
+      // Step 3: ALTER TABLE ADD COLUMN + UPDATE mutating indexed column.
+      ChildMustExec(sess.get(), "BEGIN");
+      ChildMustExec(sess.get(),
+                    "ALTER TABLE " + tbl + " ADD COLUMN tag TEXT DEFAULT 'v1'");
+      ChildMustExec(sess.get(),
+                    "UPDATE " + tbl +
+                        " SET tag = 'v2', grp = grp + 10 WHERE id = 10");
+      ChildMustExec(sess.get(), "COMMIT");
+      {
+        const DdlAck ack{cycle, 3};
+        if (!WriteAll(child_ctx.pipe_fd, &ack, sizeof(ack))) {
+          ::_exit(43);
+        }
+      }
+
+      // Step 4: DROP TABLE (enqueues deferred physical drop in `cf_sys`).
+      ChildMustExec(sess.get(), "BEGIN");
+      ChildMustExec(sess.get(), "DROP TABLE " + tbl);
+      ChildMustExec(sess.get(), "COMMIT");
+      {
+        const DdlAck ack{cycle, 4};
+        if (!WriteAll(child_ctx.pipe_fd, &ack, sizeof(ack))) {
+          ::_exit(43);
+        }
+      }
+    }
+    ::_exit(44);
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_s3_transactional_ddl");
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillMidTransactionalDdlAndO1TruncateConsistency",
+                          tmp.path, "run"));
+
+  DdlAck last_ack{0, 0};
+  // Let >= 2 full 4-step cycles finish, then kill mid-cycle after Step 2
+  // (`TRUNCATE` + re-`INSERT`) of cycle 3 so both deferred drops and active
+  // swapped-`storage_id` tables exist at crash time.
+  while (!(last_ack.cycle >= 3 && last_ack.step == 2)) {
+    DdlAck ack{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &ack, sizeof(ack), 30000);
+    ASSERT_EQ(st, PipeReadStatus::OK)
+        << "Failed waiting for DDL ack (last cycle=" << last_ack.cycle
+        << ", step=" << last_ack.step << ")";
+    last_ack = ack;
+  }
+
+  child.SendSigkill();
+
+  // Drain any acks written right before `SIGKILL` took effect.
+  for (;;) {
+    DdlAck ack{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &ack, sizeof(ack), 5000);
+    if (st == PipeReadStatus::OK) {
+      last_ack = ack;
+      continue;
+    }
+    ASSERT_EQ(st, PipeReadStatus::END_OF_FILE);
+    break;
+  }
+
+  child.ExpectDiedFromSigkill();
+  ASSERT_GE(last_ack.cycle, 3);
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // Base table `t0` must be intact.
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t0"), 1);
+  EXPECT_EQ(QueryInt4Scalar(sess.get(), "SELECT v FROM t0 WHERE id = 1"), 100);
+
+  // Every prior completed cycle (< `last_ack.cycle`) must be cleanly dropped.
+  for (int c = 1; c < last_ack.cycle; ++c) {
+    std::string reason;
+    EXPECT_TRUE(MatchesExactDdlStepState(db.get(), sess.get(), c, 4, &reason))
+        << "Cycle " << c << " failed dropped check: " << reason;
+  }
+
+  // The frontier cycle MUST match either its last acknowledged step `S` OR the
+  // exact next step (which may have committed cleanly right before `SIGKILL`
+  // prevented its pipe ack) — never a torn half-state across `cf_meta` /
+  // `cf_data` / `cf_index`.
+  if (last_ack.step < 4) {
+    std::string reason_cur;
+    std::string reason_next;
+    const bool ok_cur = MatchesExactDdlStepState(
+        db.get(), sess.get(), last_ack.cycle, last_ack.step, &reason_cur);
+    const bool ok_next = MatchesExactDdlStepState(
+        db.get(), sess.get(), last_ack.cycle, last_ack.step + 1, &reason_next);
+    EXPECT_TRUE(ok_cur || ok_next)
+        << "Torn DDL state on cycle " << last_ack.cycle << " (last ack step "
+        << last_ack.step << "): cur=[" << reason_cur << "] next=["
+        << reason_next << "]";
+  } else {
+    std::string reason_done;
+    EXPECT_TRUE(MatchesExactDdlStepState(db.get(), sess.get(), last_ack.cycle,
+                                         4, &reason_done))
+        << reason_done;
+    std::string reason_next0;
+    std::string reason_next1;
+    const bool ok_next0 = MatchesExactDdlStepState(
+        db.get(), sess.get(), last_ack.cycle + 1, 0, &reason_next0);
+    const bool ok_next1 = MatchesExactDdlStepState(
+        db.get(), sess.get(), last_ack.cycle + 1, 1, &reason_next1);
+    EXPECT_TRUE(ok_next0 || ok_next1)
+        << "Torn DDL state on successor cycle " << (last_ack.cycle + 1)
+        << ": step0=[" << reason_next0 << "] step1=[" << reason_next1 << "]";
+  }
+
+  // Verify zero unexpected orphan tables exist in `Catalog`.
+  const std::string allowed_frontier_tbl =
+      "ddl_t_" + std::to_string(last_ack.cycle);
+  const std::string allowed_next_tbl =
+      "ddl_t_" + std::to_string(last_ack.cycle + 1);
+  for (const auto& t : db->catalog()->View().ListTables()) {
+    EXPECT_TRUE(t->table_name == "t0" ||
+                t->table_name == allowed_frontier_tbl ||
+                t->table_name == allowed_next_tbl)
+        << "Unexpected orphan table recovered after SIGKILL: " << t->table_name;
+  }
+
+  // Deferred drops persisted in `cf_sys["gc_drop:*"]` from O(1) TRUNCATEs and
+  // DROP TABLEs must survive recovery and reclaim cleanly via `RunVacuum()`.
+  EXPECT_GT(CountSysKeysWithPrefix(db->engine(), "gc_drop:"), 0u);
+  auto vac_res = db->RunVacuum();
+  ASSERT_TRUE(vac_res.ok()) << vac_res.status().message();
+  EXPECT_EQ(CountSysKeysWithPrefix(db->engine(), "gc_drop:"), 0u);
+  EXPECT_EQ(db->catalog()->deferred_drop_queue()->PendingCount(), 0u);
+
+  // Post-VACUUM DDL & DML continue working cleanly.
+  MustExecOne(sess.get(),
+              "CREATE TABLE post_ddl_ok (id INT PRIMARY KEY, v INT)");
+  MustExecOne(sess.get(), "INSERT INTO post_ddl_ok VALUES (7, 77)");
+  EXPECT_EQ(
+      QueryInt4Scalar(sess.get(), "SELECT v FROM post_ddl_ok WHERE id = 7"),
+      77);
+}
+
+// =============================================================================
+// Scenario 4: Mismatched `full_history_ts_low` Harmonizes All 3 UDT CFs
+// =============================================================================
+
+TEST(SigkillCrashRecoveryTest,
+     SigkillMismatchedFullHistoryTsLowHarmonizesAllThreeUdtCfs) {
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S4 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ChildMustExec(sess.get(),
+                  "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)");
+    ChildMustExec(sess.get(), "CREATE INDEX idx_t_v ON t (v)");
+    for (int i = 1; i <= 6; ++i) {
+      ChildMustExec(sess.get(), "INSERT INTO t VALUES (" + std::to_string(i) +
+                                    ", " + std::to_string(i * 10) + ")");
+    }
+    ChildMustExec(sess.get(), "UPDATE t SET v = 100 WHERE id = 1");
+
+    // Advance `full_history_ts_low` strictly on `cf_data` above both `0` (left
+    // on `cf_index` / `cf_meta`) AND `meta:last_commit_ts` (simulating an idle
+    // GC bump interrupted by `SIGKILL` after updating only the first UDT CF).
+    const uint64_t cur_ts = db->txn_manager()->CurrentTimestamp();
+    const uint64_t target_ts = cur_ts + 2;
+
+    if (Status st = RocksEngineTestAccess::IncreaseSingleCfFullHistoryTsLow(
+            db->engine(), RocksEngine::kCfDataName, target_ts);
+        !st.ok()) {
+      ChildFail("S4 IncreaseSingleCfFullHistoryTsLow", st.message());
+    }
+
+    auto data_low = RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
+        db->engine(), RocksEngine::kCfDataName);
+    auto index_low = RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
+        db->engine(), RocksEngine::kCfIndexName);
+    auto meta_low = RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
+        db->engine(), RocksEngine::kCfMetaName);
+    if (!data_low.ok() || !index_low.ok() || !meta_low.ok()) {
+      ChildFail("S4 GetSingleCfFullHistoryTsLow", "query failed");
+    }
+    if (data_low.value() != target_ts || index_low.value() != 0u ||
+        meta_low.value() != 0u) {
+      ChildFail("S4 mismatch verify",
+                "expected cf_data=" + std::to_string(target_ts) +
+                    ", cf_index=0, cf_meta=0; got " +
+                    std::to_string(data_low.value()) + "/" +
+                    std::to_string(index_low.value()) + "/" +
+                    std::to_string(meta_low.value()));
+    }
+
+    if (!WriteAll(child_ctx.pipe_fd, &target_ts, sizeof(target_ts))) {
+      ChildFail("S4 pipe write", "failed sending target_ts");
+    }
+
+    std::raise(SIGKILL);
+    ::_exit(45);
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_s4_ts_low_harmonize");
+  SpawnedChild child;
+  ASSERT_TRUE(
+      child.Spawn("SigkillMismatchedFullHistoryTsLowHarmonizesAllThreeUdtCfs",
+                  tmp.path, "run"));
+
+  uint64_t target_ts = 0;
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &target_ts, sizeof(target_ts),
+                                 30000),
+            PipeReadStatus::OK);
+  ASSERT_GT(target_ts, 5u);
+  child.ExpectDiedFromSigkill();
+
+  // Reopen Database: `RocksEngine::Open()` MUST harmonize `cf_data`, `cf_index`,
+  // and `cf_meta` identically to `target_ts`, and `TxnManager` MUST lift
+  // `CurrentTimestamp()` to `>= target_ts`.
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto data_low = RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
+      db->engine(), RocksEngine::kCfDataName);
+  auto index_low = RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
+      db->engine(), RocksEngine::kCfIndexName);
+  auto meta_low = RocksEngineTestAccess::GetSingleCfFullHistoryTsLow(
+      db->engine(), RocksEngine::kCfMetaName);
+  ASSERT_TRUE(data_low.ok()) << data_low.status().message();
+  ASSERT_TRUE(index_low.ok()) << index_low.status().message();
+  ASSERT_TRUE(meta_low.ok()) << meta_low.status().message();
+
+  EXPECT_EQ(data_low.value(), target_ts);
+  EXPECT_EQ(index_low.value(), target_ts);
+  EXPECT_EQ(meta_low.value(), target_ts);
+  EXPECT_EQ(db->engine()->FullHistoryTsLow(), target_ts);
+  EXPECT_GE(db->txn_manager()->CurrentTimestamp(), target_ts);
+
+  // Verify table scan, secondary index scan, and a fresh INSERT + COMMIT all
+  // succeed cleanly without RocksDB timestamp-floor `InvalidArgument`.
+  auto sess = db->CreateSession();
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 6);
+  EXPECT_EQ(QueryInt4Scalar(sess.get(), "SELECT v FROM t WHERE id = 1"), 100);
+  EXPECT_EQ(QueryInt4Scalar(sess.get(), "SELECT id FROM t WHERE v = 100"), 1);
+  EXPECT_EQ(
+      QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE v >= 20"), 6);
+
+  MustExecOne(sess.get(), "INSERT INTO t VALUES (7, 70)");
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 7);
+  EXPECT_GT(db->txn_manager()->CurrentTimestamp(), target_ts);
+}
+
+// =============================================================================
+// Scenario 5: Mid-Sequence Lease Rollover `SIGKILL` Strict Monotonicity
+// =============================================================================
+
+TEST(SigkillCrashRecoveryTest,
+     SigkillMidSequenceLeaseRolloverPreservesStrictMonotonicity) {
+  struct SeqAck {
+    int64_t seq_val = 0;
+    int64_t rowid_val = 0;
+    int64_t committed_rows = 0;
+  };
+
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S5 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ChildMustExec(sess.get(), "CREATE SEQUENCE crash_seq");
+    ChildMustExec(sess.get(), "CREATE TABLE crash_keyless (v INT NOT NULL)");
+
+    auto tbl_res =
+        db->catalog()->View().GetTable("public", "crash_keyless");
+    if (!tbl_res.ok()) {
+      ChildFail("S5 GetTable", tbl_res.status().message());
+    }
+    const uint32_t keyless_tid = tbl_res.value()->table_id;
+
+    int64_t committed_rows = 0;
+    for (int iter = 0; iter < 5000; ++iter) {
+      // Advance user sequence by 4 and keyless `_rowid` by 17 per iteration so
+      // we cross both the 256 user-sequence lease and 1,024 `_rowid` lease
+      // rapidly under `sync_wal = true`.
+      auto seq_res =
+          sess->Execute("SELECT nextval('crash_seq') FROM generate_series(1, 4)");
+      if (!seq_res.ok() || seq_res.value().empty() ||
+          seq_res.value()[0].rows.size() != 4u) {
+        ChildFail("S5 nextval", seq_res.ok() ? "bad row count"
+                                             : seq_res.status().message());
+      }
+      const int64_t seq_val = seq_res.value()[0].rows[3][0].GetInt8();
+
+      const int64_t base_v = committed_rows + 1;
+      std::string ins_sql = "INSERT INTO crash_keyless VALUES ";
+      for (int k = 0; k < 16; ++k) {
+        if (k > 0) {
+          ins_sql += ", ";
+        }
+        ins_sql += "(" + std::to_string(base_v + k) + ")";
+      }
+      ChildMustExec(sess.get(), ins_sql);
+      committed_rows += 16;
+
+      auto rid_res = db->catalog()->AllocateRowId(keyless_tid);
+      if (!rid_res.ok()) {
+        ChildFail("S5 AllocateRowId", rid_res.status().message());
+      }
+
+      const SeqAck ack{seq_val, rid_res.value(), committed_rows};
+      if (!WriteAll(child_ctx.pipe_fd, &ack, sizeof(ack))) {
+        ::_exit(43);
+      }
+    }
+    ::_exit(44);
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_s5_seq_lease");
+  SpawnedChild child;
+  ASSERT_TRUE(
+      child.Spawn("SigkillMidSequenceLeaseRolloverPreservesStrictMonotonicity",
+                  tmp.path, "run"));
+
+  int64_t max_pre_seq = 0;
+  int64_t max_pre_rowid = 0;
+  int64_t max_committed_rows = 0;
+
+  while (!(max_pre_seq > 300 && max_pre_rowid > 1100)) {
+    SeqAck ack{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &ack, sizeof(ack), 30000);
+    ASSERT_EQ(st, PipeReadStatus::OK)
+        << "Failed waiting for sequence/rowid ack (max_seq=" << max_pre_seq
+        << ", max_rowid=" << max_pre_rowid << ")";
+    EXPECT_GT(ack.seq_val, max_pre_seq);
+    EXPECT_GT(ack.rowid_val, max_pre_rowid);
+    max_pre_seq = ack.seq_val;
+    max_pre_rowid = ack.rowid_val;
+    max_committed_rows = ack.committed_rows;
+  }
+
+  child.SendSigkill();
+
+  // Drain any final pre-kill acks already buffered in the pipe.
+  for (;;) {
+    SeqAck ack{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &ack, sizeof(ack), 5000);
+    if (st == PipeReadStatus::OK) {
+      max_pre_seq = std::max(max_pre_seq, ack.seq_val);
+      max_pre_rowid = std::max(max_pre_rowid, ack.rowid_val);
+      max_committed_rows = std::max(max_committed_rows, ack.committed_rows);
+      continue;
+    }
+    ASSERT_EQ(st, PipeReadStatus::END_OF_FILE);
+    break;
+  }
+
+  child.ExpectDiedFromSigkill();
+  ASSERT_GT(max_pre_seq, 300);
+  ASSERT_GT(max_pre_rowid, 1100);
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  auto tbl_res = db->catalog()->View().GetTable("public", "crash_keyless");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  const uint32_t keyless_tid = tbl_res.value()->table_id;
+
+  // User sequence must advance strictly past every pre-crash value with zero
+  // duplicates.
+  const int64_t post_seq =
+      QueryInt8Scalar(sess.get(), "SELECT nextval('crash_seq')");
+  EXPECT_GT(post_seq, max_pre_seq);
+
+  int64_t prev_seq = post_seq;
+  for (int i = 0; i < 20; ++i) {
+    const int64_t next_val =
+        QueryInt8Scalar(sess.get(), "SELECT nextval('crash_seq')");
+    EXPECT_EQ(next_val, prev_seq + 1);
+    prev_seq = next_val;
+  }
+
+  // Keyless `_rowid` allocator must advance strictly past every pre-crash
+  // `_rowid`, and fresh inserts must commit with zero PK/duplicate collisions.
+  auto post_rid = db->catalog()->AllocateRowId(keyless_tid);
+  ASSERT_TRUE(post_rid.ok()) << post_rid.status().message();
+  EXPECT_GT(post_rid.value(), max_pre_rowid);
+
+  const int64_t pre_insert_count =
+      QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM crash_keyless");
+  EXPECT_GE(pre_insert_count, max_committed_rows);
+
+  MustExecOne(
+      sess.get(),
+      "INSERT INTO crash_keyless VALUES (900001), (900002), (900003)");
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM crash_keyless"),
+            pre_insert_count + 3);
+  EXPECT_EQ(QueryInt8Scalar(
+                sess.get(),
+                "SELECT COUNT(*) FROM crash_keyless WHERE v >= 900001"),
+            3);
+}
+
+// =============================================================================
+// Scenario 6: Orphaned `.spill` File Cleanup on Reopen After `SIGKILL`
+// =============================================================================
+
+TEST(SigkillCrashRecoveryTest, SigkillOrphanedSpillFilesCleanedUpOnReopen) {
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.txn_buffer_spill_bytes = 4096;
+    cfg.txn_max_write_bytes = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S6 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    const std::filesystem::path tmp_dir = child_ctx.data_dir / "tmp";
+
+    auto sess1 = db->CreateSession();
+    ChildMustExec(sess1.get(),
+                  "CREATE TABLE spill_t ("
+                  "id INT PRIMARY KEY, "
+                  "grp INT NOT NULL, "
+                  "payload TEXT NOT NULL)");
+
+    // Open uncommitted spilled transactions across `sess1` (with savepoint
+    // undo spill) and `sess2` until >= 2 `.spill` files exist on disk in
+    // `<data_dir>/tmp`.
+    ChildMustExec(sess1.get(), "BEGIN");
+    ChildMustExec(
+        sess1.get(),
+        BuildBulkIdGrpValInsertSql("spill_t", 1, 60, 10, 400, "sp1"));
+    ChildMustExec(sess1.get(), "SAVEPOINT sp_undo");
+    ChildMustExec(
+        sess1.get(),
+        BuildBulkIdGrpValInsertSql("spill_t", 61, 60, 10, 400, "sp2"));
+
+    auto sess2 = db->CreateSession();
+    ChildMustExec(sess2.get(), "BEGIN");
+    ChildMustExec(
+        sess2.get(),
+        BuildBulkIdGrpValInsertSql("spill_t", 1001, 60, 10, 400, "sp3"));
+
+    const uint64_t spill_count =
+        static_cast<uint64_t>(CountSpillFiles(tmp_dir));
+    if (spill_count < 2u) {
+      ChildFail("S6 spill file count",
+                "expected >= 2 .spill files, got " +
+                    std::to_string(spill_count));
+    }
+
+    if (!WriteAll(child_ctx.pipe_fd, &spill_count, sizeof(spill_count))) {
+      ChildFail("S6 pipe write", "failed notifying parent");
+    }
+
+    // Hold both spilled transactions open until parent delivers `SIGKILL`.
+    for (;;) {
+      ::pause();
+    }
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_s6_spill_cleanup");
+  const std::filesystem::path tmp_dir = tmp.path / "tmp";
+
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillOrphanedSpillFilesCleanedUpOnReopen",
+                          tmp.path, "run"));
+
+  uint64_t child_reported_spills = 0;
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &child_reported_spills,
+                                 sizeof(child_reported_spills), 30000),
+            PipeReadStatus::OK);
+  ASSERT_GE(child_reported_spills, 2u);
+  ASSERT_GE(CountSpillFiles(tmp_dir), 2u);
+
+  child.SendSigkill();
+  child.ExpectDiedFromSigkill();
+
+  // Immediately after `SIGKILL`, the orphaned `.spill` files MUST still reside
+  // on disk (proving no graceful destructors ran in the child).
+  ASSERT_GE(CountSpillFiles(tmp_dir), 2u);
+
+  // Reopen Database: boot-time cleanup MUST remove 100% of orphaned `.spill`
+  // files and report zero active spill bytes or handles.
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+  cfg.txn_buffer_spill_bytes = 4096;
+  cfg.txn_max_write_bytes = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  EXPECT_EQ(CountSpillFiles(tmp_dir), 0u);
+  const SpillEngineStats stats = db->spill_engine()->GetStats();
+  EXPECT_EQ(stats.live_disk_bytes, 0u);
+  EXPECT_EQ(stats.active_blocks, 0u);
+  EXPECT_EQ(stats.active_stream_files, 0u);
+  EXPECT_EQ(stats.active_sorted_files, 0u);
+
+  auto sess = db->CreateSession();
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM spill_t"), 0);
+}
