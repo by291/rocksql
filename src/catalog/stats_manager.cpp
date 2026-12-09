@@ -464,6 +464,27 @@ Status StatsManager::UpdateTableStats(
   std::lock_guard<std::mutex> persist_lock(persist_mu_);
 
   const uint32_t tid = stats.table_id;
+
+  // Reject stale out-of-order `ANALYZE` snapshots strictly BEFORE persisting
+  // to `cf_sys` or overwriting newer in-memory statistics. Because
+  // `persist_mu_` serializes all `UpdateTableStats` calls, reading
+  // `last_analyzed_read_ts` here is strictly linearizable with peer publishes.
+  if (analyzed_read_ts.has_value()) {
+    if (auto existing_slot = FindMutationSlot(tid); existing_slot != nullptr) {
+      bool is_stale = false;
+      {
+        std::lock_guard<std::mutex> ov_lock(existing_slot->overlay_mu);
+        if (existing_slot->last_analyzed_read_ts > 0 &&
+            *analyzed_read_ts < existing_slot->last_analyzed_read_ts) {
+          is_stale = true;
+        }
+      }
+      if (is_stale) {
+        AbortAnalyze(tid);
+        return Status::Ok();
+      }
+    }
+  }
   std::shared_ptr<const TableCatalogEntry> initial_tbl =
       lookup_committed_table(tid);
   if (!initial_tbl) {
@@ -639,6 +660,11 @@ Status StatsManager::UpdateTableStats(
                       [cutoff](const PendingAnalyzeDelta& e) {
                         return e.commit_ts <= cutoff;
                       });
+        if (slot->pending_overflowed &&
+            slot->pending_overflow_agg.commit_ts <= cutoff) {
+          slot->pending_overflowed = false;
+          slot->pending_overflow_agg = PendingAnalyzeDelta{};
+        }
       }
     } else {
       // Direct stats publication without an `ANALYZE` snapshot scope resets
@@ -649,6 +675,29 @@ Status StatsManager::UpdateTableStats(
     }
 
     slot->dirty_for_persist.store(true, std::memory_order_release);
+  }
+
+  // Persist the updated 24-byte `stats_mut:<tid>` record (non-sync WAL) right
+  // after releasing `overlay_mu` so a crash immediately following manual
+  // `ANALYZE` cannot reload a stale pre-`ANALYZE` `live_row_delta` and
+  // double-count rows on recovery.
+  if (slot != nullptr) {
+    (void)slot->dirty_for_persist.exchange(false, std::memory_order_acq_rel);
+    const uint64_t persist_total =
+        slot->total_modifications.load(std::memory_order_relaxed);
+    const uint64_t persist_analyzed = std::min(
+        slot->analyzed_at_modifications.load(std::memory_order_relaxed),
+        persist_total);
+    const int64_t persist_delta =
+        slot->live_row_delta.load(std::memory_order_relaxed);
+    if (Status mut_st = engine_->PutSys(
+            StatsMutKey(tid),
+            EncodeMutationRecord(persist_total, persist_analyzed,
+                                 persist_delta),
+            /*sync_wal=*/false);
+        !mut_st.ok()) {
+      slot->dirty_for_persist.store(true, std::memory_order_release);
+    }
   }
 
   return Status::Ok();

@@ -101,6 +101,7 @@ struct RawCandidate {
   LogicalType cmp_type{TypeId::INVALID};
   uint32_t param_idx = 0;
   BinaryOp op = BinaryOp::EQ;
+  bool is_leading_pk = false;
 };
 
 struct ScopeContext {
@@ -267,6 +268,9 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
         (cmp_type.id != TypeId::INVALID) ? cmp_type : col_def.type;
     cand.param_idx = param_expr->param_idx;
     cand.op = norm_op;
+    cand.is_leading_pk =
+        (!table.has_hidden_rowid && !table.pk_col_indices.empty() &&
+         table.pk_col_indices[0] == col_idx);
     out_candidates->push_back(std::move(cand));
   }
 }
@@ -507,6 +511,7 @@ PspStatementProfile AnalyzePspSensitivity(const BoundStatement& stmt,
           sp.high_param_idx = hi.param_idx;
           sp.low_inclusive = (lo.op == BinaryOp::GTE);
           sp.high_inclusive = (hi.op == BinaryOp::LTE);
+          sp.is_leading_pk = lo.is_leading_pk;
           specs.push_back(std::move(sp));
           consumed[i] = true;
           consumed[j] = true;
@@ -523,6 +528,7 @@ PspStatementProfile AnalyzePspSensitivity(const BoundStatement& stmt,
       sp.cmp_type = a.cmp_type;
       sp.param_idx = a.param_idx;
       sp.op = a.op;
+      sp.is_leading_pk = a.is_leading_pk;
       specs.push_back(std::move(sp));
       consumed[i] = true;
     }
@@ -533,7 +539,7 @@ PspStatementProfile AnalyzePspSensitivity(const BoundStatement& stmt,
     return std::make_tuple(s.param_idx, s.high_param_idx,
                            static_cast<uint8_t>(s.kind), s.table_id, s.col_id,
                            static_cast<uint8_t>(s.op), s.low_inclusive,
-                           s.high_inclusive);
+                           s.high_inclusive, s.is_leading_pk);
   };
   std::sort(specs.begin(), specs.end(),
             [&](const PspTrackedSpec& lhs, const PspTrackedSpec& rhs) {
@@ -574,13 +580,25 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
     if (cs != nullptr) {
       const double table_rows =
           std::max(1.0, static_cast<double>(live.EffectiveRowCount()));
+      LiveColumnRangeContext live_ctx;
+      live_ctx.base_table_rows = static_cast<double>(live.base->row_count);
+      live_ctx.live_row_delta = live.live_row_delta;
+      if (sp.is_leading_pk) {
+        if (live.live_min_pk_key.has_value()) {
+          live_ctx.live_min_pk_key = &(*live.live_min_pk_key);
+        }
+        if (live.live_max_pk_key.has_value()) {
+          live_ctx.live_max_pk_key = &(*live.live_max_pk_key);
+        }
+      }
+
       if (sp.kind == PspSpecKind::SINGLE) {
         auto val_opt = ReadAndCastParam(bound_params, sp.param_idx, sp.cmp_type);
         if (!val_opt.has_value()) {
           bucket = PspSelectivityBucket::NULL_VAL;
         } else {
           const double sel = CostModel::EstimateColumnParamSelectivity(
-              *cs, sp.col_type, sp.op, *val_opt, table_rows);
+              *cs, sp.col_type, sp.op, *val_opt, table_rows, &live_ctx);
           bucket = SelectivityToBucket(sel);
         }
       } else {
@@ -592,7 +610,7 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
         } else {
           const double sel = CostModel::EstimateColumnRangeSelectivity(
               *cs, sp.col_type, *lo_opt, sp.low_inclusive, *hi_opt,
-              sp.high_inclusive, table_rows);
+              sp.high_inclusive, table_rows, &live_ctx);
           bucket = SelectivityToBucket(sel);
         }
       }

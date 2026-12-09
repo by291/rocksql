@@ -991,6 +991,102 @@ TEST(StatsAnalyzeTest,
       // Let `aborted_scope` destruct without `Disarm()`.
     }
     EXPECT_EQ(db->catalog()->GetLiveTableStats(tid).live_row_delta, 10);
+
+    // 5. Out-of-order concurrent `ANALYZE`: an older snapshot (`read_ts = 90 <
+    //    last_analyzed_read_ts = 100`) attempting to publish after a newer
+    //    `ANALYZE` MUST be ignored without overwriting newer stats or
+    //    corrupting `live_row_delta`.
+    {
+      AnalyzeStatsScope stale_scope(db->catalog()->stats_manager(), tid);
+      TableStats stale_stats = *db->catalog()->GetTableStats(tid);
+      stale_stats.row_count = 3;
+      ASSERT_TRUE(db->catalog()
+                      ->UpdateTableStats(stale_stats, std::nullopt,
+                                         /*force_bump_version=*/true,
+                                         /*txn=*/nullptr,
+                                         /*analyzed_read_ts=*/90)
+                      .ok());
+      stale_scope.Disarm();
+    }
+    {
+      const LiveTableStatsView live = db->catalog()->GetLiveTableStats(tid);
+      ASSERT_NE(live.base, nullptr);
+      EXPECT_EQ(live.base->row_count, 10u);
+      EXPECT_EQ(live.live_row_delta, 10);
+    }
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest, ManualAnalyzePersistsResetMutationCountersBeforeClose) {
+  auto tmp = FreshTestDir("rocksql_stats_manual_analyze_persist_mut_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE events (id INT PRIMARY KEY, v INT)").ok());
+    const uint32_t tid =
+        db->catalog()->GetTable("public", "events").value()->table_id;
+
+    // Seed 10 rows and ANALYZE -> base=10, delta=0.
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    for (int i = 1; i <= 10; ++i) {
+      ASSERT_TRUE(
+          s->Execute("INSERT INTO events VALUES (" + std::to_string(i) + ", 1)")
+              .ok());
+    }
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+    ASSERT_TRUE(s->Execute("ANALYZE events").ok());
+
+    // Insert 25 more rows and flush `stats_mut:<tid>` so disk explicitly holds
+    // a stale pre-ANALYZE `live_row_delta = 25`.
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    for (int i = 11; i <= 35; ++i) {
+      ASSERT_TRUE(
+          s->Execute("INSERT INTO events VALUES (" + std::to_string(i) + ", 2)")
+              .ok());
+    }
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+    ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
+
+    {
+      auto pre_reload = Catalog::Load(db->engine(), /*sync_wal=*/false);
+      ASSERT_TRUE(pre_reload.ok()) << pre_reload.status().message();
+      const LiveTableStatsView pre_live =
+          pre_reload.value()->GetLiveTableStats(tid);
+      ASSERT_NE(pre_live.base, nullptr);
+      EXPECT_EQ(pre_live.base->row_count, 10u);
+      EXPECT_EQ(pre_live.live_row_delta, 25);
+      EXPECT_EQ(pre_live.EffectiveRowCount(), 35u);
+    }
+
+    // Run manual `ANALYZE events` WITHOUT calling `FlushDirtyMutationCounters`
+    // or closing the DB. `UpdateTableStats()` MUST persist the reset
+    // `stats_mut:<tid>` record immediately so a hard crash cannot reload
+    // `live_row_delta = 25` on top of `base = 35` (double-counting 60 rows).
+    ASSERT_TRUE(s->Execute("ANALYZE events").ok());
+
+    const auto raw_mut =
+        db->engine()->GetSys(StatsManager::StatsMutKey(tid)).value();
+    ASSERT_TRUE(raw_mut.has_value());
+    ASSERT_EQ(raw_mut->size(), StatsManager::kStatsMutRecordBytes);
+
+    auto crash_reloaded = Catalog::Load(db->engine(), /*sync_wal=*/false);
+    ASSERT_TRUE(crash_reloaded.ok()) << crash_reloaded.status().message();
+    const LiveTableStatsView crash_live =
+        crash_reloaded.value()->GetLiveTableStats(tid);
+    ASSERT_NE(crash_live.base, nullptr);
+    EXPECT_EQ(crash_live.base->row_count, 35u);
+    EXPECT_EQ(crash_live.live_row_delta, 0);
+    EXPECT_EQ(crash_live.EffectiveRowCount(), 35u);
   }
 
   std::filesystem::remove_all(tmp);

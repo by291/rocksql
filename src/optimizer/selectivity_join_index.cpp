@@ -406,18 +406,38 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
           std::max(1.0, static_cast<double>(r_cs->ndv) -
                             static_cast<double>(r_cs->mcv.size()));
 
-      ankerl::unordered_dense::map<std::string, double> r_mcv_map;
+      const bool r_has_enc = (r_cs->encoded_mcv_keys.size() == r_cs->mcv.size());
+      const bool l_has_enc = (l_cs->encoded_mcv_keys.size() == l_cs->mcv.size());
+
+      std::vector<std::string> r_fallback_keys;
+      if (!r_has_enc) {
+        r_fallback_keys.reserve(r_cs->mcv.size());
+        for (const McvEntry& er : r_cs->mcv) {
+          r_fallback_keys.push_back(EncodeCanonicalAsc(er.value));
+        }
+      }
+
+      ankerl::unordered_dense::map<std::string_view, double> r_mcv_map;
       r_mcv_map.reserve(r_cs->mcv.size());
-      for (const McvEntry& er : r_cs->mcv) {
-        r_mcv_map.emplace(EncodeCanonicalAsc(er.value), er.freq);
+      for (size_t i = 0; i < r_cs->mcv.size(); ++i) {
+        const std::string_view key =
+            r_has_enc ? std::string_view(r_cs->encoded_mcv_keys[i])
+                      : std::string_view(r_fallback_keys[i]);
+        r_mcv_map.emplace(key, r_cs->mcv[i].freq);
       }
 
       double matched_mcv = 0.0;
       double l_unmatched_freq = 0.0;
       double r_matched_freq = 0.0;
 
-      for (const McvEntry& el : l_cs->mcv) {
-        const auto it = r_mcv_map.find(EncodeCanonicalAsc(el.value));
+      for (size_t i = 0; i < l_cs->mcv.size(); ++i) {
+        const McvEntry& el = l_cs->mcv[i];
+        std::string l_fallback;
+        const std::string_view l_key =
+            l_has_enc ? std::string_view(l_cs->encoded_mcv_keys[i])
+                      : std::string_view(l_fallback =
+                                             EncodeCanonicalAsc(el.value));
+        const auto it = r_mcv_map.find(l_key);
         if (it != r_mcv_map.end()) {
           matched_mcv += el.freq * it->second;
           r_matched_freq += it->second;
@@ -710,6 +730,7 @@ double EstimateEquiJoinPairsSelectivity(
           matched_indices.reserve(fk.col_ids.size());
           double child_non_null = 1.0;
           const TableStats* parent_tbl_stats = nullptr;
+          int64_t parent_live_delta = 0;
           bool all_matched = true;
 
           for (size_t k = 0; k < fk.col_ids.size(); ++k) {
@@ -743,6 +764,7 @@ double EstimateEquiJoinPairsSelectivity(
             if (parent_tbl_stats == nullptr &&
                 first_hit->parent_src->table_stats != nullptr) {
               parent_tbl_stats = first_hit->parent_src->table_stats.get();
+              parent_live_delta = first_hit->parent_src->live_row_delta;
             }
           }
 
@@ -752,23 +774,29 @@ double EstimateEquiJoinPairsSelectivity(
 
           // Prefer zero-copy `parent_src->table_stats`; only consult `catalog`
           // if absent on the `ColumnStatSource`.
-          std::shared_ptr<const TableStats> fallback_parent_stats;
+          LiveTableStatsView fallback_parent_live;
           if (parent_tbl_stats == nullptr) {
-            fallback_parent_stats = catalog.GetTableStats(gkey.parent_tid);
-            if (fallback_parent_stats != nullptr) {
-              parent_tbl_stats = fallback_parent_stats.get();
+            fallback_parent_live = catalog.GetLiveTableStats(gkey.parent_tid);
+            if (fallback_parent_live.base != nullptr) {
+              parent_tbl_stats = fallback_parent_live.base.get();
+              parent_live_delta = fallback_parent_live.live_row_delta;
             }
           }
           if (parent_tbl_stats == nullptr) {
             continue;
           }
 
+          LiveTableStatsView parent_live;
+          parent_live.base = std::shared_ptr<const TableStats>(
+              std::shared_ptr<void>{}, parent_tbl_stats);
+          parent_live.live_row_delta = parent_live_delta;
+          const uint64_t parent_eff_rows = parent_live.EffectiveRowCount();
+
           const double sel_fk =
-              (parent_tbl_stats->row_count == 0)
+              (parent_eff_rows == 0)
                   ? 0.0
                   : std::clamp(
-                        child_non_null /
-                            static_cast<double>(parent_tbl_stats->row_count),
+                        child_non_null / static_cast<double>(parent_eff_rows),
                         0.0, 1.0);
 
           const bool better =

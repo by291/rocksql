@@ -720,5 +720,94 @@ TEST(PspPlanCacheTest, PspLruEvictionInvalidationMvccAndModePrecedence) {
   EXPECT_EQ(st_mvcc_new->psp_variant_count, 1u);
 }
 
+TEST(PspPlanCacheTest, ClassifyPspBucketForwardsLiveOverlayOnPostAnalyzeRange) {
+  auto db = OpenFreshDb("rocksql_psp_live_overlay_bucket");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE stream_ev ("
+         "  id INT PRIMARY KEY,"
+         "  ts INT NOT NULL,"
+         "  payload TEXT NOT NULL"
+         ")");
+  ExecOk(sess, "CREATE INDEX idx_stream_ev_ts ON stream_ev (ts)");
+  ExecOk(sess,
+         "INSERT INTO stream_ev "
+         "SELECT g, g, 'ev_' || g::TEXT FROM generate_series(1, 1000) AS g");
+  ExecOk(sess, "ANALYZE stream_ev");
+
+  // Grow table monotonically past analyzed max (`1000`) up to `2500` WITHOUT
+  // re-running `ANALYZE` (`live_row_delta = +1500`, `live_max_pk = 2500`).
+  ExecOk(sess,
+         "INSERT INTO stream_ev "
+         "SELECT g, g, 'ev_' || g::TEXT FROM generate_series(1001, 2500) AS g");
+
+  const CatalogView view = db->catalog()->View();
+
+  // 1. Leading PK range (`id > $1`): `id > 1000` covers 1500/2500 = 60% ->
+  //    HIGH bucket, while `id > 2495` covers 5/2500 = 0.2% -> LOW bucket!
+  {
+    auto bound = BindSql(*db, "SELECT id FROM stream_ev WHERE id > $1",
+                         {LogicalType{TypeId::INT4}});
+    ASSERT_NE(bound, nullptr);
+
+    const PspStatementProfile prof = AnalyzePspSensitivity(
+        *bound, view, std::numeric_limits<uint64_t>::max());
+    ASSERT_TRUE(prof.is_sensitive);
+    ASSERT_EQ(prof.specs.size(), 1u);
+    EXPECT_TRUE(prof.specs[0].is_leading_pk);
+
+    const uint32_t b_broad =
+        ClassifyPspBucket(prof, {Value::MakeInt4(1000)}, view);
+    const uint32_t b_narrow =
+        ClassifyPspBucket(prof, {Value::MakeInt4(2495)}, view);
+    EXPECT_EQ(b_broad, static_cast<uint32_t>(PspSelectivityBucket::HIGH));
+    EXPECT_EQ(b_narrow, static_cast<uint32_t>(PspSelectivityBucket::LOW));
+  }
+
+  // 2. Leading PK paired `BETWEEN` (`id >= $1 AND id <= $2`): `[1100, 2100]`
+  //    covers 1000/2500 = 40% -> HIGH bucket, while `[2490, 2495]` covers
+  //    5/2500 = 0.2% -> LOW bucket.
+  {
+    auto bound =
+        BindSql(*db, "SELECT id FROM stream_ev WHERE id >= $1 AND id <= $2",
+                {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}});
+    ASSERT_NE(bound, nullptr);
+
+    const PspStatementProfile prof = AnalyzePspSensitivity(
+        *bound, view, std::numeric_limits<uint64_t>::max());
+    ASSERT_TRUE(prof.is_sensitive);
+    ASSERT_EQ(prof.specs.size(), 1u);
+    EXPECT_EQ(prof.specs[0].kind, PspSpecKind::RANGE_PAIR);
+    EXPECT_TRUE(prof.specs[0].is_leading_pk);
+
+    const uint32_t b_wide = ClassifyPspBucket(
+        prof, {Value::MakeInt4(1100), Value::MakeInt4(2100)}, view);
+    const uint32_t b_tiny = ClassifyPspBucket(
+        prof, {Value::MakeInt4(2490), Value::MakeInt4(2495)}, view);
+    EXPECT_EQ(b_wide, static_cast<uint32_t>(PspSelectivityBucket::HIGH));
+    EXPECT_EQ(b_tiny, static_cast<uint32_t>(PspSelectivityBucket::LOW));
+  }
+
+  // 3. Non-PK indexed column (`ts > $1`) past analyzed max (`1000`): uses
+  //    `delta_frac = 0.6` -> `0.6 * 0.5 = 0.30` -> HIGH bucket (not LOW!).
+  {
+    auto bound = BindSql(*db, "SELECT id FROM stream_ev WHERE ts > $1",
+                         {LogicalType{TypeId::INT4}});
+    ASSERT_NE(bound, nullptr);
+
+    const PspStatementProfile prof = AnalyzePspSensitivity(
+        *bound, view, std::numeric_limits<uint64_t>::max());
+    ASSERT_TRUE(prof.is_sensitive);
+    ASSERT_EQ(prof.specs.size(), 1u);
+    EXPECT_FALSE(prof.specs[0].is_leading_pk);
+
+    const uint32_t b_oob =
+        ClassifyPspBucket(prof, {Value::MakeInt4(1000)}, view);
+    EXPECT_EQ(b_oob, static_cast<uint32_t>(PspSelectivityBucket::HIGH));
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

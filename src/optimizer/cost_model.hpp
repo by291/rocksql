@@ -41,6 +41,22 @@ struct CostEstimate {
   double startup_cost = 0.0;
 };
 
+// Optional online post-`ANALYZE` overlay context passed to range selectivity
+// estimators (`EstimateColumnParamSelectivity`, `EstimateColumnRangeSelectivity`)
+// to price ranges extending past `histogram_bounds.back()` or below
+// `histogram_bounds.front()`.
+struct LiveColumnRangeContext {
+  // Persisted `TableStats::row_count` at last `ANALYZE` (`0.0` falls back to
+  // `table_rows`).
+  double base_table_rows = 0.0;
+  // Signed post-`ANALYZE` incremental row delta from `LiveTableStatsView`.
+  int64_t live_row_delta = 0;
+  // Encoded ascending primary-key suffix watermarks when the column is the
+  // table's leading non-hidden primary-key column (`nullptr` otherwise).
+  const std::string* live_min_pk_key = nullptr;
+  const std::string* live_max_pk_key = nullptr;
+};
+
 // Describes one column slot in an operator's input schema back to its optional
 // base table statistics so predicates/joins over `BoundColumnRefExpr` can look
 // up `TableStats`, `ColumnStats`, and `ExtendedStatData` cleanly through
@@ -302,10 +318,12 @@ class CostModel {
   // `PspDispatcher::ClassifyPspBucket`.
   [[nodiscard]] static double EstimateColumnParamSelectivity(
       const ColumnStats& cs, LogicalType col_type, BinaryOp op,
-      const Value& val, double table_rows);
+      const Value& val, double table_rows,
+      const LiveColumnRangeContext* live_ctx = nullptr);
   [[nodiscard]] static double EstimateColumnRangeSelectivity(
       const ColumnStats& cs, LogicalType col_type, const Value& low_val,
-      bool low_inc, const Value& high_val, bool high_inc, double table_rows);
+      bool low_inc, const Value& high_val, bool high_inc, double table_rows,
+      const LiveColumnRangeContext* live_ctx = nullptr);
 
   // Toggle-aware logical join baseline cost for candidate comparisons in
   // `join_order` and `index_selection` (when `enable_hashjoin == false`, prices

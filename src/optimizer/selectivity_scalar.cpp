@@ -856,10 +856,10 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
     if (extends_above) {
       if (has_live_above) {
         const double tail_weight =
-            std::max(delta_frac, 1.0 / std::max(2.0, rem_ndv));
+            std::max(delta_frac, 1.0 / std::max(2.0, eff_rows));
         const double tail_point_step = std::min(
             0.5, 1.0 / std::max(2.0, positive_delta > 0.0 ? positive_delta
-                                                          : rem_ndv));
+                                                          : eff_rows));
 
         double lo_pos = 0.0;
         if (enc_lo.has_value() && *enc_lo > enc_last) {
@@ -899,10 +899,9 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
         // with `enc_live_max <= enc_last`, we know zero post-`ANALYZE` rows
         // exceeded `enc_last`, so `oob_above` remains 0.0.
         const double scale = !enc_hi.has_value() ? 0.5 : 0.25;
-        oob_above = strictly_above
-                        ? std::max(delta_frac * scale,
-                                   1.0 / std::max(2.0, rem_ndv))
-                        : (delta_frac * scale);
+        oob_above = strictly_above ? std::max(delta_frac * scale,
+                                              oob_static_floor)
+                                   : (delta_frac * scale);
       } else if (strictly_above && mcv_match == 0.0) {
         oob_above = std::min(0.001, 1.0 / std::max(100.0, eff_rows));
       }
@@ -912,10 +911,10 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
     if (extends_below) {
       if (has_live_below) {
         const double tail_weight =
-            std::max(delta_frac, 1.0 / std::max(2.0, rem_ndv));
+            std::max(delta_frac, 1.0 / std::max(2.0, eff_rows));
         const double tail_point_step = std::min(
             0.5, 1.0 / std::max(2.0, positive_delta > 0.0 ? positive_delta
-                                                          : rem_ndv));
+                                                          : eff_rows));
 
         double lo_pos = 0.0;
         if (enc_lo.has_value()) {
@@ -955,10 +954,9 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
         // with `enc_live_min >= enc_first`, we know zero post-`ANALYZE` rows
         // fell below `enc_first`, so `oob_below` remains 0.0.
         const double scale = !enc_lo.has_value() ? 0.5 : 0.25;
-        oob_below = strictly_below
-                        ? std::max(delta_frac * scale,
-                                   1.0 / std::max(2.0, rem_ndv))
-                        : (delta_frac * scale);
+        oob_below = strictly_below ? std::max(delta_frac * scale,
+                                              oob_static_floor)
+                                   : (delta_frac * scale);
       } else if (strictly_below && mcv_match == 0.0) {
         oob_below = std::min(0.001, 1.0 / std::max(100.0, eff_rows));
       }
@@ -1075,6 +1073,57 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
       }
     } else {
       hist_sel = default_range_fallback();
+    }
+  } else if (delta_frac > 0.0 || live_ctx.live_min_pk_key != nullptr ||
+             live_ctx.live_max_pk_key != nullptr) {
+    // Column was MCV-saturated (`rem_mass <= 1e-12`) at last `ANALYZE`, but
+    // post-`ANALYZE` rows have since arrived. Blend existing MCV probability
+    // with out-of-bounds tail probability when querying beyond `[min, max]`
+    // so newly inserted out-of-range values never collapse to `0.0`.
+    std::optional<Value> dom_min;
+    std::optional<Value> dom_max;
+    std::string enc_min;
+    std::string enc_max;
+    bool has_dom = false;
+
+    if (cs.min_val.has_value() && cs.max_val.has_value() &&
+        !cs.min_val->IsNull() && !cs.max_val->IsNull() &&
+        cs.min_val->Type() == col_type && cs.max_val->Type() == col_type) {
+      dom_min = *cs.min_val;
+      dom_max = *cs.max_val;
+      enc_min = cs.encoded_min_key.has_value()
+                    ? *cs.encoded_min_key
+                    : EncodeCanonicalAsc(*cs.min_val);
+      enc_max = cs.encoded_max_key.has_value()
+                    ? *cs.encoded_max_key
+                    : EncodeCanonicalAsc(*cs.max_val);
+      has_dom = (enc_min <= enc_max);
+    } else if (!cs.mcv.empty()) {
+      for (size_t i = 0; i < cs.mcv.size(); ++i) {
+        const std::string key = has_encoded_mcv
+                                    ? cs.encoded_mcv_keys[i]
+                                    : EncodeCanonicalAsc(cs.mcv[i].value);
+        if (!has_dom || key < enc_min) {
+          enc_min = key;
+          dom_min = cs.mcv[i].value;
+        }
+        if (!has_dom || key > enc_max) {
+          enc_max = key;
+          dom_max = cs.mcv[i].value;
+        }
+        has_dom = true;
+      }
+    }
+
+    if (has_dom) {
+      const bool extends_above = !enc_hi.has_value() || (*enc_hi > enc_max);
+      const bool extends_below = !enc_lo.has_value() || (*enc_lo < enc_min);
+      if (extends_above || extends_below) {
+        const double oob_frac = apply_oob_tail_adjustment(
+            /*hist_frac=*/0.0, *dom_min, *dom_max, enc_min, enc_max);
+        return std::clamp(mcv_match * (1.0 - delta_frac) + non_null * oob_frac,
+                          0.0, non_null);
+      }
     }
   }
 
@@ -1407,10 +1456,9 @@ std::optional<Value> ResolveConstantOrSampleParam(
 
 namespace rocksql {
 
-double CostModel::EstimateColumnParamSelectivity(const ColumnStats& cs,
-                                                 LogicalType col_type,
-                                                 BinaryOp op, const Value& val,
-                                                 double table_rows) {
+double CostModel::EstimateColumnParamSelectivity(
+    const ColumnStats& cs, LogicalType col_type, BinaryOp op, const Value& val,
+    double table_rows, const LiveColumnRangeContext* live_ctx) {
   if (val.IsNull()) {
     return 0.0;
   }
@@ -1438,10 +1486,12 @@ double CostModel::EstimateColumnParamSelectivity(const ColumnStats& cs,
     if (acc.contradictory()) {
       return 0.0;
     }
+    const LiveColumnRangeContext ctx =
+        (live_ctx != nullptr) ? *live_ctx : LiveColumnRangeContext{};
     return std::clamp(
         optimizer_detail::EstimateColumnRangeSelectivity(
             cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
-            acc.high_inc(), rows),
+            acc.high_inc(), rows, ctx),
         0.0, 1.0);
   }
   return CostModel::kDefaultOtherSelectivity;
@@ -1449,7 +1499,8 @@ double CostModel::EstimateColumnParamSelectivity(const ColumnStats& cs,
 
 double CostModel::EstimateColumnRangeSelectivity(
     const ColumnStats& cs, LogicalType col_type, const Value& low_val,
-    bool low_inc, const Value& high_val, bool high_inc, double table_rows) {
+    bool low_inc, const Value& high_val, bool high_inc, double table_rows,
+    const LiveColumnRangeContext* live_ctx) {
   if (low_val.IsNull() || high_val.IsNull()) {
     return 0.0;
   }
@@ -1469,10 +1520,12 @@ double CostModel::EstimateColumnRangeSelectivity(
   if (acc.contradictory()) {
     return 0.0;
   }
+  const LiveColumnRangeContext ctx =
+      (live_ctx != nullptr) ? *live_ctx : LiveColumnRangeContext{};
   return std::clamp(
       optimizer_detail::EstimateColumnRangeSelectivity(
           cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
-          acc.high_inc(), rows),
+          acc.high_inc(), rows, ctx),
       0.0, 1.0);
 }
 

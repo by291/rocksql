@@ -50,6 +50,7 @@ struct PspTrackedSpec {
   uint32_t high_param_idx = 0;  // 1-based (valid for RANGE_PAIR)
   bool low_inclusive = true;
   bool high_inclusive = true;
+  bool is_leading_pk = false;
 };
 
 // Cached sensitivity profile attached to a `PreparedStatement`'s

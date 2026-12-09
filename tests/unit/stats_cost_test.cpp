@@ -977,6 +977,37 @@ TEST(StatsCostUnitTest, PreEncodedCachesParityAndOutOfBoundsLiveSelectivity) {
   const double static_oob = eval_pred(cached_src, gt1000.get());
   EXPECT_GT(static_oob, 0.0);
   EXPECT_LE(static_oob, 0.001 + 1e-12);
+
+  // 6. MCV-saturated column (`rem_mass == 0`) with post-`ANALYZE`
+  //    `live_row_delta > 0`: querying strictly beyond MCV max allocates
+  //    out-of-bounds tail selectivity rather than collapsing to 0.0.
+  {
+    auto mcv_ts = std::make_shared<TableStats>();
+    mcv_ts->table_id = 11;
+    mcv_ts->row_count = 100;
+    ColumnStats mcv_cs;
+    mcv_cs.col_id = 1;
+    mcv_cs.null_frac = 0.0;
+    mcv_cs.ndv = 3;
+    mcv_cs.min_val = Value::MakeInt4(1);
+    mcv_cs.max_val = Value::MakeInt4(3);
+    mcv_cs.mcv = {{Value::MakeInt4(1), 0.4},
+                  {Value::MakeInt4(2), 0.3},
+                  {Value::MakeInt4(3), 0.3}};
+    mcv_ts->column_stats = {mcv_cs};
+    mcv_ts->BuildEncodedCaches();
+
+    ColumnStatSource mcv_src;
+    mcv_src.col_type = LogicalType{TypeId::INT4};
+    mcv_src.table_stats = mcv_ts;
+    mcv_src.col_stats = std::shared_ptr<const ColumnStats>(
+        mcv_ts, &mcv_ts->column_stats[0]);
+    mcv_src.live_row_delta = 100;  // base=100, eff=200, delta_frac=0.5
+
+    auto gt3 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::GT,
+                               Value::MakeInt4(3));
+    EXPECT_NEAR(eval_pred(mcv_src, gt3.get()), 0.25, 0.02);
+  }
 }
 
 }  // namespace
