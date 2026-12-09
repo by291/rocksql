@@ -630,7 +630,8 @@ OrderSpec MapRequiredOrderThroughInljOuter(
 // Bottom-Up Property Derivation & Propagation
 // =============================================================================
 
-PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get) {
+PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get,
+                                           StorageFormat scan_format) {
   PhysicalProperties props;
   if (get.table == nullptr) {
     return props;
@@ -664,10 +665,11 @@ PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get) {
     }
   }
 
-  // `PhysicalSeqScan` always iterates `[0x01][table_id]` in ascending
-  // MemComparable PK byte order across both RocksDB and `TxnWriteBuffer`.
-  // Tables with explicit user PKs therefore emit `(pk_col_1 ASC, ...)` natively.
-  if (!table.has_hidden_rowid && !table.pk_col_indices.empty()) {
+  // `ROW_ROCKSDB` iterates `[0x01][table_id]` in ascending MemComparable PK
+  // byte order across RocksDB and `TxnWriteBuffer`. `COLUMNAR_PAX` RowGroups
+  // are append/flush ordered and MUST NEVER claim PK ordering.
+  if (scan_format == StorageFormat::ROW_ROCKSDB && !table.has_hidden_rowid &&
+      !table.pk_col_indices.empty()) {
     for (uint32_t pk_col : table.pk_col_indices) {
       const auto it = col_to_binding.find(pk_col);
       if (it == col_to_binding.end()) {

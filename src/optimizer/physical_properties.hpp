@@ -167,10 +167,14 @@ struct PhysicalProperties {
 // -----------------------------------------------------------------------------
 
 // Derives properties for `PhysicalSeqScanNode` lowered from `LogicalGet`:
-//   - Tables with an explicit user Primary Key (`!has_hidden_rowid`) emit
-//     `pk_col_indices` in `ASC NULLS LAST` order (maximal projected prefix),
-//     with all catalog `NOT NULL` and PK columns in `non_null_bindings`.
-[[nodiscard]] PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get);
+//   - For `StorageFormat::ROW_ROCKSDB` on tables with an explicit user Primary
+//     Key (`!has_hidden_rowid`), emits `pk_col_indices` in `ASC NULLS LAST`
+//     order (maximal projected prefix) plus catalog `NOT NULL` / PK bindings.
+//   - For `StorageFormat::COLUMNAR_PAX`, emits `non_null_bindings` ONLY (PAX
+//     RowGroups are append/flush ordered, never PK-sorted).
+[[nodiscard]] PhysicalProperties DeriveSeqScanProperties(
+    const LogicalGet& get,
+    StorageFormat scan_format = StorageFormat::ROW_ROCKSDB);
 
 // Derives `PhysicalProperties` for a `PhysicalMultiIndexScanNode` directly
 // from catalog table metadata, projected columns, and output bindings: exposes

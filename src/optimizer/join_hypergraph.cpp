@@ -497,8 +497,9 @@ struct HypergraphBuilder {
                                      SelectivityConfigFrom(ctx));
       const LogicalProperties& lp = deriver.Derive(*opt_leaf);
       leaf.stat_map = lp.column_stats;
-      leaf.row_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
-          opt_leaf->schema, opt_leaf->bindings, leaf.stat_map);
+      leaf.row_width_bytes = std::max(
+          4.0, CostModel::EstimateSchemaRowWidthBytes(
+                   opt_leaf->schema, opt_leaf->bindings, leaf.stat_map));
       leaf.parallel_eligible =
           CostModel::LogicalSubtreeHasParallelSource(*opt_leaf, &ctx);
 
@@ -794,9 +795,10 @@ struct HypergraphBuilder {
           IsRfEligibleBaseLeaf(hg.leaves[lid].node.get());
       hg.leaves[lid].stat_map =
           fresh_deriver.Derive(*hg.leaves[lid].node).column_stats;
-      hg.leaves[lid].row_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
-          hg.leaves[lid].node->schema, hg.leaves[lid].node->bindings,
-          hg.leaves[lid].stat_map);
+      hg.leaves[lid].row_width_bytes = std::max(
+          4.0, CostModel::EstimateSchemaRowWidthBytes(
+                   hg.leaves[lid].node->schema, hg.leaves[lid].node->bindings,
+                   hg.leaves[lid].stat_map));
       hg.leaves[lid].parallel_eligible =
           CostModel::LogicalSubtreeHasParallelSource(*hg.leaves[lid].node,
                                                      &fresh_ctx);

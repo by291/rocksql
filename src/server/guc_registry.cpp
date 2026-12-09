@@ -837,11 +837,13 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
-  // --- 3. Optimizer Toggles (11) & Optimizer Config Bools (2) --------------
+  // --- 3. Optimizer Toggles (12) & Optimizer Config Bools (2) --------------
   d.push_back(MakeOptToggleBoolGuc("enable_runtime_filter",
                                    &OptimizerToggles::enable_runtime_filter));
   d.push_back(MakeOptToggleBoolGuc("enable_seqscan",
                                    &OptimizerToggles::enable_seqscan));
+  d.push_back(MakeOptToggleBoolGuc("enable_columnar_scan",
+                                   &OptimizerToggles::enable_columnar_scan));
   d.push_back(MakeOptToggleBoolGuc("enable_indexscan",
                                    &OptimizerToggles::enable_indexscan));
   d.push_back(MakeOptToggleBoolGuc("enable_hashjoin",

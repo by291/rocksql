@@ -74,6 +74,7 @@ uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
     case PhysicalPlanKind::SEQ_SCAN: {
       const auto& s = static_cast<const PhysicalSeqScanNode&>(node);
       HashMix(h, (s.table != nullptr) ? s.table->table_id : 0u);
+      HashMix(h, static_cast<uint64_t>(s.scan_format));
       HashMix(h, s.preserve_order ? 1u : 0u);
       HashMix(h, static_cast<uint64_t>(s.projected_col_indices.size()));
       HashMix(h, static_cast<uint64_t>(s.rf_probes.size()));

@@ -435,18 +435,21 @@ ExtractedLeafGet TryExtractLeafGet(const LogicalPlanNode* node) noexcept {
   return res;
 }
 
-PhysicalProperties DeriveExistingLeafProperties(const LogicalPlanNode* node) {
+PhysicalProperties DeriveExistingLeafProperties(
+    const LogicalPlanNode* node,
+    StorageFormat scan_format = StorageFormat::ROW_ROCKSDB) {
   if (node == nullptr) {
     return {};
   }
   if (node->kind == LogicalPlanKind::GET) {
-    return DeriveSeqScanProperties(static_cast<const LogicalGet&>(*node));
+    return DeriveSeqScanProperties(static_cast<const LogicalGet&>(*node),
+                                   scan_format);
   }
   if (node->kind == LogicalPlanKind::FILTER && !node->children.empty() &&
       node->children[0] != nullptr) {
     const auto& flt = static_cast<const LogicalFilter&>(*node);
     const PhysicalProperties ch =
-        DeriveExistingLeafProperties(flt.children[0].get());
+        DeriveExistingLeafProperties(flt.children[0].get(), scan_format);
     return PropagateFilterProperties(ch, flt.predicate.get());
   }
   return {};
@@ -885,31 +888,91 @@ struct HypergraphDpSolver {
     for (size_t i = 0; i < hg.leaves.size(); ++i) {
       const HyperLeaf& leaf = hg.leaves[i];
 
-      // 1. Baseline existing leaf plan (`SeqScan` / `Filter(SeqScan)` /
-      //    barrier).
-      DpPlanEntry base_e;
-      base_e.mask = SingleBit(i);
-      base_e.visible_leaves = SingleBit(i);
-      base_e.is_leaf = true;
-      base_e.leaf_id = i;
-      base_e.algo = DpJoinAlgo::LEAF;
-      base_e.est = leaf.est;
-      base_e.row_width_bytes = leaf.row_width_bytes;
-      base_e.parallel_eligible = leaf.parallel_eligible;
-      base_e.props = DeriveExistingLeafProperties(leaf.node.get());
-      base_e.satisfied_order_mask = order_cat.ComputeSatisfiedMask(
-          base_e.props, /*use_region_ec=*/true, hg, SingleBit(i));
-      if (leaf.rf_eligible && leaf.base_scan_cost > 0.0) {
-        base_e.rf_traceable_leaves[i] = leaf.base_scan_cost;
+      // 1. Baseline sequential scan leaf plan(s). For base tables with a ready
+      //    columnar replica (`enable_columnar_scan == true`), seed BOTH
+      //    `ROW_ROCKSDB` (carrying PK ascending `OrderSpec`) and `COLUMNAR_PAX`
+      //    (empty `OrderSpec`, projected column width cost) into `dp[SingleBit(i)]`
+      //    so DPhyp can keep columnar for unordered HashJoins while retaining
+      //    PK-ordered RowStore for MergeJoins and sort elimination.
+      const ExtractedLeafGet ext = TryExtractLeafGet(leaf.node.get());
+      double winning_seq_cost = leaf.est.cost;
+
+      if (ext.get != nullptr && ext.get->table != nullptr &&
+          ext.get->table->HasReadyColumnarReplica() &&
+          ctx.config.toggles.enable_columnar_scan) {
+        const LogicalGet& get = *ext.get;
+        const TableCatalogEntry& tbl = *get.table;
+        const LiveTableStatsView live_stats =
+            ctx.catalog ? ctx.catalog.GetLiveTableStats(tbl.table_id)
+                        : LiveTableStatsView{};
+        const std::shared_ptr<const TableStats>& tbl_stats = live_stats.base;
+        const double base_rows =
+            (tbl_stats != nullptr)
+                ? std::max(1.0, static_cast<double>(
+                                    live_stats.EffectiveRowCount()))
+                : CostModel::kDefaultTableRows;
+        const double filter_cpu =
+            (ext.filter_pred != nullptr) ? (base_rows * 0.1) : 0.0;
+        const double seq_penalty = ctx.config.toggles.enable_seqscan
+                                       ? 0.0
+                                       : ctx.config.cost.disable_cost;
+
+        auto seed_seq_variant = [&](StorageFormat fmt) -> double {
+          const StorageAccessPath path = CostModel::BuildSeqScanAccessPath(
+              tbl, get.projected_col_indices, base_rows, tbl_stats,
+              /*supports_parallel=*/true, /*zone_map_skip_ratio=*/0.0, fmt);
+          CostEstimate est = CostModel::EstimateAccessPathCost(
+              path, ctx.config.cost, ctx.config.max_parallel_workers);
+          est.rows = leaf.est.rows;
+          est.cost += filter_cpu + seq_penalty;
+
+          DpPlanEntry seq_e;
+          seq_e.mask = SingleBit(i);
+          seq_e.visible_leaves = SingleBit(i);
+          seq_e.is_leaf = true;
+          seq_e.leaf_id = i;
+          seq_e.algo = DpJoinAlgo::LEAF;
+          seq_e.est = est;
+          seq_e.row_width_bytes = std::max(4.0, leaf.row_width_bytes);
+          seq_e.parallel_eligible = leaf.parallel_eligible;
+          seq_e.props = DeriveExistingLeafProperties(leaf.node.get(), fmt);
+          seq_e.satisfied_order_mask = order_cat.ComputeSatisfiedMask(
+              seq_e.props, /*use_region_ec=*/true, hg, SingleBit(i));
+          if (leaf.rf_eligible && est.cost > 0.0) {
+            seq_e.rf_traceable_leaves[i] = est.cost;
+          }
+          InsertParetoPlan(std::move(seq_e));
+          return est.cost;
+        };
+
+        const double row_cost = seed_seq_variant(StorageFormat::ROW_ROCKSDB);
+        const double col_cost = seed_seq_variant(StorageFormat::COLUMNAR_PAX);
+        winning_seq_cost = std::min(row_cost, col_cost);
+      } else {
+        DpPlanEntry base_e;
+        base_e.mask = SingleBit(i);
+        base_e.visible_leaves = SingleBit(i);
+        base_e.is_leaf = true;
+        base_e.leaf_id = i;
+        base_e.algo = DpJoinAlgo::LEAF;
+        base_e.est = leaf.est;
+        base_e.row_width_bytes = std::max(4.0, leaf.row_width_bytes);
+        base_e.parallel_eligible = leaf.parallel_eligible;
+        base_e.props = DeriveExistingLeafProperties(leaf.node.get(),
+                                                    StorageFormat::ROW_ROCKSDB);
+        base_e.satisfied_order_mask = order_cat.ComputeSatisfiedMask(
+            base_e.props, /*use_region_ec=*/true, hg, SingleBit(i));
+        if (leaf.rf_eligible && leaf.base_scan_cost > 0.0) {
+          base_e.rf_traceable_leaves[i] = leaf.base_scan_cost;
+        }
+        InsertParetoPlan(std::move(base_e));
       }
-      InsertParetoPlan(std::move(base_e));
 
       // 2. Order-providing / selective `IndexScan` candidates for `LogicalGet`
       //    (with optional `LogicalFilter`).
       if (!ctx.config.toggles.enable_indexscan) {
         continue;
       }
-      const ExtractedLeafGet ext = TryExtractLeafGet(leaf.node.get());
       if (ext.get == nullptr || ext.get->table == nullptr) {
         continue;
       }
@@ -1027,8 +1090,9 @@ struct HypergraphDpSolver {
             }
 
             // Only seed ordered index candidates that either satisfy an
-            // interesting order or strictly beat baseline `SeqScan` cost.
-            if (sat_mask == 0 && cand_est.cost >= leaf.est.cost) {
+            // interesting order or strictly beat the winning sequential scan
+            // cost (`min(ROW_ROCKSDB, COLUMNAR_PAX)`).
+            if (sat_mask == 0 && cand_est.cost >= winning_seq_cost) {
               continue;
             }
 

@@ -663,13 +663,10 @@ CostEstimate CostModel::EstimatePhysicalNode(
                             : kDefaultTableRows);
       if (scan.table != nullptr) {
         const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
-        const StorageFormat scan_format =
-            scan.table->HasReadyColumnarReplica() ? StorageFormat::COLUMNAR_PAX
-                                                  : StorageFormat::ROW_ROCKSDB;
         const StorageAccessPath path = BuildSeqScanAccessPath(
             *scan.table, scan.projected_col_indices, rows, tbl_stats,
             /*supports_parallel=*/!scan.preserve_order,
-            /*zone_map_skip_ratio=*/0.0, scan_format);
+            scan.estimated_zonemap_skip_ratio, scan.scan_format);
         return EstimateAccessPathCost(path, params, eff_workers);
       }
       return CostEstimate{rows,

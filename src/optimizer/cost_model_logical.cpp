@@ -886,15 +886,25 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       CostEstimate est;
       if (get.table != nullptr) {
         const auto tbl_stats = LookupTableStats(get.table.get(), catalog);
-        const StorageFormat scan_format =
-            get.table->HasReadyColumnarReplica() ? StorageFormat::COLUMNAR_PAX
-                                                 : StorageFormat::ROW_ROCKSDB;
-        const StorageAccessPath path = BuildSeqScanAccessPath(
+        const StorageAccessPath row_path = BuildSeqScanAccessPath(
             *get.table, get.projected_col_indices, props.estimated_rows,
             tbl_stats, /*supports_parallel=*/true,
-            /*zone_map_skip_ratio=*/0.0, scan_format);
-        est = EstimateAccessPathCost(path, params,
+            /*zone_map_skip_ratio=*/0.0, StorageFormat::ROW_ROCKSDB);
+        est = EstimateAccessPathCost(row_path, params,
                                      ctx.config.max_parallel_workers);
+
+        if (get.table->HasReadyColumnarReplica() &&
+            ctx.config.toggles.enable_columnar_scan) {
+          const StorageAccessPath col_path = BuildSeqScanAccessPath(
+              *get.table, get.projected_col_indices, props.estimated_rows,
+              tbl_stats, /*supports_parallel=*/true,
+              /*zone_map_skip_ratio=*/0.0, StorageFormat::COLUMNAR_PAX);
+          const CostEstimate col_est = EstimateAccessPathCost(
+              col_path, params, ctx.config.max_parallel_workers);
+          if (col_est.cost < est.cost) {
+            est = col_est;
+          }
+        }
       } else {
         est = CostEstimate{
             props.estimated_rows,

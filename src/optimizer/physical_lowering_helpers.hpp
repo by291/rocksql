@@ -161,6 +161,11 @@ struct LowerContext {
   // Injected subquery compilation callback supplied by
   // `Planner::CreatePhysicalPlan`.
   PhysicalOptimizer::SubqueryCompileFn compile_subquery = nullptr;
+
+  // Set strictly when lowering target child scans of `LOCK_ROWS`, `UPDATE`,
+  // and `DELETE` so DML and pessimistic row-locking scans ALWAYS execute on
+  // the authoritative `ROW_ROCKSDB` store rather than a columnar replica.
+  bool force_row_store = false;
 };
 
 // Maps each `ColumnBinding` in `bindings` to its 0-based physical slot index.

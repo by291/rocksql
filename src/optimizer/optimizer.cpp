@@ -438,6 +438,11 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     feat_dirty = true;
   }
 
+  // Prune unneeded columns BEFORE DPhyp join ordering so wide tables with
+  // ready columnar replicas are priced using their exact projected column
+  // width rather than full table width.
+  PruneColumnsInPlan(plan.get(), ctx.catalog);
+
   if (ensure_feat().has_join) {
     plan = ReorderJoinsInPlan(std::move(plan), ctx);
     if (plan == nullptr) {
@@ -445,7 +450,7 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     }
   }
 
-  // Stage 4: Top-down column pruning on pure logical IR.
+  // Stage 4: Idempotent post-reorder top-down column pruning on pure logical IR.
   PruneColumnsInPlan(plan.get(), ctx.catalog);
 
   return plan;

@@ -334,31 +334,21 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   }
 
   // ---------------------------------------------------------------------------
-  // Candidate 1: `PhysicalSeqScanNode` (Row or `COLUMNAR_PAX`) [+ Filter]
+  // Candidate 1a vs 1b: `PhysicalSeqScanNode` (`ROW_ROCKSDB` vs `COLUMNAR_PAX`)
   // ---------------------------------------------------------------------------
+  // Evaluate BOTH sequential scan formats strictly BEFORE the index fast-exit
+  // so tables with a ready columnar replica always compete via
+  // `ComputeEffectiveOrderedCost(...)` (accounting for PK order satisfaction
+  // vs extra `Sort`/`TopN` cost) while respecting `enable_columnar_scan`,
+  // `enable_seqscan` disable penalties, and `lctx.force_row_store` for DML /
+  // row-locking scans.
   const bool seq_shrink_zero_cols = zero_output_cols &&
                                     required_order.Empty() &&
                                     enclosing_filter == nullptr;
-  PhysicalProperties base_props =
-      seq_shrink_zero_cols ? PhysicalProperties{} : DeriveSeqScanProperties(get);
-  if (filter_pred != nullptr) {
-    base_props = PropagateFilterProperties(base_props, filter_pred);
-  }
-  const bool base_satisfies_order = OrderSatisfies(base_props, required_order);
-
   const std::vector<uint32_t> empty_seq_cols;
   const std::vector<ColumnSchema> empty_seq_schema;
-  auto seq_node = std::make_unique<PhysicalSeqScanNode>(
-      get.table,
-      seq_shrink_zero_cols ? empty_seq_cols : get.projected_col_indices,
-      seq_shrink_zero_cols ? empty_seq_schema : get.schema);
-  if (!required_order.Empty() && base_satisfies_order) {
-    seq_node->preserve_order = true;
-  }
-  AnnotateNodeCost(seq_node.get(), lctx, LookupLogicalProps(get, lctx));
 
-  std::unique_ptr<PhysicalPlanNode> base_node = std::move(seq_node);
-
+  std::unique_ptr<PhysicalExpr> lowered_enclosing_pred;
   if (enclosing_filter != nullptr) {
     auto slots_res = ensure_get_slots();
     if (!slots_res.ok()) {
@@ -370,13 +360,72 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     if (!pred_res.ok()) {
       return pred_res.status();
     }
+    lowered_enclosing_pred = std::move(pred_res).value();
+  }
 
-    auto filter_node = std::make_unique<PhysicalFilterNode>(
-        std::move(pred_res).value(), enclosing_filter->schema,
-        std::move(base_node));
-    AnnotateNodeCost(filter_node.get(), lctx,
-                     LookupLogicalProps(*enclosing_filter, lctx));
-    base_node = std::move(filter_node);
+  auto build_seq_candidate = [&](StorageFormat format,
+                                 std::unique_ptr<PhysicalExpr> filter_expr)
+      -> std::tuple<std::unique_ptr<PhysicalPlanNode>, PhysicalProperties, bool,
+                    double> {
+    PhysicalProperties props =
+        seq_shrink_zero_cols ? PhysicalProperties{}
+                             : DeriveSeqScanProperties(get, format);
+    if (filter_pred != nullptr) {
+      props = PropagateFilterProperties(props, filter_pred);
+    }
+    const bool satisfies_order = OrderSatisfies(props, required_order);
+
+    auto seq_node = std::make_unique<PhysicalSeqScanNode>(
+        get.table,
+        seq_shrink_zero_cols ? empty_seq_cols : get.projected_col_indices,
+        seq_shrink_zero_cols ? empty_seq_schema : get.schema, format);
+    if (format == StorageFormat::ROW_ROCKSDB && !required_order.Empty() &&
+        satisfies_order) {
+      seq_node->preserve_order = true;
+    }
+    AnnotateNodeCost(seq_node.get(), lctx, LookupLogicalProps(get, lctx));
+
+    std::unique_ptr<PhysicalPlanNode> node = std::move(seq_node);
+    if (enclosing_filter != nullptr) {
+      auto filter_node = std::make_unique<PhysicalFilterNode>(
+          std::move(filter_expr), enclosing_filter->schema, std::move(node));
+      AnnotateNodeCost(filter_node.get(), lctx,
+                       LookupLogicalProps(*enclosing_filter, lctx));
+      node = std::move(filter_node);
+    }
+
+    const double eff_cost =
+        ComputeEffectiveOrderedCost(*node, satisfies_order,
+                                    enclosing_limit_rows, lctx) +
+        (toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
+    return {std::move(node), std::move(props), satisfies_order, eff_cost};
+  };
+
+  // Candidate 1a: Authoritative `ROW_ROCKSDB` sequential scan (PK-ordered).
+  const bool consider_columnar =
+      get.table != nullptr && get.table->HasReadyColumnarReplica() &&
+      toggles.enable_columnar_scan && !lctx.force_row_store;
+
+  std::unique_ptr<PhysicalExpr> col_filter_expr =
+      (consider_columnar && lowered_enclosing_pred != nullptr)
+          ? lowered_enclosing_pred->Clone()
+          : nullptr;
+
+  auto [base_node, base_props, base_satisfies_order, seq_eff_cost] =
+      build_seq_candidate(StorageFormat::ROW_ROCKSDB,
+                          std::move(lowered_enclosing_pred));
+
+  // Candidate 1b: Native PAX `COLUMNAR_PAX` replica scan (empty `OrderSpec`).
+  if (consider_columnar) {
+    auto [col_node, col_props, col_satisfies_order, col_eff_cost] =
+        build_seq_candidate(StorageFormat::COLUMNAR_PAX,
+                            std::move(col_filter_expr));
+    if (col_eff_cost < seq_eff_cost) {
+      base_node = std::move(col_node);
+      base_props = std::move(col_props);
+      base_satisfies_order = col_satisfies_order;
+      seq_eff_cost = col_eff_cost;
+    }
   }
 
   // Fast exit when index scans are disabled, table metadata is absent, or
@@ -386,10 +435,6 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     return LoweredPlan{std::move(base_node), std::move(base_props)};
   }
 
-  const double seq_eff_cost =
-      ComputeEffectiveOrderedCost(*base_node, base_satisfies_order,
-                                  enclosing_limit_rows, lctx) +
-      (toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
   double best_cost = seq_eff_cost;
   bool best_satisfies = base_satisfies_order;
   bool winner_is_always_prefer_pk = false;
@@ -691,9 +736,13 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
   PhysicalPlanNode* cur = node;
   while (cur != nullptr) {
     switch (cur->kind) {
-      case PhysicalPlanKind::SEQ_SCAN:
-        static_cast<PhysicalSeqScanNode*>(cur)->preserve_order = true;
+      case PhysicalPlanKind::SEQ_SCAN: {
+        auto* scan = static_cast<PhysicalSeqScanNode*>(cur);
+        if (scan->scan_format == StorageFormat::ROW_ROCKSDB) {
+          scan->preserve_order = true;
+        }
         return;
+      }
       case PhysicalPlanKind::INDEX_SCAN:
         static_cast<PhysicalIndexScanNode*>(cur)->preserve_order = true;
         return;
@@ -1972,8 +2021,10 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::LOCK_ROWS: {
       const auto& lr = static_cast<const LogicalLockRows&>(logical);
+      LowerContext lock_child_lctx = lctx;
+      lock_child_lctx.force_row_store = true;
       auto child = LowerSingleChild(lr, "LogicalLockRows", required_order,
-                                    enclosing_limit_rows, lctx);
+                                    enclosing_limit_rows, lock_child_lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -2129,8 +2180,10 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::UPDATE: {
       const auto& upd = static_cast<const LogicalUpdate&>(logical);
+      LowerContext dml_child_lctx = lctx;
+      dml_child_lctx.force_row_store = true;
       auto child = LowerSingleChild(upd, "LogicalUpdate", OrderSpec{},
-                                    std::nullopt, lctx);
+                                    std::nullopt, dml_child_lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -2225,8 +2278,10 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::DELETE: {
       const auto& del = static_cast<const LogicalDelete&>(logical);
+      LowerContext dml_child_lctx = lctx;
+      dml_child_lctx.force_row_store = true;
       auto child = LowerSingleChild(del, "LogicalDelete", OrderSpec{},
-                                    std::nullopt, lctx);
+                                    std::nullopt, dml_child_lctx);
       if (!child.ok()) {
         return child.status();
       }

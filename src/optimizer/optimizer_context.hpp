@@ -109,6 +109,7 @@ inline constexpr CostParameters kDefaultCostParameters{};
 // Boolean planner toggles (PostgreSQL-compatible names + RockSQL INLJ / RF).
 struct OptimizerToggles {
   bool enable_seqscan = true;
+  bool enable_columnar_scan = true;
   bool enable_indexscan = true;
   bool enable_hashjoin = true;
   bool enable_mergejoin = true;
