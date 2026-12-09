@@ -527,18 +527,57 @@ namespace wire_detail {
 //   For each value:
 //     NULL     -> [int32 -1]
 //     non-NULL -> [int32 byte_len][raw text bytes without NUL]
-void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row,
+void AppendDataRow(PacketBuffer* buf, std::span<const Value> row,
                    const TimeZoneSpec* tz) {
   const size_t row_frame = buf->BeginFrame('D');
   buf->AppendUInt16(static_cast<uint16_t>(row.size()));
 
+  char int_buf[32];
   for (const Value& val : row) {
     if (val.IsNull()) {
       buf->AppendInt32(-1);
-    } else {
-      const std::string text = val.ToPgText(tz);
-      buf->AppendInt32(static_cast<int32_t>(text.size()));
-      buf->AppendBytes(text);
+      continue;
+    }
+
+    switch (val.Type().id) {
+      case TypeId::BOOLEAN:
+        buf->AppendInt32(1);
+        buf->AppendByte(val.GetBool() ? 't' : 'f');
+        break;
+
+      case TypeId::INT4: {
+        const auto [ptr, ec] =
+            std::to_chars(int_buf, int_buf + sizeof(int_buf), val.GetInt4());
+        (void)ec;
+        const size_t len = static_cast<size_t>(ptr - int_buf);
+        buf->AppendInt32(static_cast<int32_t>(len));
+        buf->AppendBytes(std::string_view(int_buf, len));
+        break;
+      }
+
+      case TypeId::INT8: {
+        const auto [ptr, ec] =
+            std::to_chars(int_buf, int_buf + sizeof(int_buf), val.GetInt8());
+        (void)ec;
+        const size_t len = static_cast<size_t>(ptr - int_buf);
+        buf->AppendInt32(static_cast<int32_t>(len));
+        buf->AppendBytes(std::string_view(int_buf, len));
+        break;
+      }
+
+      case TypeId::TEXT: {
+        const std::string& s = val.GetText();
+        buf->AppendInt32(static_cast<int32_t>(s.size()));
+        buf->AppendBytes(s);
+        break;
+      }
+
+      default: {
+        const std::string text = val.ToPgText(tz);
+        buf->AppendInt32(static_cast<int32_t>(text.size()));
+        buf->AppendBytes(text);
+        break;
+      }
     }
   }
   buf->FinishFrame(row_frame);

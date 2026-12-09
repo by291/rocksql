@@ -598,6 +598,11 @@ class RowMaterializingSink final : public ResultBatchSink {
     }
   }
 
+  void ConsumeSingleRow(std::span<const Value> row,
+                        const TimeZoneSpec* /*tz*/) override {
+    out_->rows.emplace_back(row.begin(), row.end());
+  }
+
   void OnCommandComplete(std::string_view command_tag) override {
     out_->command_tag.assign(command_tag.data(), command_tag.size());
   }

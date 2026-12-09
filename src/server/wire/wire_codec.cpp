@@ -237,6 +237,12 @@ void PgWireBatchSink::ConsumeChunkSlice(const DataChunk& chunk,
   rows_emitted_ += row_count;
 }
 
+void PgWireBatchSink::ConsumeSingleRow(std::span<const Value> row,
+                                       const TimeZoneSpec* tz) {
+  AppendDataRow(&pkt_, row, tz);
+  ++rows_emitted_;
+}
+
 bool PgWireBatchSink::ShouldYieldBatch() const noexcept {
   return rows_emitted_ >= max_rows_ || pkt_.size() >= target_bytes_;
 }

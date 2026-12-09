@@ -123,8 +123,13 @@ class PayloadReader {
 // Appends one PostgreSQL v3 `DataRow` ('D') frame from a materialized row.
 // When `tz != nullptr`, `TIMESTAMPTZ` values format in `*tz` (async-safe on
 // shared `io_context` threads without relying on `thread_local`).
-void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row,
+void AppendDataRow(PacketBuffer* buf, std::span<const Value> row,
                    const TimeZoneSpec* tz = nullptr);
+
+inline void AppendDataRow(PacketBuffer* buf, const std::vector<Value>& row,
+                          const TimeZoneSpec* tz = nullptr) {
+  AppendDataRow(buf, std::span<const Value>(row), tz);
+}
 
 // Encodes rows `[start_row, end_row)` directly from columnar `DataChunk`
 // `Vector`s as PostgreSQL v3 `DataRow` ('D') frames without allocating
@@ -157,6 +162,9 @@ class PgWireBatchSink final : public ResultBatchSink {
 
   void ConsumeChunkSlice(const DataChunk& chunk, size_t start_row,
                          size_t row_count, const TimeZoneSpec* tz) override;
+
+  void ConsumeSingleRow(std::span<const Value> row,
+                        const TimeZoneSpec* tz) override;
 
   [[nodiscard]] bool ShouldYieldBatch() const noexcept override;
   [[nodiscard]] size_t MaxRowsRemaining() const noexcept override;

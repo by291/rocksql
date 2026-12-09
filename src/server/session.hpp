@@ -204,6 +204,26 @@ class ResultBatchSink {
                                  size_t row_count,
                                  const TimeZoneSpec* tz) = 0;
 
+  // Consumes a single materialized row directly without allocating a
+  // `DataChunk` or `StringHeap` (used by the zero-pipeline `PointExecutor`
+  // fast path). Default fallback wraps `row` in a 1-row `DataChunk` so
+  // custom sinks work automatically.
+  virtual void ConsumeSingleRow(std::span<const Value> row,
+                                const TimeZoneSpec* tz) {
+    std::vector<LogicalType> types;
+    types.reserve(row.size());
+    for (const Value& v : row) {
+      types.push_back(v.Type());
+    }
+    DataChunk chunk;
+    chunk.Initialize(types, /*capacity=*/1);
+    for (size_t c = 0; c < row.size(); ++c) {
+      chunk.data(c).SetValue(0, row[c]);
+    }
+    chunk.SetCardinality(1);
+    ConsumeChunkSlice(chunk, /*start_row=*/0, /*row_count=*/1, tz);
+  }
+
   // Returns `true` when the sink has accumulated enough rows or encoded bytes
   // to yield the current batch back to the caller.
   [[nodiscard]] virtual bool ShouldYieldBatch() const noexcept { return false; }

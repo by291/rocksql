@@ -300,6 +300,7 @@ add_library(rocksql_execution STATIC
   src/execution/pipeline_builder_joins.cpp
   src/execution/pipeline_builder_analytics.cpp
   src/execution/pipeline_builder_setops_dml.cpp
+  src/execution/point_executor.cpp
   src/execution/range_split_utils.cpp
   src/execution/runtime_filter.cpp
   src/execution/tuple_utils.cpp
@@ -366,6 +367,7 @@ target_link_libraries(rocksql_planner
 add_library(rocksql_optimizer STATIC
   src/optimizer/physical_expr_lowering.cpp
   src/optimizer/physical_planner.cpp
+  src/optimizer/point_planner.cpp
   src/optimizer/optimizer.cpp
   src/optimizer/expr_properties.cpp
   src/optimizer/value_domain.cpp
@@ -599,6 +601,7 @@ if(BUILD_TESTING)
     tests/unit/window_paged_spill_test.cpp
     tests/unit/htap_isolation_test.cpp
     tests/unit/oltp_fast_path_test.cpp
+    tests/unit/point_executor_test.cpp
     tests/unit/memory_governance_test.cpp
     tests/unit/memory_pool_test.cpp
     tests/unit/concurrency_mdl_analyze_test.cpp
