@@ -2110,7 +2110,8 @@ TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
   }
   ASSERT_TRUE(sess->Execute("RESET enable_seqscan").ok());
 
-  // B. DDL scans: `ALTER TABLE ADD UNIQUE` and `TRUNCATE` (table + index).
+  // B. DDL scans: `ALTER TABLE ADD UNIQUE` bypasses block cache while O(1)
+  //    `TRUNCATE` swaps `storage_id` metadata with zero table/index scans.
   {
     const uint64_t iters_before =
         RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
@@ -2125,9 +2126,8 @@ TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
     const uint64_t iters_before =
         RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
     ASSERT_TRUE(sess->Execute("TRUNCATE ddl_t").ok());
-    EXPECT_GE(RocksEngineTestAccess::BypassCacheIteratorCalls(eng) -
-                  iters_before,
-              2u);
+    EXPECT_EQ(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              iters_before);
     verify_hot_still_cached("TRUNCATE");
   }
 

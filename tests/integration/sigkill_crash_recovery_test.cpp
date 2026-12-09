@@ -354,8 +354,10 @@ class SpawnedChild {
 
     if (child_pid == 0) {
       ::close(fds[0]);
-      (void)::dup2(devnull_fd, STDOUT_FILENO);
-      ::close(devnull_fd);
+      if (devnull_fd != STDOUT_FILENO) {
+        (void)::dup2(devnull_fd, STDOUT_FILENO);
+        ::close(devnull_fd);
+      }
       ::execve(exe_path.c_str(), argv.data(), envp.data());
       ::_exit(127);
     }
