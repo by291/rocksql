@@ -373,11 +373,11 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
   }
 
   const ColumnStats* l_cs =
-      (l_src != nullptr && l_src->col_stats.has_value()) ? &(*l_src->col_stats)
-                                                         : nullptr;
+      (l_src != nullptr && l_src->col_stats != nullptr) ? l_src->col_stats.get()
+                                                        : nullptr;
   const ColumnStats* r_cs =
-      (r_src != nullptr && r_src->col_stats.has_value()) ? &(*r_src->col_stats)
-                                                         : nullptr;
+      (r_src != nullptr && r_src->col_stats != nullptr) ? r_src->col_stats.get()
+                                                        : nullptr;
 
   const double l_nf =
       (l_cs != nullptr) ? std::clamp(l_cs->null_frac, 0.0, 1.0) : 0.0;
@@ -467,12 +467,10 @@ std::vector<ColumnStatSource> BuildScanColumnSources(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
     const CatalogView& catalog) {
-  std::optional<TableStats> tbl_stats;
+  std::shared_ptr<const TableStats> tbl_stats;
   if (catalog) {
-    tbl_stats = catalog.GetTableStats(table.table_id);
-    if (tbl_stats.has_value()) {
-      FilterExtendedStatsForTable(table, &(*tbl_stats));
-    }
+    tbl_stats = FilterExtendedStatsForTable(
+        table, catalog.GetTableStats(table.table_id));
   }
 
   std::vector<ColumnStatSource> sources;
@@ -485,11 +483,13 @@ std::vector<ColumnStatSource> BuildScanColumnSources(
       src.col_id = table.columns[col_idx].col_id;
     }
     src.table_stats = tbl_stats;
-    if (tbl_stats.has_value() && col_idx < table.columns.size()) {
+    if (tbl_stats != nullptr && col_idx < table.columns.size()) {
       const ColumnStats* cs =
           FindColumnStats(*tbl_stats, table.columns[col_idx].col_id);
       if (cs != nullptr) {
-        src.col_stats = *cs;
+        // Aliasing shared_ptr shares `tbl_stats`'s control block with zero
+        // allocation and zero `ColumnStats` deep copy.
+        src.col_stats = std::shared_ptr<const ColumnStats>(tbl_stats, cs);
       }
     }
     sources.push_back(std::move(src));
@@ -724,14 +724,14 @@ double EstimateEquiJoinPairsSelectivity(
             // column is non-NULL (a column pinned to a non-NULL constant has
             // effective null_frac = 0).
             if (!first_hit->child_src->pinned_constant.has_value() &&
-                first_hit->child_src->col_stats.has_value()) {
+                first_hit->child_src->col_stats != nullptr) {
               child_non_null *=
                   (1.0 - std::clamp(first_hit->child_src->col_stats->null_frac,
                                     0.0, 1.0));
             }
             if (parent_tbl_stats == nullptr &&
-                first_hit->parent_src->table_stats.has_value()) {
-              parent_tbl_stats = &(*first_hit->parent_src->table_stats);
+                first_hit->parent_src->table_stats != nullptr) {
+              parent_tbl_stats = first_hit->parent_src->table_stats.get();
             }
           }
 
@@ -741,11 +741,11 @@ double EstimateEquiJoinPairsSelectivity(
 
           // Prefer zero-copy `parent_src->table_stats`; only consult `catalog`
           // if absent on the `ColumnStatSource`.
-          std::optional<TableStats> fallback_parent_stats;
+          std::shared_ptr<const TableStats> fallback_parent_stats;
           if (parent_tbl_stats == nullptr) {
             fallback_parent_stats = catalog.GetTableStats(gkey.parent_tid);
-            if (fallback_parent_stats.has_value()) {
-              parent_tbl_stats = &(*fallback_parent_stats);
+            if (fallback_parent_stats != nullptr) {
+              parent_tbl_stats = fallback_parent_stats.get();
             }
           }
           if (parent_tbl_stats == nullptr) {
@@ -800,8 +800,8 @@ double EstimateEquiJoinPairsSelectivity(
         pairs[i].left_src, pairs[i].right_src, left_rows, right_rows);
     if (pairs[i].null_safe && pairs[i].left_src != nullptr &&
         pairs[i].right_src != nullptr &&
-        pairs[i].left_src->col_stats.has_value() &&
-        pairs[i].right_src->col_stats.has_value()) {
+        pairs[i].left_src->col_stats != nullptr &&
+        pairs[i].right_src->col_stats != nullptr) {
       const double l_nf =
           std::clamp(pairs[i].left_src->col_stats->null_frac, 0.0, 1.0);
       const double r_nf =
@@ -901,7 +901,7 @@ double EstimateDistinctFromSources(
   double extra_ndv = 1.0;
 
   for (const ColumnStatSource* src : sources) {
-    if (src == nullptr || !src->col_stats.has_value()) {
+    if (src == nullptr || src->col_stats == nullptr) {
       extra_ndv = std::min(kMaxRawNdv, extra_ndv * unknown_col_default_ndv);
       continue;
     }
@@ -932,8 +932,8 @@ double EstimateDistinctFromSources(
     for (const auto& [cid, src] : col_map) {
       remaining.push_back(cid);
       if (tbl_stats == nullptr && src != nullptr &&
-          src->table_stats.has_value()) {
-        tbl_stats = &(*src->table_stats);
+          src->table_stats != nullptr) {
+        tbl_stats = src->table_stats.get();
       }
     }
 
@@ -998,7 +998,7 @@ double EstimateDistinctFromSources(
     for (uint32_t cid : remaining) {
       const ColumnStatSource* src = col_map.at(cid);
       const double ndv =
-          (src != nullptr && src->col_stats.has_value())
+          (src != nullptr && src->col_stats != nullptr)
               ? static_cast<double>(std::max<uint64_t>(1, src->col_stats->ndv))
               : unknown_col_default_ndv;
       group_ndv = std::min(kMaxRawNdv, group_ndv * ndv);
@@ -1056,7 +1056,7 @@ double EstimateMultiColDistinctRowsLogical(
         continue;
       }
       if (const auto it = col_sources.find(ref->binding);
-          it != col_sources.end() && it->second.col_stats.has_value()) {
+          it != col_sources.end() && it->second.col_stats != nullptr) {
         sources.push_back(&it->second);
         continue;
       }
@@ -1091,7 +1091,7 @@ double EstimateMultiColDistinctRowsPhysicalT(
       if (!seen_slots.insert(ref->col_idx).second) {
         continue;
       }
-      if (col_sources[ref->col_idx].col_stats.has_value()) {
+      if (col_sources[ref->col_idx].col_stats != nullptr) {
         sources.push_back(&col_sources[ref->col_idx]);
         continue;
       }
@@ -1141,7 +1141,7 @@ std::optional<double> EstimateDistinctNodeRowsLogical(
       continue;
     }
     const auto it = col_sources.find(b);
-    if (it == col_sources.end() || !it->second.col_stats.has_value()) {
+    if (it == col_sources.end() || it->second.col_stats == nullptr) {
       return std::nullopt;
     }
     sources.push_back(&it->second);
@@ -1169,7 +1169,7 @@ std::optional<double> EstimateDistinctNodeRowsPhysical(
   sources.reserve(col_sources.size());
 
   for (const ColumnStatSource& src : col_sources) {
-    if (!src.col_stats.has_value()) {
+    if (src.col_stats == nullptr) {
       return std::nullopt;
     }
     sources.push_back(&src);
@@ -1378,11 +1378,13 @@ void PopulateUnnestConstElementsStats(const std::vector<Value>& elems,
                     (total_width + non_null_count / 2) / non_null_count, 1u,
                     1u << 20))
               : CostModel::DefaultTypeWidthBytes(col_type);
-      TableStats ts;
-      ts.row_count = static_cast<uint64_t>(n);
-      ts.column_stats.push_back(cs);
+      auto ts = std::make_shared<TableStats>();
+      ts->row_count = static_cast<uint64_t>(n);
+      ts->column_stats.push_back(std::move(cs));
+      ts->BuildEncodedCaches();
+      const ColumnStats* cs_ptr = &ts->column_stats[0];
+      src.col_stats = std::shared_ptr<const ColumnStats>(ts, cs_ptr);
       src.table_stats = std::move(ts);
-      src.col_stats = std::move(cs);
     }
     out->col_sources[0] = std::move(src);
   }
@@ -1510,12 +1512,15 @@ TableFuncEstimate EstimateTableFuncPropertiesT(
         cs.max_val = Value::MakeInt8(max_i64);
         cs.avg_width = 8;
       }
-      TableStats ts;
-      ts.row_count = ucnt;
-      ts.column_stats.push_back(cs);
+      auto ts = std::make_shared<TableStats>();
+      ts->row_count = ucnt;
+      ts->column_stats.push_back(std::move(cs));
+      ts->BuildEncodedCaches();
+      const ColumnStats* cs_ptr = &ts->column_stats[0];
       out.col_sources[0].col_type = col_type;
+      out.col_sources[0].col_stats =
+          std::shared_ptr<const ColumnStats>(ts, cs_ptr);
       out.col_sources[0].table_stats = std::move(ts);
-      out.col_sources[0].col_stats = std::move(cs);
     }
     return out;
   }
@@ -1633,7 +1638,7 @@ double EstimateSetOpRows(
       return std::nullopt;
     }
     for (const ColumnStatSource* src : srcs) {
-      if (src == nullptr || !src->col_stats.has_value()) {
+      if (src == nullptr || src->col_stats == nullptr) {
         return std::nullopt;
       }
     }

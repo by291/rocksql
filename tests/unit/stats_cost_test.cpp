@@ -196,7 +196,7 @@ TEST(StatsCostUnitTest,
     auto engine = RocksEngine::Open(dir.string()).value();
     auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
     auto reloaded = catalog->GetTableStats(tid);
-    ASSERT_TRUE(reloaded.has_value());
+    ASSERT_NE(reloaded, nullptr);
     EXPECT_EQ(reloaded->table_id, expected.table_id);
     EXPECT_EQ(reloaded->row_count, expected.row_count);
     ASSERT_EQ(reloaded->column_stats.size(), expected.column_stats.size());
@@ -229,7 +229,7 @@ TEST(StatsCostUnitTest,
     auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false);
     ASSERT_TRUE(catalog.ok()) << catalog.status().message();
     auto loaded_min = catalog.value()->GetTableStats(tid);
-    ASSERT_TRUE(loaded_min.has_value());
+    ASSERT_NE(loaded_min, nullptr);
     ASSERT_EQ(loaded_min->column_stats.size(), 1u);
     EXPECT_TRUE(loaded_min->column_stats[0].mcv.empty());
     EXPECT_TRUE(loaded_min->column_stats[0].histogram_bounds.empty());
@@ -246,7 +246,7 @@ TEST(StatsCostUnitTest,
     put_meta(catalog_detail::SerializeTableStatsProto(bad_hist).value());
     auto skipped_hist = Catalog::Load(engine.get(), /*sync_wal=*/false);
     ASSERT_TRUE(skipped_hist.ok()) << skipped_hist.status().message();
-    EXPECT_FALSE(skipped_hist.value()->GetTableStats(tid).has_value());
+    EXPECT_EQ(skipped_hist.value()->GetTableStats(tid), nullptr);
 
     TableStats bad_mcv;
     bad_mcv.table_id = tid;
@@ -258,7 +258,7 @@ TEST(StatsCostUnitTest,
     put_meta(catalog_detail::SerializeTableStatsProto(bad_mcv).value());
     auto skipped_mcv = Catalog::Load(engine.get(), /*sync_wal=*/false);
     ASSERT_TRUE(skipped_mcv.ok()) << skipped_mcv.status().message();
-    EXPECT_FALSE(skipped_mcv.value()->GetTableStats(tid).has_value());
+    EXPECT_EQ(skipped_mcv.value()->GetTableStats(tid), nullptr);
 
     // Direct `UpdateTableStats` rejects 1-bound histogram, duplicate MCVs, and
     // non-empty MCV when `null_frac == 1.0`, and enforces descending MCV sort.
@@ -279,7 +279,7 @@ TEST(StatsCostUnitTest,
                     {}}};
     ASSERT_TRUE(skipped_mcv.value()->UpdateTableStats(unsorted_mcv).ok());
     auto sorted = skipped_mcv.value()->GetTableStats(tid);
-    ASSERT_TRUE(sorted.has_value());
+    ASSERT_NE(sorted, nullptr);
     ASSERT_EQ(sorted->column_stats[0].mcv.size(), 2u);
     EXPECT_EQ(sorted->column_stats[0].mcv[0].value, Value::MakeInt4(2));
     EXPECT_DOUBLE_EQ(sorted->column_stats[0].mcv[0].freq, 0.5);
@@ -333,14 +333,22 @@ TEST(StatsCostUnitTest,
       Value::MakeFloat8(std::numeric_limits<double>::infinity())};
 
   ts.column_stats = {int_cs, txt_cs, flt_cs};
+  ts.BuildEncodedCaches();
+  auto ts_ptr = std::make_shared<const TableStats>(ts);
 
   std::vector<ColumnStatSource> srcs(3);
-  srcs[0] = ColumnStatSource{LogicalType{TypeId::INT4}, ts, int_cs,
-                             std::nullopt};
-  srcs[1] = ColumnStatSource{LogicalType{TypeId::TEXT}, ts, txt_cs,
-                             std::nullopt};
-  srcs[2] = ColumnStatSource{LogicalType{TypeId::FLOAT8}, ts, flt_cs,
-                             std::nullopt};
+  srcs[0] = ColumnStatSource{
+      LogicalType{TypeId::INT4}, ts_ptr,
+      std::shared_ptr<const ColumnStats>(ts_ptr, &ts_ptr->column_stats[0]),
+      std::nullopt};
+  srcs[1] = ColumnStatSource{
+      LogicalType{TypeId::TEXT}, ts_ptr,
+      std::shared_ptr<const ColumnStats>(ts_ptr, &ts_ptr->column_stats[1]),
+      std::nullopt};
+  srcs[2] = ColumnStatSource{
+      LogicalType{TypeId::FLOAT8}, ts_ptr,
+      std::shared_ptr<const ColumnStats>(ts_ptr, &ts_ptr->column_stats[2]),
+      std::nullopt};
 
   // --- (a) MCV equality & non-MCV residual / out-of-domain floor ---
   auto eq_hot =
@@ -385,8 +393,9 @@ TEST(StatsCostUnitTest,
     i8_cs.min_val = Value::MakeInt8(0);
     i8_cs.max_val = Value::MakeInt8(std::numeric_limits<int64_t>::max());
     i8_cs.mcv = {{Value::MakeInt8(std::numeric_limits<int64_t>::max()), 0.40}};
-    std::vector<ColumnStatSource> i8_srcs = {
-        ColumnStatSource{LogicalType{TypeId::INT8}, ts, i8_cs, std::nullopt}};
+    std::vector<ColumnStatSource> i8_srcs = {ColumnStatSource{
+        LogicalType{TypeId::INT8}, ts_ptr,
+        std::make_shared<const ColumnStats>(i8_cs), std::nullopt}};
     auto i8_eq_max_num = MakeColConstCmp(
         0, LogicalType{TypeId::INT8}, BinaryOp::EQ,
         Value::MakeNumeric(static_cast<Int128>(std::numeric_limits<int64_t>::max()),
@@ -402,8 +411,9 @@ TEST(StatsCostUnitTest,
     num_cs.histogram_bounds = {Value::MakeNumeric(0, 5, 2),
                                Value::MakeNumeric(5000, 5, 2),
                                Value::MakeNumeric(10000, 5, 2)};
-    std::vector<ColumnStatSource> num_srcs = {
-        ColumnStatSource{LogicalType::Numeric(5, 2), ts, num_cs, std::nullopt}};
+    std::vector<ColumnStatSource> num_srcs = {ColumnStatSource{
+        LogicalType::Numeric(5, 2), ts_ptr,
+        std::make_shared<const ColumnStats>(num_cs), std::nullopt}};
     auto num_lt_huge = MakeColConstCmp(
         0, LogicalType::Numeric(5, 2), BinaryOp::LT,
         Value::MakeNumeric(100000000LL, 12, 2));  // 1000000.00 > NUMERIC(5,2)
@@ -549,10 +559,10 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
                        const std::optional<Value>& high, bool high_inc) {
     ColumnStatSource src;
     src.col_type = type;
-    TableStats ts;
-    ts.row_count = 1000;
+    auto ts = std::make_shared<TableStats>();
+    ts->row_count = 1000;
     src.table_stats = ts;
-    src.col_stats = cs;
+    src.col_stats = std::make_shared<const ColumnStats>(cs);
     std::vector<ColumnStatSource> srcs{src};
 
     std::vector<std::unique_ptr<BoundExpr>> conjs;
@@ -784,22 +794,22 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
 
   // Empty projection floors at 4.0B; 1 INT4 col = 4.0B; 10 INT4 cols = 40.0B.
   EXPECT_DOUBLE_EQ(
-      EstimateProjectedColumnsWidthBytes(*col_tbl, {}, std::nullopt), 4.0);
+      EstimateProjectedColumnsWidthBytes(*col_tbl, {}, nullptr), 4.0);
   EXPECT_DOUBLE_EQ(
-      EstimateProjectedColumnsWidthBytes(*col_tbl, {0}, std::nullopt), 4.0);
+      EstimateProjectedColumnsWidthBytes(*col_tbl, {0}, nullptr), 4.0);
   const std::vector<uint32_t> all_cols = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
   EXPECT_DOUBLE_EQ(
-      EstimateProjectedColumnsWidthBytes(*col_tbl, all_cols, std::nullopt),
+      EstimateProjectedColumnsWidthBytes(*col_tbl, all_cols, nullptr),
       40.0);
 
   const StorageAccessPath row_1col = CostModel::BuildSeqScanAccessPath(
-      *row_tbl, {0}, 100000.0, std::nullopt);
+      *row_tbl, {0}, 100000.0, nullptr);
   const StorageAccessPath col_1col = CostModel::BuildSeqScanAccessPath(
-      *col_tbl, {0}, 100000.0, std::nullopt);
+      *col_tbl, {0}, 100000.0, nullptr);
   const StorageAccessPath col_10col = CostModel::BuildSeqScanAccessPath(
-      *col_tbl, all_cols, 100000.0, std::nullopt);
+      *col_tbl, all_cols, 100000.0, nullptr);
   const StorageAccessPath col_1col_zmap = CostModel::BuildSeqScanAccessPath(
-      *col_tbl, {0}, 100000.0, std::nullopt, /*supports_parallel=*/true,
+      *col_tbl, {0}, 100000.0, nullptr, /*supports_parallel=*/true,
       /*zone_map_skip_ratio=*/0.75);
 
   const double c_row = CostModel::EstimateAccessPathCost(row_1col, params).cost;

@@ -402,7 +402,7 @@ class Catalog final : public TxnCommitParticipant {
       std::optional<uint64_t> analyzed_at_mods = std::nullopt,
       bool force_bump_version = true, Transaction* txn = nullptr);
 
-  [[nodiscard]] std::optional<TableStats> GetTableStats(
+  [[nodiscard]] std::shared_ptr<const TableStats> GetTableStats(
       uint32_t table_id, Transaction* txn = nullptr) const;
 
   void RecordCommittedTableMutations(
@@ -696,7 +696,7 @@ class CatalogView {
     return catalog_->ListCompositeTypesInSchema(schema, read_ctx());
   }
 
-  [[nodiscard]] std::optional<TableStats> GetTableStats(
+  [[nodiscard]] std::shared_ptr<const TableStats> GetTableStats(
       uint32_t table_id) const {
     return catalog_->GetTableStats(table_id, txn_);
   }

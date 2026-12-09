@@ -60,7 +60,7 @@ TEST(StatsAnalyzeTest, AnalyzeComputesPersistsAndReloadsTableAndColumnStats) {
 
     tid = db->catalog()->GetTable("public", "metrics").value()->table_id;
     auto st = db->catalog()->GetTableStats(tid);
-    ASSERT_TRUE(st.has_value());
+    ASSERT_NE(st, nullptr);
     EXPECT_EQ(st->table_id, tid);
     EXPECT_EQ(st->row_count, 4u);
     ASSERT_EQ(st->column_stats.size(), 3u);
@@ -82,7 +82,7 @@ TEST(StatsAnalyzeTest, AnalyzeComputesPersistsAndReloadsTableAndColumnStats) {
   {
     auto db = Database::Open(cfg).value();
     auto st = db->catalog()->GetTableStats(tid);
-    ASSERT_TRUE(st.has_value());
+    ASSERT_NE(st, nullptr);
     EXPECT_EQ(st->row_count, 4u);
     ASSERT_EQ(st->column_stats.size(), 3u);
     EXPECT_EQ(st->column_stats[1].ndv, 2u);
@@ -111,8 +111,8 @@ TEST(StatsAnalyzeTest, EmptyTableAllNullColumnsAndHiddenRowIdExcluded) {
     const uint32_t tid =
         db->catalog()->GetTable("public", "events").value()->table_id;
 
-    // Before ANALYZE, GetTableStats returns std::nullopt.
-    EXPECT_FALSE(db->catalog()->GetTableStats(tid).has_value());
+    // Before ANALYZE, GetTableStats returns nullptr.
+    EXPECT_EQ(db->catalog()->GetTableStats(tid), nullptr);
 
     // Empty table ANALYZE.
     auto r0 = s->Execute("ANALYZE events");
@@ -120,7 +120,7 @@ TEST(StatsAnalyzeTest, EmptyTableAllNullColumnsAndHiddenRowIdExcluded) {
     EXPECT_EQ(r0.value()[0].command_tag, "ANALYZE");
 
     auto st0 = db->catalog()->GetTableStats(tid);
-    ASSERT_TRUE(st0.has_value());
+    ASSERT_NE(st0, nullptr);
     EXPECT_EQ(st0->row_count, 0u);
     ASSERT_EQ(st0->column_stats.size(), 2u);
     for (const ColumnStats& cs : st0->column_stats) {
@@ -139,7 +139,7 @@ TEST(StatsAnalyzeTest, EmptyTableAllNullColumnsAndHiddenRowIdExcluded) {
     ASSERT_TRUE(s->Execute("ANALYZE events").ok());
 
     auto st1 = db->catalog()->GetTableStats(tid);
-    ASSERT_TRUE(st1.has_value());
+    ASSERT_NE(st1, nullptr);
     EXPECT_EQ(st1->row_count, 3u);
     ASSERT_EQ(st1->column_stats.size(), 2u);
     EXPECT_DOUBLE_EQ(st1->column_stats[0].null_frac, 0.0);
@@ -203,7 +203,7 @@ TEST(StatsAnalyzeTest, AllEightTypesMinMaxNdvAndRestartRoundTrip) {
   {
     auto db = Database::Open(cfg).value();
     auto st = db->catalog()->GetTableStats(tid);
-    ASSERT_TRUE(st.has_value());
+    ASSERT_NE(st, nullptr);
     EXPECT_EQ(st->row_count, 4u);
     ASSERT_EQ(st->column_stats.size(), 8u);
 
@@ -292,8 +292,8 @@ TEST(StatsAnalyzeTest, BareAnalyzeAllTablesRespectsMvccAndReanalyzeUpdates) {
 
     auto st1 = db->catalog()->GetTableStats(t1_id);
     auto st2 = db->catalog()->GetTableStats(t2_id);
-    ASSERT_TRUE(st1.has_value());
-    ASSERT_TRUE(st2.has_value());
+    ASSERT_NE(st1, nullptr);
+    ASSERT_NE(st2, nullptr);
     EXPECT_EQ(st1->row_count, 2u);
     EXPECT_EQ(st2->row_count, 3u);
 
@@ -303,8 +303,8 @@ TEST(StatsAnalyzeTest, BareAnalyzeAllTablesRespectsMvccAndReanalyzeUpdates) {
 
     st1 = db->catalog()->GetTableStats(t1_id);
     st2 = db->catalog()->GetTableStats(t2_id);
-    ASSERT_TRUE(st1.has_value());
-    ASSERT_TRUE(st2.has_value());
+    ASSERT_NE(st1, nullptr);
+    ASSERT_NE(st2, nullptr);
     EXPECT_EQ(st1->row_count, 3u);
     EXPECT_EQ(st1->column_stats[1].max_val->GetInt4(), 999);
     EXPECT_EQ(st2->row_count, 2u);
@@ -419,9 +419,9 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     ASSERT_TRUE(
         test_helpers::TestDropTable(cat.get(), eng.get(), "public", "b_tbl", false)
             .ok());
-    EXPECT_FALSE(cat->GetTableStats(t1_id).has_value());
+    EXPECT_EQ(cat->GetTableStats(t1_id), nullptr);
     EXPECT_FALSE(eng->GetSys("stats:" + std::to_string(t1_id)).value().has_value());
-    EXPECT_TRUE(cat->GetTableStats(t2_id).has_value());
+    EXPECT_NE(cat->GetTableStats(t2_id), nullptr);
 
     // Orphaned stats key for a non-existent table_id is safely ignored on Load.
     TableStats orphan;
@@ -438,8 +438,8 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false);
     ASSERT_TRUE(cat.ok()) << cat.status().message();
-    EXPECT_FALSE(cat.value()->GetTableStats(99999u).has_value());
-    ASSERT_TRUE(cat.value()->GetTableStats(t2_id).has_value());
+    EXPECT_EQ(cat.value()->GetTableStats(99999u), nullptr);
+    ASSERT_NE(cat.value()->GetTableStats(t2_id), nullptr);
     EXPECT_EQ(cat.value()->GetTableStats(t2_id)->row_count, 3u);
 
     // Corrupt Protobuf bytes under stats:<t2_id> must NOT brick startup:
@@ -454,7 +454,7 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false);
     ASSERT_TRUE(cat.ok()) << cat.status().message();
-    EXPECT_FALSE(cat.value()->GetTableStats(t2_id).has_value());
+    EXPECT_EQ(cat.value()->GetTableStats(t2_id), nullptr);
   }
 
   // Type-mismatched binary StatValuePb (e.g. TEXT min_val for an INT4 column)
@@ -479,7 +479,7 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
 
     auto cat = Catalog::Load(eng.get(), false);
     ASSERT_TRUE(cat.ok()) << cat.status().message();
-    EXPECT_FALSE(cat.value()->GetTableStats(t2_id).has_value());
+    EXPECT_EQ(cat.value()->GetTableStats(t2_id), nullptr);
   }
 
   std::filesystem::remove_all(tmp);
@@ -518,7 +518,7 @@ TEST(StatsAnalyzeTest, LargeCardinalityNdvExtrapolatesAndBoundsMemory) {
     const uint32_t tid =
         db->catalog()->GetTable("public", "big").value()->table_id;
     auto st = db->catalog()->GetTableStats(tid);
-    ASSERT_TRUE(st.has_value());
+    ASSERT_NE(st, nullptr);
     EXPECT_EQ(st->row_count, static_cast<uint64_t>(kTotalRows));
     ASSERT_EQ(st->column_stats.size(), 1u);
     EXPECT_GE(st->column_stats[0].ndv, 65536u);
@@ -616,7 +616,7 @@ TEST(StatsAnalyzeTest,
         }
         auto sta = db->catalog()->GetTableStats(ta);
         auto stb = db->catalog()->GetTableStats(tb);
-        if (!sta.has_value() || !stb.has_value() ||
+        if (sta == nullptr || stb == nullptr ||
             sta->row_count != static_cast<uint64_t>(kRows) ||
             stb->row_count != static_cast<uint64_t>(kRows)) {
           failures.fetch_add(1);
@@ -661,8 +661,8 @@ TEST(StatsAnalyzeTest,
         db->catalog()->GetTable("public", "snap_b").value()->table_id;
     auto sta = db->catalog()->GetTableStats(ta);
     auto stb = db->catalog()->GetTableStats(tb);
-    ASSERT_TRUE(sta.has_value());
-    ASSERT_TRUE(stb.has_value());
+    ASSERT_NE(sta, nullptr);
+    ASSERT_NE(stb, nullptr);
     EXPECT_EQ(sta->row_count, static_cast<uint64_t>(kRows));
     EXPECT_EQ(stb->row_count, static_cast<uint64_t>(kRows));
     EXPECT_EQ(sta->column_stats[1].min_val->GetInt4(), 41);

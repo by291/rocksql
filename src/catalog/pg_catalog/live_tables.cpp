@@ -355,7 +355,7 @@ std::vector<std::vector<Value>> MaterializePgClass(
 
     double reltuples = 0.0;
     if (const auto stats = catalog.GetTableStats(tbl->table_id);
-        stats.has_value()) {
+        stats != nullptr) {
       reltuples = static_cast<double>(stats->row_count);
     }
 
@@ -1458,7 +1458,7 @@ std::vector<std::vector<Value>> MaterializePgStatsExt(
       attnames.push_back('}');
 
       const ExtendedStatData* ext_data = nullptr;
-      if (tbl_stats.has_value()) {
+      if (tbl_stats != nullptr) {
         for (const ExtendedStatData& d : tbl_stats->extended_stats) {
           if (d.stat_id == def.stat_id) {
             ext_data = &d;

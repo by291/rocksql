@@ -310,7 +310,8 @@ struct LogicalColLookup {
 // Extended Stats Helper (defined in `selectivity_extended.cpp`)
 // -----------------------------------------------------------------------------
 
-void FilterExtendedStatsForTable(const TableCatalogEntry& table,
-                                 TableStats* stats);
+[[nodiscard]] std::shared_ptr<const TableStats> FilterExtendedStatsForTable(
+    const TableCatalogEntry& table,
+    const std::shared_ptr<const TableStats>& stats);
 
 }  // namespace rocksql::optimizer_detail

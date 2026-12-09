@@ -28,26 +28,45 @@
 
 namespace rocksql::optimizer_detail {
 
-// Filters `stats->extended_stats` in-place to retain only entries whose
-// `stat_id` exists in `table.extended_stats`, giving immediate RYOW accuracy
-// for uncommitted `DROP STATISTICS` without touching global `TableStats`.
-void FilterExtendedStatsForTable(const TableCatalogEntry& table,
-                                 TableStats* stats) {
-  if (stats == nullptr || stats->extended_stats.empty()) {
-    return;
+// Filters `stats->extended_stats` to retain only entries whose `stat_id`
+// exists in `table.extended_stats`, giving immediate RYOW accuracy for
+// uncommitted `DROP STATISTICS`. Fast path returns `stats` untouched with
+// zero copies whenever all persisted extended stats remain visible.
+std::shared_ptr<const TableStats> FilterExtendedStatsForTable(
+    const TableCatalogEntry& table,
+    const std::shared_ptr<const TableStats>& stats) {
+  if (!stats || stats->extended_stats.empty()) {
+    return stats;
   }
+
   if (table.extended_stats.empty()) {
-    stats->extended_stats.clear();
-    return;
+    auto copy = std::make_shared<TableStats>(*stats);
+    copy->extended_stats.clear();
+    return copy;
   }
+
   ankerl::unordered_dense::set<uint32_t> visible_ids;
   visible_ids.reserve(table.extended_stats.size());
   for (const ExtendedStatDef& def : table.extended_stats) {
     visible_ids.insert(def.stat_id);
   }
-  std::erase_if(stats->extended_stats, [&](const ExtendedStatData& d) {
+
+  bool needs_filter = false;
+  for (const ExtendedStatData& d : stats->extended_stats) {
+    if (!visible_ids.contains(d.stat_id)) {
+      needs_filter = true;
+      break;
+    }
+  }
+  if (!needs_filter) {
+    return stats;
+  }
+
+  auto copy = std::make_shared<TableStats>(*stats);
+  std::erase_if(copy->extended_stats, [&](const ExtendedStatData& d) {
     return !visible_ids.contains(d.stat_id);
   });
+  return copy;
 }
 
 namespace {
@@ -102,7 +121,7 @@ double EstimateEqualitySelectivityT(typename Traits::Key key,
     return 0.0;
   }
   if (const ColumnStatSource* src = Traits::Find(key, col_sources);
-      src != nullptr && src->col_stats.has_value()) {
+      src != nullptr && src->col_stats != nullptr) {
     return EstimateColumnEqualitySelectivity(*src->col_stats,
                                              InferStatColumnType(*src),
                                              constant, InferTableRows(*src));
@@ -144,8 +163,8 @@ double EstimateSingleComparisonSelectivityT(
       typename Traits::Key key{};
       if (Traits::ExtractKey(*dyn_col, &key)) {
         if (const ColumnStatSource* src = Traits::Find(key, col_sources);
-            src != nullptr && src->col_stats.has_value()) {
-          dyn_cs = &(*src->col_stats);
+            src != nullptr && src->col_stats != nullptr) {
+          dyn_cs = src->col_stats.get();
         }
       }
     }
@@ -159,8 +178,8 @@ double EstimateSingleComparisonSelectivityT(
 
   const ColumnStatSource* src = Traits::Find(cmp.key, col_sources);
   const ColumnStats* cs =
-      (src != nullptr && src->col_stats.has_value()) ? &(*src->col_stats)
-                                                     : nullptr;
+      (src != nullptr && src->col_stats != nullptr) ? src->col_stats.get()
+                                                    : nullptr;
 
   switch (cmp.op) {
     case BinaryOp::EQ:
@@ -1073,7 +1092,7 @@ double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
       typename Traits::Key key{};
       if (Traits::ExtractKey(ref, &key)) {
         if (const ColumnStatSource* src = Traits::Find(key, col_sources);
-            src != nullptr && src->col_stats.has_value()) {
+            src != nullptr && src->col_stats != nullptr) {
           const double non_null =
               std::clamp(1.0 - src->col_stats->null_frac, 0.0, 1.0);
           return non_null * 0.5;
@@ -1114,7 +1133,7 @@ double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
         typename Traits::Key key{};
         if (Traits::ExtractKey(*ref, &key)) {
           if (const ColumnStatSource* src = Traits::Find(key, col_sources);
-              src != nullptr && src->col_stats.has_value()) {
+              src != nullptr && src->col_stats != nullptr) {
             const double nf = std::clamp(src->col_stats->null_frac, 0.0, 1.0);
             return (nt.op == NullTestOp::IS_NULL) ? nf : (1.0 - nf);
           }
@@ -1168,7 +1187,7 @@ double EstimateAndConjunctsSelectivityT(
           (cmp_opt->op == BinaryOp::LT || cmp_opt->op == BinaryOp::LTE ||
            cmp_opt->op == BinaryOp::GT || cmp_opt->op == BinaryOp::GTE)) {
         const ColumnStatSource* src = Traits::Find(cmp_opt->key, col_sources);
-        if (src != nullptr && src->col_stats.has_value()) {
+        if (src != nullptr && src->col_stats != nullptr) {
           auto& grp = intervals[cmp_opt->key];
           if (AccumulateRangeBound(*src, cmp_opt->op, cmp_opt->constant,
                                    &grp.interval)) {
@@ -1216,7 +1235,7 @@ double EstimateAndConjunctsSelectivityT(
       return 0.0;
     }
     const ColumnStatSource* src = Traits::Find(key, col_sources);
-    if (src == nullptr || !src->col_stats.has_value()) {
+    if (src == nullptr || src->col_stats == nullptr) {
       continue;
     }
     const double r_sel = EstimateColumnRangeSelectivity(
@@ -1225,8 +1244,7 @@ double EstimateAndConjunctsSelectivityT(
         grp.interval.high_inc(), InferTableRows(*src));
 
     if (src->scan_instance_id != 0 && src->table_id != 0) {
-      const TableStats* ts =
-          src->table_stats.has_value() ? &(*src->table_stats) : nullptr;
+      const TableStats* ts = src->table_stats.get();
       ScanGroup& sg = get_or_create_group(src->scan_instance_id, src->table_id,
                                           ts);
       TableClauseItem item;
@@ -1264,8 +1282,8 @@ double EstimateAndConjunctsSelectivityT(
     const TableStats* ts = nullptr;
     Traits::ForEachSource(col_sources, [&](const ColumnStatSource& src) {
       if (ts == nullptr && src.scan_instance_id == scan_id &&
-          src.table_id == tid && src.table_stats.has_value()) {
-        ts = &(*src.table_stats);
+          src.table_id == tid && src.table_stats != nullptr) {
+        ts = src.table_stats.get();
       }
     });
 
@@ -1314,7 +1332,7 @@ double EstimateAndConjunctsSelectivityT(
         return;
       }
       double p_sel = CostModel::kDefaultEqSelectivity;
-      if (src.col_stats.has_value()) {
+      if (src.col_stats != nullptr) {
         p_sel = EstimateColumnEqualitySelectivity(
             *src.col_stats, InferStatColumnType(src), *src.pinned_constant,
             InferTableRows(src));
@@ -1334,7 +1352,7 @@ template <typename ExprT>
 double EstimateSingleRangeSelectivityT(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const IndexScanRangeT<ExprT>& rng,
-    const std::optional<TableStats>& tbl_stats, double base_rows,
+    const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
     SelectivityConfig sel_cfg) {
   // Unbounded full-index scan (`ORDER BY` / `MergeJoin` index scan) always
   // covers 100% of the index regardless of whether table stats exist yet.
@@ -1362,7 +1380,7 @@ double EstimateSingleRangeSelectivityT(
     return 0.0;
   }
 
-  if (!tbl_stats.has_value() || tbl_stats->row_count == 0) {
+  if (!tbl_stats || tbl_stats->row_count == 0) {
     if (rng.is_point_lookup) {
       return 0.01;
     }
@@ -1384,9 +1402,10 @@ double EstimateSingleRangeSelectivityT(
     return CostModel::kDefaultRangeSelectivity;
   }
 
-  // Filter `extended_stats` against `table.extended_stats` for RYOW safety.
-  TableStats filtered_stats = *tbl_stats;
-  FilterExtendedStatsForTable(table, &filtered_stats);
+  // Filter `extended_stats` against `table.extended_stats` for RYOW safety
+  // (zero-copy fast path whenever all extended stats remain visible).
+  const std::shared_ptr<const TableStats> filtered_stats =
+      FilterExtendedStatsForTable(table, tbl_stats);
 
   std::vector<TableClauseItem> items;
   items.reserve(rng.eq_prefix_exprs.size() + 1);
@@ -1396,7 +1415,7 @@ double EstimateSingleRangeSelectivityT(
     const uint32_t col_idx = key_cols[i];
     const bool valid_col = (col_idx < table.columns.size());
     const ColumnStats* cs =
-        valid_col ? FindColumnStats(filtered_stats, table.columns[col_idx].col_id)
+        valid_col ? FindColumnStats(*filtered_stats, table.columns[col_idx].col_id)
                   : nullptr;
 
     double eq_sel = CostModel::kDefaultEqSelectivity;
@@ -1444,8 +1463,9 @@ double EstimateSingleRangeSelectivityT(
     const uint32_t col_idx = key_cols[range_pos];
     const bool valid_col = (col_idx < table.columns.size());
     const ColumnStats* cs =
-        valid_col ? FindColumnStats(filtered_stats, table.columns[col_idx].col_id)
-                  : nullptr;
+        valid_col
+            ? FindColumnStats(*filtered_stats, table.columns[col_idx].col_id)
+            : nullptr;
     const bool has_hist_or_mcv =
         (cs != nullptr && (!cs->histogram_bounds.empty() || !cs->mcv.empty()));
 
@@ -1470,7 +1490,8 @@ double EstimateSingleRangeSelectivityT(
         ColumnStatSource synthetic_src;
         synthetic_src.col_type = col_type;
         synthetic_src.table_stats = filtered_stats;
-        synthetic_src.col_stats = *cs;
+        synthetic_src.col_stats =
+            std::shared_ptr<const ColumnStats>(filtered_stats, cs);
         synthetic_src.table_id = table.table_id;
         synthetic_src.col_id = table.columns[col_idx].col_id;
 
@@ -1542,8 +1563,9 @@ double EstimateSingleRangeSelectivityT(
     const uint32_t col_idx = key_cols[range_pos];
     const bool valid_col = (col_idx < table.columns.size());
     const ColumnStats* cs =
-        valid_col ? FindColumnStats(filtered_stats, table.columns[col_idx].col_id)
-                  : nullptr;
+        valid_col
+            ? FindColumnStats(*filtered_stats, table.columns[col_idx].col_id)
+            : nullptr;
     TableClauseItem nn_item;
     if (valid_col) {
       nn_item.col_ids = {table.columns[col_idx].col_id};
@@ -1560,7 +1582,8 @@ double EstimateSingleRangeSelectivityT(
   if (items.size() == 1) {
     sel = items[0].single_sel;
   } else if (items.size() >= 2) {
-    sel = EstimateSingleScanMultiColGroup(&filtered_stats, items, {}, sel_cfg);
+    sel = EstimateSingleScanMultiColGroup(filtered_stats.get(), items, {},
+                                          sel_cfg);
   }
 
   if (rng.is_point_lookup && base_rows > 0.0) {
@@ -1573,8 +1596,9 @@ double EstimateSingleRangeSelectivityT(
 
 double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
-    const IndexScanRange& rng, const std::optional<TableStats>& tbl_stats,
-    double base_rows, SelectivityConfig sel_cfg) {
+    const IndexScanRange& rng,
+    const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
+    SelectivityConfig sel_cfg) {
   return EstimateSingleRangeSelectivityT<BoundExpr>(table, key_cols, rng,
                                                     tbl_stats, base_rows,
                                                     sel_cfg);
@@ -1583,7 +1607,7 @@ double EstimateSingleRangeSelectivity(
 double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const PhysicalIndexScanRange& rng,
-    const std::optional<TableStats>& tbl_stats, double base_rows,
+    const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
     SelectivityConfig sel_cfg) {
   return EstimateSingleRangeSelectivityT<PhysicalExpr>(table, key_cols, rng,
                                                        tbl_stats, base_rows,

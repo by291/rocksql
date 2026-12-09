@@ -407,9 +407,8 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     }
 
     const bool has_residual = !inner_res_list.empty() || !join_res_list.empty();
-    const std::optional<TableStats> inner_tbl_stats =
-        catalog ? catalog.GetTableStats(inner.table->table_id)
-                             : std::nullopt;
+    const std::shared_ptr<const TableStats> inner_tbl_stats =
+        catalog ? catalog.GetTableStats(inner.table->table_id) : nullptr;
     const double inner_table_width =
         CostModel::EstimateTableRowWidthBytes(*inner.table, inner_tbl_stats);
     const double inner_index_width = CostModel::EstimateIndexKeyWidthBytes(

@@ -242,13 +242,13 @@ TEST(ExtendedStatsTest,
 
       // RYOW `ClearTableStatsInTxn` hides stale TableStats immediately.
       ASSERT_TRUE(db->catalog()->ClearTableStatsInTxn(table_id, txn.get()).ok());
-      EXPECT_FALSE(view.GetTableStats(table_id).has_value());
+      EXPECT_EQ(view.GetTableStats(table_id), nullptr);
 
       // Roll back to sp1: both the dropped stat and TableStats return intact!
       ASSERT_TRUE(txn->RollbackToSavepoint("sp1").ok());
       EXPECT_TRUE(view.GetExtendedStat("public", "st_prov_country").ok());
       auto restored_stats = view.GetTableStats(table_id);
-      ASSERT_TRUE(restored_stats.has_value());
+      ASSERT_NE(restored_stats, nullptr);
       EXPECT_EQ(restored_stats->extended_stats.size(), 2u);
 
       // Now drop `st_prov_country` and commit: pure-in-memory pruning removes
@@ -263,7 +263,7 @@ TEST(ExtendedStatsTest,
 
       EXPECT_GT(db->catalog()->GetTableStatsVersion(table_id), ver_before);
       auto after_stats = db->catalog()->GetTableStats(table_id);
-      ASSERT_TRUE(after_stats.has_value());
+      ASSERT_NE(after_stats, nullptr);
       EXPECT_EQ(after_stats->column_stats.size(), 4u);
       ASSERT_EQ(after_stats->extended_stats.size(), 1u);
       EXPECT_EQ(after_stats->extended_stats[0].stat_id, stat1_id);
@@ -289,7 +289,7 @@ TEST(ExtendedStatsTest,
     EXPECT_EQ(list[0].def.stat_name, "st_city_prov");
 
     auto loaded_stats = db->catalog()->GetTableStats(table_id);
-    ASSERT_TRUE(loaded_stats.has_value());
+    ASSERT_NE(loaded_stats, nullptr);
     ASSERT_EQ(loaded_stats->extended_stats.size(), 1u);
     EXPECT_EQ(loaded_stats->extended_stats[0].stat_id, stat1_id);
     ASSERT_EQ(loaded_stats->extended_stats[0].mcv.size(), 2u);
@@ -444,7 +444,7 @@ TEST(ExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
     ExecOk(*sess, "DROP VIEW s1.v");
     ExecOk(*sess, "ANALYZE s1.t");
     const uint32_t tid = db->catalog()->GetTable("s1", "t").value()->table_id;
-    ASSERT_TRUE(db->catalog()->GetTableStats(tid).has_value());
+    ASSERT_NE(db->catalog()->GetTableStats(tid), nullptr);
 
     // Uncommitted `ALTER COLUMN c TYPE BIGINT` hides stale `TableStats` RYOW.
     ExecOk(*sess, "BEGIN");
@@ -568,7 +568,7 @@ TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
 
   auto tbl = db->catalog()->GetTable("public", "geo").value();
   auto stats_opt = db->catalog()->GetTableStats(tbl->table_id);
-  ASSERT_TRUE(stats_opt.has_value());
+  ASSERT_NE(stats_opt, nullptr);
   const TableStats& ts = *stats_opt;
 
   auto find_ext = [&](std::string_view name) -> const ExtendedStatData* {
@@ -687,7 +687,7 @@ TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
 
     auto big_tbl = db->catalog()->GetTable("public", "big_nd").value();
     auto big_stats = db->catalog()->GetTableStats(big_tbl->table_id);
-    ASSERT_TRUE(big_stats.has_value());
+    ASSERT_NE(big_stats, nullptr);
     EXPECT_EQ(big_stats->row_count, 35000u);
     ASSERT_EQ(big_stats->extended_stats.size(), 1u);
     ASSERT_EQ(big_stats->extended_stats[0].ndistinct.size(), 1u);
@@ -953,7 +953,7 @@ TEST(ExtendedStatsTest,
   //     including dynamic `INLJ` `eq_prefix_exprs` on `(d1, d2)`.
   {
     auto tbl_stats = db->catalog()->GetTableStats(tbl->table_id);
-    ASSERT_TRUE(tbl_stats.has_value());
+    ASSERT_NE(tbl_stats, nullptr);
 
     IndexScanRange const_rng;
     const_rng.eq_prefix_exprs.push_back(
@@ -1223,7 +1223,7 @@ TEST(ExtendedStatsTest, ReviewHardeningRegressions) {
     const uint32_t tid =
         db->catalog()->GetTable("public", "hi_card").value()->table_id;
     auto st = db->catalog()->GetTableStats(tid);
-    ASSERT_TRUE(st.has_value());
+    ASSERT_NE(st, nullptr);
     ASSERT_EQ(st->extended_stats.size(), 2u);
 
     // Unique pairs (`u1 = u2 = g` over 35,000 rows, sample = 30,000, f1 = d):
@@ -1393,9 +1393,9 @@ TEST(ExtendedStatsTest, ReviewHardeningRegressions) {
     ASSERT_GE(agg_srcs.size(), 2u);
     // Neither `city` nor `prov` is present in the empty grouping set `()`, so
     // `ResolvePhysicalColumnSources` MUST NOT propagate base-table stats.
-    EXPECT_FALSE(agg_srcs[0].col_stats.has_value());
+    EXPECT_EQ(agg_srcs[0].col_stats, nullptr);
     EXPECT_EQ(agg_srcs[0].scan_instance_id, 0u);
-    EXPECT_FALSE(agg_srcs[1].col_stats.has_value());
+    EXPECT_EQ(agg_srcs[1].col_stats, nullptr);
     EXPECT_EQ(agg_srcs[1].scan_instance_id, 0u);
 
     // Recursive CTE work-table scan must clear `scan_instance_id` physically.
@@ -1468,7 +1468,7 @@ TEST(ExtendedStatsTest, ReviewHardeningRegressions) {
     const uint32_t tid =
         db->catalog()->GetTable("public", "wide_t").value()->table_id;
     auto st = db->catalog()->GetTableStats(tid);
-    ASSERT_TRUE(st.has_value());
+    ASSERT_NE(st, nullptr);
     ASSERT_EQ(st->extended_stats.size(), 1u);
     ASSERT_EQ(st->extended_stats[0].mcv.size(), 1u);
     // 20 / 100 = 0.20 (NOT 20 / 20 = 1.0!).

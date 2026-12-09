@@ -50,7 +50,7 @@ namespace rocksql::cost_detail {
 [[nodiscard]] bool AggListHasDistinct(
     const std::vector<PhysicalAggSpec>& aggs) noexcept;
 
-[[nodiscard]] std::optional<TableStats> LookupTableStats(
+[[nodiscard]] std::shared_ptr<const TableStats> LookupTableStats(
     const TableCatalogEntry* table, const CatalogView& catalog);
 
 [[nodiscard]] double EstimateLimitRows(double child_rows,

@@ -582,7 +582,7 @@ TEST(CatalogTest, TransactionalOverlayVisibilityAbortAndAtomicCommit) {
       EXPECT_TRUE(view.GetTable("public", "ephemeral").ok());
       EXPECT_TRUE(view.GetTableById(aborted_tid).ok());
       ASSERT_EQ(view.ListTables().size(), 1u);
-      EXPECT_FALSE(view.GetTableStats(aborted_tid).has_value());
+      EXPECT_EQ(view.GetTableStats(aborted_tid), nullptr);
     }
 
     // Zero cf_meta persistence before COMMIT.
@@ -1652,14 +1652,14 @@ TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
       ASSERT_TRUE(cat->CreateSequenceInTxn(sreq, txn.get()).ok());
 
       EXPECT_FALSE(view.GetTable("public", "t_keep").ok());
-      EXPECT_FALSE(view.GetTableStats(keep_tid).has_value());
+      EXPECT_EQ(view.GetTableStats(keep_tid), nullptr);
       EXPECT_TRUE(view.GetSequence("public", "ephemeral_seq").ok());
 
       // Roll back inner savepoint: `t_keep` + its stats return, `ephemeral_seq`
       // vanishes, and `survive_sch` stays staged!
       ASSERT_TRUE(txn->RollbackToSavepoint("sp_inner").ok());
       EXPECT_TRUE(view.GetTable("public", "t_keep").ok());
-      ASSERT_TRUE(view.GetTableStats(keep_tid).has_value());
+      ASSERT_NE(view.GetTableStats(keep_tid), nullptr);
       EXPECT_EQ(view.GetTableStats(keep_tid)->row_count, 42u);
       EXPECT_FALSE(view.GetSequence("public", "ephemeral_seq").ok());
       EXPECT_TRUE(view.SchemaExists("survive_sch"));
@@ -1696,7 +1696,7 @@ TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
     auto cat = Catalog::Load(eng.get(), true).value();
     EXPECT_FALSE(cat->GetTableById(drop_tid).ok());
     EXPECT_TRUE(cat->GetTable("public", "t_keep").ok());
-    ASSERT_TRUE(cat->GetTableStats(keep_tid).has_value());
+    ASSERT_NE(cat->GetTableStats(keep_tid), nullptr);
     EXPECT_EQ(cat->GetTableStats(keep_tid)->row_count, 42u);
     EXPECT_TRUE(cat->SchemaExists("survive_sch"));
     EXPECT_FALSE(cat->GetSequence("public", "ephemeral_seq").ok());

@@ -857,7 +857,7 @@ PhysicalSeqScan::PhysicalSeqScan(
           estimated_rows_ = plan_node_->estimated_rows;
         } else if (auto stats = exec_ctx_->services.catalog->GetTableStats(
                        table_->table_id, exec_ctx_->config.txn);
-                   stats.has_value()) {
+                   stats != nullptr) {
           estimated_rows_ = static_cast<double>(stats->row_count);
         }
         // Account for committed post-ANALYZE mutations so a table analyzed

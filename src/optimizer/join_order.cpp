@@ -584,7 +584,7 @@ double EstimateExprDistinctCount(const BoundExpr* expr, double side_rows,
   if (expr != nullptr && expr->kind == BoundExprKind::COLUMN_REF) {
     const auto& cref = static_cast<const BoundColumnRefExpr&>(*expr);
     const auto it = stats.find(cref.binding);
-    if (it != stats.end() && it->second.col_stats.has_value() &&
+    if (it != stats.end() && it->second.col_stats != nullptr &&
         it->second.col_stats->ndv > 0) {
       return std::min(clamped_rows,
                       static_cast<double>(it->second.col_stats->ndv));
@@ -985,11 +985,10 @@ struct HypergraphDpSolver {
             // (avoiding per-candidate scan node + `LogicalPropertyDeriver`
             // allocations while matching `PhysicalOptimizer`'s
             // `preserve_order = (sat_mask != 0)` cost).
-            const std::optional<TableStats> tbl_stats =
-                ctx.catalog ? ctx.catalog.GetTableStats(tbl.table_id)
-                            : std::nullopt;
+            const std::shared_ptr<const TableStats> tbl_stats =
+                ctx.catalog ? ctx.catalog.GetTableStats(tbl.table_id) : nullptr;
             const double base_rows =
-                tbl_stats.has_value()
+                (tbl_stats != nullptr)
                     ? std::max(1.0, static_cast<double>(tbl_stats->row_count))
                     : CostModel::kDefaultTableRows;
             double scan_rows = 0.0;

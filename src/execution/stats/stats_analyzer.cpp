@@ -1484,6 +1484,11 @@ Result<TableStats> BuildTableStatsFromSample(
     }
   }
 
+  // Pre-encode summary bounds and build the O(1) column-id index immediately
+  // so standalone callers (`AnalyzeSingleTable` / unit tests) receive cached
+  // stats without an extra pass.
+  stats.BuildEncodedCaches();
+
   sample.ReleaseTrackedMemory();
   return stats;
 }

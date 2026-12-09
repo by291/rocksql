@@ -1231,6 +1231,10 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
     normalized.extended_stats.push_back(std::move(clean_ext));
   }
 
+  // Populate pre-encoded canonical summary keys and the O(1) column-id index
+  // once so every downstream consumer reads immutable caches with zero work.
+  normalized.BuildEncodedCaches();
+
   *out_normalized = std::move(normalized);
   return Status::Ok();
 }

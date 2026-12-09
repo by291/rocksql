@@ -1234,7 +1234,7 @@ TEST(AlterTruncateCtasFkTest,
   ASSERT_TRUE(tbl_stats.ok());
   auto stats_opt =
       env.db->catalog()->GetTableStats(tbl_stats.value()->table_id);
-  ASSERT_TRUE(stats_opt.has_value());
+  ASSERT_NE(stats_opt, nullptr);
   EXPECT_EQ(stats_opt->row_count, 4u);
 
   // Full DB close + reopen: verify Protobuf `schema_history` and

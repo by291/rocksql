@@ -425,7 +425,7 @@ LogicalType InferStatColumnType(const ColumnStatSource& src) noexcept {
       src.col_type.id != TypeId::SQL_NULL) {
     return src.col_type;
   }
-  if (src.col_stats.has_value()) {
+  if (src.col_stats != nullptr) {
     const ColumnStats& cs = *src.col_stats;
     if (cs.min_val.has_value()) return cs.min_val->Type();
     if (cs.max_val.has_value()) return cs.max_val->Type();
@@ -436,7 +436,7 @@ LogicalType InferStatColumnType(const ColumnStatSource& src) noexcept {
 }
 
 double InferTableRows(const ColumnStatSource& src) noexcept {
-  if (src.table_stats.has_value() && src.table_stats->row_count > 0) {
+  if (src.table_stats != nullptr && src.table_stats->row_count > 0) {
     return static_cast<double>(src.table_stats->row_count);
   }
   return CostModel::kDefaultTableRows;
@@ -506,48 +506,69 @@ double InterpolateInsideBucket(const Value& lo, const Value& hi,
 // in `[0.0, 1.0]` of non-MCV rows satisfying `< val` (`!inclusive`) or `<= val`
 // (`inclusive`).
 //
+// When `encoded_bounds` is 1:1 aligned with `bounds` (populated once by
+// `ColumnStats::BuildEncodedCaches()`), binary search compares directly against
+// pre-encoded MemComparable bytes with zero per-query encoding allocations.
+//
 // Invariant: for any `(v1, inc1) <= (v2, inc2)`, `HistCdf(v1, inc1) <=
 // HistCdf(v2, inc2)` ALWAYS holds (including duplicate-bound plateaus). Never
 // add a point-mass bump inside `HistCdf`; handle single-point `[x, x]` and
 // closed-endpoint floors outside `HistCdf` at the interval level.
-double HistCdf(std::span<const Value> bounds, const Value& val,
-               bool inclusive) {
+double HistCdf(std::span<const Value> bounds,
+               std::span<const std::string> encoded_bounds, const Value& val,
+               std::string_view enc_v, bool inclusive) {
   if (bounds.size() < 2) {
     return 0.5;
   }
 
   const size_t bucket_count = bounds.size() - 1;
   const double b_d = static_cast<double>(bucket_count);
-  const std::string enc_v = EncodeCanonicalAsc(val);
+  const bool has_encoded = (encoded_bounds.size() == bounds.size());
 
   // Locate `[lo_idx, hi_idx)`: the contiguous range of bounds equal to `val`.
   size_t lo_idx = 0;
   size_t hi_idx = bounds.size();
-  {
-    size_t l = 0;
-    size_t r = bounds.size();
-    while (l < r) {
-      const size_t mid = l + (r - l) / 2;
-      if (EncodeCanonicalAsc(bounds[mid]) < enc_v) {
-        l = mid + 1;
-      } else {
-        r = mid;
+  if (has_encoded) {
+    const auto lo_it = std::lower_bound(
+        encoded_bounds.begin(), encoded_bounds.end(), enc_v,
+        [](const std::string& b, std::string_view target) {
+          return std::string_view(b) < target;
+        });
+    lo_idx = static_cast<size_t>(lo_it - encoded_bounds.begin());
+
+    const auto hi_it = std::upper_bound(
+        lo_it, encoded_bounds.end(), enc_v,
+        [](std::string_view target, const std::string& b) {
+          return target < std::string_view(b);
+        });
+    hi_idx = static_cast<size_t>(hi_it - encoded_bounds.begin());
+  } else {
+    {
+      size_t l = 0;
+      size_t r = bounds.size();
+      while (l < r) {
+        const size_t mid = l + (r - l) / 2;
+        if (EncodeCanonicalAsc(bounds[mid]) < enc_v) {
+          l = mid + 1;
+        } else {
+          r = mid;
+        }
       }
+      lo_idx = l;
     }
-    lo_idx = l;
-  }
-  {
-    size_t l = lo_idx;
-    size_t r = bounds.size();
-    while (l < r) {
-      const size_t mid = l + (r - l) / 2;
-      if (EncodeCanonicalAsc(bounds[mid]) <= enc_v) {
-        l = mid + 1;
-      } else {
-        r = mid;
+    {
+      size_t l = lo_idx;
+      size_t r = bounds.size();
+      while (l < r) {
+        const size_t mid = l + (r - l) / 2;
+        if (EncodeCanonicalAsc(bounds[mid]) <= enc_v) {
+          l = mid + 1;
+        } else {
+          r = mid;
+        }
       }
+      hi_idx = l;
     }
-    hi_idx = l;
   }
 
   if (lo_idx == 0 && hi_idx == 0) {
@@ -570,6 +591,12 @@ double HistCdf(std::span<const Value> bounds, const Value& val,
 
   // Strictly inside bucket `k = lo_idx - 1` (`bounds[k] < val < bounds[k + 1]`).
   const size_t k = lo_idx - 1;
+  if (has_encoded) {
+    const double t = InterpolateInsideBucket(bounds[k], bounds[k + 1], val,
+                                             encoded_bounds[k],
+                                             encoded_bounds[k + 1], enc_v);
+    return std::clamp((static_cast<double>(k) + t) / b_d, 0.0, 1.0);
+  }
   const std::string enc_lo = EncodeCanonicalAsc(bounds[k]);
   const std::string enc_hi = EncodeCanonicalAsc(bounds[k + 1]);
   const double t = InterpolateInsideBucket(bounds[k], bounds[k + 1], val,
@@ -609,11 +636,17 @@ double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
 
   const std::string target_enc = EncodeCanonicalAsc(coerced.value);
 
-  // 1. Check MCV list first for an exact canonical hit.
+  // 1. Check MCV list first for an exact canonical hit using pre-encoded keys
+  //    when cached (zero per-entry re-encoding).
+  const bool has_encoded_mcv = (cs.encoded_mcv_keys.size() == cs.mcv.size());
   double sum_mcv = 0.0;
-  for (const McvEntry& entry : cs.mcv) {
+  for (size_t i = 0; i < cs.mcv.size(); ++i) {
+    const McvEntry& entry = cs.mcv[i];
     sum_mcv += entry.freq;
-    if (EncodeCanonicalAsc(entry.value) == target_enc) {
+    const bool matched =
+        has_encoded_mcv ? (cs.encoded_mcv_keys[i] == target_enc)
+                        : (EncodeCanonicalAsc(entry.value) == target_enc);
+    if (matched) {
       return std::clamp(entry.freq, 0.0, 1.0);
     }
   }
@@ -638,8 +671,15 @@ double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
   // Out-of-domain constant falls outside `[min_val, max_val]`: scale down to a
   // tiny floor so index lookups win cleanly while keeping non-zero safety.
   if (cs.min_val.has_value() && cs.max_val.has_value()) {
-    if (target_enc < EncodeCanonicalAsc(*cs.min_val) ||
-        target_enc > EncodeCanonicalAsc(*cs.max_val)) {
+    const bool below_min =
+        cs.encoded_min_key.has_value()
+            ? (target_enc < *cs.encoded_min_key)
+            : (target_enc < EncodeCanonicalAsc(*cs.min_val));
+    const bool above_max =
+        cs.encoded_max_key.has_value()
+            ? (target_enc > *cs.encoded_max_key)
+            : (target_enc > EncodeCanonicalAsc(*cs.max_val));
+    if (below_min || above_max) {
       const double denom = std::max(1.0, table_rows);
       sel = std::min(sel, 0.5 / denom);
     }
@@ -680,12 +720,22 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
     }
   }
 
-  // 1. Exact MCV contribution: sum frequencies of every MCV inside `[low, high]`.
+  // 1. Exact MCV contribution: sum frequencies of every MCV inside `[low, high]`
+  //    using pre-encoded canonical keys when cached.
+  const bool has_encoded_mcv = (cs.encoded_mcv_keys.size() == cs.mcv.size());
   double sum_mcv = 0.0;
   double mcv_match = 0.0;
-  for (const McvEntry& entry : cs.mcv) {
+  for (size_t i = 0; i < cs.mcv.size(); ++i) {
+    const McvEntry& entry = cs.mcv[i];
     sum_mcv += entry.freq;
-    const std::string enc_e = EncodeCanonicalAsc(entry.value);
+    std::string enc_fallback;
+    std::string_view enc_e;
+    if (has_encoded_mcv) {
+      enc_e = cs.encoded_mcv_keys[i];
+    } else {
+      enc_fallback = EncodeCanonicalAsc(entry.value);
+      enc_e = enc_fallback;
+    }
     if (enc_lo.has_value()) {
       if (enc_e < *enc_lo || (!low_inc && enc_e == *enc_lo)) {
         continue;
@@ -707,35 +757,50 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
   const double rem_mass = std::max(0.0, non_null - sum_mcv);
   double hist_sel = 0.0;
 
-  auto estimate_hist_range_fraction = [&](std::span<const Value> bounds) {
-    const double cdf_lo =
-        low.has_value() ? HistCdf(bounds, *low, !low_inc) : 0.0;
-    const double cdf_hi =
-        high.has_value() ? HistCdf(bounds, *high, high_inc) : 1.0;
-    double hist_frac = std::clamp(cdf_hi - cdf_lo, 0.0, 1.0);
+  auto estimate_hist_range_fraction =
+      [&](std::span<const Value> bounds,
+          std::span<const std::string> encoded_bounds) {
+        const double cdf_lo =
+            low.has_value()
+                ? HistCdf(bounds, encoded_bounds, *low, *enc_lo, !low_inc)
+                : 0.0;
+        const double cdf_hi =
+            high.has_value()
+                ? HistCdf(bounds, encoded_bounds, *high, *enc_hi, high_inc)
+                : 1.0;
+        double hist_frac = std::clamp(cdf_hi - cdf_lo, 0.0, 1.0);
 
-    // Apply closed-endpoint floor strictly OUTSIDE `HistCdf` when an inclusive
-    // endpoint touches `[bounds.front(), bounds.back()]` so
-    // `col <= bounds.front()` or `col >= bounds.back()` never degenerates to
-    // 0.0 while preserving strict `HistCdf` monotonicity everywhere.
-    if (hist_frac == 0.0) {
-      const std::string enc_first = EncodeCanonicalAsc(bounds.front());
-      const std::string enc_last = EncodeCanonicalAsc(bounds.back());
-      const bool lo_hits = enc_lo.has_value() && low_inc &&
-                           *enc_lo >= enc_first && *enc_lo <= enc_last &&
-                           (!enc_hi.has_value() || *enc_lo <= *enc_hi);
-      const bool hi_hits = enc_hi.has_value() && high_inc &&
-                           *enc_hi >= enc_first && *enc_hi <= enc_last &&
-                           (!enc_lo.has_value() || *enc_lo <= *enc_hi);
-      if (lo_hits || hi_hits) {
-        const double rem_ndv = std::max(
-            1.0, static_cast<double>(cs.ndv) -
-                     static_cast<double>(cs.mcv.size()));
-        hist_frac = std::min(1.0, 1.0 / rem_ndv);
-      }
-    }
-    return hist_frac;
-  };
+        // Apply closed-endpoint floor strictly OUTSIDE `HistCdf` when an
+        // inclusive endpoint touches `[bounds.front(), bounds.back()]` so
+        // `col <= bounds.front()` or `col >= bounds.back()` never degenerates
+        // to 0.0 while preserving strict `HistCdf` monotonicity everywhere.
+        if (hist_frac == 0.0) {
+          const bool has_enc = (encoded_bounds.size() == bounds.size());
+          std::string first_fallback;
+          std::string last_fallback;
+          const std::string_view enc_first =
+              has_enc ? std::string_view(encoded_bounds.front())
+                      : std::string_view(first_fallback =
+                                             EncodeCanonicalAsc(bounds.front()));
+          const std::string_view enc_last =
+              has_enc ? std::string_view(encoded_bounds.back())
+                      : std::string_view(last_fallback =
+                                             EncodeCanonicalAsc(bounds.back()));
+          const bool lo_hits = enc_lo.has_value() && low_inc &&
+                               *enc_lo >= enc_first && *enc_lo <= enc_last &&
+                               (!enc_hi.has_value() || *enc_lo <= *enc_hi);
+          const bool hi_hits = enc_hi.has_value() && high_inc &&
+                               *enc_hi >= enc_first && *enc_hi <= enc_last &&
+                               (!enc_lo.has_value() || *enc_lo <= *enc_hi);
+          if (lo_hits || hi_hits) {
+            const double rem_ndv = std::max(
+                1.0, static_cast<double>(cs.ndv) -
+                         static_cast<double>(cs.mcv.size()));
+            hist_frac = std::min(1.0, 1.0 / rem_ndv);
+          }
+        }
+        return hist_frac;
+      };
 
   auto default_range_fallback = [&]() noexcept {
     const double def_frac =
@@ -748,13 +813,19 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
 
   if (rem_mass > 1e-12) {
     if (cs.histogram_bounds.size() >= 2) {
-      hist_sel = rem_mass * estimate_hist_range_fraction(cs.histogram_bounds);
+      hist_sel = rem_mass * estimate_hist_range_fraction(
+                                cs.histogram_bounds,
+                                cs.encoded_histogram_bounds);
     } else if (cs.min_val.has_value() && cs.max_val.has_value() &&
                !cs.min_val->IsNull() && !cs.max_val->IsNull() &&
                cs.min_val->Type() == col_type &&
                cs.max_val->Type() == col_type) {
-      const std::string enc_min = EncodeCanonicalAsc(*cs.min_val);
-      const std::string enc_max = EncodeCanonicalAsc(*cs.max_val);
+      const std::string enc_min = cs.encoded_min_key.has_value()
+                                      ? *cs.encoded_min_key
+                                      : EncodeCanonicalAsc(*cs.min_val);
+      const std::string enc_max = cs.encoded_max_key.has_value()
+                                      ? *cs.encoded_max_key
+                                      : EncodeCanonicalAsc(*cs.max_val);
 
       if (enc_min > enc_max) {
         // Inverted/corrupt manual stats: never feed unsorted bounds into
@@ -770,7 +841,9 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
         hist_sel = (lo_ok && hi_ok) ? rem_mass : 0.0;
       } else {
         const std::array<Value, 2> synth_bounds{*cs.min_val, *cs.max_val};
-        hist_sel = rem_mass * estimate_hist_range_fraction(synth_bounds);
+        const std::array<std::string, 2> synth_enc{enc_min, enc_max};
+        hist_sel =
+            rem_mass * estimate_hist_range_fraction(synth_bounds, synth_enc);
       }
     } else {
       hist_sel = default_range_fallback();
@@ -1124,7 +1197,10 @@ double CostModel::EstimateColumnParamSelectivity(const ColumnStats& cs,
       op == BinaryOp::GTE) {
     ColumnStatSource syn;
     syn.col_type = col_type;
-    syn.col_stats = cs;
+    // Non-owning aliasing shared_ptr avoids deep-copying `ColumnStats` on hot
+    // PSP bucket classification paths.
+    syn.col_stats =
+        std::shared_ptr<const ColumnStats>(std::shared_ptr<void>{}, &cs);
     optimizer_detail::ColumnIntervalAccum acc;
     if (!optimizer_detail::AccumulateRangeBound(syn, op, val, &acc)) {
       const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
@@ -1152,7 +1228,8 @@ double CostModel::EstimateColumnRangeSelectivity(
   const double rows = std::max(1.0, table_rows);
   ColumnStatSource syn;
   syn.col_type = col_type;
-  syn.col_stats = cs;
+  syn.col_stats =
+      std::shared_ptr<const ColumnStats>(std::shared_ptr<void>{}, &cs);
   optimizer_detail::ColumnIntervalAccum acc;
   const BinaryOp lo_op = low_inc ? BinaryOp::GTE : BinaryOp::GT;
   const BinaryOp hi_op = high_inc ? BinaryOp::LTE : BinaryOp::LT;

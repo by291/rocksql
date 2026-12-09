@@ -19,19 +19,6 @@
 #include <vector>
 
 namespace rocksql {
-namespace {
-
-[[nodiscard]] const ColumnStats* FindTableColumnStats(
-    const TableStats& stats, uint32_t col_id) noexcept {
-  for (const ColumnStats& cs : stats.column_stats) {
-    if (cs.col_id == col_id) {
-      return &cs;
-    }
-  }
-  return nullptr;
-}
-
-}  // namespace
 
 std::vector<ColumnSchema> JoinOutputSchema(
     JoinType jt, std::span<const ColumnSchema> lhs,
@@ -58,7 +45,7 @@ std::vector<ColumnSchema> JoinOutputSchema(
 
 double EstimateTableRowWidthBytes(
     const TableCatalogEntry& table,
-    const std::optional<TableStats>& tbl_stats) noexcept {
+    const std::shared_ptr<const TableStats>& tbl_stats) noexcept {
   double width = kTupleHeaderOverheadBytes;
 
   for (const ColumnDef& col : table.columns) {
@@ -69,8 +56,8 @@ double EstimateTableRowWidthBytes(
 
     double col_w = static_cast<double>(DefaultTypeWidthBytes(col.type));
     double null_frac = 0.0;
-    if (tbl_stats.has_value()) {
-      if (const ColumnStats* cs = FindTableColumnStats(*tbl_stats, col.col_id);
+    if (tbl_stats != nullptr) {
+      if (const ColumnStats* cs = tbl_stats->FindColumnStats(col.col_id);
           cs != nullptr) {
         if (cs->avg_width > 0) {
           col_w = static_cast<double>(cs->avg_width);
@@ -88,7 +75,7 @@ double EstimateTableRowWidthBytes(
 double EstimateProjectedColumnsWidthBytes(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
-    const std::optional<TableStats>& tbl_stats) noexcept {
+    const std::shared_ptr<const TableStats>& tbl_stats) noexcept {
   // Columnar/PAX scans read strictly the requested column streams without the
   // row-store 24B per-tuple header. Floor at 4.0B so 0-column `COUNT(*)`
   // scans still account for lightweight row-group visibility/bitmap metadata.
@@ -108,8 +95,8 @@ double EstimateProjectedColumnsWidthBytes(
 
     double col_w = static_cast<double>(DefaultTypeWidthBytes(col.type));
     double null_frac = 0.0;
-    if (tbl_stats.has_value()) {
-      if (const ColumnStats* cs = FindTableColumnStats(*tbl_stats, col.col_id);
+    if (tbl_stats != nullptr) {
+      if (const ColumnStats* cs = tbl_stats->FindColumnStats(col.col_id);
           cs != nullptr) {
         if (cs->avg_width > 0) {
           col_w = static_cast<double>(cs->avg_width);

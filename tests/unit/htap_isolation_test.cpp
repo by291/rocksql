@@ -1214,7 +1214,7 @@ TEST(RuntimeDemotionTest, AutoAnalyzeRunsAtL2OlapOnCooperativeScheduler) {
     auto tbl_res = db->catalog()->GetTable("public", "aa_t");
     if (tbl_res.ok() && tbl_res.value()) {
       auto stats = db->catalog()->GetTableStats(tbl_res.value()->table_id);
-      if (stats.has_value() && stats->row_count == 2000u) {
+      if (stats != nullptr && stats->row_count == 2000u) {
         stats_ready = true;
         break;
       }
@@ -1623,7 +1623,7 @@ TEST(HtapIsolationTest, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAn
     ASSERT_TRUE(s->Execute("ANALYZE stat_ov_t").ok());
     const uint32_t stat_tid =
         db->catalog()->GetTable("public", "stat_ov_t").value()->table_id;
-    ASSERT_TRUE(db->catalog()->GetTableStats(stat_tid).has_value());
+    ASSERT_NE(db->catalog()->GetTableStats(stat_tid), nullptr);
     EXPECT_EQ(db->catalog()->GetTableStats(stat_tid)->row_count, 50u);
 
     ASSERT_TRUE(s->Execute("BEGIN").ok());
@@ -1634,7 +1634,7 @@ TEST(HtapIsolationTest, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAn
     EXPECT_EQ(bad_an.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
     ASSERT_TRUE(s->Execute("ROLLBACK").ok());
 
-    ASSERT_TRUE(db->catalog()->GetTableStats(stat_tid).has_value());
+    ASSERT_NE(db->catalog()->GetTableStats(stat_tid), nullptr);
     EXPECT_EQ(db->catalog()->GetTableStats(stat_tid)->row_count, 50u);
 
     // 3. Concurrent `CREATE INDEX IF NOT EXISTS` on the same table via two

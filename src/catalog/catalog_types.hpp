@@ -32,9 +32,12 @@
 #include <utility>
 #include <vector>
 
+#include <ankerl/unordered_dense.h>
+
 #include "catalog/ddl_types.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/storage_access.hpp"
 
@@ -730,11 +733,62 @@ struct ColumnStats {
 
   // Average non-NULL byte width collected by `ANALYZE` (PostgreSQL `stawidth`),
   // measuring full payload length even for wide varlens `> 1024B`. `0` means
-  // unpopulated (e.g., pre-Phase-4.3b persisted stats) and falls back to
-  // `CostModel::DefaultTypeWidthBytes`.
+  // unpopulated and falls back to `CostModel::DefaultTypeWidthBytes`.
   int32_t avg_width = 0;
 
-  bool operator==(const ColumnStats&) const = default;
+  // Non-persisted canonical `KeyCodec::EncodeValueAsc` byte caches aligned 1:1
+  // with `mcv`, `histogram_bounds`, `min_val`, and `max_val`. Populated once
+  // by `BuildEncodedCaches()` on deserialization / analysis so selectivity and
+  // PSP bucket classification compare and binary-search directly without
+  // re-encoding summary boundaries per query. Excluded from `operator==`.
+  std::vector<std::string> encoded_mcv_keys = {};
+  std::vector<std::string> encoded_histogram_bounds = {};
+  std::optional<std::string> encoded_min_key = std::nullopt;
+  std::optional<std::string> encoded_max_key = std::nullopt;
+
+  // Populates the derived canonical byte-order caches from `mcv`,
+  // `histogram_bounds`, `min_val`, and `max_val`.
+  void BuildEncodedCaches() {
+    encoded_mcv_keys.clear();
+    encoded_mcv_keys.reserve(mcv.size());
+    for (const McvEntry& entry : mcv) {
+      std::string enc;
+      KeyCodec::EncodeValueAsc(entry.value, &enc);
+      encoded_mcv_keys.push_back(std::move(enc));
+    }
+
+    encoded_histogram_bounds.clear();
+    encoded_histogram_bounds.reserve(histogram_bounds.size());
+    for (const Value& bound : histogram_bounds) {
+      std::string enc;
+      KeyCodec::EncodeValueAsc(bound, &enc);
+      encoded_histogram_bounds.push_back(std::move(enc));
+    }
+
+    if (min_val.has_value() && !min_val->IsNull()) {
+      std::string enc;
+      KeyCodec::EncodeValueAsc(*min_val, &enc);
+      encoded_min_key = std::move(enc);
+    } else {
+      encoded_min_key.reset();
+    }
+
+    if (max_val.has_value() && !max_val->IsNull()) {
+      std::string enc;
+      KeyCodec::EncodeValueAsc(*max_val, &enc);
+      encoded_max_key = std::move(enc);
+    } else {
+      encoded_max_key.reset();
+    }
+  }
+
+  // Compares persisted statistical fields only; derived encoded byte caches
+  // are intentionally excluded so equality reflects semantic statistics state.
+  bool operator==(const ColumnStats& o) const {
+    return col_id == o.col_id && null_frac == o.null_frac && ndv == o.ndv &&
+           min_val == o.min_val && max_val == o.max_val && mcv == o.mcv &&
+           histogram_bounds == o.histogram_bounds && avg_width == o.avg_width;
+  }
 };
 
 // One multi-column distinct-value count entry (`ndistinct`) for a subset `S`
@@ -785,7 +839,52 @@ struct TableStats {
   std::vector<ColumnStats> column_stats = {};
   std::vector<ExtendedStatData> extended_stats = {};
 
-  bool operator==(const TableStats&) const = default;
+  // Non-persisted O(1) lookup index mapping `ColumnStats::col_id -> index in
+  // column_stats`. Populated by `BuildEncodedCaches()` and excluded from
+  // `operator==`.
+  ankerl::unordered_dense::map<uint32_t, size_t> col_id_to_idx = {};
+
+  // Populates `col_id_to_idx` and every column's pre-encoded canonical key
+  // caches deterministically.
+  void BuildEncodedCaches() {
+    col_id_to_idx.clear();
+    col_id_to_idx.reserve(column_stats.size());
+    for (size_t i = 0; i < column_stats.size(); ++i) {
+      column_stats[i].BuildEncodedCaches();
+      col_id_to_idx[column_stats[i].col_id] = i;
+    }
+  }
+
+  // O(1) lookup of `ColumnStats` by `col_id` using `col_id_to_idx`, falling
+  // back to a linear scan for hand-constructed stats that skipped
+  // `BuildEncodedCaches()`.
+  [[nodiscard]] const ColumnStats* FindColumnStats(
+      uint32_t col_id) const noexcept {
+    if (!col_id_to_idx.empty()) {
+      const auto it = col_id_to_idx.find(col_id);
+      if (it != col_id_to_idx.end() && it->second < column_stats.size() &&
+          column_stats[it->second].col_id == col_id) {
+        return &column_stats[it->second];
+      }
+      if (col_id_to_idx.size() == column_stats.size()) {
+        return nullptr;
+      }
+    }
+
+    for (const ColumnStats& cs : column_stats) {
+      if (cs.col_id == col_id) {
+        return &cs;
+      }
+    }
+    return nullptr;
+  }
+
+  // Compares persisted statistical fields only; derived `col_id_to_idx` is
+  // intentionally excluded.
+  bool operator==(const TableStats& o) const {
+    return table_id == o.table_id && row_count == o.row_count &&
+           column_stats == o.column_stats && extended_stats == o.extended_stats;
+  }
 };
 
 // Persistent deferred physical drop record (`cf_sys["gc_drop:<20-digit-id>"]`).

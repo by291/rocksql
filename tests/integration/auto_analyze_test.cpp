@@ -95,7 +95,7 @@ TEST(AutoAnalyzeIntegrationTest,
     // 40 < threshold(50) -> RunAutoAnalyzeOnce skips `items`.
     auto st0 = db->RunAutoAnalyzeOnce().value();
     EXPECT_EQ(st0.tables_analyzed, 0u);
-    EXPECT_FALSE(db->catalog()->GetTableStats(items_tid).has_value());
+    EXPECT_EQ(db->catalog()->GetTableStats(items_tid), nullptr);
 
     // 3. Commit 20 more rows (total 60 >= 50) -> RunAutoAnalyzeOnce analyzes
     //    `items`, builds MCV/histograms, and clears pending mutations.
@@ -111,7 +111,7 @@ TEST(AutoAnalyzeIntegrationTest,
     EXPECT_EQ(db->catalog()->GetTablePendingModifications(items_tid), 0u);
 
     auto stats1 = db->catalog()->GetTableStats(items_tid);
-    ASSERT_TRUE(stats1.has_value());
+    ASSERT_NE(stats1, nullptr);
     EXPECT_EQ(stats1->row_count, 60u);
     ASSERT_EQ(stats1->column_stats.size(), 2u);
     EXPECT_FALSE(stats1->column_stats[1].mcv.empty());
@@ -135,7 +135,7 @@ TEST(AutoAnalyzeIntegrationTest,
     EXPECT_EQ(db->catalog()->GetTablePendingModifications(items_tid), 10u);
     ExecOk(*sess, "TRUNCATE TABLE items");
     EXPECT_EQ(db->catalog()->GetTablePendingModifications(items_tid), 0u);
-    EXPECT_FALSE(db->catalog()->GetTableStats(items_tid).has_value());
+    EXPECT_EQ(db->catalog()->GetTableStats(items_tid), nullptr);
 
     // 6. DROP TABLE cleans up mutation tracker state.
     ExecOk(*sess,
@@ -158,7 +158,7 @@ TEST(AutoAnalyzeIntegrationTest,
   {
     auto db = Database::Open(cfg).value();
     auto stats = db->catalog()->GetTableStats(items_tid);
-    ASSERT_TRUE(stats.has_value());
+    ASSERT_NE(stats, nullptr);
     EXPECT_EQ(stats->row_count, 100u);
     ASSERT_EQ(stats->column_stats.size(), 2u);
     ASSERT_FALSE(stats->column_stats[1].mcv.empty());
@@ -218,8 +218,8 @@ TEST(AutoAnalyzeIntegrationTest,
   EXPECT_LT(elapsed_ms, 2000);
   EXPECT_EQ(res.tables_skipped_locked, 1u);
   EXPECT_EQ(res.tables_analyzed, 1u);
-  EXPECT_FALSE(db->catalog()->GetTableStats(locked_tid).has_value());
-  ASSERT_TRUE(db->catalog()->GetTableStats(free_tid).has_value());
+  EXPECT_EQ(db->catalog()->GetTableStats(locked_tid), nullptr);
+  ASSERT_NE(db->catalog()->GetTableStats(free_tid), nullptr);
   EXPECT_EQ(db->catalog()->GetTableStats(free_tid)->row_count, 30u);
 
   // Pending mutations on `locked_t` remain intact so after `s1` commits, the
@@ -228,7 +228,7 @@ TEST(AutoAnalyzeIntegrationTest,
   auto res2 = db->RunAutoAnalyzeOnce().value();
   EXPECT_EQ(res2.tables_analyzed, 1u);
   EXPECT_EQ(res2.tables_skipped_locked, 0u);
-  ASSERT_TRUE(db->catalog()->GetTableStats(locked_tid).has_value());
+  ASSERT_NE(db->catalog()->GetTableStats(locked_tid), nullptr);
   EXPECT_EQ(db->catalog()->GetTableStats(locked_tid)->row_count, 30u);
 
   s2.reset();
@@ -287,7 +287,7 @@ TEST(AutoAnalyzeIntegrationTest,
     bool analyzed = false;
     for (int attempt = 0; attempt < 100; ++attempt) {
       auto ts = db->catalog()->GetTableStats(tid);
-      if (ts.has_value() && ts->row_count == 120u) {
+      if (ts != nullptr && ts->row_count == 120u) {
         analyzed = true;
         break;
       }

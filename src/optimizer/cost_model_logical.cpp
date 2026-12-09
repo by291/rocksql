@@ -151,10 +151,10 @@ bool AggListHasDistinct(const std::vector<PhysicalAggSpec>& aggs) noexcept {
 }
 
 // Fetches persisted `TableStats` for `table` when `catalog` is non-null.
-std::optional<TableStats> LookupTableStats(const TableCatalogEntry* table,
-                                           const CatalogView& catalog) {
+std::shared_ptr<const TableStats> LookupTableStats(
+    const TableCatalogEntry* table, const CatalogView& catalog) {
   if (table == nullptr || !catalog) {
-    return std::nullopt;
+    return nullptr;
   }
   return catalog.GetTableStats(table->table_id);
 }
@@ -390,7 +390,7 @@ double CostModel::EstimateAndConjunctsSelectivity(
 double CostModel::EstimateSeqScanRows(const TableCatalogEntry& table,
                                       const CatalogView& catalog) {
   if (catalog) {
-    if (auto stats = catalog.GetTableStats(table.table_id); stats.has_value()) {
+    if (auto stats = catalog.GetTableStats(table.table_id); stats != nullptr) {
       return static_cast<double>(stats->row_count);
     }
   }
@@ -409,7 +409,7 @@ namespace {
 template <typename ExprT>
 StorageAccessPath BuildIndexScanAccessPathImpl(
     const TableCatalogEntry& table, const IndexScanSpecT<ExprT>& spec,
-    double scan_rows, const std::optional<TableStats>& tbl_stats,
+    double scan_rows, const std::shared_ptr<const TableStats>& tbl_stats,
     bool preserve_order, std::optional<bool> is_covering_override) {
   const bool is_pk = !spec.index.has_value();
   const bool all_points = spec.AllPointLookups();
@@ -450,7 +450,7 @@ StorageAccessPath BuildIndexScanAccessPathImpl(
 StorageAccessPath CostModel::BuildSeqScanAccessPath(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices, double scan_rows,
-    const std::optional<TableStats>& tbl_stats, bool supports_parallel,
+    const std::shared_ptr<const TableStats>& tbl_stats, bool supports_parallel,
     double zone_map_skip_ratio) {
   StorageAccessPath path;
   path.format = table.storage_format;
@@ -475,7 +475,7 @@ StorageAccessPath CostModel::BuildSeqScanAccessPath(
 
 StorageAccessPath CostModel::BuildIndexScanAccessPath(
     const TableCatalogEntry& table, const IndexScanSpec& spec, double scan_rows,
-    const std::optional<TableStats>& tbl_stats, bool preserve_order,
+    const std::shared_ptr<const TableStats>& tbl_stats, bool preserve_order,
     std::optional<bool> is_covering_override) {
   return BuildIndexScanAccessPathImpl(table, spec, scan_rows, tbl_stats,
                                       preserve_order, is_covering_override);
@@ -483,7 +483,7 @@ StorageAccessPath CostModel::BuildIndexScanAccessPath(
 
 StorageAccessPath CostModel::BuildIndexScanAccessPath(
     const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
-    double scan_rows, const std::optional<TableStats>& tbl_stats,
+    double scan_rows, const std::shared_ptr<const TableStats>& tbl_stats,
     bool preserve_order, std::optional<bool> is_covering_override) {
   return BuildIndexScanAccessPathImpl(table, spec, scan_rows, tbl_stats,
                                       preserve_order, is_covering_override);
@@ -693,12 +693,12 @@ double EstimateIndexSpecSelectivityT(const TableCatalogEntry& table,
     return 0.0;
   }
 
-  std::optional<TableStats> tbl_stats;
+  std::shared_ptr<const TableStats> tbl_stats;
   if (catalog) {
     tbl_stats = catalog.GetTableStats(table.table_id);
   }
   const double base_rows =
-      (tbl_stats.has_value() && tbl_stats->row_count > 0)
+      (tbl_stats != nullptr && tbl_stats->row_count > 0)
           ? static_cast<double>(tbl_stats->row_count)
           : CostModel::kDefaultTableRows;
 
@@ -733,7 +733,7 @@ double EstimateInljPerProbeRowsT(const TableCatalogEntry& table,
   const double base_rows = CostModel::EstimateSeqScanRows(table, catalog);
   const bool has_stats =
       (static_cast<bool>(catalog) &&
-       catalog.GetTableStats(table.table_id).has_value());
+       catalog.GetTableStats(table.table_id) != nullptr);
 
   double sel = 0.0;
   if (has_stats) {
@@ -2049,7 +2049,7 @@ CostEstimate CostModel::EstimateMergeJoinCost(
 
 double CostModel::EstimateTableRowWidthBytes(
     const TableCatalogEntry& table,
-    const std::optional<TableStats>& tbl_stats) noexcept {
+    const std::shared_ptr<const TableStats>& tbl_stats) noexcept {
   return ::rocksql::EstimateTableRowWidthBytes(table, tbl_stats);
 }
 
@@ -2058,7 +2058,7 @@ namespace {
 double EstimateIndexEntryWidthBytes(
     const TableCatalogEntry& table,
     const std::optional<IndexCatalogEntry>& index_opt,
-    const std::optional<TableStats>& tbl_stats) noexcept {
+    const std::shared_ptr<const TableStats>& tbl_stats) noexcept {
   if (!index_opt.has_value()) {
     return ::rocksql::EstimateTableRowWidthBytes(table, tbl_stats);
   }
@@ -2090,7 +2090,7 @@ double EstimateIndexEntryWidthBytes(
     const ColumnDef& col = table.columns[col_idx];
     double col_w = static_cast<double>(DefaultTypeWidthBytes(col.type));
     double null_frac = 0.0;
-    if (tbl_stats.has_value()) {
+    if (tbl_stats != nullptr) {
       if (const ColumnStats* cs = FindColumnStats(*tbl_stats, col.col_id);
           cs != nullptr) {
         if (cs->avg_width > 0) {
@@ -2108,13 +2108,13 @@ double EstimateIndexEntryWidthBytes(
 
 double CostModel::EstimateIndexKeyWidthBytes(
     const TableCatalogEntry& table, const IndexScanSpec& spec,
-    const std::optional<TableStats>& tbl_stats) noexcept {
+    const std::shared_ptr<const TableStats>& tbl_stats) noexcept {
   return EstimateIndexEntryWidthBytes(table, spec.index, tbl_stats);
 }
 
 double CostModel::EstimateIndexKeyWidthBytes(
     const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
-    const std::optional<TableStats>& tbl_stats) noexcept {
+    const std::shared_ptr<const TableStats>& tbl_stats) noexcept {
   return EstimateIndexEntryWidthBytes(table, spec.index, tbl_stats);
 }
 
@@ -2125,7 +2125,7 @@ double CostModel::EstimateSchemaRowWidthBytes(
   for (size_t i = 0; i < schema.size(); ++i) {
     double col_w = static_cast<double>(DefaultTypeWidthBytes(schema[i].type));
     double null_frac = 0.0;
-    if (i < col_sources.size() && col_sources[i].col_stats.has_value()) {
+    if (i < col_sources.size() && col_sources[i].col_stats != nullptr) {
       const ColumnStats& cs = *col_sources[i].col_stats;
       if (cs.avg_width > 0) {
         col_w = static_cast<double>(cs.avg_width);
@@ -2147,7 +2147,7 @@ double CostModel::EstimateSchemaRowWidthBytes(
     double null_frac = 0.0;
     if (i < bindings.size()) {
       if (const auto it = col_sources.find(bindings[i]);
-          it != col_sources.end() && it->second.col_stats.has_value()) {
+          it != col_sources.end() && it->second.col_stats != nullptr) {
         const ColumnStats& cs = *it->second.col_stats;
         if (cs.avg_width > 0) {
           col_w = static_cast<double>(cs.avg_width);

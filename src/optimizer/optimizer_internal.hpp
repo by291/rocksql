@@ -93,16 +93,12 @@ struct PlanFeatures {
   }
 }
 
-// Looks up `ColumnStats` for `col_id` inside `tbl_stats` (returns `nullptr` if
-// stats have not been collected for that column).
+// O(1) lookup of `ColumnStats` for `col_id` inside `tbl_stats` via
+// `TableStats::FindColumnStats` (returns `nullptr` if stats have not been
+// collected for that column).
 [[nodiscard]] inline const ColumnStats* FindColumnStats(
     const TableStats& tbl_stats, uint32_t col_id) noexcept {
-  for (const ColumnStats& cs : tbl_stats.column_stats) {
-    if (cs.col_id == col_id) {
-      return &cs;
-    }
-  }
-  return nullptr;
+  return tbl_stats.FindColumnStats(col_id);
 }
 
 // Returns true iff `table_col_idx` refers to a keyless table's synthetic hidden

@@ -623,9 +623,9 @@ void FinalizeCandidateEval(
     const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const CatalogView& catalog,
-    const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
-    uint32_t max_parallel_workers = 1) {
+    const std::shared_ptr<const TableStats>& tbl_stats,
+    const CatalogView& catalog, const CostParameters& cost_params,
+    SelectivityConfig sel_cfg = {}, uint32_t max_parallel_workers = 1) {
   const bool all_points = eval->spec.AllPointLookups();
   eval->is_pk_point = eval->is_pk && all_points;
   eval->is_unique_point = !eval->is_pk && index.has_value() &&
@@ -660,7 +660,7 @@ void FinalizeCandidateEval(
   }
 
   const double est_table_rows =
-      tbl_stats.has_value()
+      (tbl_stats != nullptr)
           ? std::max(1.0, static_cast<double>(tbl_stats->row_count))
           : CostModel::kDefaultTableRows;
   const double sel = CostModel::EstimateIndexSpecSelectivity(
@@ -688,9 +688,9 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
     const std::vector<std::optional<ExtractedPredicate>>& extracted,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const CatalogView& catalog,
-    const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
-    uint32_t max_parallel_workers = 1) {
+    const std::shared_ptr<const TableStats>& tbl_stats,
+    const CatalogView& catalog, const CostParameters& cost_params,
+    SelectivityConfig sel_cfg = {}, uint32_t max_parallel_workers = 1) {
   const bool unique_candidate = !index.has_value() || index->is_unique;
   SingleRangeExtraction ext =
       ExtractSingleRangeForKeyCols(key_cols, unique_candidate, extracted);
@@ -736,9 +736,9 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     const std::vector<std::vector<const BoundExpr*>>& branch_combos,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const CatalogView& catalog,
-    const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
-    uint32_t max_parallel_workers = 1) {
+    const std::shared_ptr<const TableStats>& tbl_stats,
+    const CatalogView& catalog, const CostParameters& cost_params,
+    SelectivityConfig sel_cfg = {}, uint32_t max_parallel_workers = 1) {
   if (branch_combos.empty()) {
     return std::nullopt;
   }
@@ -942,7 +942,7 @@ struct CoreFilterIndexEval {
   std::optional<IndexCandidateEval> best_single;
   std::optional<MultiIndexCandidateEval> best_multi;
   std::vector<std::unique_ptr<BoundExpr>> conjuncts;
-  std::optional<TableStats> tbl_stats;
+  std::shared_ptr<const TableStats> tbl_stats;
   bool has_stats = false;
   double table_rows = CostModel::kDefaultTableRows;
 };
@@ -994,7 +994,7 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
     core.tbl_stats = catalog.GetTableStats(get.table->table_id);
   }
   const auto& tbl_stats = core.tbl_stats;
-  core.has_stats = tbl_stats.has_value();
+  core.has_stats = (tbl_stats != nullptr);
   const bool has_stats = core.has_stats;
 
   auto& best = core.best_single;
@@ -1177,12 +1177,11 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
       ColumnStatSource src;
       src.col_type = get.table->columns[c].type;
       src.table_stats = tbl_stats;
-      if (tbl_stats.has_value()) {
-        for (const ColumnStats& cs : tbl_stats->column_stats) {
-          if (cs.col_id == get.table->columns[c].col_id) {
-            src.col_stats = cs;
-            break;
-          }
+      if (tbl_stats != nullptr) {
+        if (const ColumnStats* cs =
+                tbl_stats->FindColumnStats(get.table->columns[c].col_id);
+            cs != nullptr) {
+          src.col_stats = std::shared_ptr<const ColumnStats>(tbl_stats, cs);
         }
       }
       src.scan_instance_id = 1;
@@ -1598,11 +1597,11 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
       }
     }
 
-    std::optional<TableStats> tbl_stats;
+    std::shared_ptr<const TableStats> tbl_stats;
     if (catalog) {
       tbl_stats = catalog.GetTableStats(get.table->table_id);
     }
-    const bool has_stats = tbl_stats.has_value();
+    const bool has_stats = (tbl_stats != nullptr);
 
     auto accept_if_better = [&](std::optional<IndexCandidateEval> cand) {
       if (cand.has_value() &&

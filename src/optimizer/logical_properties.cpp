@@ -1133,7 +1133,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeScanNode(
           cs.null_frac = static_cast<double>(null_count) /
                          static_cast<double>(vals.rows.size());
           cs.ndv = static_cast<uint64_t>(distinct_non_nulls.size());
-          src.col_stats = std::move(cs);
+          src.col_stats = std::make_shared<const ColumnStats>(std::move(cs));
 
           if (null_count == 0 && distinct_non_nulls.size() == 1) {
             src.pinned_constant = distinct_non_nulls[0];
@@ -1164,7 +1164,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeScanNode(
 
       const size_t n = std::min(tf.bindings.size(), est.col_sources.size());
       for (size_t i = 0; i < n; ++i) {
-        if (est.col_sources[i].col_stats.has_value()) {
+        if (est.col_sources[i].col_stats != nullptr) {
           props.column_stats[tf.bindings[i]] = est.col_sources[i];
         }
       }
@@ -2314,7 +2314,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
             all_same_pin = false;
           }
 
-          if (!src.col_stats.has_value()) {
+          if (src.col_stats == nullptr) {
             all_have_stats = false;
           } else {
             const double br_rows = std::max(0.0, br_props.estimated_rows);
@@ -2347,7 +2347,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
             cs.ndv = (capped_ndv >= kMaxU64Safe)
                          ? std::numeric_limits<uint64_t>::max()
                          : static_cast<uint64_t>(capped_ndv);
-            merged.col_stats = std::move(cs);
+            merged.col_stats =
+                std::make_shared<const ColumnStats>(std::move(cs));
           }
           if (all_same_pin && first_pin.has_value()) {
             merged.pinned_constant = *first_pin;

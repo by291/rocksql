@@ -318,18 +318,19 @@ TEST(PhysicalExprTest, EstimateTableRowWidthUsesLiveTableStats) {
   };
 
   // Without stats: header (24) + INT4 (4) + default TEXT width.
-  const double default_w = EstimateTableRowWidthBytes(tbl, std::nullopt);
+  const double default_w = EstimateTableRowWidthBytes(tbl, nullptr);
   EXPECT_GT(default_w, kTupleHeaderOverheadBytes);
 
   // With live TableStats reporting wide 200-byte TEXT column: width increases.
-  TableStats stats;
-  stats.table_id = 1;
-  stats.row_count = 1000;
+  auto stats = std::make_shared<TableStats>();
+  stats->table_id = 1;
+  stats->row_count = 1000;
   ColumnStats payload_cs;
   payload_cs.col_id = 1;
   payload_cs.avg_width = 200;
   payload_cs.null_frac = 0.0;
-  stats.column_stats.push_back(payload_cs);
+  stats->column_stats.push_back(payload_cs);
+  stats->BuildEncodedCaches();
 
   const double live_w = EstimateTableRowWidthBytes(tbl, stats);
   EXPECT_NEAR(live_w, kTupleHeaderOverheadBytes + 4.0 + 200.0, 1e-6);

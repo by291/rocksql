@@ -47,8 +47,8 @@ struct CostEstimate {
 // filters and joins.
 struct ColumnStatSource {
   LogicalType col_type{TypeId::INVALID};
-  std::optional<TableStats> table_stats;
-  std::optional<ColumnStats> col_stats;
+  std::shared_ptr<const TableStats> table_stats;
+  std::shared_ptr<const ColumnStats> col_stats;
 
   // Non-empty when an upstream equality filter or single-range index prefix
   // has pinned this column to a specific non-NULL constant `Value` (so
@@ -159,8 +159,8 @@ class CostModel {
   [[nodiscard]] static StorageAccessPath BuildSeqScanAccessPath(
       const TableCatalogEntry& table,
       const std::vector<uint32_t>& projected_col_indices, double scan_rows,
-      const std::optional<TableStats>& tbl_stats, bool supports_parallel = true,
-      double zone_map_skip_ratio = 0.0);
+      const std::shared_ptr<const TableStats>& tbl_stats,
+      bool supports_parallel = true, double zone_map_skip_ratio = 0.0);
 
   // Builds a `StorageAccessPath` for an index scan (`PK_POINT_GET`,
   // `PK_RANGE_SCAN`, `SECONDARY_INDEX_COVERING`, or `SECONDARY_INDEX_LOOKUP`).
@@ -168,12 +168,12 @@ class CostModel {
   // covering analysis before `PruneColumnsInPlan` populates `spec.is_covering`.
   [[nodiscard]] static StorageAccessPath BuildIndexScanAccessPath(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
-      double scan_rows, const std::optional<TableStats>& tbl_stats,
+      double scan_rows, const std::shared_ptr<const TableStats>& tbl_stats,
       bool preserve_order = false,
       std::optional<bool> is_covering_override = std::nullopt);
   [[nodiscard]] static StorageAccessPath BuildIndexScanAccessPath(
       const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
-      double scan_rows, const std::optional<TableStats>& tbl_stats,
+      double scan_rows, const std::shared_ptr<const TableStats>& tbl_stats,
       bool preserve_order = false,
       std::optional<bool> is_covering_override = std::nullopt);
 
@@ -486,17 +486,17 @@ class CostModel {
   // `avg_width` (weighted by `1 - null_frac`, falling back to type defaults).
   [[nodiscard]] static double EstimateTableRowWidthBytes(
       const TableCatalogEntry& table,
-      const std::optional<TableStats>& tbl_stats) noexcept;
+      const std::shared_ptr<const TableStats>& tbl_stats) noexcept;
 
   // Estimates RocksDB index entry width in bytes for `spec` (key columns +
   // distinct primary-key columns for secondary indexes, or full table width for
   // PK scans), independent of wide non-indexed payload columns.
   [[nodiscard]] static double EstimateIndexKeyWidthBytes(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
-      const std::optional<TableStats>& tbl_stats) noexcept;
+      const std::shared_ptr<const TableStats>& tbl_stats) noexcept;
   [[nodiscard]] static double EstimateIndexKeyWidthBytes(
       const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
-      const std::optional<TableStats>& tbl_stats) noexcept;
+      const std::shared_ptr<const TableStats>& tbl_stats) noexcept;
 
   // Estimates output tuple width in bytes for a physical operator schema +
   // resolved positional `ColumnStatSource` vector.

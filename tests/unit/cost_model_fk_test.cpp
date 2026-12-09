@@ -116,7 +116,7 @@ TEST(CostModelFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
     auto tbl = db->catalog()->GetTable("public", "wide_tbl").value();
     wide_tid = tbl->table_id;
     auto st = db->catalog()->GetTableStats(wide_tid);
-    ASSERT_TRUE(st.has_value());
+    ASSERT_NE(st, nullptr);
     ASSERT_EQ(st->column_stats.size(), 8u);
 
     // Fixed-width columns: INT4=4, BOOLEAN=1, INT8=8.
@@ -182,7 +182,7 @@ TEST(CostModelFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
   {
     auto db = Database::Open(cfg).value();
     auto st = db->catalog()->GetTableStats(wide_tid);
-    ASSERT_TRUE(st.has_value());
+    ASSERT_NE(st, nullptr);
     ASSERT_EQ(st->column_stats.size(), 8u);
     EXPECT_EQ(st->column_stats[0].avg_width, 4);
     EXPECT_EQ(st->column_stats[4].avg_width, 2000);

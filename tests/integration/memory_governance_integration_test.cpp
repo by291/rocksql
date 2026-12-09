@@ -1315,7 +1315,7 @@ TEST(MemoryBlindSpots, StatsAnalyzerWideVarlenDistinctKeysBounded) {
   auto tbl_res = db->catalog()->GetTable("public", "wide_stats");
   ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
   auto stats_opt = db->catalog()->GetTableStats(tbl_res.value()->table_id);
-  ASSERT_TRUE(stats_opt.has_value());
+  ASSERT_NE(stats_opt, nullptr);
   EXPECT_EQ(stats_opt->row_count, 5000u);
   EXPECT_EQ(stats_opt->column_stats[1].ndv, 5000u);
 }

@@ -383,7 +383,7 @@ TEST(ExtendedStatsIntegrationTest,
   const uint32_t ev_tid =
       db->catalog()->GetTable("public", "events").value()->table_id;
   auto tbl_stats = db->catalog()->GetTableStats(ev_tid);
-  ASSERT_TRUE(tbl_stats.has_value());
+  ASSERT_NE(tbl_stats, nullptr);
   ASSERT_EQ(tbl_stats->extended_stats.size(), 1u);
   EXPECT_FALSE(tbl_stats->extended_stats[0].ndistinct.empty());
   EXPECT_FALSE(tbl_stats->extended_stats[0].dependencies.empty());

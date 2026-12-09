@@ -344,7 +344,7 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
     const uint32_t t1_id =
         db->catalog()->GetTable("public", "a_t1").value()->table_id;
     auto st1 = db->catalog()->GetTableStats(t1_id);
-    ASSERT_TRUE(st1.has_value());
+    ASSERT_NE(st1, nullptr);
     EXPECT_EQ(st1->row_count, 30u);
 
     // Proof 2: `a_t1`'s MDL was ALREADY released — `ALTER TABLE a_t1` succeeds
@@ -371,7 +371,7 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
     const uint32_t t4_id =
         db->catalog()->GetTable("public", "d_t4").value()->table_id;
     auto st4 = db->catalog()->GetTableStats(t4_id);
-    ASSERT_TRUE(st4.has_value());
+    ASSERT_NE(st4, nullptr);
     EXPECT_EQ(st4->row_count, 30u);
 
     // Proof 4: Concurrent `DROP TABLE` and `ALTER TABLE RENAME` while bare
@@ -400,7 +400,7 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
     const uint32_t t4_renamed_id =
         db->catalog()->GetTable("public", "d_t4_renamed").value()->table_id;
     auto st4_renamed = db->catalog()->GetTableStats(t4_renamed_id);
-    ASSERT_TRUE(st4_renamed.has_value());
+    ASSERT_NE(st4_renamed, nullptr);
     EXPECT_EQ(st4_renamed->row_count, 30u);
 
     // Proof 5: `RunAutoAnalyzeOnce` leaves zero active snapshots and zero held

@@ -534,7 +534,7 @@ TEST(HtapP99IsolationTest,
     // Clear pending mutations on `olap_orders` so `RunAutoAnalyzeNow()` never
     // auto-analyzes it and `olap_orders` remains unanalyzed throughout.
     db->catalog()->EraseTableMutations(olap_orders_tid);
-    ASSERT_FALSE(db->catalog()->GetTableStats(olap_orders_tid).has_value());
+    ASSERT_EQ(db->catalog()->GetTableStats(olap_orders_tid), nullptr);
 
     // Flush `cf_data` and `cf_index` to SST files so BlockCache residency and
     // cold OLAP `fill_cache = false` bypass are exercised on real SST blocks.
@@ -892,9 +892,9 @@ TEST(HtapP99IsolationTest,
   EXPECT_GT(olap_iters_unanalyzed_sort->load(std::memory_order_relaxed), 0u);
   EXPECT_GT(auto_analyze_ticks->load(std::memory_order_relaxed), 0u);
   EXPECT_GT(gc_ticks->load(std::memory_order_relaxed), 0u);
-  EXPECT_FALSE(db->catalog()->GetTableStats(olap_orders_tid).has_value())
+  EXPECT_EQ(db->catalog()->GetTableStats(olap_orders_tid), nullptr)
       << "olap_orders must remain unanalyzed during the isolation gate";
-  EXPECT_TRUE(db->catalog()->GetTableStats(analyze_target_tid).has_value())
+  EXPECT_NE(db->catalog()->GetTableStats(analyze_target_tid), nullptr)
       << "background AUTO-ANALYZE must have analyzed olap_analyze_target";
   EXPECT_GT(bypass_iters_delta, 0u)
       << "dynamic fill_cache=false bypass must have fired during OLAP scans";

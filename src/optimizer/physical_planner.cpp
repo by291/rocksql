@@ -185,10 +185,10 @@ void AnnotateInljInnerScanCost(PhysicalIndexScanNode* inner_scan,
     return;
   }
 
-  const std::optional<TableStats> inner_tbl_stats =
+  const std::shared_ptr<const TableStats> inner_tbl_stats =
       lctx.opt_ctx.catalog
           ? lctx.opt_ctx.catalog.GetTableStats(inner_scan->table->table_id)
-          : std::nullopt;
+          : nullptr;
   const StorageAccessPath path = CostModel::BuildIndexScanAccessPath(
       *inner_scan->table, inner_scan->spec, per_probe_rows, inner_tbl_stats,
       inner_scan->preserve_order);

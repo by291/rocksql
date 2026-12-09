@@ -73,7 +73,7 @@ inline constexpr double kTupleHeaderOverheadBytes = 24.0;
 // `src/execution/` to `src/optimizer/`.
 [[nodiscard]] double EstimateTableRowWidthBytes(
     const TableCatalogEntry& table,
-    const std::optional<TableStats>& tbl_stats) noexcept;
+    const std::shared_ptr<const TableStats>& tbl_stats) noexcept;
 
 // Estimates average byte width of ONLY `projected_col_indices` (omitting the
 // row-store 24B `kTupleHeaderOverheadBytes`), floored at 4.0B for 0-column
@@ -82,7 +82,7 @@ inline constexpr double kTupleHeaderOverheadBytes = 24.0;
 [[nodiscard]] double EstimateProjectedColumnsWidthBytes(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
-    const std::optional<TableStats>& tbl_stats) noexcept;
+    const std::shared_ptr<const TableStats>& tbl_stats) noexcept;
 
 // -----------------------------------------------------------------------------
 // Dual-Format Storage Access-Path Descriptor

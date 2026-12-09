@@ -752,7 +752,7 @@ double EstimatePhysicalHashJoinRfSavings(
     if (expr != nullptr && expr->kind == BoundExprKind::COLUMN_REF) {
       const auto& cref = static_cast<const BoundColumnRefExpr&>(*expr);
       const auto it = stats.find(cref.binding);
-      if (it != stats.end() && it->second.col_stats.has_value() &&
+      if (it != stats.end() && it->second.col_stats != nullptr &&
           it->second.col_stats->ndv > 0) {
         return std::min(clamped_rows,
                         static_cast<double>(it->second.col_stats->ndv));

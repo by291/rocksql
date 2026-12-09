@@ -74,8 +74,9 @@ class StatsManager {
       std::optional<uint64_t> analyzed_at_mods = std::nullopt,
       bool force_bump_version = true);
 
-  // Returns cached committed `TableStats` for `table_id`, or `std::nullopt`.
-  [[nodiscard]] std::optional<TableStats> GetTableStats(
+  // Returns immutable cached committed `TableStats` for `table_id`, or
+  // `nullptr` when unanalyzed. Callers share ownership with zero deep copies.
+  [[nodiscard]] std::shared_ptr<const TableStats> GetTableStats(
       uint32_t table_id) const;
 
   // Returns monotonic optimizer statistics version for `table_id` (0 if never
@@ -126,8 +127,9 @@ class StatsManager {
 
   mutable std::mutex persist_mu_;
   mutable std::shared_mutex mu_;
-  ankerl::unordered_dense::map<uint32_t, TableStats> stats_by_table_id_;
-  ankerl::unordered_dense::map<uint32_t, TableStats>
+  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableStats>>
+      stats_by_table_id_;
+  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableStats>>
       versioned_stats_by_table_id_;
   ankerl::unordered_dense::map<uint32_t, uint64_t> stats_versions_;
   uint64_t next_stats_version_ = 1;

@@ -646,7 +646,7 @@ TEST(ReviewFindingsRegressionSuite, ValuesAndUnionUsePgSemanticEquality) {
     const ColumnBinding b0 = plan->bindings[0];
     ASSERT_TRUE(p.column_stats.contains(b0));
     const ColumnStatSource& src = p.column_stats.at(b0);
-    ASSERT_TRUE(src.col_stats.has_value());
+    ASSERT_NE(src.col_stats, nullptr);
     EXPECT_EQ(src.col_stats->ndv, 1u);
     ASSERT_TRUE(src.pinned_constant.has_value());
     EXPECT_TRUE(std::isnan(src.pinned_constant->GetFloat8()));
@@ -662,7 +662,7 @@ TEST(ReviewFindingsRegressionSuite, ValuesAndUnionUsePgSemanticEquality) {
     const ColumnBinding b0 = plan->bindings[0];
     ASSERT_TRUE(p.column_stats.contains(b0));
     const ColumnStatSource& src = p.column_stats.at(b0);
-    ASSERT_TRUE(src.col_stats.has_value());
+    ASSERT_NE(src.col_stats, nullptr);
     EXPECT_EQ(src.col_stats->ndv, 1u);
     EXPECT_TRUE(src.pinned_constant.has_value());
   }

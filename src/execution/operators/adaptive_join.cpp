@@ -147,13 +147,13 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
       const double actual_outer = static_cast<double>(*actual_outer_opt);
       const double est_outer = std::max(1.0, estimated_outer_rows_);
       if (actual_outer >= est_outer * kAqeInljUnderestimateRatio) {
-        std::optional<TableStats> inner_stats;
+        std::shared_ptr<const TableStats> inner_stats;
         if (exec_ctx_ != nullptr && exec_ctx_->services.catalog != nullptr) {
           inner_stats =
               exec_ctx_->CatalogView().GetTableStats(inner_table_->table_id);
         }
         const double inner_rows =
-            inner_stats.has_value()
+            (inner_stats != nullptr)
                 ? std::max(1.0, static_cast<double>(inner_stats->row_count))
                 : cost_spec_.default_table_rows;
         const double inner_row_width =

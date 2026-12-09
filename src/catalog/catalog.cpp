@@ -1222,19 +1222,19 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
       analyzed_at_mods, force_bump_version);
 }
 
-std::optional<TableStats> Catalog::GetTableStats(uint32_t table_id,
-                                                 Transaction* txn) const {
+std::shared_ptr<const TableStats> Catalog::GetTableStats(
+    uint32_t table_id, Transaction* txn) const {
   const Transaction* viewer_txn = txn;
   if (viewer_txn != nullptr) {
     if (viewer_txn->ddl_journal().HasClearedStatsForTable(table_id)) {
-      return std::nullopt;
+      return nullptr;
     }
     if (viewer_txn->HasMetaWrites()) {
       auto committed = store_->CommittedSnapshot();
       auto visible = store_->VisibleSnapshot(viewer_txn);
       if (!committed->tables_by_id.contains(table_id) ||
           !visible->tables_by_id.contains(table_id)) {
-        return std::nullopt;
+        return nullptr;
       }
     }
   }

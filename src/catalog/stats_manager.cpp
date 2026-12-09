@@ -109,8 +109,10 @@ Status StatsManager::LoadFromDisk(
                          "RocksEngine");
   }
 
-  ankerl::unordered_dense::map<uint32_t, TableStats> loaded;
-  ankerl::unordered_dense::map<uint32_t, TableStats> loaded_versioned;
+  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableStats>>
+      loaded;
+  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableStats>>
+      loaded_versioned;
   ankerl::unordered_dense::map<uint32_t, uint64_t> loaded_versions;
   uint64_t next_ver = 1;
 
@@ -145,8 +147,10 @@ Status StatsManager::LoadFromDisk(
       continue;
     }
 
-    loaded_versioned.emplace(tid, dec_res.value());
-    loaded.emplace(tid, std::move(dec_res).value());
+    auto shared_stats =
+        std::make_shared<const TableStats>(std::move(dec_res).value());
+    loaded_versioned.emplace(tid, shared_stats);
+    loaded.emplace(tid, std::move(shared_stats));
     loaded_versions.emplace(tid, next_ver++);
   }
 
@@ -210,6 +214,14 @@ Status StatsManager::UpdateTableStats(
     return serialized.status();
   }
 
+  // Defensively guarantee pre-encoded caches and `col_id_to_idx` are built
+  // before sealing the immutable shared snapshot.
+  if (normalized.col_id_to_idx.size() != normalized.column_stats.size()) {
+    normalized.BuildEncodedCaches();
+  }
+  auto published_stats =
+      std::make_shared<const TableStats>(std::move(normalized));
+
   {
     StorageWriteBatch batch = engine_->NewWriteBatch();
     batch.PutSys(StatsKey(tid), serialized.value());
@@ -225,7 +237,7 @@ Status StatsManager::UpdateTableStats(
   bool published = false;
   bool table_dropped = false;
   bool repair_delete_key = false;
-  std::optional<TableStats> repair_repersist;
+  std::shared_ptr<const TableStats> repair_repersist;
   {
     std::shared_ptr<const TableCatalogEntry> current_tbl =
         lookup_committed_table(tid);
@@ -238,7 +250,7 @@ Status StatsManager::UpdateTableStats(
       repair_delete_key = true;
     } else if (current_tbl != initial_tbl || cur_ver != initial_stats_ver) {
       if (const auto st_it = stats_by_table_id_.find(tid);
-          st_it != stats_by_table_id_.end()) {
+          st_it != stats_by_table_id_.end() && st_it->second != nullptr) {
         repair_repersist = st_it->second;
       } else {
         repair_delete_key = true;
@@ -248,13 +260,14 @@ Status StatsManager::UpdateTableStats(
       const bool should_bump_ver =
           force_bump_version ||
           prev_ver_it == versioned_stats_by_table_id_.end() ||
-          TableStatsChangedMaterially(prev_ver_it->second, normalized);
+          prev_ver_it->second == nullptr ||
+          TableStatsChangedMaterially(*prev_ver_it->second, *published_stats);
 
       if (should_bump_ver) {
-        versioned_stats_by_table_id_[tid] = normalized;
+        versioned_stats_by_table_id_[tid] = published_stats;
         stats_versions_[tid] = next_stats_version_++;
       }
-      stats_by_table_id_[tid] = std::move(normalized);
+      stats_by_table_id_[tid] = std::move(published_stats);
       published = true;
     }
   }
@@ -262,7 +275,7 @@ Status StatsManager::UpdateTableStats(
   if (!published) {
     if (repair_delete_key) {
       (void)engine_->DeleteSys(StatsKey(tid), /*sync_wal=*/false);
-    } else if (repair_repersist.has_value()) {
+    } else if (repair_repersist != nullptr) {
       if (auto re_pb =
               catalog_detail::SerializeTableStatsProto(*repair_repersist);
           re_pb.ok()) {
@@ -295,11 +308,12 @@ Status StatsManager::UpdateTableStats(
   return Status::Ok();
 }
 
-std::optional<TableStats> StatsManager::GetTableStats(uint32_t table_id) const {
+std::shared_ptr<const TableStats> StatsManager::GetTableStats(
+    uint32_t table_id) const {
   std::shared_lock<std::shared_mutex> lock(mu_);
   const auto it = stats_by_table_id_.find(table_id);
   if (it == stats_by_table_id_.end()) {
-    return std::nullopt;
+    return nullptr;
   }
   return it->second;
 }
@@ -349,27 +363,52 @@ void StatsManager::PruneOrphanedExtendedStats(
 
   std::unique_lock<std::shared_mutex> lock(mu_);
   const auto stat_it = stats_by_table_id_.find(updated_table.table_id);
-  if (stat_it == stats_by_table_id_.end()) {
+  if (stat_it == stats_by_table_id_.end() || stat_it->second == nullptr) {
     return;
   }
 
-  auto& ext_vec = stat_it->second.extended_stats;
-  const size_t before_cnt = ext_vec.size();
-  std::erase_if(ext_vec, [&](const ExtendedStatData& d) {
+  const auto has_orphaned = [&](const TableStats& ts) {
+    for (const ExtendedStatData& d : ts.extended_stats) {
+      if (!surviving_stat_ids.contains(d.stat_id)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (!has_orphaned(*stat_it->second)) {
+    return;
+  }
+
+  // Copy-on-write immutable `TableStats` so concurrent readers holding prior
+  // `std::shared_ptr<const TableStats>` instances observe zero mutation.
+  auto pruned_cur = std::make_shared<TableStats>(*stat_it->second);
+  std::erase_if(pruned_cur->extended_stats, [&](const ExtendedStatData& d) {
     return !surviving_stat_ids.contains(d.stat_id);
   });
 
-  if (ext_vec.size() != before_cnt) {
-    if (const auto ver_it =
-            versioned_stats_by_table_id_.find(updated_table.table_id);
-        ver_it != versioned_stats_by_table_id_.end()) {
-      std::erase_if(ver_it->second.extended_stats,
-                    [&](const ExtendedStatData& d) {
-                      return !surviving_stat_ids.contains(d.stat_id);
-                    });
+  const bool same_as_versioned =
+      (versioned_stats_by_table_id_.contains(updated_table.table_id) &&
+       versioned_stats_by_table_id_[updated_table.table_id] == stat_it->second);
+
+  stat_it->second = pruned_cur;
+
+  if (const auto ver_it =
+          versioned_stats_by_table_id_.find(updated_table.table_id);
+      ver_it != versioned_stats_by_table_id_.end() &&
+      ver_it->second != nullptr) {
+    if (same_as_versioned) {
+      ver_it->second = pruned_cur;
+    } else if (has_orphaned(*ver_it->second)) {
+      auto pruned_ver = std::make_shared<TableStats>(*ver_it->second);
+      std::erase_if(pruned_ver->extended_stats, [&](const ExtendedStatData& d) {
+        return !surviving_stat_ids.contains(d.stat_id);
+      });
+      ver_it->second = std::move(pruned_ver);
     }
-    stats_versions_[updated_table.table_id] = next_stats_version_++;
   }
+
+  stats_versions_[updated_table.table_id] = next_stats_version_++;
 }
 
 void StatsManager::RecordCommittedTableMutations(
@@ -456,8 +495,8 @@ std::vector<uint32_t> StatsManager::GetTablesDueForAutoAnalyze(
 
       uint64_t baseline_rows = 0;
       if (const auto st_it = stats_by_table_id_.find(tid);
-          st_it != stats_by_table_id_.end()) {
-        baseline_rows = st_it->second.row_count;
+          st_it != stats_by_table_id_.end() && st_it->second != nullptr) {
+        baseline_rows = st_it->second->row_count;
       }
 
       const uint64_t scaled_extra = static_cast<uint64_t>(
