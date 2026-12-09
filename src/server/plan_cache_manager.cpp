@@ -701,7 +701,7 @@ class AstDependencyCollector {
     ast::WalkExprPreOrder(expr, [&](const ast::Expr& node) {
       if (node.kind == ast::ExprKind::TYPE_CAST) {
         const auto& tc = static_cast<const ast::TypeCastExpr&>(node);
-        if (tc.is_regclass ||
+        if (tc.is_regclass || tc.is_regtype ||
             (!tc.type_ref.IsResolved() && !tc.type_ref.type_name.empty())) {
           require_exact_ddl_epoch_ = true;
         }
@@ -988,7 +988,39 @@ std::optional<PlanDependencySet> PlanCacheManager::TryBuildMdlDependencySet(
     }
   }
 
-  return collector.Finish();
+  PlanDependencySet deps = collector.Finish();
+
+  // Defense-in-depth invariant: every resolved non-`pg_catalog` unqualified
+  // relation referenced by `stmt` MUST appear in `locked_targets` under its
+  // resolved schema. Rejecting any mismatch prevents caching an MDL target
+  // list that omits a newly shadowed relation.
+  for (const UnqualifiedNameDep& u : deps.unqualified_names) {
+    if (u.kind == ResolvedRelationKind::NONE) {
+      return std::nullopt;
+    }
+    if (u.resolved_schema == Catalog::kPgCatalogSchema) {
+      continue;
+    }
+    const MdlObjectDomain expected_domain =
+        (u.kind == ResolvedRelationKind::SEQUENCE) ? MdlObjectDomain::SEQUENCE
+                                                   : MdlObjectDomain::TABLE;
+    const bool found_locked = std::any_of(
+        locked_targets.begin(), locked_targets.end(),
+        [&](const MdlLockTarget& t) {
+          if (t.domain != expected_domain || t.name != u.rel_name) {
+            return false;
+          }
+          const std::string_view locked_schema =
+              t.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
+                               : std::string_view{t.schema};
+          return locked_schema == u.resolved_schema;
+        });
+    if (!found_locked) {
+      return std::nullopt;
+    }
+  }
+
+  return deps;
 }
 
 Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
@@ -1303,6 +1335,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     entry.post_bind_seq_mdl_targets = std::move(seq_targets);
     entry.is_point_fast_path = true;
     entry.deps = BuildPlanDependencySet(stmt, &bound, cat_view);
+    if (!entry.post_bind_seq_mdl_targets.empty()) {
+      entry.deps.require_exact_ddl_epoch = true;
+    }
     entry.search_path = cur_search_path;
     entry.timezone = cur_timezone;
     entry.param_types = cur_param_types;
@@ -1479,6 +1514,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     entry.estimated_cost = entry.physical_plan->estimated_cost;
     entry.plan_shape_hash = ComputePhysicalPlanShapeHash(*entry.physical_plan);
     entry.deps = BuildPlanDependencySet(stmt, bound.get(), cat_view);
+    if (!entry.post_bind_seq_mdl_targets.empty()) {
+      entry.deps.require_exact_ddl_epoch = true;
+    }
     entry.search_path = cur_search_path;
     entry.timezone = cur_timezone;
     entry.param_types = cur_param_types;

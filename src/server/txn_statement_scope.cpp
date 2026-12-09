@@ -121,6 +121,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       }
     }
 
+    const uint64_t pre_lock_ddl_epoch = cat_view.ddl_epoch();
     std::vector<MdlLockTarget> locked_targets;
     if (Status mdl_st = session->AcquireStatementMdl(
             owner_id, stmt, /*force_share=*/false, &locked_targets);
@@ -128,14 +129,21 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       return mdl_st;
     }
 
-    if (auto deps = PlanCacheManager::TryBuildMdlDependencySet(
-            stmt, locked_targets, cat_view);
-        deps.has_value()) {
-      opts.plan_cache->cached_stmt_mdl = CachedStmtMdl{
-          std::move(locked_targets),
-          std::move(*deps),
-          cur_search_path,
-      };
+    // Only populate `cached_stmt_mdl` when no concurrent DDL committed while
+    // acquiring statement MDL. This closes the TOCTOU window where an
+    // unqualified table/view could become shadowed in an earlier `search_path`
+    // schema between `AcquireStatementMdl` returning and
+    // `TryBuildMdlDependencySet` resolving names against live `cat_view`.
+    if (cat_view.ddl_epoch() == pre_lock_ddl_epoch) {
+      if (auto deps = PlanCacheManager::TryBuildMdlDependencySet(
+              stmt, locked_targets, cat_view);
+          deps.has_value()) {
+        opts.plan_cache->cached_stmt_mdl = CachedStmtMdl{
+            std::move(locked_targets),
+            std::move(*deps),
+            cur_search_path,
+        };
+      }
     }
     return Status::Ok();
   };

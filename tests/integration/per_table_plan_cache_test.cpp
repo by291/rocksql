@@ -20,8 +20,11 @@
 #include <string_view>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "common/status.hpp"
+#include "parser/parser.hpp"
 #include "server/database.hpp"
+#include "server/plan_cache_manager.hpp"
 #include "server/session.hpp"
 
 namespace rocksql {
@@ -554,6 +557,127 @@ TEST_F(PerTablePlanCacheTest, ForceCustomPlanAndExplainCompatibility) {
   auto simple_miss = ExecOk(*sess, "SELECT v FROM t_exp WHERE id = 999");
   EXPECT_TRUE(simple_miss.rows.empty());
   EXPECT_EQ(simple_miss.command_tag, "SELECT 0");
+}
+
+// =============================================================================
+// 8. Defense-in-Depth: `TryBuildMdlDependencySet` Rejects Shadowed Mismatch
+// =============================================================================
+
+TEST_F(PerTablePlanCacheTest,
+       TryBuildMdlDependencySetRejectsShadowedTargetMismatch) {
+  auto sess = MakeSession();
+
+  ExecOk(*sess, "CREATE SCHEMA s1");
+  ExecOk(*sess, "CREATE TABLE public.items (id INT PRIMARY KEY, v INT)");
+  ExecOk(*sess, "CREATE TABLE s1.items (id INT PRIMARY KEY, v INT)");
+
+  auto parsed_res = Parser::Parse("SELECT v FROM items WHERE id = $1");
+  ASSERT_TRUE(parsed_res.ok()) << parsed_res.status().message();
+  ASSERT_EQ(parsed_res.value().size(), 1u);
+  const ast::Statement& stmt = *parsed_res.value()[0];
+
+  // Under `search_path = (s1, public)`, unqualified `items` resolves to
+  // `s1.items`. A stale `locked_targets` list covering only `public.items`
+  // (as could arise if `s1.items` were created concurrently right after lock
+  // acquisition) MUST be rejected by `TryBuildMdlDependencySet`.
+  const std::vector<std::string> search_path = {"s1", "public"};
+  const CatalogView cat_view =
+      db_->catalog()->View(/*txn=*/nullptr, search_path);
+
+  const std::vector<MdlLockTarget> mismatched_targets = {
+      MdlLockTarget{LockResourceKind::RELATION, "public", "public",
+                    RowLockMode::SHARE, MdlObjectDomain::SCHEMA},
+      MdlLockTarget{LockResourceKind::RELATION, "public", "items",
+                    RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE},
+  };
+  EXPECT_FALSE(PlanCacheManager::TryBuildMdlDependencySet(
+                   stmt, mismatched_targets, cat_view)
+                   .has_value());
+
+  // Conversely, when `locked_targets` locks `s1.items`, `TryBuildMdlDependencySet`
+  // succeeds and records the `UnqualifiedNameDep` pointing to `s1.items`.
+  const std::vector<MdlLockTarget> matched_targets = {
+      MdlLockTarget{LockResourceKind::RELATION, "s1", "s1", RowLockMode::SHARE,
+                    MdlObjectDomain::SCHEMA},
+      MdlLockTarget{LockResourceKind::RELATION, "s1", "items",
+                    RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE},
+  };
+  auto matched_deps = PlanCacheManager::TryBuildMdlDependencySet(
+      stmt, matched_targets, cat_view);
+  ASSERT_TRUE(matched_deps.has_value());
+  ASSERT_EQ(matched_deps->unqualified_names.size(), 1u);
+  EXPECT_EQ(matched_deps->unqualified_names[0].rel_name, "items");
+  EXPECT_EQ(matched_deps->unqualified_names[0].resolved_schema, "s1");
+}
+
+// =============================================================================
+// 9. `::regtype` Casts & Unowned `DEFAULT nextval(...)` Sequence Invalidation
+// =============================================================================
+
+TEST_F(PerTablePlanCacheTest,
+       RegtypeAndUnownedDefaultSequenceInvalidateOnTypeOrSequenceDdl) {
+  auto sess = MakeSession();
+
+  // (a) `'my_pair_t'::regtype` must invalidate on `DROP TYPE` / `CREATE TYPE`
+  //     and never return a stale type OID.
+  ExecOk(*sess, "CREATE TYPE my_pair_t AS (a INT, b TEXT)");
+  ASSERT_TRUE(
+      sess->Parse("q_regtype", "SELECT 'my_pair_t'::regtype", {}).ok());
+
+  auto rt1 = RunPrepared(*sess, "q_regtype");
+  ASSERT_EQ(rt1.rows.size(), 1u);
+  const int64_t old_type_oid = rt1.rows[0][0].GetInt8();
+  EXPECT_GT(old_type_oid, 0);
+
+  auto rt2 = RunPrepared(*sess, "q_regtype");
+  ASSERT_EQ(rt2.rows.size(), 1u);
+  EXPECT_EQ(rt2.rows[0][0].GetInt8(), old_type_oid);
+  EXPECT_EQ(sess->GetPreparedStatementStats("q_regtype")->cache_invalidations,
+            0u);
+
+  ExecOk(*sess, "DROP TYPE my_pair_t");
+  ExecOk(*sess, "CREATE TYPE my_pair_t AS (a INT, b TEXT, c INT)");
+
+  auto rt3 = RunPrepared(*sess, "q_regtype");
+  ASSERT_EQ(rt3.rows.size(), 1u);
+  const int64_t new_type_oid = rt3.rows[0][0].GetInt8();
+  EXPECT_NE(new_type_oid, old_type_oid);
+  EXPECT_EQ(sess->GetPreparedStatementStats("q_regtype")->cache_invalidations,
+            1u);
+
+  // (b) `INSERT VALUES` targeting a table with an unowned
+  //     `DEFAULT nextval('unowned_seq')` must invalidate on `DROP/CREATE
+  //     SEQUENCE` and observe the newly created sequence.
+  ExecOk(*sess, "CREATE SEQUENCE unowned_seq START 100");
+  ExecOk(*sess,
+         "CREATE TABLE t_seq_def ("
+         "  id BIGINT PRIMARY KEY DEFAULT nextval('unowned_seq'),"
+         "  v INT NOT NULL"
+         ")");
+
+  ASSERT_TRUE(
+      sess->Parse("ins_seq",
+                  "INSERT INTO t_seq_def (v) VALUES ($1) RETURNING id", {})
+          .ok());
+
+  auto ins1 = RunPrepared(*sess, "ins_seq", {"10"});
+  ASSERT_EQ(ins1.rows.size(), 1u);
+  EXPECT_EQ(ins1.rows[0][0].GetInt8(), 100);
+
+  auto ins2 = RunPrepared(*sess, "ins_seq", {"20"});
+  ASSERT_EQ(ins2.rows.size(), 1u);
+  EXPECT_EQ(ins2.rows[0][0].GetInt8(), 101);
+  EXPECT_EQ(sess->GetPreparedStatementStats("ins_seq")->cache_invalidations,
+            0u);
+
+  ExecOk(*sess, "DROP SEQUENCE unowned_seq");
+  ExecOk(*sess, "CREATE SEQUENCE unowned_seq START 500");
+
+  auto ins3 = RunPrepared(*sess, "ins_seq", {"30"});
+  ASSERT_EQ(ins3.rows.size(), 1u);
+  EXPECT_EQ(ins3.rows[0][0].GetInt8(), 500);
+  EXPECT_EQ(sess->GetPreparedStatementStats("ins_seq")->cache_invalidations,
+            1u);
 }
 
 }  // namespace
