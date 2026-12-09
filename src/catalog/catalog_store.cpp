@@ -686,6 +686,91 @@ void StampTablePendingCommitTs(TableCatalogEntry* table,
   }
 }
 
+[[nodiscard]] Status DecodeMetaWriteToDelta(
+    char kind, uint32_t obj_id, bool is_delete, std::string_view raw_bytes,
+    CatalogSnapshot::ObjectDelta* out_delta, uint64_t stamp_commit_ts = 0,
+    std::string* restamped_bytes_out = nullptr) {
+  CatalogSnapshot::ObjectDelta delta;
+  delta.kind = kind;
+  delta.obj_id = obj_id;
+  delta.is_delete = is_delete;
+
+  if (is_delete) {
+    *out_delta = std::move(delta);
+    return Status::Ok();
+  }
+
+  switch (kind) {
+    case KeyCodec::kMetaTableKind: {
+      auto dec = catalog_detail::DeserializeTableProto(raw_bytes, obj_id);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      TableCatalogEntry entry = std::move(dec).value();
+      if (stamp_commit_ts > 0) {
+        StampTablePendingCommitTs(&entry, stamp_commit_ts);
+        if (restamped_bytes_out != nullptr) {
+          auto enc = catalog_detail::SerializeTableProto(entry);
+          if (!enc.ok()) {
+            return enc.status();
+          }
+          *restamped_bytes_out = std::move(enc).value();
+        }
+      }
+      delta.table = std::make_shared<const TableCatalogEntry>(std::move(entry));
+      *out_delta = std::move(delta);
+      return Status::Ok();
+    }
+
+    case KeyCodec::kMetaSchemaKind: {
+      auto dec = catalog_detail::DeserializeSchemaProto(raw_bytes, obj_id);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      delta.schema = std::move(dec).value();
+      *out_delta = std::move(delta);
+      return Status::Ok();
+    }
+
+    case KeyCodec::kMetaViewKind: {
+      auto dec = catalog_detail::DeserializeViewProto(raw_bytes, obj_id);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      delta.view = std::make_shared<const ViewCatalogEntry>(std::move(dec).value());
+      *out_delta = std::move(delta);
+      return Status::Ok();
+    }
+
+    case KeyCodec::kMetaTypeKind: {
+      auto dec =
+          catalog_detail::DeserializeCompositeTypeProto(raw_bytes, obj_id);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      delta.type =
+          std::make_shared<const CompositeTypeEntry>(std::move(dec).value());
+      *out_delta = std::move(delta);
+      return Status::Ok();
+    }
+
+    case KeyCodec::kMetaSequenceKind: {
+      auto dec = catalog_detail::DeserializeSequenceProto(raw_bytes, obj_id);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      delta.sequence = std::move(dec).value();
+      *out_delta = std::move(delta);
+      return Status::Ok();
+    }
+
+    default:
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "CatalogStore: unrecognized cf_meta key kind byte");
+  }
+}
+
 }  // namespace
 
 // =============================================================================
@@ -835,6 +920,300 @@ bool CatalogSnapshot::RelationNameExists(
   return table_id_by_name.contains(key) || view_id_by_name.contains(key) ||
          seq_id_by_name.contains(key) || type_id_by_name.contains(key) ||
          index_loc_by_name.contains(key) || pk_table_id_by_name.contains(key);
+}
+
+void CatalogSnapshot::RemoveTableFromDerivedIndexes(
+    uint32_t table_id, const TableCatalogEntry& old_tbl) {
+  table_id_by_name.erase(
+      CatalogSchemaObjectView{old_tbl.schema_name, old_tbl.table_name});
+
+  const std::string old_pk_name = old_tbl.EffectivePkName();
+  if (!old_pk_name.empty()) {
+    pk_table_id_by_name.erase(
+        CatalogSchemaObjectView{old_tbl.schema_name, old_pk_name});
+  }
+
+  for (const IndexCatalogEntry& idx : old_tbl.indexes) {
+    index_loc_by_name.erase(
+        CatalogSchemaObjectView{idx.schema_name, idx.index_name});
+  }
+
+  for (const ExtendedStatDef& ext : old_tbl.extended_stats) {
+    ext_stat_loc_by_name.erase(
+        CatalogSchemaObjectView{ext.schema_name, ext.stat_name});
+  }
+
+  for (const ForeignKeyConstraintDef& fk : old_tbl.foreign_keys) {
+    const auto pit = referencing_fks_by_target_id.find(fk.ref_table_id);
+    if (pit == referencing_fks_by_target_id.end()) {
+      continue;
+    }
+    auto& vec = pit->second;
+    std::erase_if(vec, [table_id](const ReverseFkEntry& entry) noexcept {
+      return entry.child_table_id == table_id;
+    });
+    if (vec.empty()) {
+      referencing_fks_by_target_id.erase(pit);
+    }
+  }
+}
+
+void CatalogSnapshot::RemoveObjectFromDerivedIndexes(char kind,
+                                                     uint32_t obj_id) {
+  switch (kind) {
+    case KeyCodec::kMetaTableKind: {
+      if (const auto it = tables_by_id.find(obj_id);
+          it != tables_by_id.end() && it->second != nullptr) {
+        RemoveTableFromDerivedIndexes(obj_id, *it->second);
+      }
+      break;
+    }
+    case KeyCodec::kMetaSchemaKind: {
+      if (const auto it = schemas_by_id.find(obj_id);
+          it != schemas_by_id.end()) {
+        schema_id_by_name.erase(it->second.schema_name);
+      }
+      break;
+    }
+    case KeyCodec::kMetaViewKind: {
+      if (const auto it = views_by_id.find(obj_id);
+          it != views_by_id.end() && it->second != nullptr) {
+        view_id_by_name.erase(CatalogSchemaObjectView{
+            it->second->schema_name, it->second->view_name});
+      }
+      break;
+    }
+    case KeyCodec::kMetaTypeKind: {
+      if (const auto it = types_by_id.find(obj_id);
+          it != types_by_id.end() && it->second != nullptr) {
+        type_id_by_name.erase(CatalogSchemaObjectView{
+            it->second->schema_name, it->second->type_name});
+      }
+      break;
+    }
+    case KeyCodec::kMetaSequenceKind: {
+      if (const auto it = sequences_by_id.find(obj_id);
+          it != sequences_by_id.end()) {
+        seq_id_by_name.erase(CatalogSchemaObjectView{
+            it->second.schema_name, it->second.seq_name});
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+Status CatalogSnapshot::InsertObjectIntoDerivedIndexes(
+    const ObjectDelta& delta) {
+  if (delta.is_delete) {
+    return Status::Ok();
+  }
+
+  switch (delta.kind) {
+    case KeyCodec::kMetaSchemaKind: {
+      if (!delta.schema.has_value()) {
+        return Status::Ok();
+      }
+      if (!schema_id_by_name.emplace(delta.schema->schema_name, delta.obj_id)
+               .second) {
+        return Status::Error(
+            SqlState::DUPLICATE_SCHEMA,
+            "schema \"" + delta.schema->schema_name + "\" already exists");
+      }
+      return Status::Ok();
+    }
+
+    case KeyCodec::kMetaTableKind: {
+      if (delta.table == nullptr) {
+        return Status::Ok();
+      }
+      const TableCatalogEntry& tbl = *delta.table;
+      if (RelationNameExists(tbl.schema_name, tbl.table_name)) {
+        return Status::Error(
+            SqlState::DUPLICATE_TABLE,
+            "relation \"" + tbl.table_name + "\" already exists");
+      }
+      table_id_by_name.emplace(
+          CatalogSchemaObjectKey{tbl.schema_name, tbl.table_name},
+          delta.obj_id);
+
+      const std::string pk_name = tbl.EffectivePkName();
+      if (!pk_name.empty()) {
+        if (RelationNameExists(tbl.schema_name, pk_name)) {
+          return Status::Error(SqlState::DUPLICATE_TABLE,
+                               "relation \"" + pk_name + "\" already exists");
+        }
+        pk_table_id_by_name.emplace(
+            CatalogSchemaObjectKey{tbl.schema_name, pk_name}, delta.obj_id);
+      }
+
+      for (const IndexCatalogEntry& idx : tbl.indexes) {
+        if (RelationNameExists(idx.schema_name, idx.index_name)) {
+          return Status::Error(
+              SqlState::DUPLICATE_OBJECT,
+              "relation \"" + idx.index_name + "\" already exists");
+        }
+        index_loc_by_name.emplace(
+            CatalogSchemaObjectKey{idx.schema_name, idx.index_name},
+            IndexLocation{delta.obj_id, idx.index_id});
+      }
+
+      for (const ExtendedStatDef& ext : tbl.extended_stats) {
+        if (!ext_stat_loc_by_name
+                 .emplace(CatalogSchemaObjectKey{ext.schema_name, ext.stat_name},
+                          ExtStatLocation{delta.obj_id, ext.stat_id})
+                 .second) {
+          return Status::Error(
+              SqlState::DUPLICATE_OBJECT,
+              "statistics object \"" + ext.stat_name + "\" already exists");
+        }
+      }
+
+      for (const ForeignKeyConstraintDef& fk : tbl.foreign_keys) {
+        auto& vec = referencing_fks_by_target_id[fk.ref_table_id];
+        ReverseFkEntry entry{delta.obj_id, fk};
+        auto pos = std::lower_bound(
+            vec.begin(), vec.end(), entry,
+            [](const ReverseFkEntry& a, const ReverseFkEntry& b) noexcept {
+              if (a.child_table_id != b.child_table_id) {
+                return a.child_table_id < b.child_table_id;
+              }
+              return a.fk.fk_id < b.fk.fk_id;
+            });
+        vec.insert(pos, std::move(entry));
+      }
+      return Status::Ok();
+    }
+
+    case KeyCodec::kMetaViewKind: {
+      if (delta.view == nullptr) {
+        return Status::Ok();
+      }
+      const ViewCatalogEntry& view = *delta.view;
+      if (RelationNameExists(view.schema_name, view.view_name)) {
+        return Status::Error(
+            SqlState::DUPLICATE_TABLE,
+            "relation \"" + view.view_name + "\" already exists");
+      }
+      view_id_by_name.emplace(
+          CatalogSchemaObjectKey{view.schema_name, view.view_name},
+          delta.obj_id);
+      return Status::Ok();
+    }
+
+    case KeyCodec::kMetaSequenceKind: {
+      if (!delta.sequence.has_value()) {
+        return Status::Ok();
+      }
+      const SequenceCatalogEntry& seq = *delta.sequence;
+      if (RelationNameExists(seq.schema_name, seq.seq_name)) {
+        return Status::Error(
+            SqlState::DUPLICATE_TABLE,
+            "relation \"" + seq.seq_name + "\" already exists");
+      }
+      seq_id_by_name.emplace(
+          CatalogSchemaObjectKey{seq.schema_name, seq.seq_name}, delta.obj_id);
+      return Status::Ok();
+    }
+
+    case KeyCodec::kMetaTypeKind: {
+      if (delta.type == nullptr) {
+        return Status::Ok();
+      }
+      const CompositeTypeEntry& ct = *delta.type;
+      if (RelationNameExists(ct.schema_name, ct.type_name)) {
+        return Status::Error(
+            SqlState::DUPLICATE_OBJECT,
+            "relation \"" + ct.type_name + "\" already exists");
+      }
+      type_id_by_name.emplace(
+          CatalogSchemaObjectKey{ct.schema_name, ct.type_name}, delta.obj_id);
+      return Status::Ok();
+    }
+
+    default:
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "CatalogSnapshot: unrecognized cf_meta key kind byte");
+  }
+}
+
+Status CatalogSnapshot::ApplyIncrementalMetaDelta(
+    std::span<const ObjectDelta> deltas) {
+  if (deltas.empty()) {
+    return Status::Ok();
+  }
+
+  // Phase 1: Remove old derived-index entries for every mutated/deleted object
+  // in `deltas` and update primary ID maps first so multi-object renames,
+  // swaps, and drop-recreate pairs within one transaction never trigger false
+  // self-collisions regardless of object-ID ordering.
+  for (const ObjectDelta& delta : deltas) {
+    RemoveObjectFromDerivedIndexes(delta.kind, delta.obj_id);
+
+    switch (delta.kind) {
+      case KeyCodec::kMetaTableKind:
+        if (delta.is_delete) {
+          tables_by_id.erase(delta.obj_id);
+        } else {
+          tables_by_id[delta.obj_id] = delta.table;
+        }
+        break;
+
+      case KeyCodec::kMetaSchemaKind:
+        if (delta.is_delete) {
+          schemas_by_id.erase(delta.obj_id);
+        } else if (delta.schema.has_value()) {
+          schemas_by_id[delta.obj_id] = *delta.schema;
+        }
+        break;
+
+      case KeyCodec::kMetaViewKind:
+        if (delta.is_delete) {
+          views_by_id.erase(delta.obj_id);
+        } else {
+          views_by_id[delta.obj_id] = delta.view;
+        }
+        break;
+
+      case KeyCodec::kMetaTypeKind:
+        if (delta.is_delete) {
+          types_by_id.erase(delta.obj_id);
+        } else {
+          types_by_id[delta.obj_id] = delta.type;
+        }
+        break;
+
+      case KeyCodec::kMetaSequenceKind:
+        if (delta.is_delete) {
+          sequences_by_id.erase(delta.obj_id);
+        } else if (delta.sequence.has_value()) {
+          sequences_by_id[delta.obj_id] = *delta.sequence;
+        }
+        break;
+
+      default:
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "CatalogSnapshot::ApplyIncrementalMetaDelta unrecognized kind");
+    }
+  }
+
+  // Phase 2: Validate cross-namespace uniqueness and insert derived-index
+  // entries strictly for surviving upserted objects.
+  for (const ObjectDelta& delta : deltas) {
+    if (Status st = InsertObjectIntoDerivedIndexes(delta); !st.ok()) {
+      return st;
+    }
+  }
+
+  return Status::Ok();
+}
+
+Status CatalogSnapshot::ApplyObjectDelta(const ObjectDelta& delta) {
+  const std::span<const ObjectDelta> single(&delta, 1);
+  return ApplyIncrementalMetaDelta(single);
 }
 
 // =============================================================================
@@ -1028,17 +1407,7 @@ uint64_t CatalogStore::GetViewSchemaEpoch(uint32_t view_id) const noexcept {
 std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
     const std::shared_ptr<const CatalogSnapshot>& base,
     const Transaction& txn) const {
-  auto merged = std::make_shared<CatalogSnapshot>();
-  merged->tables_by_id = base->tables_by_id;
-  merged->schemas_by_id = base->schemas_by_id;
-  merged->views_by_id = base->views_by_id;
-  merged->types_by_id = base->types_by_id;
-  merged->sequences_by_id = base->sequences_by_id;
-  merged->ddl_epoch = base->ddl_epoch;
-  merged->table_schema_epochs = base->table_schema_epochs;
-  merged->view_schema_epochs = base->view_schema_epochs;
-  merged->schema_ddl_epoch = base->schema_ddl_epoch;
-
+  std::vector<CatalogSnapshot::ObjectDelta> deltas;
   Status apply_st = Status::Ok();
   const Status scan_st = txn.ForEachMetaWriteIncludingStatement(
       [&](std::string_view key, const WriteEntry& entry) -> bool {
@@ -1050,9 +1419,14 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
               "CatalogStore::BuildRyowSnapshot encountered malformed 0x03 key");
           return false;
         }
-        apply_st = ApplyDecodedMetaEntry(merged.get(), kind, obj_id,
-                                         entry.is_delete, entry.value);
-        return apply_st.ok();
+        CatalogSnapshot::ObjectDelta delta;
+        apply_st = DecodeMetaWriteToDelta(kind, obj_id, entry.is_delete,
+                                          entry.value, &delta);
+        if (!apply_st.ok()) {
+          return false;
+        }
+        deltas.push_back(std::move(delta));
+        return true;
       });
 
   if (!scan_st.ok() || !apply_st.ok()) {
@@ -1061,7 +1435,10 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
     return base;
   }
 
-  if (!merged->RebuildDerivedIndexes().ok()) {
+  // Shallow-copy `*base` (zero `TableCatalogEntry` deep copies) and apply only
+  // this transaction's uncommitted deltas incrementally.
+  auto merged = std::make_shared<CatalogSnapshot>(*base);
+  if (!merged->ApplyIncrementalMetaDelta(deltas).ok()) {
     return base;
   }
   return merged;
@@ -1107,6 +1484,16 @@ CatalogStore::VisibleAndCommittedSnapshots(
 std::shared_ptr<const CatalogSnapshot> CatalogStore::VisibleSnapshot(
     const Transaction* viewer_txn) const {
   return VisibleAndCommittedSnapshots(viewer_txn).first;
+}
+
+void CatalogStore::OnTxnAborted(uint64_t txn_id) noexcept {
+  std::lock_guard<std::mutex> cache_lock(ryow_cache_mu_);
+  ryow_cache_.erase(txn_id);
+}
+
+size_t CatalogStore::RyowCacheSize() const noexcept {
+  std::lock_guard<std::mutex> cache_lock(ryow_cache_mu_);
+  return ryow_cache_.size();
 }
 
 // =============================================================================
@@ -1681,6 +2068,17 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
 
   TableCatalogEntry updated = *old_table;
   updated.storage_id = new_storage_id;
+
+  // The newly allocated physical `storage_id` starts completely empty with zero
+  // old-version rows on disk, so clearing `schema_history` and frozen column
+  // `missing_default_value` entries resets schema-evolution history cleanly.
+  // Older MVCC snapshots continue reading their pre-truncate immutable
+  // `TableCatalogEntry` (with full `schema_history`) from `committed_history_`.
+  updated.schema_history.clear();
+  for (ColumnDef& col : updated.columns) {
+    col.missing_default_value.reset();
+  }
+  updated.RefreshEvolutionLayouts();
 
   // When `old_storage_id` is the committed physical generation on disk:
   //   1. Prune obsolete `storage_history` entries already below RocksDB's
@@ -3744,18 +4142,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
 
   std::shared_ptr<const CatalogSnapshot> committed = CommittedSnapshot();
 
-  // Build candidate next committed snapshot by applying surviving `0x03`
-  // writes, suppressing ghost tombstones for IDs absent from `committed`, and
-  // stamping `pending_*_commit_ts_stamp` fields to `effective_commit_ts`.
-  auto next_snap = std::make_shared<CatalogSnapshot>();
-  next_snap->tables_by_id = committed->tables_by_id;
-  next_snap->schemas_by_id = committed->schemas_by_id;
-  next_snap->views_by_id = committed->views_by_id;
-  next_snap->types_by_id = committed->types_by_id;
-  next_snap->sequences_by_id = committed->sequences_by_id;
-  next_snap->table_schema_epochs = committed->table_schema_epochs;
-  next_snap->view_schema_epochs = committed->view_schema_epochs;
-  next_snap->schema_ddl_epoch = committed->schema_ddl_epoch;
+  // Build candidate next committed snapshot by shallow-copying `*committed`
+  // (zero `TableCatalogEntry` deep copies), applying surviving `0x03` deltas
+  // incrementally, suppressing ghost tombstones for IDs absent from
+  // `committed`, and stamping `pending_*_commit_ts_stamp` fields to
+  // `effective_commit_ts`.
+  auto next_snap = std::make_shared<CatalogSnapshot>(*committed);
 
   struct FinalMetaOp {
     std::string key;
@@ -3764,6 +4156,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   };
   std::vector<FinalMetaOp> final_meta_ops;
   final_meta_ops.reserve(meta_writes.size());
+
+  std::vector<CatalogSnapshot::ObjectDelta> applied_deltas;
+  applied_deltas.reserve(meta_writes.size());
 
   std::vector<uint32_t> dropped_committed_table_ids;
   std::vector<uint32_t> upserted_table_ids;
@@ -3807,9 +4202,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     }
 
     std::string stamped_bytes = mw.value;
-    if (Status st = ApplyDecodedMetaEntry(
-            next_snap.get(), kind, obj_id, mw.is_delete, mw.value,
-            effective_commit_ts,
+    CatalogSnapshot::ObjectDelta delta;
+    if (Status st = DecodeMetaWriteToDelta(
+            kind, obj_id, mw.is_delete, mw.value, &delta, effective_commit_ts,
             (!mw.is_delete && kind == KeyCodec::kMetaTableKind) ? &stamped_bytes
                                                                 : nullptr);
         !st.ok()) {
@@ -3846,8 +4241,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       if (existed_committed) {
         op.prev_def = committed->sequences_by_id.at(obj_id);
       }
-      if (!mw.is_delete) {
-        op.new_def = next_snap->sequences_by_id.at(obj_id);
+      if (!mw.is_delete && delta.sequence.has_value()) {
+        op.new_def = *delta.sequence;
         if (auto rt = ddl_journal.FindLatestSeqRuntime(obj_id);
             rt.has_value() && !rt->altered_committed_without_restart) {
           op.has_staged_runtime = true;
@@ -3857,6 +4252,18 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       }
       seq_ops.push_back(std::move(op));
       seen_seq_ops.insert(obj_id);
+    }
+
+    applied_deltas.push_back(std::move(delta));
+  }
+
+  // Incrementally update primary maps and all derived lookup indexes while
+  // validating cross-namespace `(schema, name)` uniqueness before touching
+  // `SequenceManager` locks or `StorageWriteBatch`.
+  if (!applied_deltas.empty()) {
+    if (Status st = next_snap->ApplyIncrementalMetaDelta(applied_deltas);
+        !st.ok()) {
+      return st;
     }
   }
 
@@ -3905,14 +4312,6 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
   for (uint32_t tid : dropped_committed_table_ids) {
     bump_fk_targets_if_changed(tid);
-  }
-
-  // Validate cross-namespace `(schema, name)` uniqueness on `next_snap` before
-  // touching `SequenceManager` locks or `StorageWriteBatch`.
-  if (!final_meta_ops.empty()) {
-    if (Status st = next_snap->RebuildDerivedIndexes(); !st.ok()) {
-      return st;
-    }
   }
 
   // Filter `staged_rowid_next` to keyless tables that actually survived in

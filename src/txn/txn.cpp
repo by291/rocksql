@@ -33,6 +33,7 @@ Transaction::Transaction(
     std::shared_ptr<LockManager> lock_manager,
     std::shared_ptr<SsiManager> ssi_manager,
     std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker,
+    std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb,
     TxnBufferConfig txn_buffer_config, RootMemoryPool* memory_pool,
     SpillEngine* spill_engine)
     : txn_id_(txn_id),
@@ -48,11 +49,14 @@ Transaction::Transaction(
       lock_manager_(std::move(lock_manager)),
       ssi_manager_(std::move(ssi_manager)),
       table_write_ts_tracker_(std::move(table_write_ts_tracker)),
+      post_abort_cb_(std::move(post_abort_cb)),
       write_buffer_(txn_id, std::move(txn_buffer_config), memory_pool,
                     spill_engine) {}
 
 Transaction::~Transaction() {
   if (state_ == State::ACTIVE) {
+    const bool had_meta_writes = write_buffer_.HasMetaWrites();
+
     // Clear SSI tracking BEFORE releasing row locks (mirroring Commit()'s
     // FinalizeCommit -> ReleaseAll ordering) so woken row-lock waiters and
     // DEFERRABLE readers never observe a stale aborting transaction, then
@@ -66,6 +70,9 @@ Transaction::~Transaction() {
     }
     if (registry_) {
       registry_->Unregister(txn_id_);
+    }
+    if (had_meta_writes && post_abort_cb_) {
+      post_abort_cb_->Invoke(txn_id_);
     }
   }
 }

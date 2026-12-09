@@ -2531,6 +2531,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       !spec.is_primary_key && !spec.is_serial &&
       spec.identity == IdentityKind::NONE &&
       cur.schema_version < std::numeric_limits<uint16_t>::max() &&
+      cur.schema_history.size() < kMaxSchemaHistoryVersions &&
       (bound_default == nullptr || !ContainsVolatileExpr(bound_default.get()));
 
   if (can_evolve_metadata_only) {
@@ -3154,10 +3155,11 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   }
 
   // =========================================================================
-  // Fast Path: O(1) Metadata-Only `DROP COLUMN` (Non-PK, `version < UINT16_MAX`)
+  // Fast Path: O(1) Metadata-Only `DROP COLUMN` (Non-PK, bounded history)
   // =========================================================================
   if (!in_explicit_pk &&
-      cur.schema_version < std::numeric_limits<uint16_t>::max()) {
+      cur.schema_version < std::numeric_limits<uint16_t>::max() &&
+      cur.schema_history.size() < kMaxSchemaHistoryVersions) {
     for (uint32_t& pk_idx : updated.pk_col_indices) {
       if (pk_idx > drop_idx) {
         --pk_idx;

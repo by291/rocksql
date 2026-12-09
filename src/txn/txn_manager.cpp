@@ -247,6 +247,7 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
       lock_manager_(std::make_shared<LockManager>(lock_manager_config)),
       ssi_manager_(std::make_shared<SsiManager>()),
       table_write_ts_tracker_(std::make_shared<TableWriteTsTracker>()),
+      post_abort_cb_(std::make_shared<detail::PostAbortCallbackSlot>()),
       change_stream_(std::make_shared<ChangeStream>(change_stream_config)),
       memory_pool_(memory_pool),
       spill_engine_(spill_engine) {
@@ -347,7 +348,7 @@ std::unique_ptr<Transaction> TxnManager::Begin(
   return std::unique_ptr<Transaction>(new Transaction(
       txn_id, read_ts, iso, mode, deferrable, session_pid, engine_, watermark_,
       registry_, lock_manager_, ssi_manager_, table_write_ts_tracker_,
-      txn_buffer_config_, memory_pool_, spill_engine_));
+      post_abort_cb_, txn_buffer_config_, memory_pool_, spill_engine_));
 }
 
 Status TxnManager::SetTransactionCharacteristics(
@@ -2764,6 +2765,9 @@ void TxnManager::Abort(Transaction* txn) {
     return;
   }
 
+  const uint64_t tid = txn->txn_id_;
+  const bool had_meta_writes = txn->HasMetaWrites();
+
   txn->write_buffer_.Clear();
   txn->ddl_journal_.Clear();
   txn->state_ = Transaction::State::ABORTED;
@@ -2772,12 +2776,15 @@ void TxnManager::Abort(Transaction* txn) {
   // observe a stale aborting transaction in SsiManager.
   if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !txn->safe_snapshot_exempt_ && ssi_manager_) {
-    ssi_manager_->OnAbort(txn->txn_id_);
+    ssi_manager_->OnAbort(tid);
   }
   if (lock_manager_) {
-    lock_manager_->ReleaseAll(txn->txn_id_);
+    lock_manager_->ReleaseAll(tid);
   }
-  registry_->Unregister(txn->txn_id_);
+  registry_->Unregister(tid);
+  if (had_meta_writes && post_abort_cb_) {
+    post_abort_cb_->Invoke(tid);
+  }
 }
 
 size_t TxnManager::ActiveTxnCount() const {
@@ -2875,6 +2882,11 @@ void TxnManager::SetStartupRecoveryChunkHookForTest(
 void TxnManager::SetPostCommitMutationCallback(PostCommitMutationCallback cb) {
   std::lock_guard<std::mutex> lock(test_hook_mu_);
   post_commit_mutation_cb_ = std::move(cb);
+}
+
+void TxnManager::SetPostAbortCallback(PostAbortCallback cb) {
+  std::lock_guard<std::mutex> lock(post_abort_cb_->mu);
+  post_abort_cb_->cb = std::move(cb);
 }
 
 size_t TxnManager::PendingCommitQueueSizeForTest() const {

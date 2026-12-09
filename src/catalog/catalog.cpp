@@ -130,6 +130,10 @@ Status Catalog::ValidateStageAndCommitDdl(
       has_surviving_ddl_writes_out, write_and_publish_fn);
 }
 
+void Catalog::OnTxnAborted(uint64_t txn_id) noexcept {
+  store_->OnTxnAborted(txn_id);
+}
+
 // =============================================================================
 // Deferred Physical Drop Queue Delegation
 // =============================================================================

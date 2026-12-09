@@ -234,6 +234,14 @@ class TxnManager {
       const std::unordered_map<uint32_t, TableCommitStatsDelta>&)>;
   void SetPostCommitMutationCallback(PostCommitMutationCallback cb);
 
+  // Registers an optional callback invoked strictly on `Abort()` and RAII
+  // `~Transaction()` auto-abort when the transaction had staged `0x03`
+  // metadata writes (`HasMetaWrites() == true`). Zero overhead on non-DDL
+  // transactions. Used by `Database` to evict aborted DDL RYOW snapshots from
+  // `CatalogStore`.
+  using PostAbortCallback = std::function<void(uint64_t)>;
+  void SetPostAbortCallback(PostAbortCallback cb);
+
   // Exposes the shared row-level `LockManager` (e.g. for `Catalog` and live
   // `pg_catalog.pg_locks` snapshots).
   [[nodiscard]] LockManager* lock_manager() const noexcept {
@@ -389,6 +397,7 @@ class TxnManager {
   std::shared_ptr<LockManager> lock_manager_;
   std::shared_ptr<SsiManager> ssi_manager_;
   std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker_;
+  std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb_;
   std::shared_ptr<ChangeStream> change_stream_;
   RootMemoryPool* memory_pool_ = nullptr;
   SpillEngine* spill_engine_ = nullptr;

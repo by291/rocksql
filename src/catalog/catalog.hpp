@@ -156,6 +156,9 @@ class Catalog final : public TxnCommitParticipant {
     return telemetry_provider_;
   }
 
+  // Evicts any cached RYOW snapshot owned by an aborted DDL transaction.
+  void OnTxnAborted(uint64_t txn_id) noexcept;
+
   // --- Deferred Physical Drop Queue ----------------------------------------
 
   [[nodiscard]] static std::string GcDropMetaKey(uint64_t drop_id);

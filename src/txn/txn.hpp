@@ -34,6 +34,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -61,6 +62,26 @@ class TxnManager;
 
 namespace detail {
 struct ActiveTxnRegistry;
+
+// Thread-safe holder for the optional post-abort callback invoked strictly when
+// a transaction with uncommitted `0x03` metadata writes aborts (explicitly via
+// `TxnManager::Abort()` or via RAII `~Transaction()`). Shared via `shared_ptr`
+// so `~Transaction()` never dangles if the callback is detached during shutdown.
+struct PostAbortCallbackSlot {
+  mutable std::mutex mu;
+  std::function<void(uint64_t)> cb;
+
+  void Invoke(uint64_t txn_id) const noexcept {
+    std::function<void(uint64_t)> local_cb;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      local_cb = cb;
+    }
+    if (local_cb) {
+      local_cb(txn_id);
+    }
+  }
+};
 }  // namespace detail
 
 // Lightweight thread-safe per-table high-water commit-timestamp tracker shared
@@ -445,6 +466,7 @@ class Transaction {
       std::shared_ptr<LockManager> lock_manager,
       std::shared_ptr<SsiManager> ssi_manager,
       std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker = nullptr,
+      std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb = nullptr,
       TxnBufferConfig txn_buffer_config = {},
       RootMemoryPool* memory_pool = nullptr,
       SpillEngine* spill_engine = nullptr);
@@ -464,6 +486,7 @@ class Transaction {
   std::shared_ptr<LockManager> lock_manager_;
   std::shared_ptr<SsiManager> ssi_manager_;
   std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker_;
+  std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb_;
   State state_ = State::ACTIVE;
 
   TxnWriteBuffer write_buffer_;

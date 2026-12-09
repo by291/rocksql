@@ -389,6 +389,13 @@ struct CreateTableAutoSeqSpec {
   CreateSequenceRequest seq_options;
 };
 
+// Maximum historical physical layouts retained in
+// `TableCatalogEntry::schema_history` across O(1) metadata-only `ADD/DROP
+// COLUMN` evolutions. On the 257th evolution without an intervening rewrite or
+// `TRUNCATE`, `ALTER TABLE` falls back to a full-table streaming rewrite to
+// keep persisted table metadata and row-decode lookup tables strictly bounded.
+inline constexpr size_t kMaxSchemaHistoryVersions = 256;
+
 // Persisted historical physical column-slot layout recorded prior to an O(1)
 // metadata-only `ALTER TABLE ADD/DROP COLUMN`. Maps each physical slot `0..N-1`
 // inside rows tagged with `schema_version` back to its monotonic
@@ -536,6 +543,7 @@ struct TableCatalogEntry {
     }
 
     evolution_layouts.reserve(schema_history.size());
+    ankerl::unordered_dense::map<uint32_t, uint32_t> col_id_to_phys_slot;
     for (const SchemaVersionEntry& hist : schema_history) {
       RowVersionLayout layout;
       layout.schema_version = hist.schema_version;
@@ -543,14 +551,20 @@ struct TableCatalogEntry {
           static_cast<uint16_t>(hist.physical_col_ids.size());
       layout.logical_to_physical.reserve(columns.size());
 
+      // Build one O(C) lookup map per historical version so resolving all
+      // current logical columns runs in O(V * C) instead of O(V * C^2).
+      col_id_to_phys_slot.clear();
+      col_id_to_phys_slot.reserve(hist.physical_col_ids.size());
+      for (uint32_t p = 0;
+           p < static_cast<uint32_t>(hist.physical_col_ids.size()); ++p) {
+        col_id_to_phys_slot.emplace(hist.physical_col_ids[p], p);
+      }
+
       for (const ColumnDef& col : columns) {
         uint32_t phys_slot = EvolvedColumnBinding::kAbsentSlot;
-        for (uint32_t p = 0;
-             p < static_cast<uint32_t>(hist.physical_col_ids.size()); ++p) {
-          if (hist.physical_col_ids[p] == col.col_id) {
-            phys_slot = p;
-            break;
-          }
+        if (const auto it = col_id_to_phys_slot.find(col.col_id);
+            it != col_id_to_phys_slot.end()) {
+          phys_slot = it->second;
         }
 
         EvolvedColumnBinding binding;

@@ -76,6 +76,7 @@ Database::~Database() {
       cs->Close();
     }
     txn_manager_->SetPostCommitMutationCallback(nullptr);
+    txn_manager_->SetPostAbortCallback(nullptr);
   }
   // Persist any remaining dirty sharded mutation counters before shutting down
   // `engine_`, and detach telemetry provider / elastic BlockCache hook strictly
@@ -407,6 +408,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
         raw_catalog->RecordCommittedTableMutations(deltas);
       });
+  txn_manager->SetPostAbortCallback(
+      [raw_catalog](uint64_t txn_id) { raw_catalog->OnTxnAborted(txn_id); });
 
   // Resolve unified concurrency & maintenance budgets from `normalized` and
   // instantiate `ResourceScheduler` (constructs lazy `CooperativeScheduler`;

@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -192,14 +193,52 @@ struct CatalogSnapshot {
   uint64_t schema_ddl_epoch = 0;
 
   // Rebuilds all derived lookup maps from the primary ID maps, validating
-  // schema-name and cross-namespace `(schema, name)` uniqueness.
+  // schema-name and cross-namespace `(schema, name)` uniqueness. Retained
+  // strictly for one-time startup bootstrap (`CatalogStore::LoadFromDisk`).
   [[nodiscard]] Status RebuildDerivedIndexes();
+
+  // Discriminated single-object metadata delta consumed by
+  // `ApplyObjectDelta()` and `ApplyIncrementalMetaDelta()`.
+  struct ObjectDelta {
+    char kind = 0;
+    uint32_t obj_id = 0;
+    bool is_delete = false;
+    std::shared_ptr<const TableCatalogEntry> table;
+    std::optional<SchemaCatalogEntry> schema;
+    std::shared_ptr<const ViewCatalogEntry> view;
+    std::shared_ptr<const CompositeTypeEntry> type;
+    std::optional<SequenceCatalogEntry> sequence;
+  };
+
+  // Incrementally applies one object upsert or delete to both the primary ID
+  // maps and all derived lookup indexes in O(object's indexes + FKs),
+  // validating cross-namespace uniqueness with exact parity against
+  // `RebuildDerivedIndexes()`.
+  [[nodiscard]] Status ApplyObjectDelta(const ObjectDelta& delta);
+
+  // Two-phase incremental batch delta applied by `BuildRyowSnapshot()` and
+  // `ValidateStageAndCommitDdl()`:
+  //   Phase 1 removes old derived-index entries for every mutated/deleted
+  //     object in `deltas` and updates primary maps.
+  //   Phase 2 validates cross-namespace uniqueness and inserts new
+  //     derived-index entries for every surviving upserted object.
+  // Two-phase execution handles multi-object swaps/drop-recreates within a
+  // single transaction (e.g., `ALTER TABLE a RENAME TO tmp; ALTER TABLE b
+  // RENAME TO a; ALTER TABLE tmp RENAME TO b;`) in O(delta size).
+  [[nodiscard]] Status ApplyIncrementalMetaDelta(
+      std::span<const ObjectDelta> deltas);
 
   // Returns true iff `(schema, name)` is occupied in the shared relation
   // namespace (table, view, sequence, composite type, secondary index, or
   // explicit PK constraint name).
   [[nodiscard]] bool RelationNameExists(std::string_view norm_schema,
                                         std::string_view name) const noexcept;
+
+ private:
+  void RemoveTableFromDerivedIndexes(uint32_t table_id,
+                                     const TableCatalogEntry& old_tbl);
+  void RemoveObjectFromDerivedIndexes(char kind, uint32_t obj_id);
+  [[nodiscard]] Status InsertObjectIntoDerivedIndexes(const ObjectDelta& delta);
 };
 
 class CatalogStore {
@@ -352,6 +391,15 @@ class CatalogStore {
       bool* has_surviving_ddl_writes_out,
       const std::function<Status(bool has_surviving_ddl_writes)>&
           write_and_publish_fn);
+
+  // Evicts any cached RYOW snapshot entry owned by an aborted DDL transaction
+  // (`txn_id`). Invoked by `TxnManager::Abort()` / `~Transaction()` strictly
+  // when `txn->HasMetaWrites()` was true so non-DDL transactions pay zero cost.
+  void OnTxnAborted(uint64_t txn_id) noexcept;
+
+  // Returns the current number of cached uncommitted RYOW snapshots (for
+  // observability and leak-free abort verification tests).
+  [[nodiscard]] size_t RyowCacheSize() const noexcept;
 
   // --- Shared Static Helpers -----------------------------------------------
 
