@@ -58,7 +58,7 @@
   - O(1) `CheckPostLockRow` short-circuit when `txn->VisibleTs() <= txn->read_ts() || !txn->HasTableWritesAfter(table.table_id)`
   - Adaptive `StringHeap` (`kSmallBlockSize = 256`, `kDefaultBlockSize = 4096`), `PhysicalValues::PreferredBatchCapacity()`, `PhysicalSeqScan::SupportsParallel()` `min_parallel_rows` gate, `EstimateLimitCostT` parameterized `LIMIT $1` heuristic
 
-- [ ] **Step 1: Write failing unit tests in `tests/unit/oltp_fast_path_test.cpp`**
+- [x] **Step 1: Write failing unit tests in `tests/unit/oltp_fast_path_test.cpp`**
 
 Add tests verifying:
 1. `PerTableSchemaEpochIsolation`: `CREATE/DROP TABLE staging` in `public` bumps `ddl_epoch()` but leaves `t_oltp`'s `GetTableSchemaEpoch(tid)` and `schema_ddl_epoch()` unchanged; `ALTER TABLE t_oltp` / `CREATE INDEX ON t_oltp` bumps ONLY `t_oltp`'s epoch; `CREATE/DROP SCHEMA` bumps `schema_ddl_epoch()`.
@@ -67,14 +67,14 @@ Add tests verifying:
 4. `AdaptiveStringHeapAndSmallBatchValues`: `DataChunk` with capacity `1` allocates a `<= 256 B` `StringHeap` block (not `4096 B`) when writing a short `TEXT` value, and `PhysicalValues::PreferredBatchCapacity()` returns `rows.size()` for `rows.size() <= 16`.
 5. `SeqScanMinParallelRowsAndLimitParamCostProration`: `PhysicalSeqScan::SupportsParallel()` returns `false` when `has_table_stats && estimated_rows < min_parallel_rows` (and `true` when `>= min_parallel_rows` or `min_parallel_rows == 0`); `EstimateLimitCost` with a parameterized `BoundParamExpr` `LIMIT $1` produces strictly lower cost than full child scan cost (`~10%` proration).
 
-- [ ] **Step 2: Implement all Task 1 components cleanly across `catalog/`, `binder/`, `txn/`, `runtime/`, `execution/`, and `optimizer/`**
+- [x] **Step 2: Implement all Task 1 components cleanly across `catalog/`, `binder/`, `txn/`, `runtime/`, `execution/`, and `optimizer/`**
 
 Key invariants:
 - In `CatalogStore`: keep `table_schema_epochs` / `view_schema_epochs` maps on `CatalogSnapshot` (`LoadFromDisk` initializes every loaded table/view to epoch `1`; `ValidateStageAndCommitDdl` bumps epoch ONLY for tables/views actually added/modified/dropped in `final_meta_ops` / `upserted_table_ids` / `dropped_committed_table_ids` / `upserted_view_ids` / `dropped_view_ids`, and bumps `schema_ddl_epoch_` ONLY when a schema record is added/renamed/dropped!).
 - In `ParsedExprCache`: never hold the cache mutex while calling `Parser::ParseExpr(expr_sql)`; cap size at `4096` entries.
 - In `LowerGetLeaf`: only skip Candidate 1 (`SeqScan+Filter`) when `eval.best_single` is a single-key PK point lookup (`!index.has_value() && ranges.size() == 1 && ranges[0].is_point_lookup`) and `toggles.enable_indexscan` is true (still honoring `enable_seqscan = false` and `required_order`!).
 
-- [ ] **Step 3: Build and verify under `build`, `build-asan`, and `build-tsan`**
+- [x] **Step 3: Build and verify under `build`, `build-asan`, and `build-tsan`**
 
 Run:
 - `python3 scripts/check_layer_deps.py` (`0` SCCs)
@@ -82,7 +82,7 @@ Run:
 - `cmake --build build-tsan --target rocksql_storage_txn_tests rocksql_execution_tests rocksql_server_wire_tests` & run `OltpFastPathTest.*`
 Expected: `100%` PASS, `0` warnings, `0` TSan races.
 
-- [ ] **Step 4: Commit Task 1**
+- [x] **Step 4: Commit Task 1**
 
 ```bash
 git add CMakeLists.txt src/ tests/unit/oltp_fast_path_test.cpp
@@ -112,7 +112,7 @@ git commit -m "perf(core): add per-table schema epochs, parsed expr cache, O(1) 
   - `ExecutePointSelect(const PointPlan& plan, Transaction* txn, const ExecContext& exec_ctx, std::vector<Value>* out_row) -> Result<bool>` (`src/execution/point_executor.hpp`: returns `true` iff 1 row populated into `*out_row`, `false` if 0 rows; zero `DataChunk`, zero `PipelineBuilder`, zero `rocksql_server` dependency!)
   - `ResultBatchSink::ConsumeSingleRow(std::span<const Value> row, const TimeZoneSpec* tz)` + `PgWireBatchSink::ConsumeSingleRow`
 
-- [ ] **Step 1: Write failing tests in `tests/unit/point_executor_test.cpp`**
+- [x] **Step 1: Write failing tests in `tests/unit/point_executor_test.cpp`**
 
 Verify:
 1. `PkPointSelectAndDifferentialParity`: PK equality `SELECT` (single & composite PK, `INT4`/`INT8`/`TEXT`/`BOOLEAN`/`FLOAT8`/`NUMERIC`/`DATE`/`TIMESTAMP`/`UUID`/`JSONB`/`NULL` columns) via `ExecutePointSelect` matches `PipelineExecutor` bit-for-bit.
@@ -122,7 +122,7 @@ Verify:
 5. `RyowAndSerializableSsiParity`: uncommitted `INSERT`/`UPDATE`/`DELETE` in `TxnWriteBuffer` observed identically via `ExecutePointSelect`; `SERIALIZABLE` write-skew between two concurrent transactions reading via `ExecutePointSelect` triggers `40001`.
 6. `PointDmlBypassInsertUpdateDelete`: `TryBuildPointDmlPhysicalPlan` builds direct 2-node plans for `INSERT VALUES` (with `DEFAULT`/`CHECK`/`RETURNING`) and PK + unique-index `UPDATE`/`DELETE` (verifying full table width output and exact execution on `PhysicalInsert`/`PhysicalUpdate`/`PhysicalDelete`), while returning `nullptr` for `ON CONFLICT`, `UPDATE FROM`, `DELETE USING`, subqueries, and CTEs.
 
-- [ ] **Step 2: Implement `point_plan.hpp`, `point_planner.{hpp,cpp}`, `point_executor.{hpp,cpp}`, and `ResultBatchSink::ConsumeSingleRow`**
+- [x] **Step 2: Implement `point_plan.hpp`, `point_planner.{hpp,cpp}`, `point_executor.{hpp,cpp}`, and `ResultBatchSink::ConsumeSingleRow`**
 
 Key details:
 - Share one `MatchUniquePointKey()` helper inside `point_planner.cpp` for both `TryBuildPointSelectPlan` and `TryBuildPointDmlPhysicalPlan` (`UPDATE`/`DELETE`).
@@ -133,7 +133,7 @@ Key details:
   - Evaluate `key_exprs` via zero-allocation `EvalScalarExpr`; if any key is `NULL`, return `false` (0 rows).
   - Perform `txn->Get(...)` (and second `txn->Get(pk_key)` for non-covering unique index), decode only `needed_col_indices` via `DecodeTableRow`, evaluate `residual_filter` and `select_exprs` via `EvalScalarExpr` (delegating complex expr kinds to a 1-row `ExpressionExecutor::Evaluate`).
 
-- [ ] **Step 3: Build & verify under `build`, `build-asan`, and `build-tsan`**
+- [x] **Step 3: Build & verify under `build`, `build-asan`, and `build-tsan`**
 
 Run:
 - `python3 scripts/check_layer_deps.py` (`0` SCCs; zero `binder/`/`parser/` includes in `rocksql_physical_plan` or `rocksql_execution`)
@@ -141,7 +141,7 @@ Run:
 - `cmake --build build-tsan --target rocksql_server_wire_tests` & run `PointExecutorTest.*`
 Expected: `100%` PASS, `0` warnings, `0` TSan races.
 
-- [ ] **Step 4: Commit Task 2**
+- [x] **Step 4: Commit Task 2**
 
 ```bash
 git add CMakeLists.txt src/ tests/unit/point_executor_test.cpp
@@ -168,7 +168,7 @@ git commit -m "feat(execution): add zero-pipeline PointPlan, PointPlanner, and P
   - Bounded per-session LRU plan-payload eviction preserving named `PreparedStatement` entries
   - `PreparedStatementStats::point_plan_executions` (plus `mdl_cache_hits` counter for observability/testing)
 
-- [ ] **Step 1: Write failing integration tests in `tests/integration/per_table_plan_cache_test.cpp`**
+- [x] **Step 1: Write failing integration tests in `tests/integration/per_table_plan_cache_test.cpp`**
 
 Verify:
 1. `UnrelatedTableDdlNeverInvalidatesOltpPlanOrMdl`: prepare PK `SELECT`, `INSERT VALUES`, PK `UPDATE`, PK `DELETE` on `public.t_oltp`; run `CREATE TABLE public.staging_olap (...)`, `ALTER TABLE public.staging_olap ...`, `DROP TABLE public.staging_olap` -> assert `cache_invalidations == 0`, `generic_plan_executions` increments cleanly, `mdl_cache_hits > 0`, and `point_plan_executions > 0` for `SELECT`.
@@ -179,7 +179,7 @@ Verify:
 6. `BoundedLruEvictsPlanPayloadsWithoutBreakingNamedStatements`: configuring `max_cached_plans_per_session = 8` and preparing/executing 20 named statements (`s_0 .. s_19`) keeps resident cached plans `<= 8` and re-executing `s_0` succeeds cleanly with `0` `26000` errors.
 7. `ForceCustomPlanAndExplainCompatibility`: `SET plan_cache_mode = force_custom_plan` increments `custom_plan_executions` without caching generic plans, and `EXPLAIN` / `EXPLAIN ANALYZE` on PK point `SELECT` still outputs standard `IndexScan` text.
 
-- [ ] **Step 2: Implement per-table `PlanDependencySet`, `PointPlan` integration, bounded LRU, and `CachedStmtMdl`**
+- [x] **Step 2: Implement per-table `PlanDependencySet`, `PointPlan` integration, bounded LRU, and `CachedStmtMdl`**
 
 Key details:
 - Collect `UnqualifiedNameDep` from AST relation references (every unqualified table/view name referenced in `stmt`) together with its resolved `(schema_name, id, is_view)` at bind/MDL time.
@@ -187,7 +187,7 @@ Key details:
 - In `TxnStatementScope::BeginForStatement`, accept optional `PlanCacheState* plan_cache = nullptr` on `TxnScopeOptions`; when `plan_cache != nullptr && !opts.is_ddl && !has_meta_writes`, try `plan_cache->cached_stmt_mdl` validated via `ValidateDependencies(cat_view, &cached_stmt_mdl->deps)` and `search_path` match!
 - Ensure `OpenStreamingQuery` / `ExecuteSimpleQueryFirstStep` / `ExecutePortalWithSink` handle `prepared.point_plan != nullptr` cleanly: run `ExecutePointSelect` directly, emit the single row (if any) via `sink.ConsumeSingleRow(row, tz)`, commit `scope` (if `IDLE_AUTOCOMMIT`), emit `sink.OnCommandComplete("SELECT 1" / "SELECT 0")`, and finish in 1 step with zero `StreamingQueryState` or `PipelineExecutor`! (Respect `max_rows == 0` vs `max_rows >= 1` cleanly: since `PointPlan` emits at most 1 row, ANY `max_rows >= 0` finishes in 1 call!)
 
-- [ ] **Step 3: Build & verify under `build`, `build-asan`, and `build-tsan`**
+- [x] **Step 3: Build & verify under `build`, `build-asan`, and `build-tsan`**
 
 Run:
 - `python3 scripts/check_layer_deps.py`
@@ -195,7 +195,7 @@ Run:
 - `cmake --build build-tsan --target rocksql_integration_tests rocksql_server_wire_tests` & run `PerTablePlanCacheTest.*` and `PlanCacheTest.*`
 Expected: `100%` PASS, `0` warnings, `0` TSan races.
 
-- [ ] **Step 4: Commit Task 3**
+- [x] **Step 4: Commit Task 3**
 
 ```bash
 git add CMakeLists.txt src/ tests/integration/per_table_plan_cache_test.cpp
@@ -219,7 +219,7 @@ git commit -m "feat(server): add per-table versioned plan cache, bounded LRU, Po
   - Fused 1-hop `Bind + [Describe('P')] + Execute(max_rows=0) + Sync` dispatch in `PgConnection`
   - Per-connection / test-accessible `read_syscalls`, `write_syscalls`, and `fused_pipeline_hops` observability
 
-- [ ] **Step 1: Write failing tests in `tests/unit/asio_server_test.cpp`**
+- [x] **Step 1: Write failing tests in `tests/unit/asio_server_test.cpp`**
 
 Verify:
 1. `BufferedWireFusesBindExecuteSyncIntoOneHopAndOneWrite`: sends pipelined `Bind + Execute(max_rows=0) + Sync` and `Bind + Describe('P') + Execute(max_rows=0) + Sync` in a single write on `socketpair()`, verifies exact wire frame sequence (`'2'`, optional `'T'`, `'D'`, `'C'`, `'Z'`), exact result values, **1** `CooperativeScheduler` task submission (instead of 3!), and coalesced outbound write!
@@ -231,7 +231,7 @@ Verify:
    - `FlushMsg` (`'H'`) flushes buffered replies immediately without waiting for `SyncMsg`.
    - `idle_in_transaction_session_timeout` fires cleanly when idle on `BufferedAsyncStream`.
 
-- [ ] **Step 2: Implement `BufferedAsyncStream` and fused `Bind + [Describe('P')] + Execute(max_rows=0) + Sync`**
+- [x] **Step 2: Implement `BufferedAsyncStream` and fused `Bind + [Describe('P')] + Execute(max_rows=0) + Sync`**
 
 Key invariants:
 - Maintain a tiny `std::deque<FrontendMessage> lookahead_` on `PgConnection` (or inside `BufferedAsyncStream`) so non-blocking `TryReadBufferedMessage()` peeks up to 3 already-buffered messages cleanly without losing or re-parsing bytes if the lookahead does NOT match the fusion pattern!
@@ -243,7 +243,7 @@ Key invariants:
   - Check `TerminateIfFatal()` on any error so `25P03`/`57P01` still emits `FATAL` with NO `'Z'` and terminates cleanly!
   - Respect `<asio/...>` strict confinement (Rule `2k` in `scripts/check_layer_deps.py`).
 
-- [ ] **Step 3: Build & verify under `build`, `build-asan`, `build-tsan`, and live wire E2E**
+- [x] **Step 3: Build & verify under `build`, `build-asan`, `build-tsan`, and live wire E2E**
 
 Run:
 - `python3 scripts/check_layer_deps.py` (`0` SCCs, `<asio/...>` Rule `2k` `[OK]`)
@@ -253,7 +253,7 @@ Run:
 - `.venv/bin/pytest tests/e2e/test_extended_query.py tests/e2e/test_oltp_perf.py tests/e2e/test_session_control.py -v` (`BypassSandbox: true`)
 Expected: `100%` PASS, `0` warnings, `0` races, `0` leaks.
 
-- [ ] **Step 4: Commit Task 4**
+- [x] **Step 4: Commit Task 4**
 
 ```bash
 git add src/server/wire/ tests/unit/asio_server_test.cpp
@@ -274,13 +274,13 @@ git commit -m "perf(wire): replace unbuffered socket I/O with BufferedAsyncStrea
 - Consumes: All Tasks 1–4 deliverables
 - Produces: Automated end-to-end OLTP fast-path integration gate + verified green `build`/`build-asan`/`build-tsan`/`e2e_pytest` baseline + updated roadmap ledger.
 
-- [ ] **Step 1: Add end-to-end OLTP fast-path integration gate in `tests/integration/oltp_fast_path_integration_test.cpp`**
+- [x] **Step 1: Add end-to-end OLTP fast-path integration gate in `tests/integration/oltp_fast_path_integration_test.cpp`**
 
 Verify end-to-end:
 - Prepared PK `SELECT`, unique-index `SELECT`, `INSERT VALUES`, PK `UPDATE`, PK `DELETE` over live `PgServer` wire socket (`BufferedAsyncStream` + fused `Bind+Execute+Sync`) running concurrently with OLAP `CREATE TABLE staging_*` / `DROP TABLE staging_*` in `public` + `AUTO-ANALYZE`.
 - Assert `point_plan_executions > 0`, `cache_invalidations == 0` on OLTP prepared statements despite concurrent staging DDL, `0` errors, `QueryCurrentBytes() == 0` at idle, and log empirical P50/P95/P99 latencies & ops/sec.
 
-- [ ] **Step 2: Run full verification matrix**
+- [x] **Step 2: Run full verification matrix**
 
 Run:
 1. `python3 scripts/check_layer_deps.py` (`0` SCCs, 5-file `tls_allowlist`, Rules `2a..2z`, `3a`, `3b` `[OK]`).
@@ -289,7 +289,7 @@ Run:
 4. `cmake --build build-tsan` (`0` warnings) & all unit tests + OLTP/PlanCache/HTAP/Wire/Activity integration suites (`100%` PASS, `0` races).
 5. `.venv/bin/pytest tests/e2e/ -v` (`BypassSandbox: true`, `100%` PASS).
 
-- [ ] **Step 3: Update docs & commit Task 5**
+- [x] **Step 3: Update docs & commit Task 5**
 
 ```bash
 git add tests/integration/oltp_fast_path_integration_test.cpp docs/superpowers/specs/2026-12-08-phase8-htap-dual-engine-roadmap.md docs/superpowers/specs/2026-12-09-p8-3-oltp-fast-path-wire-plancache-design.md docs/superpowers/plans/2026-12-09-p8-3-oltp-fast-path-wire-plancache.md

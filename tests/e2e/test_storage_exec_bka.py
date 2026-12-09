@@ -137,7 +137,7 @@ def test_storage_exec_bka_live_wire(server: RockSqlServer) -> None:
                 "SELECT g, s, g % 40, "
                 "  'wide_' || g::TEXT || '_' || repeat('a', 100), "
                 "  ('{\"g\":' || g::TEXT || '}')::JSONB "
-                "FROM generate_series(1, 1000) AS g, generate_series(1, 3) AS s"
+                "FROM generate_series(1, 1600) AS g, generate_series(1, 3) AS s"
             )
             cur.execute("CREATE TABLE p51b_pk_dim (k INT PRIMARY KEY)")
             cur.execute(
@@ -155,8 +155,8 @@ def test_storage_exec_bka_live_wire(server: RockSqlServer) -> None:
             where_plan = _explain_analyze(cur, where_sql)
             assert "Filter" in where_plan and "SeqScan" in where_plan, where_plan
             assert "workers=" in where_plan, where_plan
-            assert "actual rows=3000" in where_plan, where_plan
-            assert "actual rows=75" in where_plan, where_plan
+            assert "actual rows=4800" in where_plan, where_plan
+            assert "actual rows=120" in where_plan, where_plan
 
             cur.execute(where_sql)
             par_where = sorted(cur.fetchall())
@@ -202,7 +202,7 @@ def test_storage_exec_bka_live_wire(server: RockSqlServer) -> None:
                     size=20,
                 )
             )
-            assert len(streamed) == 75
+            assert len(streamed) == 120
             assert streamed[0][0] == 11 and streamed[0][1] == 1
-            assert streamed[-1][0] == 971 and streamed[-1][1] == 3
+            assert streamed[-1][0] == 1571 and streamed[-1][1] == 3
         conn.commit()

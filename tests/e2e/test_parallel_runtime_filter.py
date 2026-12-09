@@ -47,7 +47,7 @@ def test_star_join_rf_parallel_explain_and_gucs_wire(
             cur.execute(
                 "INSERT INTO fact "
                 "SELECT g, (g % 200) + 1, (g % 100) + 1, (g * 7) % 500 "
-                "FROM generate_series(1, 3000) AS g"
+                "FROM generate_series(1, 4800) AS g"
             )
             cur.execute(
                 "INSERT INTO dim_a "

@@ -174,7 +174,7 @@ def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
                 "INSERT INTO p54a_dim "
                 "SELECT g, CASE WHEN g % 31 = 0 THEN NULL ELSE g % 2200 END, "
                 "       repeat('D', 40) || g::TEXT "
-                "FROM generate_series(1, 2600) AS g"
+                "FROM generate_series(1, 4500) AS g"
             )
             cur.execute("ANALYZE p54a_dim")
 

@@ -11,25 +11,49 @@
 //   3. Multi-batch `PhysicalSeqScan` contiguous-arena late materialization
 //      parity across sequential, parallel Mode A/B, Runtime Filter, and spilled
 //      uncommitted transactions.
+//   4. End-to-end OLTP fast-path gate over `PgServer` (`BufferedAsyncStream` +
+//      fused `Bind + Execute + Sync` over `AF_UNIX` `socketpair()`) exercising
+//      prepared PK `SELECT`, unique-index `SELECT`, `INSERT VALUES`, PK
+//      `UPDATE`, and PK `DELETE` concurrently with OLAP staging table DDL
+//      (`CREATE/ALTER/DROP TABLE public.staging_olap_*`) and `AUTO-ANALYZE`
+//      ticks — asserting zero plan invalidations, `PointExecutor` + cached MDL
+//      hit counters, 1-hop / 1-write wire coalescing, empirical P50/P95/P99
+//      latency & ops/sec metrics, and `QueryCurrentBytes() == 0` at idle.
 // =============================================================================
 
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <iomanip>
+#include <iostream>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "catalog/catalog.hpp"
 #include "common/config.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
+#include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
+#include "server/wire/pg_server.hpp"
 
 namespace rocksql {
 namespace {
@@ -440,6 +464,874 @@ TEST(OltpFastPathIntegrationTest, SeqScanArenaLateMatParallelAndSpillParity) {
   ASSERT_TRUE(sp_f.ok()) << sp_f.status().message();
   EXPECT_EQ(sp_f.value()[0].rows[0][0].GetInt8(), exp_cnt + 250);
   ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+}
+
+// =============================================================================
+// 4. End-to-End OLTP Fast-Path Wire, PlanCache & Concurrent Staging-DDL Gate
+// =============================================================================
+
+namespace {
+
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+constexpr bool kUnderSanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+constexpr bool kUnderSanitizer = true;
+#else
+constexpr bool kUnderSanitizer = false;
+#endif
+#else
+constexpr bool kUnderSanitizer = false;
+#endif
+
+// RAII wrapper for a POSIX `AF_UNIX` `socketpair()` so client and server ends
+// are always shut down and closed cleanly even on early `ASSERT_*` exits.
+struct WireSocketPairGuard {
+  int fds[2]{-1, -1};
+
+  WireSocketPairGuard() {
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  }
+
+  ~WireSocketPairGuard() {
+    if (fds[0] >= 0) {
+      ::close(fds[0]);
+    }
+    if (fds[1] >= 0) {
+      ::close(fds[1]);
+    }
+  }
+
+  void ShutdownClient() noexcept {
+    if (fds[0] >= 0) {
+      ::shutdown(fds[0], SHUT_RDWR);
+    }
+  }
+};
+
+struct WireBackendPacket {
+  char type = '\0';
+  std::vector<uint8_t> body;
+};
+
+bool WriteAllBytes(int fd, const void* data, size_t len) {
+  const auto* ptr = static_cast<const uint8_t*>(data);
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = ::write(fd, ptr + off, len - off);
+    if (n <= 0) {
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool ReadAllBytes(int fd, void* data, size_t len) {
+  auto* ptr = static_cast<uint8_t*>(data);
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = ::read(fd, ptr + off, len - off);
+    if (n <= 0) {
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+void AppendBe16(std::string* out, int16_t val) {
+  const uint16_t net = htons(static_cast<uint16_t>(val));
+  out->append(reinterpret_cast<const char*>(&net), sizeof(net));
+}
+
+void AppendBe32(std::string* out, uint32_t val) {
+  const uint32_t net = htonl(val);
+  out->append(reinterpret_cast<const char*>(&net), sizeof(net));
+}
+
+void AppendBeI32(std::string* out, int32_t val) {
+  AppendBe32(out, static_cast<uint32_t>(val));
+}
+
+void AppendCString(std::string* out, std::string_view text) {
+  out->append(text.data(), text.size());
+  out->push_back('\0');
+}
+
+std::string EncodeFrontendPacket(char type, std::string_view body) {
+  std::string out;
+  out.reserve(5u + body.size());
+  out.push_back(type);
+  AppendBe32(&out, static_cast<uint32_t>(4u + body.size()));
+  out.append(body.data(), body.size());
+  return out;
+}
+
+std::string EncodeStartupV3Packet(std::string_view user) {
+  std::string payload;
+  AppendCString(&payload, "user");
+  AppendCString(&payload, user);
+  payload.push_back('\0');
+
+  std::string frame;
+  frame.reserve(8u + payload.size());
+  AppendBe32(&frame, static_cast<uint32_t>(8u + payload.size()));
+  AppendBe32(&frame, 196608u);
+  frame.append(payload);
+  return frame;
+}
+
+std::string EncodeParsePacket(std::string_view stmt_name, std::string_view sql,
+                              const std::vector<uint32_t>& param_oids) {
+  std::string body;
+  AppendCString(&body, stmt_name);
+  AppendCString(&body, sql);
+  AppendBe16(&body, static_cast<int16_t>(param_oids.size()));
+  for (uint32_t oid : param_oids) {
+    AppendBe32(&body, oid);
+  }
+  return EncodeFrontendPacket('P', body);
+}
+
+std::string EncodeBindPacket(
+    std::string_view portal_name, std::string_view stmt_name,
+    const std::vector<std::optional<std::string>>& param_values) {
+  std::string body;
+  AppendCString(&body, portal_name);
+  AppendCString(&body, stmt_name);
+  // 0 parameter format codes => all text format.
+  AppendBe16(&body, 0);
+  AppendBe16(&body, static_cast<int16_t>(param_values.size()));
+  for (const auto& val : param_values) {
+    if (!val.has_value()) {
+      AppendBeI32(&body, -1);
+    } else {
+      AppendBeI32(&body, static_cast<int32_t>(val->size()));
+      body.append(*val);
+    }
+  }
+  // 0 result format codes => all text format.
+  AppendBe16(&body, 0);
+  return EncodeFrontendPacket('B', body);
+}
+
+std::string EncodeExecutePacket(std::string_view portal_name,
+                                int32_t max_rows) {
+  std::string body;
+  AppendCString(&body, portal_name);
+  AppendBeI32(&body, max_rows);
+  return EncodeFrontendPacket('E', body);
+}
+
+std::string EncodeSyncPacket() { return EncodeFrontendPacket('S', ""); }
+
+std::string EncodeTerminatePacket() { return EncodeFrontendPacket('X', ""); }
+
+bool ReadBackendPacket(int fd, WireBackendPacket* out) {
+  char type = '\0';
+  if (!ReadAllBytes(fd, &type, 1)) {
+    return false;
+  }
+
+  uint32_t net_len = 0;
+  if (!ReadAllBytes(fd, &net_len, 4)) {
+    return false;
+  }
+
+  const uint32_t len = ntohl(net_len);
+  if (len < 4u) {
+    return false;
+  }
+
+  out->type = type;
+  out->body.resize(len - 4u);
+  if (!out->body.empty() &&
+      !ReadAllBytes(fd, out->body.data(), out->body.size())) {
+    return false;
+  }
+  return true;
+}
+
+uint32_t DecodeBeU32(const uint8_t* ptr) {
+  uint32_t net = 0;
+  std::memcpy(&net, ptr, sizeof(net));
+  return ntohl(net);
+}
+
+std::string DecodeCommandTag(const std::vector<uint8_t>& body) {
+  size_t len = body.size();
+  while (len > 0 && body[len - 1] == 0) {
+    --len;
+  }
+  return std::string(reinterpret_cast<const char*>(body.data()), len);
+}
+
+std::vector<std::optional<std::string>> DecodeDataRowValues(
+    const std::vector<uint8_t>& body) {
+  std::vector<std::optional<std::string>> cols;
+  if (body.size() < 2u) {
+    return cols;
+  }
+  uint16_t net_cols = 0;
+  std::memcpy(&net_cols, body.data(), sizeof(net_cols));
+  const uint16_t num_cols = ntohs(net_cols);
+  cols.reserve(num_cols);
+
+  size_t pos = 2u;
+  for (uint16_t i = 0; i < num_cols && pos + 4u <= body.size(); ++i) {
+    const int32_t len = static_cast<int32_t>(DecodeBeU32(body.data() + pos));
+    pos += 4u;
+    if (len == -1) {
+      cols.emplace_back(std::nullopt);
+    } else if (len >= 0 && pos + static_cast<size_t>(len) <= body.size()) {
+      cols.emplace_back(std::in_place,
+                        reinterpret_cast<const char*>(body.data() + pos),
+                        static_cast<size_t>(len));
+      pos += static_cast<size_t>(len);
+    }
+  }
+  return cols;
+}
+
+std::string FormatErrorPacket(const std::vector<uint8_t>& body) {
+  std::unordered_map<char, std::string> fields;
+  size_t pos = 0;
+  while (pos < body.size()) {
+    const char code = static_cast<char>(body[pos++]);
+    if (code == '\0') {
+      break;
+    }
+    const size_t start = pos;
+    while (pos < body.size() && body[pos] != 0) {
+      ++pos;
+    }
+    fields.emplace(
+        code, std::string(reinterpret_cast<const char*>(body.data() + start),
+                          pos - start));
+    if (pos < body.size()) {
+      ++pos;
+    }
+  }
+  return "[" + fields['C'] + "] " + fields['M'];
+}
+
+struct WireLatencySummary {
+  size_t count = 0;
+  double mean_us = 0.0;
+  double p50_us = 0.0;
+  double p95_us = 0.0;
+  double p99_us = 0.0;
+  double max_us = 0.0;
+};
+
+WireLatencySummary ComputeLatencyStatsUs(std::vector<int64_t> samples_us) {
+  WireLatencySummary out;
+  if (samples_us.empty()) {
+    return out;
+  }
+
+  std::sort(samples_us.begin(), samples_us.end());
+  const size_t n = samples_us.size();
+  out.count = n;
+
+  auto pct = [&](double q) -> double {
+    const size_t rank = static_cast<size_t>(std::ceil(q * n));
+    const size_t idx = (rank == 0) ? 0u : std::min(n - 1u, rank - 1u);
+    return static_cast<double>(samples_us[idx]);
+  };
+
+  const double sum = std::accumulate(samples_us.begin(), samples_us.end(), 0.0);
+  out.mean_us = sum / static_cast<double>(n);
+  out.p50_us = pct(0.50);
+  out.p95_us = pct(0.95);
+  out.p99_us = pct(0.99);
+  out.max_us = static_cast<double>(samples_us.back());
+  return out;
+}
+
+std::string FormatFixed(double value, int precision = 2) {
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(precision) << value;
+  return oss.str();
+}
+
+// Sends a single pipelined `Bind + Execute(max_rows=0) + Sync` frame bundle in
+// one `::write()` call and drains backend packets through `ReadyForQuery` ('Z').
+struct FusedReply {
+  bool ok = false;
+  std::string error;
+  std::string command_tag;
+  std::vector<std::vector<std::optional<std::string>>> rows;
+  char txn_status = '\0';
+  int64_t elapsed_us = 0;
+};
+
+FusedReply RunFusedExtendedQuery(
+    int fd, std::string_view stmt_name,
+    const std::vector<std::optional<std::string>>& params) {
+  FusedReply reply;
+
+  std::string bundle;
+  bundle.reserve(128u);
+  bundle += EncodeBindPacket("", stmt_name, params);
+  bundle += EncodeExecutePacket("", 0);
+  bundle += EncodeSyncPacket();
+
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!WriteAllBytes(fd, bundle.data(), bundle.size())) {
+    reply.error = "socket write failed";
+    return reply;
+  }
+
+  bool saw_error = false;
+  while (true) {
+    WireBackendPacket pkt;
+    if (!ReadBackendPacket(fd, &pkt)) {
+      reply.error = "socket read failed before ReadyForQuery";
+      return reply;
+    }
+
+    if (pkt.type == 'D') {
+      reply.rows.push_back(DecodeDataRowValues(pkt.body));
+    } else if (pkt.type == 'C') {
+      reply.command_tag = DecodeCommandTag(pkt.body);
+    } else if (pkt.type == 'E') {
+      saw_error = true;
+      reply.error = FormatErrorPacket(pkt.body);
+    } else if (pkt.type == 'Z') {
+      if (pkt.body.size() == 1u) {
+        reply.txn_status = static_cast<char>(pkt.body[0]);
+      }
+      break;
+    }
+  }
+
+  const auto t1 = std::chrono::steady_clock::now();
+  reply.elapsed_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+  reply.ok = !saw_error && reply.txn_status == 'I';
+  return reply;
+}
+
+}  // namespace
+
+TEST(OltpFastPathIntegrationTest,
+     EndToEndOltpFastPathWireAndConcurrentStagingDdlGate) {
+  TempDbDir tmp("rocksql_oltp_fast_path_e2e_gate");
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path().string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.auto_analyze_threshold = 25;
+  cfg.worker_threads = 4;
+  cfg.olap_max_cores = 2;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // Seed a realistic OLTP ledger table with a PRIMARY KEY, a non-partial
+  // UNIQUE secondary index, and a `CHECK` constraint (exercising
+  // `ParsedExprCache` + `PointExecutor` + O(1) `CheckPostLockRow` + direct
+  // single-path `PhysicalDML`).
+  constexpr int kSeedRows = 200;
+  {
+    auto setup = db->CreateSession();
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE public.oltp_ledger ("
+                       "  id INT PRIMARY KEY,"
+                       "  acct_code TEXT NOT NULL,"
+                       "  bal INT NOT NULL CHECK (bal >= 0),"
+                       "  note TEXT NOT NULL"
+                       ")")
+            .ok());
+    ASSERT_TRUE(
+        setup->Execute("CREATE UNIQUE INDEX idx_oltp_ledger_code "
+                       "ON public.oltp_ledger (acct_code)")
+            .ok());
+    ASSERT_TRUE(
+        setup->Execute("INSERT INTO public.oltp_ledger "
+                       "SELECT g, 'acct_' || g::TEXT, 1000 + g, "
+                       "       'seed_' || g::TEXT "
+                       "FROM generate_series(1, 200) AS g")
+            .ok());
+    ASSERT_TRUE(setup->Execute("ANALYZE public.oltp_ledger").ok());
+  }
+
+  const uint64_t initial_ddl_epoch = db->catalog()->ddl_epoch();
+
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/4,
+                  /*max_connections=*/16);
+  WireSocketPairGuard sp;
+
+  std::atomic<bool> stop_bg{false};
+  std::atomic<uint64_t> staging_ddl_cycles{0};
+  std::atomic<uint64_t> auto_analyze_ticks{0};
+
+  std::mutex err_mu;
+  std::vector<std::string> errors;
+  auto record_error = [&](std::string msg) {
+    std::lock_guard<std::mutex> lk(err_mu);
+    errors.push_back(std::move(msg));
+  };
+
+  std::thread srv_thread;
+  std::thread ddl_thread;
+  std::thread embed_thread;
+
+  // RAII unwind guard guaranteeing that even if an early `ASSERT_*` aborts the
+  // test body, background workers are signaled, the client socket is shut down
+  // to unblock `ServeClientFdForTest`, and every thread joins BEFORE `server`
+  // or `db` destructs.
+  struct ThreadTeardownGuard {
+    std::atomic<bool>* stop_flag = nullptr;
+    WireSocketPairGuard* sock = nullptr;
+    std::thread* ddl = nullptr;
+    std::thread* embed = nullptr;
+    std::thread* srv = nullptr;
+
+    ~ThreadTeardownGuard() {
+      if (stop_flag != nullptr) {
+        stop_flag->store(true, std::memory_order_release);
+      }
+      if (ddl != nullptr && ddl->joinable()) {
+        ddl->join();
+      }
+      if (embed != nullptr && embed->joinable()) {
+        embed->join();
+      }
+      if (sock != nullptr) {
+        sock->ShutdownClient();
+      }
+      if (srv != nullptr && srv->joinable()) {
+        srv->join();
+      }
+    }
+  } teardown{&stop_bg, &sp, &ddl_thread, &embed_thread, &srv_thread};
+
+  srv_thread = std::thread(
+      [&]() { server.ServeClientFdForTest(sp.fds[1], /*backend_pid=*/9101); });
+
+  // Complete PostgreSQL v3 startup handshake over the live wire socket.
+  {
+    const std::string startup = EncodeStartupV3Packet("oltp_gate_user");
+    ASSERT_TRUE(WriteAllBytes(sp.fds[0], startup.data(), startup.size()));
+    while (true) {
+      WireBackendPacket pkt;
+      ASSERT_TRUE(ReadBackendPacket(sp.fds[0], &pkt));
+      ASSERT_NE(pkt.type, 'E') << FormatErrorPacket(pkt.body);
+      if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        ASSERT_EQ(static_cast<char>(pkt.body[0]), 'I');
+        break;
+      }
+    }
+  }
+
+  constexpr std::string_view kSqlPkSel =
+      "SELECT bal, note FROM public.oltp_ledger WHERE id = $1";
+  constexpr std::string_view kSqlUqSel =
+      "SELECT id, bal FROM public.oltp_ledger WHERE acct_code = $1";
+  constexpr std::string_view kSqlIns =
+      "INSERT INTO public.oltp_ledger (id, acct_code, bal, note) "
+      "VALUES ($1, $2, $3, $4)";
+  constexpr std::string_view kSqlUpd =
+      "UPDATE public.oltp_ledger SET bal = bal + $2, note = $3 WHERE id = $1";
+  constexpr std::string_view kSqlDel =
+      "DELETE FROM public.oltp_ledger WHERE id = $1";
+
+  // Prepare all 5 OLTP statements on the wire session once.
+  {
+    std::string parse_bundle;
+    parse_bundle += EncodeParsePacket("w_pk_sel", kSqlPkSel, {23u});
+    parse_bundle += EncodeParsePacket("w_uq_sel", kSqlUqSel, {25u});
+    parse_bundle +=
+        EncodeParsePacket("w_ins", kSqlIns, {23u, 25u, 23u, 25u});
+    parse_bundle += EncodeParsePacket("w_upd", kSqlUpd, {23u, 23u, 25u});
+    parse_bundle += EncodeParsePacket("w_del", kSqlDel, {23u});
+    parse_bundle += EncodeSyncPacket();
+    ASSERT_TRUE(
+        WriteAllBytes(sp.fds[0], parse_bundle.data(), parse_bundle.size()));
+
+    size_t parse_completes = 0;
+    while (true) {
+      WireBackendPacket pkt;
+      ASSERT_TRUE(ReadBackendPacket(sp.fds[0], &pkt));
+      ASSERT_NE(pkt.type, 'E') << FormatErrorPacket(pkt.body);
+      if (pkt.type == '1') {
+        ++parse_completes;
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        ASSERT_EQ(static_cast<char>(pkt.body[0]), 'I');
+        break;
+      }
+    }
+    ASSERT_EQ(parse_completes, 5u);
+  }
+
+  // Prepare the identical 5 statements on an embedded mirror session so we can
+  // inspect `PreparedStatementStats` (`point_plan_executions`, `mdl_cache_hits`,
+  // `cache_invalidations`) directly while both OLTP workloads run concurrently
+  // against staging DDL + `AUTO-ANALYZE`.
+  auto embed_sess = db->CreateSession();
+  ASSERT_TRUE(embed_sess->Parse("e_pk_sel", kSqlPkSel, {}).ok());
+  ASSERT_TRUE(embed_sess->Parse("e_uq_sel", kSqlUqSel, {}).ok());
+  ASSERT_TRUE(embed_sess->Parse("e_ins", kSqlIns, {}).ok());
+  ASSERT_TRUE(embed_sess->Parse("e_upd", kSqlUpd, {}).ok());
+  ASSERT_TRUE(embed_sess->Parse("e_del", kSqlDel, {}).ok());
+
+  // Warm the embedded statements once before starting the concurrent storm so
+  // all 5 compiled generic/point plans and cached MDL targets are already
+  // resident when staging DDL begins churning `ddl_epoch()`.
+  {
+    ASSERT_TRUE(embed_sess->BindText("", "e_pk_sel", {"1"}).ok());
+    ASSERT_TRUE(embed_sess->ExecutePortal("", 0).ok());
+
+    ASSERT_TRUE(embed_sess->BindText("", "e_uq_sel", {"acct_1"}).ok());
+    ASSERT_TRUE(embed_sess->ExecutePortal("", 0).ok());
+
+    ASSERT_TRUE(
+        embed_sess->BindText("", "e_ins", {"200000", "emb_0", "500", "warm"})
+            .ok());
+    ASSERT_TRUE(embed_sess->ExecutePortal("", 0).ok());
+
+    ASSERT_TRUE(
+        embed_sess->BindText("", "e_upd", {"200000", "10", "warm2"}).ok());
+    ASSERT_TRUE(embed_sess->ExecutePortal("", 0).ok());
+
+    ASSERT_TRUE(embed_sess->BindText("", "e_del", {"200000"}).ok());
+    ASSERT_TRUE(embed_sess->ExecutePortal("", 0).ok());
+  }
+
+  // Launch concurrent OLAP staging DDL + `AUTO-ANALYZE` worker in `public`.
+  ddl_thread = std::thread([&]() {
+    auto ddl_sess = db->CreateSession();
+    uint64_t cycle = 0;
+    while (!stop_bg.load(std::memory_order_acquire) ||
+           staging_ddl_cycles.load(std::memory_order_relaxed) < 3u ||
+           auto_analyze_ticks.load(std::memory_order_relaxed) < 2u) {
+      ++cycle;
+      const std::string tbl = "public.staging_olap_" + std::to_string(cycle);
+
+      auto c_res = ddl_sess->Execute("CREATE TABLE " + tbl +
+                                     " (k INT PRIMARY KEY, payload TEXT)");
+      if (!c_res.ok()) {
+        record_error("staging CREATE failed: " + c_res.status().message());
+        return;
+      }
+
+      auto i_res = ddl_sess->Execute("INSERT INTO " + tbl +
+                                     " VALUES (1, 'batch_a'), (2, 'batch_b')");
+      if (!i_res.ok()) {
+        record_error("staging INSERT failed: " + i_res.status().message());
+        return;
+      }
+
+      auto a_res =
+          ddl_sess->Execute("ALTER TABLE " + tbl + " ADD COLUMN extra INT");
+      if (!a_res.ok()) {
+        record_error("staging ALTER failed: " + a_res.status().message());
+        return;
+      }
+
+      auto d_res = ddl_sess->Execute("DROP TABLE " + tbl);
+      if (!d_res.ok()) {
+        record_error("staging DROP failed: " + d_res.status().message());
+        return;
+      }
+
+      staging_ddl_cycles.fetch_add(1, std::memory_order_relaxed);
+
+      if ((cycle % 2u) == 1u) {
+        db->resource_scheduler()->RunAutoAnalyzeNow();
+        auto_analyze_ticks.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  constexpr int kWireRounds = kUnderSanitizer ? 50 : 160;
+  constexpr int kEmbedRounds = kUnderSanitizer ? 40 : 120;
+
+  // Launch concurrent embedded mirror OLTP session on a disjoint PK stripe
+  // (`200001..200000+kEmbedRounds`) so both wire and embedded OLTP run in
+  // parallel against the staging DDL + `AUTO-ANALYZE` worker.
+  embed_thread = std::thread([&]() {
+    for (int r = 1; r <= kEmbedRounds; ++r) {
+      const int seed_id = 1 + ((r * 7) % kSeedRows);
+      const int write_id = 200000 + r;
+      const std::string write_id_s = std::to_string(write_id);
+      const std::string write_code = "emb_" + std::to_string(r);
+
+      auto run_one = [&](const std::string& name,
+                         const std::vector<std::optional<std::string>>& params,
+                         std::string_view expected_tag) -> bool {
+        Status bst = embed_sess->BindText("", name, params);
+        if (!bst.ok()) {
+          record_error("embed Bind " + name + ": " + bst.message());
+          return false;
+        }
+        auto eres = embed_sess->ExecutePortal("", 0);
+        if (!eres.ok()) {
+          record_error("embed Execute " + name + ": " +
+                       eres.status().message());
+          return false;
+        }
+        if (eres.value().command_tag != expected_tag) {
+          record_error("embed tag mismatch on " + name + ": got '" +
+                       eres.value().command_tag + "' expected '" +
+                       std::string(expected_tag) + "'");
+          return false;
+        }
+        return true;
+      };
+
+      if (!run_one("e_pk_sel", {std::to_string(seed_id)}, "SELECT 1") ||
+          !run_one("e_uq_sel", {"acct_" + std::to_string(seed_id)},
+                   "SELECT 1") ||
+          !run_one("e_ins", {write_id_s, write_code, "700", "emb_row"},
+                   "INSERT 0 1") ||
+          !run_one("e_upd", {write_id_s, "25", "emb_upd"}, "UPDATE 1") ||
+          !run_one("e_del", {write_id_s}, "DELETE 1")) {
+        return;
+      }
+    }
+  });
+
+  // Drive live wire OLTP workload (5 fused `Bind + Execute(0) + Sync` queries
+  // per round) and capture end-to-end latencies & wire syscall/hop deltas.
+  const WireIoStats wire_before = server.GetWireIoStats();
+  std::vector<int64_t> wire_latencies_us;
+  wire_latencies_us.reserve(static_cast<size_t>(kWireRounds * 5));
+
+  const auto wall_start = std::chrono::steady_clock::now();
+  for (int r = 1; r <= kWireRounds; ++r) {
+    const int seed_id = 1 + ((r * 13) % kSeedRows);
+    const std::string seed_id_s = std::to_string(seed_id);
+    const std::string seed_code = "acct_" + seed_id_s;
+    const int write_id = 100000 + r;
+    const std::string write_id_s = std::to_string(write_id);
+    const std::string write_code = "wire_" + std::to_string(r);
+
+    // 1. Prepared PK `SELECT`
+    {
+      FusedReply rep = RunFusedExtendedQuery(sp.fds[0], "w_pk_sel", {seed_id_s});
+      ASSERT_TRUE(rep.ok) << "w_pk_sel r=" << r << " err=" << rep.error;
+      ASSERT_EQ(rep.command_tag, "SELECT 1");
+      ASSERT_EQ(rep.rows.size(), 1u);
+      ASSERT_EQ(rep.rows[0].size(), 2u);
+      EXPECT_EQ(rep.rows[0][0],
+                std::optional<std::string>(std::to_string(1000 + seed_id)));
+      wire_latencies_us.push_back(rep.elapsed_us);
+    }
+
+    // 2. Prepared unique secondary index `SELECT`
+    {
+      FusedReply rep = RunFusedExtendedQuery(sp.fds[0], "w_uq_sel", {seed_code});
+      ASSERT_TRUE(rep.ok) << "w_uq_sel r=" << r << " err=" << rep.error;
+      ASSERT_EQ(rep.command_tag, "SELECT 1");
+      ASSERT_EQ(rep.rows.size(), 1u);
+      ASSERT_EQ(rep.rows[0].size(), 2u);
+      EXPECT_EQ(rep.rows[0][0], std::optional<std::string>(seed_id_s));
+      wire_latencies_us.push_back(rep.elapsed_us);
+    }
+
+    // 3. Prepared `INSERT VALUES`
+    {
+      FusedReply rep = RunFusedExtendedQuery(
+          sp.fds[0], "w_ins", {write_id_s, write_code, "500", "wire_ins"});
+      ASSERT_TRUE(rep.ok) << "w_ins r=" << r << " err=" << rep.error;
+      ASSERT_EQ(rep.command_tag, "INSERT 0 1");
+      wire_latencies_us.push_back(rep.elapsed_us);
+    }
+
+    // 4. Prepared PK `UPDATE`
+    {
+      FusedReply rep = RunFusedExtendedQuery(
+          sp.fds[0], "w_upd", {write_id_s, "42", "wire_upd"});
+      ASSERT_TRUE(rep.ok) << "w_upd r=" << r << " err=" << rep.error;
+      ASSERT_EQ(rep.command_tag, "UPDATE 1");
+      wire_latencies_us.push_back(rep.elapsed_us);
+    }
+
+    // 5. Prepared PK `DELETE`
+    {
+      FusedReply rep =
+          RunFusedExtendedQuery(sp.fds[0], "w_del", {write_id_s});
+      ASSERT_TRUE(rep.ok) << "w_del r=" << r << " err=" << rep.error;
+      ASSERT_EQ(rep.command_tag, "DELETE 1");
+      wire_latencies_us.push_back(rep.elapsed_us);
+    }
+  }
+  const auto wall_end = std::chrono::steady_clock::now();
+  const WireIoStats wire_after = server.GetWireIoStats();
+
+  // Wait for embedded mirror OLTP and concurrent staging DDL + AUTO-ANALYZE
+  // worker to finish cleanly (ensuring >= 3 staging DDL cycles and >= 2
+  // AUTO-ANALYZE ticks completed).
+  embed_thread.join();
+  stop_bg.store(true, std::memory_order_release);
+  ddl_thread.join();
+
+  // Execute one final post-DDL verification round on the embedded mirror
+  // session to confirm that even after all staging DDL cycles and
+  // `AUTO-ANALYZE` ticks completed, all 5 OLTP prepared plans still validate
+  // with ZERO cache invalidations.
+  {
+    ASSERT_TRUE(embed_sess->BindText("", "e_pk_sel", {"42"}).ok());
+    auto r1 = embed_sess->ExecutePortal("", 0);
+    ASSERT_TRUE(r1.ok()) << r1.status().message();
+    EXPECT_EQ(r1.value().command_tag, "SELECT 1");
+
+    ASSERT_TRUE(embed_sess->BindText("", "e_uq_sel", {"acct_42"}).ok());
+    auto r2 = embed_sess->ExecutePortal("", 0);
+    ASSERT_TRUE(r2.ok()) << r2.status().message();
+    EXPECT_EQ(r2.value().command_tag, "SELECT 1");
+
+    ASSERT_TRUE(
+        embed_sess
+            ->BindText("", "e_ins", {"299999", "emb_final", "900", "final"})
+            .ok());
+    auto r3 = embed_sess->ExecutePortal("", 0);
+    ASSERT_TRUE(r3.ok()) << r3.status().message();
+    EXPECT_EQ(r3.value().command_tag, "INSERT 0 1");
+
+    ASSERT_TRUE(
+        embed_sess->BindText("", "e_upd", {"299999", "1", "final2"}).ok());
+    auto r4 = embed_sess->ExecutePortal("", 0);
+    ASSERT_TRUE(r4.ok()) << r4.status().message();
+    EXPECT_EQ(r4.value().command_tag, "UPDATE 1");
+
+    ASSERT_TRUE(embed_sess->BindText("", "e_del", {"299999"}).ok());
+    auto r5 = embed_sess->ExecutePortal("", 0);
+    ASSERT_TRUE(r5.ok()) << r5.status().message();
+    EXPECT_EQ(r5.value().command_tag, "DELETE 1");
+  }
+
+  // Terminate the wire connection gracefully and join the server thread.
+  {
+    const std::string term = EncodeTerminatePacket();
+    ASSERT_TRUE(WriteAllBytes(sp.fds[0], term.data(), term.size()));
+    srv_thread.join();
+  }
+
+  // Assert zero errors across every concurrent worker.
+  {
+    std::lock_guard<std::mutex> lk(err_mu);
+    ASSERT_TRUE(errors.empty()) << "First error: " << errors.front();
+  }
+
+  // Assert concurrent staging DDL and `AUTO-ANALYZE` actually executed and
+  // bumped global `Catalog::ddl_epoch()`.
+  const uint64_t final_ddl_epoch = db->catalog()->ddl_epoch();
+  const uint64_t ddl_cycles = staging_ddl_cycles.load(std::memory_order_relaxed);
+  const uint64_t aa_ticks = auto_analyze_ticks.load(std::memory_order_relaxed);
+  EXPECT_GE(ddl_cycles, 3u);
+  EXPECT_GE(aa_ticks, 2u);
+  EXPECT_GT(final_ddl_epoch, initial_ddl_epoch);
+
+  // Assert wire fusion & coalesced 1-write-per-query ratio.
+  const uint64_t total_wire_ops = static_cast<uint64_t>(kWireRounds * 5);
+  const uint64_t fused_hops =
+      wire_after.fused_pipeline_hops - wire_before.fused_pipeline_hops;
+  const uint64_t sched_hops =
+      wire_after.scheduler_hops - wire_before.scheduler_hops;
+  const uint64_t write_syscalls =
+      wire_after.write_syscalls - wire_before.write_syscalls;
+
+  EXPECT_EQ(fused_hops, total_wire_ops);
+  EXPECT_EQ(sched_hops, total_wire_ops);
+  EXPECT_EQ(write_syscalls, total_wire_ops);
+
+  // Assert per-statement embedded observability counters:
+  //   - `point_plan_executions == kEmbedRounds + 2` on both PK & unique SELECT;
+  //   - `mdl_cache_hits > 0` across all 5 OLTP statements;
+  //   - `cache_invalidations == 0` across all 5 statements despite staging DDL
+  //     and `AUTO-ANALYZE` ticks;
+  //   - `custom_plan_executions == 0` (immediate 0-warmup adoption).
+  const uint64_t expected_embed_execs =
+      static_cast<uint64_t>(kEmbedRounds + 2);
+  uint64_t total_point_plan_execs = 0;
+  uint64_t total_mdl_cache_hits = 0;
+  uint64_t total_cache_invalidations = 0;
+
+  for (const char* name :
+       {"e_pk_sel", "e_uq_sel", "e_ins", "e_upd", "e_del"}) {
+    auto st = embed_sess->GetPreparedStatementStats(name);
+    ASSERT_TRUE(st.has_value()) << name;
+    EXPECT_EQ(st->cache_invalidations, 0u) << name;
+    EXPECT_EQ(st->custom_plan_executions, 0u) << name;
+    EXPECT_EQ(st->generic_plan_executions, expected_embed_execs) << name;
+    EXPECT_TRUE(st->has_cached_generic_plan) << name;
+    EXPECT_GT(st->mdl_cache_hits, 0u) << name;
+    total_point_plan_execs += st->point_plan_executions;
+    total_mdl_cache_hits += st->mdl_cache_hits;
+    total_cache_invalidations += st->cache_invalidations;
+  }
+
+  EXPECT_EQ(
+      embed_sess->GetPreparedStatementStats("e_pk_sel")->point_plan_executions,
+      expected_embed_execs);
+  EXPECT_EQ(
+      embed_sess->GetPreparedStatementStats("e_uq_sel")->point_plan_executions,
+      expected_embed_execs);
+  EXPECT_GT(total_point_plan_execs, 0u);
+  EXPECT_GT(total_mdl_cache_hits, 0u);
+  EXPECT_EQ(total_cache_invalidations, 0u);
+
+  // Release all sessions and verify zero leaked query memory at idle.
+  embed_sess.reset();
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+
+  // Compute and emit structured P50/P95/P99 latency & throughput telemetry.
+  const WireLatencySummary lat =
+      ComputeLatencyStatsUs(std::move(wire_latencies_us));
+  const double wall_sec =
+      std::chrono::duration<double>(wall_end - wall_start).count();
+  const double ops_per_sec =
+      (wall_sec > 0.0) ? (static_cast<double>(total_wire_ops) / wall_sec) : 0.0;
+
+  std::cout << "[OLTP_FAST_PATH_GATE] wire_ops=" << total_wire_ops
+            << " ops_per_sec=" << FormatFixed(ops_per_sec, 1)
+            << " p50_us=" << FormatFixed(lat.p50_us, 1)
+            << " p95_us=" << FormatFixed(lat.p95_us, 1)
+            << " p99_us=" << FormatFixed(lat.p99_us, 1)
+            << " mean_us=" << FormatFixed(lat.mean_us, 1)
+            << " max_us=" << FormatFixed(lat.max_us, 1)
+            << " fused_hops=" << fused_hops
+            << " write_syscalls=" << write_syscalls
+            << " point_plan_execs=" << total_point_plan_execs
+            << " mdl_cache_hits=" << total_mdl_cache_hits
+            << " cache_invalidations=" << total_cache_invalidations
+            << " staging_ddl_cycles=" << ddl_cycles
+            << " auto_analyze_ticks=" << aa_ticks
+            << " ddl_epoch_delta=" << (final_ddl_epoch - initial_ddl_epoch)
+            << " idle_query_bytes=" << db->memory_pool()->QueryCurrentBytes()
+            << std::endl;
+
+  ::testing::Test::RecordProperty("wire_ops",
+                                  static_cast<int>(total_wire_ops));
+  ::testing::Test::RecordProperty("wire_ops_per_sec",
+                                  FormatFixed(ops_per_sec, 1));
+  ::testing::Test::RecordProperty("wire_p50_us", FormatFixed(lat.p50_us, 1));
+  ::testing::Test::RecordProperty("wire_p95_us", FormatFixed(lat.p95_us, 1));
+  ::testing::Test::RecordProperty("wire_p99_us", FormatFixed(lat.p99_us, 1));
+  ::testing::Test::RecordProperty("wire_fused_hops",
+                                  static_cast<int>(fused_hops));
+  ::testing::Test::RecordProperty("wire_write_syscalls",
+                                  static_cast<int>(write_syscalls));
+  ::testing::Test::RecordProperty("embed_point_plan_execs",
+                                  static_cast<int>(total_point_plan_execs));
+  ::testing::Test::RecordProperty("embed_mdl_cache_hits",
+                                  static_cast<int>(total_mdl_cache_hits));
+  ::testing::Test::RecordProperty("embed_cache_invalidations",
+                                  static_cast<int>(total_cache_invalidations));
+  ::testing::Test::RecordProperty("staging_ddl_cycles",
+                                  static_cast<int>(ddl_cycles));
+  ::testing::Test::RecordProperty("auto_analyze_ticks",
+                                  static_cast<int>(aa_ticks));
 }
 
 }  // namespace

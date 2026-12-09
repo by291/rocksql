@@ -1,7 +1,7 @@
 # Phase 8 Stage 8.3 Design Spec: OLTP `PointExecutor` Fast Path, Wire Buffering & Per-Table PlanCache
 
 - **Date**: 2026-12-09
-- **Status**: Draft (Pending Review & Approval)
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-08-phase8-htap-dual-engine-roadmap.md](2026-12-08-phase8-htap-dual-engine-roadmap.md)
 - **Targets**: `D3` (eliminate OLTP per-query CPU, memory-allocation, redundant `DB::Get`, plan-cache invalidation, and wire-syscall overhead without introducing duplicate DML execution paths)
 - **Predecessor**: Stage 8.2 (`92c35ac`)
