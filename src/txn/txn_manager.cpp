@@ -702,6 +702,7 @@ Status TxnManager::StageAndValidateTxnWrites(
     const std::unordered_map<uint32_t, uint64_t>* in_flight_table_write_ts,
     const TxnDdlJournal* ddl_journal,
     const std::unordered_set<uint32_t>* suppress_auto_analyze_tids,
+    const std::unordered_set<uint32_t>* suppress_change_capture_tids,
     bool track_ssi, bool capture_changes, StagedTxnWrites* out) const {
   assert(out != nullptr);
   *out = StagedTxnWrites{};
@@ -1038,33 +1039,43 @@ Status TxnManager::StageAndValidateTxnWrites(
           }
         }
 
-        if (capture_changes && change_stream_ != nullptr &&
-            change_stream_->IsTableSubscribed(*tid)) {
-          if (!out->change_events_oversized) {
-            ChangeEvent ev;
-            ev.table_id = *tid;
-            ev.commit_ts = candidate_ts;
-            ev.op =
-                item.write_entry.is_delete ? ChangeOp::DELETE : ChangeOp::PUT;
-            ev.logical_pk.assign(item.logical_key.data() + 6,
-                                 item.logical_key.size() - 6);
-            if (!item.write_entry.is_delete) {
-              ev.row_payload = item.write_entry.value;
-            }
+        // Full-table DDL rewrites (`eff.mark_rewritten`) rebuild any attached
+        // columnar replica directly from snapshot post-commit, so skip BOTH
+        // `ChangeEvent` capture and `has_uncaptured_table_writes` to prevent
+        // bulk rewrites from overflowing the bounded `ChangeStream` ring or
+        // triggering spurious `RESYNC_REQUIRED` on concurrent subscribers.
+        const bool suppress_change_capture =
+            suppress_change_capture_tids != nullptr &&
+            suppress_change_capture_tids->contains(*tid);
+        if (!suppress_change_capture) {
+          if (capture_changes && change_stream_ != nullptr &&
+              change_stream_->IsTableSubscribed(*tid)) {
+            if (!out->change_events_oversized) {
+              ChangeEvent ev;
+              ev.table_id = *tid;
+              ev.commit_ts = candidate_ts;
+              ev.op =
+                  item.write_entry.is_delete ? ChangeOp::DELETE : ChangeOp::PUT;
+              ev.logical_pk.assign(item.logical_key.data() + 6,
+                                   item.logical_key.size() - 6);
+              if (!item.write_entry.is_delete) {
+                ev.row_payload = item.write_entry.value;
+              }
 
-            const size_t ev_bytes = ChangeStream::EstimateEventBytes(ev);
-            if (out->change_approx_bytes + ev_bytes > max_change_ring_bytes) {
-              out->change_events_oversized = true;
-              out->change_events.clear();
-              out->change_events.shrink_to_fit();
-              out->change_approx_bytes = 0;
-            } else {
-              out->change_approx_bytes += ev_bytes;
-              out->change_events.push_back(std::move(ev));
+              const size_t ev_bytes = ChangeStream::EstimateEventBytes(ev);
+              if (out->change_approx_bytes + ev_bytes > max_change_ring_bytes) {
+                out->change_events_oversized = true;
+                out->change_events.clear();
+                out->change_events.shrink_to_fit();
+                out->change_approx_bytes = 0;
+              } else {
+                out->change_approx_bytes += ev_bytes;
+                out->change_events.push_back(std::move(ev));
+              }
             }
+          } else {
+            out->has_uncaptured_table_writes = true;
           }
-        } else {
-          out->has_uncaptured_table_writes = true;
         }
       }
 
@@ -1337,7 +1348,8 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
         *r->txn, candidate_ts, base_ts, &merged_batch,
         track_in_batch ? &in_batch_writes : nullptr,
         &in_flight_table_ts_snapshot, /*ddl_journal=*/nullptr,
-        /*suppress_auto_analyze_tids=*/nullptr, track_ssi,
+        /*suppress_auto_analyze_tids=*/nullptr,
+        /*suppress_change_capture_tids=*/nullptr, track_ssi,
         capture_changes && !batch_change_oversized, &staged);
     if (!stage_st.ok()) {
       r->status = std::move(stage_st);
@@ -2064,7 +2076,8 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
           *txn, commit_ts, base_ts, /*batch=*/nullptr,
           /*in_batch_writes=*/nullptr, /*in_flight_table_write_ts=*/nullptr,
           /*ddl_journal=*/nullptr, /*suppress_auto_analyze_tids=*/nullptr,
-          track_ssi, capture_changes, &staged);
+          /*suppress_change_capture_tids=*/nullptr, track_ssi, capture_changes,
+          &staged);
       !stage_st.ok()) {
     ReleaseOrHandoffLeader();
     return stage_st;
@@ -2319,9 +2332,13 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
 
   std::unordered_set<uint32_t> suppress_auto_analyze_tids =
       dropped_committed_table_ids;
+  std::unordered_set<uint32_t> suppress_change_capture_tids;
   for (const auto& [tid, eff] : table_effects) {
     if (eff.clear_stats && !eff.mark_rewritten) {
       suppress_auto_analyze_tids.insert(tid);
+    }
+    if (eff.mark_rewritten) {
+      suppress_change_capture_tids.insert(tid);
     }
   }
 
@@ -2336,8 +2353,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   Status stage_st = StageAndValidateTxnWrites(
       *txn, commit_ts, current_ts, use_chunked_stream ? nullptr : &batch,
       /*in_batch_writes=*/nullptr, /*in_flight_table_write_ts=*/nullptr,
-      &journal, &suppress_auto_analyze_tids, track_ssi, capture_changes,
-      &staged);
+      &journal, &suppress_auto_analyze_tids, &suppress_change_capture_tids,
+      track_ssi, capture_changes, &staged);
   if (!stage_st.ok()) {
     ReleaseOrHandoffLeader();
     return stage_st;

@@ -248,6 +248,26 @@ class Transaction {
     return write_buffer_.CommittedCount();
   }
 
+  // Returns true iff `write_buffer_` holds at least one committed-statement
+  // non-`0x03` data or index mutation (`live_committed_count_ >
+  // committed_meta_write_count_`), returning `false` for read-only and
+  // `0x03`-only DDL transactions.
+  [[nodiscard]] bool HasCommittedDataWrites() const noexcept {
+    return write_buffer_.HasCommittedDataWrites();
+  }
+
+  // Opens a forward-only iterator over this transaction's committed-statement
+  // mutations across BOTH `committed_mem_` and `committed_spill_` in
+  // `[start_key, end_key)` (empty `end_key` denotes unbounded). Strictly
+  // excludes in-flight `stmt_` writes to preserve Halloween immunity.
+  [[nodiscard]] std::unique_ptr<TxnWriteBuffer::CommittedIterator>
+  NewCommittedDataIterator(std::string_view start_key,
+                           std::string_view end_key) const {
+    return std::make_unique<TxnWriteBuffer::CommittedIterator>(
+        write_buffer_.NewCommittedIterator(start_key, end_key,
+                                           ScanDirection::FORWARD));
+  }
+
   // Returns true iff the current active statement has buffered mutations that
   // have not yet been promoted by `CommitStatement()`.
   [[nodiscard]] bool has_uncommitted_statement_writes() const noexcept {

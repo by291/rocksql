@@ -323,6 +323,7 @@ class TxnManager {
       const std::unordered_map<uint32_t, uint64_t>* in_flight_table_write_ts,
       const TxnDdlJournal* ddl_journal,
       const std::unordered_set<uint32_t>* suppress_auto_analyze_tids,
+      const std::unordered_set<uint32_t>* suppress_change_capture_tids,
       bool track_ssi, bool capture_changes, StagedTxnWrites* out) const;
 
   [[nodiscard]] Status ExecuteDmlGroupBatch(CommitRequest* leader_req);

@@ -36,6 +36,7 @@
 #include <rocksdb/slice_transform.h>
 #include <rocksdb/statistics.h>
 #include <rocksdb/table.h>
+#include <rocksdb/utilities/types_util.h>
 #include <rocksdb/write_batch.h>
 #include <rocksdb/write_buffer_manager.h>
 
@@ -1933,6 +1934,140 @@ Status RocksEngine::BatchHasPutInTimestampRange(
     }
 
     run_start = run_end;
+  }
+
+  return Status::Ok();
+}
+
+Status RocksEngine::ForEachRawDataDeltaInRange(
+    std::string_view start_key, std::string_view end_key, uint64_t min_ts,
+    uint64_t max_ts,
+    const std::function<Status(std::string_view logical_key, uint64_t commit_ts,
+                               bool is_delete, std::string_view value)>& cb)
+    const {
+  if (!cb) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::ForEachRawDataDeltaInRange called with null callback");
+  }
+  if (min_ts > max_ts) {
+    return Status::Ok();
+  }
+  if (!end_key.empty() && start_key >= end_key) {
+    return Status::Ok();
+  }
+
+  // Reject windows predating `full_history_ts_low` cleanly rather than
+  // silently skipping GC-purged delta versions.
+  const uint64_t ts_low = FullHistoryTsLow();
+  if (min_ts < ts_low) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::ForEachRawDataDeltaInRange min_ts ({}) predates "
+        "full_history_ts_low ({})",
+        min_ts, ts_low);
+  }
+
+  std::string min_ts_buf;
+  std::string max_ts_buf;
+  rocksdb::EncodeU64Ts(min_ts, &min_ts_buf);
+  rocksdb::EncodeU64Ts(max_ts, &max_ts_buf);
+  const rocksdb::Slice min_ts_slice(min_ts_buf);
+  const rocksdb::Slice max_ts_slice(max_ts_buf);
+
+  std::string upper_bound_buf;
+  rocksdb::Slice upper_bound_slice;
+
+  rocksdb::ReadOptions read_opts;
+  read_opts.timestamp = &max_ts_slice;
+  read_opts.iter_start_ts = &min_ts_slice;
+  read_opts.fill_cache = false;
+  read_opts.total_order_seek = true;
+  if (!end_key.empty()) {
+    upper_bound_buf.assign(end_key.data(), end_key.size());
+    upper_bound_slice = rocksdb::Slice(upper_bound_buf);
+    read_opts.iterate_upper_bound = &upper_bound_slice;
+  }
+
+  std::unique_ptr<rocksdb::Iterator> iter(
+      impl_->db->NewIterator(read_opts, impl_->cf_data));
+  if (!iter) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::ForEachRawDataDeltaInRange failed to allocate iterator");
+  }
+
+  const rocksdb::Comparator* cmp = impl_->cf_data->GetComparator();
+  if (start_key.empty()) {
+    iter->SeekToFirst();
+  } else {
+    iter->Seek(rocksdb::Slice(start_key.data(), start_key.size()));
+  }
+
+  std::string last_logical_key;
+  bool has_last_key = false;
+
+  for (; iter->Valid(); iter->Next()) {
+    rocksdb::ParsedEntryInfo parsed;
+    const rocksdb::Status parse_st =
+        rocksdb::ParseEntry(iter->key(), cmp, &parsed);
+    if (!parse_st.ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::ForEachRawDataDeltaInRange ParseEntry failed: " +
+              parse_st.ToString());
+    }
+
+    const std::string_view logical_key(parsed.user_key.data(),
+                                       parsed.user_key.size());
+    if (!end_key.empty() && logical_key >= end_key) {
+      break;
+    }
+
+    const bool is_put = (parsed.type == rocksdb::EntryType::kEntryPut);
+    const bool is_delete =
+        (parsed.type == rocksdb::EntryType::kEntryDeleteWithTimestamp);
+    if (!is_put && !is_delete) {
+      continue;
+    }
+
+    uint64_t commit_ts = 0;
+    if (!rocksdb::DecodeU64Ts(parsed.timestamp, &commit_ts).ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::ForEachRawDataDeltaInRange failed to decode UDT "
+          "timestamp");
+    }
+    if (commit_ts < min_ts || commit_ts > max_ts) {
+      continue;
+    }
+
+    // `BytewiseComparatorWithU64Ts` returns versions of each `logical_key` in
+    // strictly descending timestamp order; emit strictly the FIRST (newest)
+    // entry per distinct `logical_key` and skip older shadowed versions.
+    if (has_last_key && logical_key == last_logical_key) {
+      continue;
+    }
+    last_logical_key.assign(logical_key.data(), logical_key.size());
+    has_last_key = true;
+
+    std::string_view val_view;
+    if (!is_delete) {
+      const rocksdb::Slice val_slice = iter->value();
+      val_view = std::string_view(val_slice.data(), val_slice.size());
+    }
+
+    if (Status cb_st = cb(logical_key, commit_ts, is_delete, val_view);
+        !cb_st.ok()) {
+      return cb_st;
+    }
+  }
+
+  if (!iter->status().ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::ForEachRawDataDeltaInRange iteration failed: " +
+            iter->status().ToString());
   }
 
   return Status::Ok();

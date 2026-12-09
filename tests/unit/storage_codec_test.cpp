@@ -1720,3 +1720,156 @@ TEST(StorageCodecTest,
   eng.reset();
   std::filesystem::remove_all(tmp);
 }
+
+TEST(RocksEngineTest, ForEachRawDataDeltaInRangeNewestPutAndTombstoneFiltering) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   "rocksql_for_each_raw_data_delta_test";
+  std::filesystem::remove_all(tmp);
+
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  constexpr uint32_t kTidA = 10;
+  constexpr uint32_t kTidB = 20;
+  const std::string k1 = KeyCodec::EncodeTableLogicalKey(
+      kTidA, std::vector<Value>{Value::MakeInt4(1)});
+  const std::string k2 = KeyCodec::EncodeTableLogicalKey(
+      kTidA, std::vector<Value>{Value::MakeInt4(2)});
+  const std::string k3 = KeyCodec::EncodeTableLogicalKey(
+      kTidA, std::vector<Value>{Value::MakeInt4(3)});
+  const std::string k4 = KeyCodec::EncodeTableLogicalKey(
+      kTidA, std::vector<Value>{Value::MakeInt4(4)});
+  const std::string kb = KeyCodec::EncodeTableLogicalKey(
+      kTidB, std::vector<Value>{Value::MakeInt4(1)});
+
+  auto write_put = [&](const std::string& key, uint64_t ts,
+                       std::string_view val) {
+    StorageWriteBatch b = eng->NewWriteBatch();
+    b.PutUdt(key, ts, val);
+    ASSERT_TRUE(eng->WriteBatch(&b, /*sync_wal=*/false).ok());
+  };
+  auto write_del = [&](const std::string& key, uint64_t ts) {
+    StorageWriteBatch b = eng->NewWriteBatch();
+    b.DeleteUdt(key, ts);
+    ASSERT_TRUE(eng->WriteBatch(&b, /*sync_wal=*/false).ok());
+  };
+
+  // Multi-version history across `k1..k4` (table 10) and `kb` (table 20):
+  //   k1: Put@2("v1_2"), Put@4("v1_4"), Put@6("v1_6")
+  //   k2: Put@2("v2_2"), Put@4("v2_4"), Delete@6
+  //   k3: Put@1("v3_1")             (strictly below [3, 7])
+  //   k4: Put@8("v4_8")             (strictly above [3, 7])
+  //   kb: Put@5("other_table")      (outside table 10 range)
+  write_put(k3, 1, "v3_1");
+  write_put(k1, 2, "v1_2");
+  write_put(k2, 2, "v2_2");
+  write_put(k1, 4, "v1_4");
+  write_put(k2, 4, "v2_4");
+  write_put(kb, 5, "other_table");
+  write_put(k1, 6, "v1_6");
+  write_del(k2, 6);
+  write_put(k4, 8, "v4_8");
+
+  struct DeltaRec {
+    std::string key;
+    uint64_t ts = 0;
+    bool is_delete = false;
+    std::string value;
+  };
+
+  const std::string pfx_a = KeyCodec::EncodeTablePrefix(kTidA);
+  const std::string end_a = KeyCodec::PrefixUpperBound(pfx_a);
+
+  auto collect = [&](uint64_t min_ts, uint64_t max_ts) {
+    std::vector<DeltaRec> out;
+    Status st = eng->ForEachRawDataDeltaInRange(
+        pfx_a, end_a, min_ts, max_ts,
+        [&](std::string_view lk, uint64_t ts, bool is_del,
+            std::string_view val) -> Status {
+          out.push_back(DeltaRec{
+              std::string(lk),
+              ts,
+              is_del,
+              std::string(val),
+          });
+          return Status::Ok();
+        });
+    EXPECT_TRUE(st.ok()) << st.message();
+    return out;
+  };
+
+  // 1. Window [3, 7]: strictly newest entry per key — `k1` Put@6 (skipping
+  //    shadowed Put@4) and `k2` Delete@6 (skipping shadowed Put@4); `k3`, `k4`,
+  //    and table 20 `kb` excluded.
+  {
+    const auto recs = collect(3, 7);
+    ASSERT_EQ(recs.size(), 2u);
+    EXPECT_EQ(recs[0].key, k1);
+    EXPECT_EQ(recs[0].ts, 6u);
+    EXPECT_FALSE(recs[0].is_delete);
+    EXPECT_EQ(recs[0].value, "v1_6");
+
+    EXPECT_EQ(recs[1].key, k2);
+    EXPECT_EQ(recs[1].ts, 6u);
+    EXPECT_TRUE(recs[1].is_delete);
+    EXPECT_TRUE(recs[1].value.empty());
+  }
+
+  // 2. Window [3, 5]: excludes ts=6 updates/tombstones and ts=2 older puts,
+  //    surfacing `k1` Put@4 and `k2` Put@4 cleanly.
+  {
+    const auto recs = collect(3, 5);
+    ASSERT_EQ(recs.size(), 2u);
+    EXPECT_EQ(recs[0].key, k1);
+    EXPECT_EQ(recs[0].ts, 4u);
+    EXPECT_FALSE(recs[0].is_delete);
+    EXPECT_EQ(recs[0].value, "v1_4");
+
+    EXPECT_EQ(recs[1].key, k2);
+    EXPECT_EQ(recs[1].ts, 4u);
+    EXPECT_FALSE(recs[1].is_delete);
+    EXPECT_EQ(recs[1].value, "v2_4");
+  }
+
+  // 3. Inverted window (`min_ts > max_ts`): immediate OK with 0 callbacks.
+  {
+    size_t calls = 0;
+    Status st = eng->ForEachRawDataDeltaInRange(
+        pfx_a, end_a, /*min_ts=*/10, /*max_ts=*/5,
+        [&](std::string_view, uint64_t, bool, std::string_view) -> Status {
+          ++calls;
+          return Status::Ok();
+        });
+    EXPECT_TRUE(st.ok()) << st.message();
+    EXPECT_EQ(calls, 0u);
+  }
+
+  // 4. Callback error stops iteration immediately and propagates status.
+  {
+    size_t calls = 0;
+    Status st = eng->ForEachRawDataDeltaInRange(
+        pfx_a, end_a, /*min_ts=*/1, /*max_ts=*/8,
+        [&](std::string_view, uint64_t, bool, std::string_view) -> Status {
+          ++calls;
+          return Status::Error(SqlState::QUERY_CANCELED, "stop early");
+        });
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+    EXPECT_EQ(calls, 1u);
+  }
+
+  // 5. Window predating `full_history_ts_low` fails cleanly with error rather
+  //    than silently skipping GC-purged deltas.
+  ASSERT_TRUE(eng->AdvanceFullHistoryTsLow(5).ok());
+  {
+    Status st = eng->ForEachRawDataDeltaInRange(
+        pfx_a, end_a, /*min_ts=*/3, /*max_ts=*/8,
+        [](std::string_view, uint64_t, bool, std::string_view) -> Status {
+          return Status::Ok();
+        });
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  eng.reset();
+  std::filesystem::remove_all(tmp);
+}

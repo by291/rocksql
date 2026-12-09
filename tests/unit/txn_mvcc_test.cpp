@@ -28,6 +28,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/txn_commit_participant.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -3601,6 +3602,245 @@ TEST(TxnMvccTest, TombstoneHeavyTxnIteratorAndPrefixScanHonorCancellation) {
 
     activity.EndStatementExecution();
     mgr.Abort(txn.get());
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest, HasCommittedDataWritesAndCommittedDataIteratorSpillAndHalloween) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   "rocksql_txn_committed_data_iter_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  TxnBufferConfig buf_cfg;
+  buf_cfg.spill_bytes = 1024;
+  buf_cfg.max_write_bytes = 4ULL * 1024ULL * 1024ULL;
+  buf_cfg.spill_dir = (tmp / "spill").string();
+
+  TxnManager mgr(eng.get(), /*sync_wal=*/false, GroupCommitConfig{}, buf_cfg);
+  auto txn = mgr.Begin();
+
+  // 1. Fresh transaction has neither meta writes nor data writes.
+  EXPECT_FALSE(txn->HasMetaWrites());
+  EXPECT_FALSE(txn->HasCommittedDataWrites());
+
+  // 2. `0x03`-only DDL transaction (`ApplyMetaPut`): `HasMetaWrites()` is true
+  //    and `write_count() == 1`, while `HasCommittedDataWrites()` MUST remain
+  //    `false` so pure DDL transactions do not trigger RYOW data scans.
+  ASSERT_TRUE(
+      txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(1), "meta_v1").ok());
+  EXPECT_TRUE(txn->HasMetaWrites());
+  EXPECT_EQ(txn->write_count(), 1u);
+  EXPECT_FALSE(txn->HasCommittedDataWrites());
+
+  // 3. Push a savepoint, stage in-flight `stmt_` data writes (before
+  //    `CommitStatement()`): `HasCommittedDataWrites()` stays `false` and
+  //    `NewCommittedDataIterator` MUST NOT expose `stmt_` writes (Halloween
+  //    immunity).
+  txn->Savepoint("sp_data");
+  const std::string big_val = RowCodec::EncodeLiveRow(
+      1, std::vector<Value>{Value::MakeText(std::string(200, 'X'))});
+  for (int i = 1; i <= 25; ++i) {
+    ASSERT_TRUE(
+        txn->BufferPut(MakeRowKey(1, i), big_val, WriteIntent::INSERT).ok());
+  }
+  EXPECT_FALSE(txn->HasCommittedDataWrites());
+  {
+    const std::string pfx = KeyCodec::EncodeTablePrefix(1);
+    const std::string end = KeyCodec::PrefixUpperBound(pfx);
+    auto it = txn->NewCommittedDataIterator(pfx, end);
+    ASSERT_NE(it, nullptr);
+    EXPECT_FALSE(it->Valid());
+    EXPECT_TRUE(it->status().ok());
+  }
+
+  // 4. Promote statement 1 -> spills into `committed_spill_`; then stage and
+  //    commit statement 2 deleting key 5 and updating key 10 in `committed_mem_`
+  //    plus an uncommitted in-flight statement 3 writing key 99.
+  ASSERT_TRUE(txn->CommitStatement().ok());
+  EXPECT_TRUE(txn->HasCommittedDataWrites());
+  EXPECT_TRUE(txn->write_buffer_stats().has_spilled);
+
+  const std::string updated_v10 = MakeRowValue(1010);
+  ASSERT_TRUE(txn->BufferDelete(MakeRowKey(1, 5)).ok());
+  ASSERT_TRUE(
+      txn->BufferPut(MakeRowKey(1, 10), updated_v10,
+                     WriteIntent::UPDATE_OR_DELETE)
+          .ok());
+  ASSERT_TRUE(txn->CommitStatement().ok());
+
+  // In-flight statement 3 (must stay hidden from `NewCommittedDataIterator`).
+  ASSERT_TRUE(
+      txn->BufferPut(MakeRowKey(1, 99), MakeRowValue(99), WriteIntent::INSERT)
+          .ok());
+
+  {
+    const std::string pfx = KeyCodec::EncodeTablePrefix(1);
+    const std::string end = KeyCodec::PrefixUpperBound(pfx);
+    auto it = txn->NewCommittedDataIterator(pfx, end);
+    ASSERT_NE(it, nullptr);
+
+    size_t seen = 0;
+    bool saw_k5_delete = false;
+    bool saw_k10_updated = false;
+    bool saw_k99_stmt = false;
+    for (; it->Valid(); it->Next()) {
+      ++seen;
+      const std::string_view k = it->Key();
+      const WriteEntry& e = it->Entry();
+      if (k == MakeRowKey(1, 5)) {
+        saw_k5_delete = e.is_delete;
+      } else if (k == MakeRowKey(1, 10)) {
+        saw_k10_updated = (!e.is_delete && e.value == updated_v10);
+      } else if (k == MakeRowKey(1, 99)) {
+        saw_k99_stmt = true;
+      }
+    }
+    EXPECT_TRUE(it->status().ok()) << it->status().message();
+    EXPECT_EQ(seen, 25u);
+    EXPECT_TRUE(saw_k5_delete);
+    EXPECT_TRUE(saw_k10_updated);
+    EXPECT_FALSE(saw_k99_stmt);
+  }
+
+  // 5. Roll back to `sp_data`: discards all 25 data writes (writing `ERASED`
+  //    markers over spilled runs) while preserving the `0x03` meta write.
+  //    `HasCommittedDataWrites()` returns `false` and `NewCommittedDataIterator`
+  //    yields 0 entries!
+  ASSERT_TRUE(txn->RollbackToSavepoint("sp_data").ok());
+  EXPECT_TRUE(txn->HasMetaWrites());
+  EXPECT_FALSE(txn->HasCommittedDataWrites());
+  {
+    const std::string pfx = KeyCodec::EncodeTablePrefix(1);
+    const std::string end = KeyCodec::PrefixUpperBound(pfx);
+    auto it = txn->NewCommittedDataIterator(pfx, end);
+    ASSERT_NE(it, nullptr);
+    EXPECT_FALSE(it->Valid());
+    EXPECT_TRUE(it->status().ok());
+  }
+
+  mgr.Abort(txn.get());
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest, SuppressChangeCaptureOnFullTableRewrite) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   "rocksql_txn_suppress_rewrite_change_capture_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  // Minimal `TxnCommitParticipant` invoking `write_and_publish_fn` directly so
+  // `TxnManager::Commit()` exercises `ExecuteBarrierDdlCommit` without pulling
+  // `rocksql_catalog` into `rocksql_storage_txn_tests`.
+  class MinimalDdlParticipant final : public TxnCommitParticipant {
+   public:
+    Status ValidateStageAndCommitDdl(
+        uint64_t /*txn_id*/, uint64_t /*base_read_ts*/,
+        bool /*is_snapshot_isolated*/, uint64_t effective_commit_ts,
+        const std::vector<StagedMetaWrite>& meta_writes,
+        const TxnDdlJournal& /*ddl_journal*/, StorageWriteBatch* batch,
+        bool* has_surviving_ddl_writes_out,
+        const std::function<Status(bool)>& write_and_publish_fn) override {
+      for (const StagedMetaWrite& mw : meta_writes) {
+        if (mw.is_delete) {
+          batch->DeleteUdt(mw.key, effective_commit_ts);
+        } else {
+          batch->PutUdt(mw.key, effective_commit_ts, mw.value);
+        }
+      }
+      *has_surviving_ddl_writes_out = !meta_writes.empty();
+      return write_and_publish_fn(*has_surviving_ddl_writes_out);
+    }
+  };
+  MinimalDdlParticipant participant;
+
+  constexpr uint32_t kRewrittenTid = 7;
+  constexpr uint32_t kNormalTid = 8;
+
+  // Subscribe BEFORE the rewrite transaction commits.
+  auto sub_before = mgr.change_stream()->Subscribe({kRewrittenTid, kNormalTid});
+
+  // Pause after Stage 1 (right before `WriteBatch`) so a second subscriber
+  // attaches mid-commit (`SubscriptionEpoch` changes between Stage 1 and
+  // Stage 3) to verify `has_uncaptured_table_writes` is ALSO suppressed for
+  // full-table rewrites!
+  std::optional<ChangeStream::Subscription> sub_mid;
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t) -> Status {
+    if (!sub_mid.has_value()) {
+      sub_mid.emplace(mgr.change_stream()->Subscribe({kRewrittenTid}));
+    }
+    return Status::Ok();
+  });
+
+  {
+    auto ddl_txn = mgr.Begin();
+    ASSERT_TRUE(
+        ddl_txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(kRewrittenTid),
+                              "rewritten_meta")
+            .ok());
+    for (int i = 1; i <= 20; ++i) {
+      ASSERT_TRUE(ddl_txn
+                      ->BufferPut(MakeRowKey(kRewrittenTid, i), MakeRowValue(i),
+                                  WriteIntent::INSERT)
+                      .ok());
+    }
+    ASSERT_TRUE(ddl_txn->CommitStatement().ok());
+    ddl_txn->ddl_journal().RecordTableWriteEffect(
+        kRewrittenTid, /*clear_stats=*/true, /*mark_rewritten=*/true);
+
+    Status st = mgr.Commit(ddl_txn.get(), &participant);
+    ASSERT_TRUE(st.ok()) << st.message();
+  }
+  mgr.SetBeforeWriteBatchHookForTest(nullptr);
+
+  // Neither `sub_before` nor `sub_mid` should receive any rewritten row events
+  // OR a spurious `RESYNC_REQUIRED`.
+  {
+    std::vector<ChangeBatch> batches;
+    EXPECT_EQ(mgr.change_stream()->Poll(&sub_before, /*timeout_ms=*/0, &batches),
+              ChangePollStatus::TIMEOUT);
+    EXPECT_TRUE(batches.empty());
+  }
+  ASSERT_TRUE(sub_mid.has_value());
+  {
+    std::vector<ChangeBatch> batches;
+    EXPECT_EQ(mgr.change_stream()->Poll(&(*sub_mid), /*timeout_ms=*/0, &batches),
+              ChangePollStatus::TIMEOUT);
+    EXPECT_TRUE(batches.empty());
+  }
+
+  // Subsequent normal DML on `kNormalTid` and `kRewrittenTid` still streams
+  // cleanly to both subscribers.
+  {
+    auto dml = mgr.Begin();
+    ASSERT_TRUE(
+        dml->BufferPut(MakeRowKey(kNormalTid, 1), MakeRowValue(101),
+                       WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(
+        dml->BufferPut(MakeRowKey(kRewrittenTid, 99), MakeRowValue(99),
+                       WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(dml->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(dml.get()).ok());
+  }
+
+  {
+    std::vector<ChangeBatch> batches;
+    ASSERT_EQ(mgr.change_stream()->Poll(&sub_before, /*timeout_ms=*/0, &batches),
+              ChangePollStatus::OK);
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_EQ(batches[0].events.size(), 2u);
+  }
+  {
+    std::vector<ChangeBatch> batches;
+    ASSERT_EQ(mgr.change_stream()->Poll(&(*sub_mid), /*timeout_ms=*/0, &batches),
+              ChangePollStatus::OK);
+    ASSERT_EQ(batches.size(), 1u);
+    ASSERT_EQ(batches[0].events.size(), 1u);
+    EXPECT_EQ(batches[0].events[0].table_id, kRewrittenTid);
   }
 
   std::filesystem::remove_all(tmp);

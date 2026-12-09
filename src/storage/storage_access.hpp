@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -154,6 +155,21 @@ class StorageAccess {
   [[nodiscard]] virtual TableSamplePlan PlanTableSampleRanges(
       uint32_t storage_id, size_t target_buckets,
       uint64_t min_bytes_for_sampling) const = 0;
+
+  // Streams committed `cf_data` writes (puts and deletion tombstones) whose
+  // logical key lies in `[start_key, end_key)` (empty `end_key` denotes
+  // unbounded) and whose UDT commit timestamp lies in `[min_ts, max_ts]`.
+  //
+  // Invokes `cb(logical_key, commit_ts, is_delete, value)` strictly once per
+  // distinct `logical_key` for its FIRST (newest) entry in `[min_ts, max_ts]`
+  // (skipping older shadowed versions in that window). Returns `Status::Ok()`
+  // immediately when `min_ts > max_ts`.
+  [[nodiscard]] virtual Status ForEachRawDataDeltaInRange(
+      std::string_view start_key, std::string_view end_key, uint64_t min_ts,
+      uint64_t max_ts,
+      const std::function<Status(std::string_view logical_key,
+                                 uint64_t commit_ts, bool is_delete,
+                                 std::string_view value)>& cb) const = 0;
 
   // Signals that DDL committed range-delete tombstones so background GC wakes
   // on its next tick to reclaim dropped key ranges.

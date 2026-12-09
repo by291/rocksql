@@ -180,6 +180,8 @@ class TxnWriteBuffer {
     Status status_{};
   };
 
+  using CommittedIterator = Iterator;
+
   // O(1)-RAM streaming forward iterator over effective local mutations
   // (`stmt_mem_` > `stmt_spill_` > `committed_`) in ascending logical-key order
   // across `[start_key, end_key)`. Includes deletion tombstones so callers
@@ -264,6 +266,13 @@ class TxnWriteBuffer {
   // `stmt_`.
   [[nodiscard]] bool HasMetaWrites() const noexcept {
     return committed_meta_write_count_ > 0 || stmt_has_meta_writes_;
+  }
+
+  // True iff `committed_` contains at least one non-`0x03` data or index
+  // mutation (`0x01`/`0x02`), returning `false` for pure DDL transactions
+  // whose only committed writes are `0x03` catalog metadata keys.
+  [[nodiscard]] bool HasCommittedDataWrites() const noexcept {
+    return live_committed_count_ > committed_meta_write_count_;
   }
 
   // Monotonically incremented whenever any `0x03` metadata key is written,

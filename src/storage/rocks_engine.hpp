@@ -306,6 +306,17 @@ class RocksEngine final : public StorageAccess {
       std::span<const uint64_t> start_ts_per_key, uint64_t end_ts,
       std::vector<bool>* has_put_out) const;
 
+  // Streams committed `cf_data` writes (puts and UDT deletion tombstones) in
+  // `[start_key, end_key)` with commit timestamp in `[min_ts, max_ts]`,
+  // invoking `cb` strictly on the FIRST (newest) version per distinct
+  // `logical_key`. Used by Zero-WAL columnar replica recovery and tail catch-up.
+  [[nodiscard]] Status ForEachRawDataDeltaInRange(
+      std::string_view start_key, std::string_view end_key, uint64_t min_ts,
+      uint64_t max_ts,
+      const std::function<Status(std::string_view logical_key,
+                                 uint64_t commit_ts, bool is_delete,
+                                 std::string_view value)>& cb) const override;
+
   // Opens a RocksDB-free `StorageIterator` over the UDT CF owning
   // `cf_key_hint`, scoped to MVCC snapshot `read_ts` and logical key bounds
   // `[start_key, end_key)` (empty `start_key`/`end_key` denotes unbounded end),
