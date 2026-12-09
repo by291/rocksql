@@ -510,10 +510,11 @@ class AstDependencyCollector {
     deps.tables.reserve(table_ids_.size());
     for (uint32_t tid : table_ids_) {
       // Skip built-in virtual `pg_catalog` tables that have no entry in
-      // `CatalogSnapshot::table_schema_epochs` (`epoch == 0`).
-      const uint64_t epoch = cat_.GetTableSchemaEpoch(tid);
-      if (epoch != 0) {
-        deps.tables.push_back(TableEpochDep{tid, epoch});
+      // `CatalogSnapshot::table_epochs` (`schema_epoch == 0`).
+      const uint64_t schema_epoch = cat_.GetTableSchemaEpoch(tid);
+      if (schema_epoch != 0) {
+        const uint64_t replica_epoch = cat_.GetTableReplicaEpoch(tid);
+        deps.tables.push_back(TableEpochDep{tid, schema_epoch, replica_epoch});
       }
     }
     std::sort(deps.tables.begin(), deps.tables.end(),
@@ -898,7 +899,8 @@ bool PlanCacheManager::ValidateDependencies(const CatalogView& cat,
 
   for (const TableEpochDep& dep : deps->tables) {
     if (dep.schema_epoch == 0 ||
-        cat.GetTableSchemaEpoch(dep.table_id) != dep.schema_epoch) {
+        cat.GetTableSchemaEpoch(dep.table_id) != dep.schema_epoch ||
+        cat.GetTableReplicaEpoch(dep.table_id) != dep.replica_epoch) {
       return false;
     }
   }

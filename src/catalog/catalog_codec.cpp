@@ -526,11 +526,6 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     }
   }
 
-  // Persist storage format explicitly (`0 = ROW_ROCKSDB`, `1 = COLUMNAR_PAX`).
-  // Proto3 default `0` guarantees seamless backward compatibility with older
-  // catalog records that omit tag 18.
-  doc.set_storage_format(static_cast<uint32_t>(entry.storage_format));
-
   // Persist current physical `storage_id` (`0` = identity `table_id`) and any
   // MVCC `storage_history` entries created by O(1) `TRUNCATE TABLE`.
   doc.set_storage_id(entry.storage_id);
@@ -539,6 +534,23 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     g_pb->set_storage_id(gen.storage_id);
     g_pb->set_replaced_commit_ts(gen.replaced_commit_ts);
     g_pb->set_pending_commit_ts_stamp(gen.pending_commit_ts_stamp);
+  }
+
+  // Persist optional native PAX columnar replica configuration (tag 21).
+  if (entry.columnar_replica.has_value()) {
+    const ColumnarReplicaSpec& spec = *entry.columnar_replica;
+    if (spec.replica_id == 0 || spec.row_group_target_rows == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid columnar_replica spec for Protobuf serialization");
+    }
+    pb::ColumnarReplicaSpecPb* r_pb = doc.mutable_columnar_replica();
+    r_pb->set_replica_id(spec.replica_id);
+    r_pb->set_state(static_cast<pb::ColumnarReplicaStatePb>(spec.state));
+    r_pb->set_row_group_target_rows(spec.row_group_target_rows);
+    r_pb->set_compression(
+        static_cast<pb::ColumnarCompressionPb>(spec.compression));
+    r_pb->set_auto_managed(spec.auto_managed);
   }
 
   return SerializeProtoStrict(doc, "TableCatalogEntry");
@@ -580,12 +592,6 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
         SqlState::INTERNAL_ERROR,
         "Catalog: table metadata has zero columns");
   }
-  if (doc.storage_format() >
-      static_cast<uint32_t>(StorageFormat::COLUMNAR_PAX)) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: unsupported storage_format in Protobuf table metadata");
-  }
 
   TableCatalogEntry entry;
   entry.table_id = doc.table_id();
@@ -597,8 +603,43 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       doc.pending_min_compatible_read_ts_stamp();
   entry.pk_constraint_name = doc.pk_constraint_name();
   entry.has_hidden_rowid = doc.has_hidden_rowid();
-  entry.storage_format = static_cast<StorageFormat>(doc.storage_format());
   entry.storage_id = doc.storage_id();
+
+  if (doc.has_columnar_replica()) {
+    const pb::ColumnarReplicaSpecPb& r_pb = doc.columnar_replica();
+    if (r_pb.replica_id() == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_replica has zero replica_id in Protobuf table "
+          "metadata");
+    }
+    if (!pb::ColumnarReplicaStatePb_IsValid(r_pb.state())) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: unsupported columnar_replica state in Protobuf table "
+          "metadata");
+    }
+    if (!pb::ColumnarCompressionPb_IsValid(r_pb.compression())) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: unsupported columnar_replica compression in Protobuf table "
+          "metadata");
+    }
+    if (r_pb.row_group_target_rows() == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_replica has zero row_group_target_rows in "
+          "Protobuf table metadata");
+    }
+
+    ColumnarReplicaSpec spec;
+    spec.replica_id = r_pb.replica_id();
+    spec.state = static_cast<ColumnarReplicaState>(r_pb.state());
+    spec.row_group_target_rows = r_pb.row_group_target_rows();
+    spec.compression = static_cast<ColumnarCompression>(r_pb.compression());
+    spec.auto_managed = r_pb.auto_managed();
+    entry.columnar_replica = spec;
+  }
 
   entry.columns.reserve(static_cast<size_t>(doc.columns_size()));
   std::unordered_set<uint32_t> seen_col_ids;

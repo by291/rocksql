@@ -779,13 +779,18 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
   // 2. Verify `COLUMNAR_PAX` projected-column linear width scaling (including
   //    narrow `< 64B` tables with zero `WidthFactor` cliff), `zone_map_skip_ratio`,
   //    and row-store comparison.
-  auto make_ten_col_table = [](StorageFormat fmt) {
+  auto make_ten_col_table = [](bool with_ready_replica) {
     auto tbl = std::make_shared<TableCatalogEntry>();
     tbl->table_id = 77;
     tbl->schema_name = "public";
     tbl->table_name = "fact";
     tbl->schema_version = 1;
-    tbl->storage_format = fmt;
+    if (with_ready_replica) {
+      tbl->columnar_replica = ColumnarReplicaSpec{
+          .replica_id = 1,
+          .state = ColumnarReplicaState::READY,
+      };
+    }
     for (uint32_t i = 0; i < 10; ++i) {
       tbl->columns.push_back(
           ColumnDef{i, "c" + std::to_string(i), LogicalType{TypeId::INT4},
@@ -795,8 +800,8 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
     return tbl;
   };
 
-  auto row_tbl = make_ten_col_table(StorageFormat::ROW_ROCKSDB);
-  auto col_tbl = make_ten_col_table(StorageFormat::COLUMNAR_PAX);
+  auto row_tbl = make_ten_col_table(/*with_ready_replica=*/false);
+  auto col_tbl = make_ten_col_table(/*with_ready_replica=*/true);
 
   // Empty projection floors at 4.0B; 1 INT4 col = 4.0B; 10 INT4 cols = 40.0B.
   EXPECT_DOUBLE_EQ(
@@ -809,14 +814,17 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
       40.0);
 
   const StorageAccessPath row_1col = CostModel::BuildSeqScanAccessPath(
-      *row_tbl, {0}, 100000.0, nullptr);
+      *row_tbl, {0}, 100000.0, nullptr, /*supports_parallel=*/true,
+      /*zone_map_skip_ratio=*/0.0, StorageFormat::ROW_ROCKSDB);
   const StorageAccessPath col_1col = CostModel::BuildSeqScanAccessPath(
-      *col_tbl, {0}, 100000.0, nullptr);
+      *col_tbl, {0}, 100000.0, nullptr, /*supports_parallel=*/true,
+      /*zone_map_skip_ratio=*/0.0, StorageFormat::COLUMNAR_PAX);
   const StorageAccessPath col_10col = CostModel::BuildSeqScanAccessPath(
-      *col_tbl, all_cols, 100000.0, nullptr);
+      *col_tbl, all_cols, 100000.0, nullptr, /*supports_parallel=*/true,
+      /*zone_map_skip_ratio=*/0.0, StorageFormat::COLUMNAR_PAX);
   const StorageAccessPath col_1col_zmap = CostModel::BuildSeqScanAccessPath(
       *col_tbl, {0}, 100000.0, nullptr, /*supports_parallel=*/true,
-      /*zone_map_skip_ratio=*/0.75);
+      /*zone_map_skip_ratio=*/0.75, StorageFormat::COLUMNAR_PAX);
 
   const double c_row = CostModel::EstimateAccessPathCost(row_1col, params).cost;
   const double c_col1 =

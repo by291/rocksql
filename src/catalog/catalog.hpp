@@ -107,6 +107,8 @@ class Catalog final : public TxnCommitParticipant {
   static constexpr const char* kNextStatIdKey = "seq:next_stat_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kGcDropKeyPrefix = "gc_drop:";
+  static constexpr const char* kNextColumnarReplicaIdKey =
+      "next_columnar_replica_id";
   static constexpr const char* kDefaultSchema = "public";
   static constexpr const char* kPgCatalogSchema = "pg_catalog";
   static constexpr const char* kCurrentUserSchema = "rocksql";
@@ -242,6 +244,7 @@ class Catalog final : public TxnCommitParticipant {
       const TableOverlayMutationFlags& flags);
 
   [[nodiscard]] Result<uint32_t> AllocateIndexId();
+  [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId();
 
   [[nodiscard]] Status DropOwnedSequenceInTxn(uint32_t seq_id,
                                               Transaction* txn);
@@ -473,6 +476,9 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] uint64_t schema_ddl_epoch(
       const Transaction* viewer_txn = nullptr) const noexcept;
   [[nodiscard]] uint64_t GetTableSchemaEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetTableReplicaEpoch(
       uint32_t table_id,
       const Transaction* viewer_txn = nullptr) const noexcept;
   [[nodiscard]] uint64_t GetViewSchemaEpoch(
@@ -794,6 +800,11 @@ class CatalogView {
   [[nodiscard]] uint64_t GetTableSchemaEpoch(
       uint32_t table_id) const noexcept {
     return catalog_->GetTableSchemaEpoch(
+        table_id, use_latest_committed_ ? nullptr : txn_);
+  }
+  [[nodiscard]] uint64_t GetTableReplicaEpoch(
+      uint32_t table_id) const noexcept {
+    return catalog_->GetTableReplicaEpoch(
         table_id, use_latest_committed_ ? nullptr : txn_);
   }
   [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept {

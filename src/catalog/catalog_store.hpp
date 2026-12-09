@@ -132,6 +132,23 @@ struct CatalogTransparentStringEqual {
   }
 };
 
+// Unified per-table monotonic epoch pair separating schema-level DDL mutations
+// (`schema_epoch`) from non-breaking columnar-replica metadata updates
+// (`replica_epoch`).
+//
+// - `schema_epoch` governs `CheckTableWriteCompatible` (`40001`),
+//   `IsTableStatsVisibleForTxn`, and plan invalidation on schema/index/FK DDL.
+// - `replica_epoch` governs `PlanCacheManager` invalidation when a table's
+//   columnar replica is enabled, disabled, or reconfigured without aborting
+//   concurrent `REPEATABLE READ` / `SERIALIZABLE` OLTP writers or hiding
+//   table statistics.
+struct TableEpochPair {
+  uint64_t schema_epoch = 1;
+  uint64_t replica_epoch = 1;
+
+  bool operator==(const TableEpochPair&) const = default;
+};
+
 // Immutable point-in-time snapshot of all catalog definitions and derived
 // lookup indexes (`ankerl::unordered_dense`). Shared lock-free across readers
 // once retrieved via `std::shared_ptr<const CatalogSnapshot>`.
@@ -185,11 +202,11 @@ struct CatalogSnapshot {
 
   uint64_t ddl_epoch = 0;
 
-  // Per-object monotonic schema epochs used by plan and MDL caching to avoid
-  // invalidating unaffected prepared statements when unrelated DDL commits.
-  // Initialized to `1` for every loaded table/view and bumped only for objects
-  // actually created, altered, renamed, or dropped (`0` indicates absent).
-  ankerl::unordered_dense::map<uint32_t, uint64_t> table_schema_epochs;
+  // Per-object monotonic epochs used by plan caching, MDL caching, and MVCC
+  // write-compatibility checks to avoid invalidating unaffected prepared
+  // statements when unrelated DDL commits. Initialized to `{1, 1}` for every
+  // loaded or created table and `1` for every view (`0` indicates absent).
+  ankerl::unordered_dense::map<uint32_t, TableEpochPair> table_epochs;
   ankerl::unordered_dense::map<uint32_t, uint64_t> view_schema_epochs;
   uint64_t schema_ddl_epoch = 0;
 
@@ -258,6 +275,8 @@ class CatalogStore {
  public:
   static constexpr const char* kSchemasInitializedKey =
       "meta:schemas_initialized";
+  static constexpr const char* kNextColumnarReplicaIdKey =
+      "next_columnar_replica_id";
   static constexpr const char* kDefaultSchema = "public";
   static constexpr const char* kPgCatalogSchema = "pg_catalog";
   static constexpr const char* kCurrentUserSchema = "rocksql";
@@ -316,7 +335,8 @@ class CatalogStore {
   //   - `READ COMMITTED`: always `Status::Ok()`.
   //   - `REPEATABLE READ` / `SERIALIZABLE`: returns `40001
   //     SERIALIZATION_FAILURE` if `table_id` was dropped or had its
-  //     `table_schema_epochs` bumped in `latest` strictly after `txn.read_ts()`.
+  //     `TableEpochPair::schema_epoch` bumped in `latest` strictly after
+  //     `txn.read_ts()` (ignoring pure `replica_epoch` bumps).
   [[nodiscard]] Status CheckTableWriteCompatible(uint32_t table_id,
                                                  const Transaction& txn) const;
 
@@ -351,6 +371,17 @@ class CatalogStore {
   [[nodiscard]] uint64_t GetTableSchemaEpoch(
       uint32_t table_id,
       const Transaction* viewer_txn = nullptr) const noexcept;
+
+  // Returns the monotonic columnar-replica epoch for `table_id` (`0` if absent)
+  // in `viewer_txn`'s visible snapshot (or latest committed when `nullptr`).
+  [[nodiscard]] uint64_t GetTableReplicaEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
+
+  // Allocates the next strictly monotonic columnar replica ID, persisted
+  // durably under `cf_sys["next_columnar_replica_id"]` so replica directory
+  // names (`r_<replica_id>`) are never reused across restarts or aborts.
+  [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId();
 
   // Returns the monotonic schema epoch for `view_id` (`0` if absent) in
   // `viewer_txn`'s visible snapshot (or latest committed when `nullptr`).
@@ -516,6 +547,11 @@ class CatalogStore {
   // never held while invoking the callback or nested inside `snapshot_mu_`.
   mutable std::mutex oldest_active_read_ts_mu_;
   std::function<uint64_t(uint64_t)> oldest_active_read_ts_fn_;
+
+  // Leaf mutex guarding monotonic `next_columnar_replica_id_` persistence to
+  // `cf_sys["next_columnar_replica_id"]`.
+  mutable std::mutex replica_id_mu_;
+  uint64_t next_columnar_replica_id_ = 1;
 
   // Mutex-guarded per-transaction RYOW snapshot cache (100% TSan-safe for
   // parallel worker threads sharing one uncommitted DDL `Transaction*`).

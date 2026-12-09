@@ -1298,10 +1298,13 @@ TEST(PhysicalOptUnifiedTest, PureLogicalIrAndUnifiedLeafLowering) {
     auto orig_tbl = std::move(orig_tbl_res).value();
     ASSERT_NE(orig_tbl, nullptr);
 
-    // Clone catalog metadata with `StorageFormat::COLUMNAR_PAX` (same
-    // table_id so `CatalogView::GetTableStats` resolves ANALYZE statistics).
+    // Clone catalog metadata with a `READY` columnar replica (same table_id so
+    // `CatalogView::GetTableStats` resolves ANALYZE statistics).
     auto pax_tbl = std::make_shared<TableCatalogEntry>(*orig_tbl);
-    pax_tbl->storage_format = StorageFormat::COLUMNAR_PAX;
+    pax_tbl->columnar_replica = ColumnarReplicaSpec{
+        .replica_id = 1,
+        .state = ColumnarReplicaState::READY,
+    };
 
     auto make_pax_get = [&](std::vector<uint32_t> cols) {
       std::vector<ColumnSchema> schema;
@@ -1345,7 +1348,7 @@ TEST(PhysicalOptUnifiedTest, PureLogicalIrAndUnifiedLeafLowering) {
     ASSERT_NE(narrow_scan, nullptr);
     ASSERT_NE(wide_scan, nullptr);
     ASSERT_NE(narrow_scan->table, nullptr);
-    EXPECT_EQ(narrow_scan->table->storage_format, StorageFormat::COLUMNAR_PAX);
+    EXPECT_TRUE(narrow_scan->table->HasReadyColumnarReplica());
     EXPECT_EQ(narrow_scan->projected_col_indices.size(), 1U);
     EXPECT_EQ(wide_scan->projected_col_indices.size(), 15U);
     EXPECT_LT(narrow_scan->estimated_cost, wide_scan->estimated_cost);

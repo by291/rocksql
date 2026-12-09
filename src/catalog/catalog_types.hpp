@@ -204,6 +204,13 @@ struct TableOverlayMutationFlags {
   std::vector<uint32_t> newly_added_fk_ids;
   std::vector<uint32_t> newly_set_not_null_col_ids;
   std::vector<uint32_t> dropped_not_null_col_ids;
+
+  // True when this mutation modifies strictly columnar-replica metadata
+  // (e.g., `ALTER TABLE SET/RESET (columnar_replica ...)`), instructing commit
+  // to bump ONLY `TableEpochPair::replica_epoch` and leave `schema_epoch`
+  // untouched so concurrent `REPEATABLE READ` / `SERIALIZABLE` OLTP writers do
+  // not abort with `40001` and table statistics remain visible.
+  bool replica_only = false;
 };
 
 // Describes one key column inside an index's ordered key definition.
@@ -407,6 +414,33 @@ struct SchemaVersionEntry {
   bool operator==(const SchemaVersionEntry&) const = default;
 };
 
+// Lifecycle state of an optional per-table native PAX columnar replica.
+enum class ColumnarReplicaState : uint8_t {
+  BACKFILLING = 0,
+  READY = 1,
+  DROPPING = 2,
+};
+
+// Outer block compression mode for native PAX columnar segments.
+enum class ColumnarCompression : uint8_t {
+  ZSTD = 0,
+  LZ4 = 1,
+  NONE = 2,
+};
+
+// Persisted configuration and lifecycle state for a table's optional native
+// PAX columnar replica. When absent (`std::nullopt`), the table uses its
+// primary transactional RocksDB row store (`cf_data` / `cf_index`) exclusively.
+struct ColumnarReplicaSpec {
+  uint64_t replica_id = 0;
+  ColumnarReplicaState state = ColumnarReplicaState::BACKFILLING;
+  uint32_t row_group_target_rows = 65536;
+  ColumnarCompression compression = ColumnarCompression::ZSTD;
+  bool auto_managed = false;
+
+  bool operator==(const ColumnarReplicaSpec&) const = default;
+};
+
 // Persisted physical storage generation superseded by an O(1) `TRUNCATE TABLE`
 // `storage_id` swap. Older MVCC snapshots with `read_ts < replaced_commit_ts`
 // continue reading `storage_id` while `DeferredDropQueue` defers physical
@@ -468,10 +502,10 @@ struct TableCatalogEntry {
   // `cf_data`. Cleared on any full-table rewrite.
   std::vector<SchemaVersionEntry> schema_history = {};
 
-  // Persisted physical storage engine format backing this table. Defaults to
-  // `ROW_ROCKSDB` (RocksDB clustered row store); `COLUMNAR_PAX` enables
-  // projected-column scan costing and `[columnar]` EXPLAIN annotation.
-  StorageFormat storage_format = StorageFormat::ROW_ROCKSDB;
+  // Optional per-table native PAX columnar replica coexisting alongside this
+  // table's authoritative RocksDB row store (`cf_data` / `cf_index`). When
+  // `std::nullopt`, the table has no columnar replica.
+  std::optional<ColumnarReplicaSpec> columnar_replica = std::nullopt;
 
   // Current active physical storage prefix (`relfilenode`) for `cf_data`
   // (`0x01`) and `cf_index` (`0x02`) KV keys. Zero denotes the legacy/initial
@@ -513,6 +547,13 @@ struct TableCatalogEntry {
     return effective_storage_id();
   }
 
+  // Returns true iff this table has an active, query-eligible native PAX
+  // columnar replica (`state == ColumnarReplicaState::READY`).
+  [[nodiscard]] bool HasReadyColumnarReplica() const noexcept {
+    return columnar_replica.has_value() &&
+           columnar_replica->state == ColumnarReplicaState::READY;
+  }
+
   // Compares all canonical persistent fields (deliberately excluding derived
   // `evolution_layouts` cache).
   [[nodiscard]] bool operator==(const TableCatalogEntry& o) const {
@@ -529,8 +570,8 @@ struct TableCatalogEntry {
            foreign_keys == o.foreign_keys &&
            extended_stats == o.extended_stats &&
            schema_history == o.schema_history &&
-           storage_format == o.storage_format && storage_id == o.storage_id &&
-           storage_history == o.storage_history;
+           columnar_replica == o.columnar_replica &&
+           storage_id == o.storage_id && storage_history == o.storage_history;
   }
 
   // Deterministically rebuilds `evolution_layouts` from `(columns,

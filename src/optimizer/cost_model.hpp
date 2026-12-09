@@ -184,7 +184,8 @@ class CostModel {
       const TableCatalogEntry& table,
       const std::vector<uint32_t>& projected_col_indices, double scan_rows,
       const std::shared_ptr<const TableStats>& tbl_stats,
-      bool supports_parallel = true, double zone_map_skip_ratio = 0.0);
+      bool supports_parallel = true, double zone_map_skip_ratio = 0.0,
+      StorageFormat scan_format = StorageFormat::ROW_ROCKSDB);
 
   // Builds a `StorageAccessPath` for an index scan (`PK_POINT_GET`,
   // `PK_RANGE_SCAN`, `SECONDARY_INDEX_COVERING`, or `SECONDARY_INDEX_LOOKUP`).

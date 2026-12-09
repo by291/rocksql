@@ -33,7 +33,9 @@
 #include "planner/physical_expr_visitor.hpp"
 #include "optimizer/planner.hpp"
 #include "server/database.hpp"
+#include "server/plan_cache_manager.hpp"
 #include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -1037,6 +1039,68 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
     ASSERT_TRUE(prof_in.is_sensitive);
     ASSERT_EQ(prof_in.specs.size(), 2u);
   }
+}
+
+TEST(PspPlanCacheTest, ReplicaEpochInvalidatesPlanCacheWithoutSchemaEpochBump) {
+  auto db = OpenFreshDb("psp_replica_epoch_invalidation");
+  ASSERT_NE(db, nullptr);
+  const auto dir =
+      std::filesystem::temp_directory_path() / "psp_replica_epoch_invalidation";
+
+  auto sess = db->CreateSession();
+  ExecOk(*sess, "CREATE TABLE t_cache (id INT PRIMARY KEY, v INT)");
+  ExecOk(*sess, "INSERT INTO t_cache VALUES (1, 10), (2, 20)");
+
+  Catalog* cat = db->catalog();
+  TxnManager* txn_mgr = db->txn_manager();
+  const auto tbl = cat->GetTable("public", "t_cache").value();
+  const uint32_t tid = tbl->table_id;
+
+  const auto parsed = Parser::Parse("SELECT id, v FROM t_cache WHERE id = $1");
+  ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+  ASSERT_EQ(parsed.value().size(), 1u);
+
+  const CatalogView view = cat->View();
+  PlanDependencySet deps = PlanCacheManager::BuildPlanDependencySet(
+      *parsed.value()[0], /*bound=*/nullptr, view);
+  ASSERT_EQ(deps.tables.size(), 1u);
+  EXPECT_EQ(deps.tables[0].table_id, tid);
+  EXPECT_EQ(deps.tables[0].schema_epoch, 1u);
+  EXPECT_EQ(deps.tables[0].replica_epoch, 1u);
+  EXPECT_TRUE(PlanCacheManager::ValidateDependencies(view, &deps));
+
+  // Commit a `replica_only` catalog mutation on `t_cache`.
+  const uint64_t rid = cat->AllocateColumnarReplicaId().value();
+  {
+    auto ddl_txn = txn_mgr->Begin(IsolationLevel::READ_COMMITTED);
+    auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
+    auto updated = std::make_shared<TableCatalogEntry>(*cur);
+    updated->columnar_replica = ColumnarReplicaSpec{
+        .replica_id = rid,
+        .state = ColumnarReplicaState::READY,
+    };
+    TableOverlayMutationFlags flags;
+    flags.replica_only = true;
+    ASSERT_TRUE(
+        cat->StageTableMutationInTxn(ddl_txn.get(), updated, flags).ok());
+    ASSERT_TRUE(txn_mgr->Commit(ddl_txn.get(), cat).ok());
+  }
+
+  // `schema_epoch` stays 1, `replica_epoch` advances to 2, and
+  // `PlanCacheManager::ValidateDependencies` invalidates immediately.
+  EXPECT_EQ(cat->GetTableSchemaEpoch(tid), 1u);
+  EXPECT_EQ(cat->GetTableReplicaEpoch(tid), 2u);
+  EXPECT_FALSE(PlanCacheManager::ValidateDependencies(view, &deps));
+
+  // Rebuilding dependencies captures the new `replica_epoch` and validates.
+  PlanDependencySet fresh_deps = PlanCacheManager::BuildPlanDependencySet(
+      *parsed.value()[0], /*bound=*/nullptr, view);
+  ASSERT_EQ(fresh_deps.tables.size(), 1u);
+  EXPECT_EQ(fresh_deps.tables[0].schema_epoch, 1u);
+  EXPECT_EQ(fresh_deps.tables[0].replica_epoch, 2u);
+  EXPECT_TRUE(PlanCacheManager::ValidateDependencies(view, &fresh_deps));
+
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

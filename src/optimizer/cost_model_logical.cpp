@@ -417,7 +417,7 @@ StorageAccessPath BuildIndexScanAccessPathImpl(
   const bool is_covering = is_covering_override.value_or(spec.is_covering);
 
   StorageAccessPath path;
-  path.format = table.storage_format;
+  path.format = StorageFormat::ROW_ROCKSDB;
   path.estimated_scan_rows = std::max(0.0, scan_rows);
   path.range_count = spec.ranges.size();
   path.table_row_width_bytes =
@@ -452,9 +452,9 @@ StorageAccessPath CostModel::BuildSeqScanAccessPath(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices, double scan_rows,
     const std::shared_ptr<const TableStats>& tbl_stats, bool supports_parallel,
-    double zone_map_skip_ratio) {
+    double zone_map_skip_ratio, StorageFormat scan_format) {
   StorageAccessPath path;
-  path.format = table.storage_format;
+  path.format = scan_format;
   path.estimated_scan_rows = std::max(0.0, scan_rows);
   path.range_count = 1;
   path.table_row_width_bytes = EstimateTableRowWidthBytes(table, tbl_stats);
@@ -462,7 +462,7 @@ StorageAccessPath CostModel::BuildSeqScanAccessPath(
   path.preserves_order = false;
   path.supports_parallel = supports_parallel;
 
-  if (table.storage_format == StorageFormat::COLUMNAR_PAX) {
+  if (scan_format == StorageFormat::COLUMNAR_PAX) {
     path.kind = AccessPathKind::COLUMNAR_SCAN;
     path.access_width_bytes = EstimateProjectedColumnsWidthBytes(
         table, projected_col_indices, tbl_stats);
@@ -886,9 +886,13 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       CostEstimate est;
       if (get.table != nullptr) {
         const auto tbl_stats = LookupTableStats(get.table.get(), catalog);
+        const StorageFormat scan_format =
+            get.table->HasReadyColumnarReplica() ? StorageFormat::COLUMNAR_PAX
+                                                 : StorageFormat::ROW_ROCKSDB;
         const StorageAccessPath path = BuildSeqScanAccessPath(
             *get.table, get.projected_col_indices, props.estimated_rows,
-            tbl_stats);
+            tbl_stats, /*supports_parallel=*/true,
+            /*zone_map_skip_ratio=*/0.0, scan_format);
         est = EstimateAccessPathCost(path, params,
                                      ctx.config.max_parallel_workers);
       } else {

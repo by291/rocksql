@@ -250,6 +250,10 @@ Result<uint32_t> Catalog::AllocateIndexId() {
   return seq_mgr_->AllocateIndexId();
 }
 
+Result<uint64_t> Catalog::AllocateColumnarReplicaId() {
+  return store_->AllocateColumnarReplicaId();
+}
+
 Status Catalog::DropOwnedSequenceInTxn(uint32_t seq_id, Transaction* txn) {
   return store_->DropOwnedSequenceInTxn(seq_id, txn);
 }
@@ -1291,14 +1295,15 @@ bool Catalog::IsTableStatsVisibleForTxn(uint32_t table_id,
           latest_it->second->effective_storage_id()) {
         return false;
       }
-      const auto vis_ep_it = visible->table_schema_epochs.find(table_id);
-      const auto latest_ep_it = latest->table_schema_epochs.find(table_id);
+      const auto vis_ep_it = visible->table_epochs.find(table_id);
+      const auto latest_ep_it = latest->table_epochs.find(table_id);
       const uint64_t vis_epoch =
-          (vis_ep_it != visible->table_schema_epochs.end()) ? vis_ep_it->second
-                                                            : 0u;
+          (vis_ep_it != visible->table_epochs.end())
+              ? vis_ep_it->second.schema_epoch
+              : 0u;
       const uint64_t latest_epoch =
-          (latest_ep_it != latest->table_schema_epochs.end())
-              ? latest_ep_it->second
+          (latest_ep_it != latest->table_epochs.end())
+              ? latest_ep_it->second.schema_epoch
               : 0u;
       if (vis_epoch != latest_epoch) {
         return false;
@@ -1382,6 +1387,11 @@ uint64_t Catalog::schema_ddl_epoch(
 uint64_t Catalog::GetTableSchemaEpoch(
     uint32_t table_id, const Transaction* viewer_txn) const noexcept {
   return store_->GetTableSchemaEpoch(table_id, viewer_txn);
+}
+
+uint64_t Catalog::GetTableReplicaEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  return store_->GetTableReplicaEpoch(table_id, viewer_txn);
 }
 
 uint64_t Catalog::GetViewSchemaEpoch(

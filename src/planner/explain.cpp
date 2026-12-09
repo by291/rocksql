@@ -595,8 +595,7 @@ std::string FormatNodeLine(
           scan.table ? std::string_view(scan.table->table_name)
                      : std::string_view("<unknown>");
       const std::string_view format_suffix =
-          (scan.table != nullptr &&
-           scan.table->storage_format == StorageFormat::COLUMNAR_PAX)
+          (scan.table != nullptr && scan.table->HasReadyColumnarReplica())
               ? std::string_view(" [columnar]")
               : std::string_view("");
       if (scan.rf_probes.empty()) {

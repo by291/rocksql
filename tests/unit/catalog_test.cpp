@@ -1966,7 +1966,7 @@ TEST(CatalogTest, TableSchemaHistoryAndMissingDefaultProtoRoundTrip) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(CatalogTest, TableStorageFormatProtobufRoundTripAndValidation) {
+TEST(CatalogTest, ColumnarReplicaSpecProtobufRoundTripAndValidation) {
   TableCatalogEntry row_tbl;
   row_tbl.table_id = 42;
   row_tbl.schema_name = "public";
@@ -1979,39 +1979,115 @@ TEST(CatalogTest, TableStorageFormatProtobufRoundTripAndValidation) {
   };
   row_tbl.pk_col_indices = {0};
 
-  // 1. Default `ROW_ROCKSDB` omits proto3 tag 18 on the wire and round-trips
-  //    cleanly (matching legacy catalog entries persisted before tag 18).
-  EXPECT_EQ(row_tbl.storage_format, StorageFormat::ROW_ROCKSDB);
+  // 1. Default table has no columnar replica (`std::nullopt`) and round-trips
+  //    cleanly.
+  EXPECT_FALSE(row_tbl.columnar_replica.has_value());
+  EXPECT_FALSE(row_tbl.HasReadyColumnarReplica());
   auto row_bytes = catalog_detail::SerializeTableProto(row_tbl);
   ASSERT_TRUE(row_bytes.ok()) << row_bytes.status().message();
   auto row_dec = catalog_detail::DeserializeTableProto(row_bytes.value(), 42);
   ASSERT_TRUE(row_dec.ok()) << row_dec.status().message();
-  EXPECT_EQ(row_dec.value().storage_format, StorageFormat::ROW_ROCKSDB);
+  EXPECT_FALSE(row_dec.value().columnar_replica.has_value());
+  EXPECT_FALSE(row_dec.value().HasReadyColumnarReplica());
   EXPECT_EQ(row_dec.value(), row_tbl);
 
-  // 2. `COLUMNAR_PAX` persists via tag 18, round-trips faithfully, and is
-  //    distinguished by `TableCatalogEntry::operator==`.
-  TableCatalogEntry col_tbl = row_tbl;
-  col_tbl.storage_format = StorageFormat::COLUMNAR_PAX;
-  EXPECT_FALSE(col_tbl == row_tbl);
+  // 2. `ColumnarReplicaSpec` persists via tag 21 across all lifecycle states
+  //    and compression modes, and `HasReadyColumnarReplica()` returns true
+  //    strictly for `READY`.
+  const std::vector<ColumnarReplicaSpec> specs = {
+      ColumnarReplicaSpec{
+          .replica_id = 7,
+          .state = ColumnarReplicaState::BACKFILLING,
+          .row_group_target_rows = 65536,
+          .compression = ColumnarCompression::ZSTD,
+          .auto_managed = false,
+      },
+      ColumnarReplicaSpec{
+          .replica_id = 19,
+          .state = ColumnarReplicaState::READY,
+          .row_group_target_rows = 16384,
+          .compression = ColumnarCompression::LZ4,
+          .auto_managed = true,
+      },
+      ColumnarReplicaSpec{
+          .replica_id = 99,
+          .state = ColumnarReplicaState::DROPPING,
+          .row_group_target_rows = 4096,
+          .compression = ColumnarCompression::NONE,
+          .auto_managed = false,
+      },
+  };
 
-  auto col_bytes = catalog_detail::SerializeTableProto(col_tbl);
-  ASSERT_TRUE(col_bytes.ok()) << col_bytes.status().message();
-  auto col_dec = catalog_detail::DeserializeTableProto(col_bytes.value(), 42);
-  ASSERT_TRUE(col_dec.ok()) << col_dec.status().message();
-  EXPECT_EQ(col_dec.value().storage_format, StorageFormat::COLUMNAR_PAX);
-  EXPECT_EQ(col_dec.value(), col_tbl);
+  for (const ColumnarReplicaSpec& spec : specs) {
+    TableCatalogEntry col_tbl = row_tbl;
+    col_tbl.columnar_replica = spec;
+    EXPECT_FALSE(col_tbl == row_tbl);
+    EXPECT_EQ(col_tbl.HasReadyColumnarReplica(),
+              spec.state == ColumnarReplicaState::READY);
 
-  // 3. Unknown future `storage_format` enum value (tag 18 varint = 99) must
-  //    fail cleanly with `INTERNAL_ERROR`.
-  std::string corrupt_bytes = row_bytes.value();
-  // Protobuf wire tag `(18 << 3) | 0 = 144` -> varint `0x90 0x01`, value `99`.
-  corrupt_bytes.push_back(static_cast<char>(0x90));
-  corrupt_bytes.push_back(static_cast<char>(0x01));
-  corrupt_bytes.push_back(static_cast<char>(99));
-  auto bad_dec = catalog_detail::DeserializeTableProto(corrupt_bytes, 42);
-  EXPECT_FALSE(bad_dec.ok());
-  EXPECT_EQ(bad_dec.status().sql_state(), SqlState::INTERNAL_ERROR);
+    auto col_bytes = catalog_detail::SerializeTableProto(col_tbl);
+    ASSERT_TRUE(col_bytes.ok()) << col_bytes.status().message();
+    auto col_dec = catalog_detail::DeserializeTableProto(col_bytes.value(), 42);
+    ASSERT_TRUE(col_dec.ok()) << col_dec.status().message();
+    ASSERT_TRUE(col_dec.value().columnar_replica.has_value());
+    EXPECT_EQ(*col_dec.value().columnar_replica, spec);
+    EXPECT_EQ(col_dec.value(), col_tbl);
+  }
+
+  // 3. Retired tag 18 (`storage_format`) present in legacy payloads is ignored
+  //    cleanly by Protobuf reservation.
+  {
+    std::string legacy_bytes = row_bytes.value();
+    // Tag `(18 << 3) | 0 = 144` -> varint `0x90 0x01`, value `1`.
+    legacy_bytes.push_back(static_cast<char>(0x90));
+    legacy_bytes.push_back(static_cast<char>(0x01));
+    legacy_bytes.push_back(static_cast<char>(1));
+    auto legacy_dec = catalog_detail::DeserializeTableProto(legacy_bytes, 42);
+    ASSERT_TRUE(legacy_dec.ok()) << legacy_dec.status().message();
+    EXPECT_FALSE(legacy_dec.value().columnar_replica.has_value());
+  }
+
+  // 4. Invalid `ColumnarReplicaSpec` values (`replica_id == 0`,
+  //    `row_group_target_rows == 0`, or unknown enum values) are rejected.
+  {
+    TableCatalogEntry bad_id = row_tbl;
+    bad_id.columnar_replica = ColumnarReplicaSpec{
+        .replica_id = 0,
+        .state = ColumnarReplicaState::READY,
+        .row_group_target_rows = 65536,
+    };
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(bad_id).ok());
+
+    TableCatalogEntry bad_rg = row_tbl;
+    bad_rg.columnar_replica = ColumnarReplicaSpec{
+        .replica_id = 5,
+        .state = ColumnarReplicaState::READY,
+        .row_group_target_rows = 0,
+    };
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(bad_rg).ok());
+
+    // Hand-craft tag 21 (`(21 << 3) | 2 = 170` -> varint `0xAA 0x01`) carrying
+    // `replica_id = 3` (field 1) and invalid `state = 9` (field 2),
+    // `row_group_target_rows = 1024` (field 3).
+    std::string submsg;
+    submsg.push_back(static_cast<char>((1u << 3) | 0u));
+    submsg.push_back(static_cast<char>(3u));
+    submsg.push_back(static_cast<char>((2u << 3) | 0u));
+    submsg.push_back(static_cast<char>(9u));
+    submsg.push_back(static_cast<char>((3u << 3) | 0u));
+    submsg.push_back(static_cast<char>(0x80));
+    submsg.push_back(static_cast<char>(0x08));
+
+    std::string corrupt_bytes = row_bytes.value();
+    corrupt_bytes.push_back(static_cast<char>(0xAA));
+    corrupt_bytes.push_back(static_cast<char>(0x01));
+    corrupt_bytes.push_back(static_cast<char>(submsg.size()));
+    corrupt_bytes.append(submsg);
+
+    auto bad_dec = catalog_detail::DeserializeTableProto(corrupt_bytes, 42);
+    EXPECT_FALSE(bad_dec.ok());
+    EXPECT_EQ(bad_dec.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
 }
 
 TEST(CatalogTest, StorageIdAndStorageHistoryMvccResolutionAndProtobufRoundTrip) {
@@ -2906,6 +2982,168 @@ TEST(CatalogTest, HistoricalSnapshotIsolatesPostDdlTableStats) {
 
     mgr.Abort(fresh_rr.get());
     mgr.Abort(rr_txn.get());
+    cat->SetOldestActiveReadTsCallback(nullptr);
+  }
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, AllocateColumnarReplicaIdPersistsAcrossRestart) {
+  const auto tmp = FreshTestDir("catalog_alloc_replica_id");
+  uint64_t r1 = 0;
+  uint64_t r2 = 0;
+
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get()).value();
+
+    auto res1 = cat->AllocateColumnarReplicaId();
+    ASSERT_TRUE(res1.ok()) << res1.status().message();
+    r1 = res1.value();
+    EXPECT_GE(r1, 1u);
+
+    auto res2 = cat->AllocateColumnarReplicaId();
+    ASSERT_TRUE(res2.ok()) << res2.status().message();
+    r2 = res2.value();
+    EXPECT_EQ(r2, r1 + 1);
+  }
+
+  // Reopen fresh from disk: the next allocated ID must remain strictly greater
+  // than all previously allocated IDs even though no table committed them.
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get()).value();
+
+    auto res3 = cat->AllocateColumnarReplicaId();
+    ASSERT_TRUE(res3.ok()) << res3.status().message();
+    EXPECT_GT(res3.value(), r2);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
+  const auto tmp = FreshTestDir("catalog_table_epoch_pair");
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get());
+    auto cat = Catalog::Load(eng.get()).value();
+    cat->SetOldestActiveReadTsCallback(
+        [&](uint64_t exclude_id) {
+          return mgr.OldestActiveReadTsExcluding(exclude_id);
+        });
+
+    std::shared_ptr<const TableCatalogEntry> tbl;
+    {
+      auto create_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      auto res = cat->CreateTableInTxn(
+          CreateTableRequest{
+              "public",
+              "t_rep",
+              {
+                  ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+                  ColumnDef{1, "v", LogicalType{TypeId::INT4}, true},
+              },
+              {"id"},
+          },
+          create_txn.get());
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      tbl = std::move(res).value();
+      ASSERT_TRUE(mgr.Commit(create_txn.get(), cat.get()).ok());
+    }
+    ASSERT_NE(tbl, nullptr);
+    const uint32_t tid = tbl->table_id;
+
+    // Publish initial stats so we can verify `replica_only` keeps them visible
+    // to pre-existing `REPEATABLE READ` snapshots.
+    TableStats stats;
+    stats.table_id = tid;
+    stats.row_count = 500;
+    stats.column_stats = {
+        ColumnStats{0, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
+        ColumnStats{1, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
+    };
+    ASSERT_TRUE(cat->UpdateTableStats(stats).ok());
+
+    EXPECT_EQ(cat->GetTableSchemaEpoch(tid), 1u);
+    EXPECT_EQ(cat->GetTableReplicaEpoch(tid), 1u);
+
+    // Start a concurrent `REPEATABLE READ` OLTP writer before enabling the
+    // columnar replica.
+    auto rr_writer = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+    ASSERT_NE(rr_writer, nullptr);
+
+    // 1. Pure `replica_only` mutation: bumps ONLY `replica_epoch` (`1 -> 2`)
+    //    and leaves `schema_epoch` unchanged (`1`).
+    const uint64_t rid1 = cat->AllocateColumnarReplicaId().value();
+    {
+      auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
+      auto updated = std::make_shared<TableCatalogEntry>(*cur);
+      updated->columnar_replica = ColumnarReplicaSpec{
+          .replica_id = rid1,
+          .state = ColumnarReplicaState::READY,
+          .row_group_target_rows = 65536,
+          .compression = ColumnarCompression::ZSTD,
+      };
+      TableOverlayMutationFlags flags;
+      flags.replica_only = true;
+      ASSERT_TRUE(
+          cat->StageTableMutationInTxn(ddl_txn.get(), updated, flags).ok());
+      ASSERT_TRUE(mgr.Commit(ddl_txn.get(), cat.get()).ok());
+    }
+
+    EXPECT_EQ(cat->GetTableSchemaEpoch(tid), 1u);
+    EXPECT_EQ(cat->GetTableReplicaEpoch(tid), 2u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(tid, rr_writer.get()), 1u);
+    EXPECT_EQ(cat->GetTableReplicaEpoch(tid, rr_writer.get()), 1u);
+
+    // Concurrent `REPEATABLE READ` writer remains write-compatible (no `40001`)
+    // and continues observing table statistics!
+    EXPECT_TRUE(cat->CheckTableWriteCompatible(tid, *rr_writer).ok());
+    ASSERT_NE(cat->GetTableStats(tid, rr_writer.get()), nullptr);
+    EXPECT_EQ(cat->GetTableStats(tid, rr_writer.get())->row_count, 500u);
+
+    // 2. Multi-action transaction combining schema DDL + `replica_only` update
+    //    MUST bump BOTH `schema_epoch` (`1 -> 2`) and `replica_epoch` (`2 -> 3`).
+    const uint64_t rid2 = cat->AllocateColumnarReplicaId().value();
+    {
+      auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
+      auto added_col = std::make_shared<TableCatalogEntry>(*cur);
+      added_col->columns.push_back(
+          ColumnDef{2, "extra", LogicalType{TypeId::INT4}, true});
+      added_col->next_col_id = 3;
+      TableOverlayMutationFlags schema_flags;
+      ASSERT_TRUE(
+          cat->StageTableMutationInTxn(ddl_txn.get(), added_col, schema_flags)
+              .ok());
+
+      auto cur2 = cat->GetTableById(tid, {ddl_txn.get()}).value();
+      auto rep_upd = std::make_shared<TableCatalogEntry>(*cur2);
+      rep_upd->columnar_replica = ColumnarReplicaSpec{
+          .replica_id = rid2,
+          .state = ColumnarReplicaState::READY,
+          .row_group_target_rows = 32768,
+          .compression = ColumnarCompression::LZ4,
+      };
+      TableOverlayMutationFlags rep_flags;
+      rep_flags.replica_only = true;
+      ASSERT_TRUE(
+          cat->StageTableMutationInTxn(ddl_txn.get(), rep_upd, rep_flags).ok());
+      ASSERT_TRUE(mgr.Commit(ddl_txn.get(), cat.get()).ok());
+    }
+
+    EXPECT_EQ(cat->GetTableSchemaEpoch(tid), 2u);
+    EXPECT_EQ(cat->GetTableReplicaEpoch(tid), 3u);
+
+    // Now the pre-schema-DDL `REPEATABLE READ` writer fails compatibility with
+    // `40001 SERIALIZATION_FAILURE` and hides post-schema stats.
+    Status compat = cat->CheckTableWriteCompatible(tid, *rr_writer);
+    EXPECT_FALSE(compat.ok());
+    EXPECT_EQ(compat.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    EXPECT_EQ(cat->GetTableStats(tid, rr_writer.get()), nullptr);
+
+    mgr.Abort(rr_writer.get());
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
   std::filesystem::remove_all(tmp);

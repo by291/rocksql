@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -85,6 +86,22 @@ namespace {
       }
     }
   }
+  return true;
+}
+
+[[nodiscard]] bool ParseUnsignedDecimalU64(std::string_view text,
+                                           uint64_t* out) noexcept {
+  if (text.empty()) {
+    return false;
+  }
+  uint64_t val = 0;
+  const char* begin = text.data();
+  const char* end = text.data() + text.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc{} || ptr != end) {
+    return false;
+  }
+  *out = val;
   return true;
 }
 
@@ -1339,12 +1356,16 @@ Status CatalogStore::LoadFromDisk() {
     return st;
   }
 
-  // Initialize every loaded live table and view to schema epoch `1` (`0`
+  // Initialize every loaded live table to `{1, 1}` and view to `1` (`0`
   // remains the sentinel for dropped or absent objects).
-  snap->table_schema_epochs.reserve(snap->tables_by_id.size());
+  uint64_t max_replica_id = 0;
+  snap->table_epochs.reserve(snap->tables_by_id.size());
   for (const auto& [tid, tbl] : snap->tables_by_id) {
-    (void)tbl;
-    snap->table_schema_epochs.emplace(tid, 1u);
+    snap->table_epochs.emplace(tid, TableEpochPair{1u, 1u});
+    if (tbl != nullptr && tbl->columnar_replica.has_value()) {
+      max_replica_id =
+          std::max(max_replica_id, tbl->columnar_replica->replica_id);
+    }
   }
   snap->view_schema_epochs.reserve(snap->views_by_id.size());
   for (const auto& [vid, view] : snap->views_by_id) {
@@ -1369,6 +1390,29 @@ Status CatalogStore::LoadFromDisk() {
   }
   if (Status st = drop_queue_->LoadFromDisk(); !st.ok()) {
     return st;
+  }
+
+  // Initialize monotonic columnar replica ID allocator strictly above both
+  // the persisted `cf_sys["next_columnar_replica_id"]` watermark and the max
+  // `replica_id` across all loaded tables.
+  uint64_t persisted_next_replica_id = 1;
+  auto rep_id_res = engine_->GetSys(kNextColumnarReplicaIdKey);
+  if (!rep_id_res.ok()) {
+    return rep_id_res.status();
+  }
+  if (rep_id_res.value().has_value()) {
+    uint64_t parsed = 0;
+    if (!ParseUnsignedDecimalU64(*rep_id_res.value(), &parsed) || parsed == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "CatalogStore: corrupt cf_sys next_columnar_replica_id");
+    }
+    persisted_next_replica_id = parsed;
+  }
+  {
+    std::lock_guard<std::mutex> rep_lock(replica_id_mu_);
+    next_columnar_replica_id_ =
+        std::max<uint64_t>(persisted_next_replica_id, max_replica_id + 1);
   }
 
   {
@@ -1481,7 +1525,7 @@ Status CatalogStore::CheckTableWriteCompatible(uint32_t table_id,
     // component test without `SetOldestActiveReadTsCallback`): conservatively
     // reject writes to any table present in `latest` while still allowing
     // writes to uncommitted tables created inside `txn`.
-    if (latest->table_schema_epochs.contains(table_id)) {
+    if (latest->table_epochs.contains(table_id)) {
       return Status::Error(
           SqlState::SERIALIZATION_FAILURE,
           "could not serialize access due to concurrent schema change");
@@ -1494,16 +1538,19 @@ Status CatalogStore::CheckTableWriteCompatible(uint32_t table_id,
     return Status::Ok();
   }
 
-  const auto base_ep = base->table_schema_epochs.find(table_id);
-  if (base_ep == base->table_schema_epochs.end()) {
+  const auto base_ep = base->table_epochs.find(table_id);
+  if (base_ep == base->table_epochs.end()) {
     // Table did not exist at `txn.read_ts()` (e.g., created in this txn's own
     // uncommitted RYOW overlay).
     return Status::Ok();
   }
 
-  const auto latest_ep = latest->table_schema_epochs.find(table_id);
-  if (latest_ep == latest->table_schema_epochs.end() ||
-      latest_ep->second != base_ep->second) {
+  // Strictly compare `schema_epoch` (never `replica_epoch`) so enabling,
+  // disabling, or reconfiguring a table's columnar replica never aborts
+  // concurrent in-flight `REPEATABLE READ` / `SERIALIZABLE` OLTP writers.
+  const auto latest_ep = latest->table_epochs.find(table_id);
+  if (latest_ep == latest->table_epochs.end() ||
+      latest_ep->second.schema_epoch != base_ep->second.schema_epoch) {
     return Status::Error(
         SqlState::SERIALIZATION_FAILURE,
         "could not serialize access due to concurrent schema change");
@@ -1537,8 +1584,47 @@ uint64_t CatalogStore::GetTableSchemaEpoch(
   if (snap == nullptr) {
     return 0;
   }
-  const auto it = snap->table_schema_epochs.find(table_id);
-  return (it != snap->table_schema_epochs.end()) ? it->second : 0;
+  const auto it = snap->table_epochs.find(table_id);
+  return (it != snap->table_epochs.end()) ? it->second.schema_epoch : 0;
+}
+
+uint64_t CatalogStore::GetTableReplicaEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  const std::shared_ptr<const CatalogSnapshot> snap =
+      (viewer_txn == nullptr) ? committed_history_.back().snapshot
+                              : SnapshotForReadTsLocked(viewer_txn->read_ts());
+  if (snap == nullptr) {
+    return 0;
+  }
+  const auto it = snap->table_epochs.find(table_id);
+  return (it != snap->table_epochs.end()) ? it->second.replica_epoch : 0;
+}
+
+Result<uint64_t> CatalogStore::AllocateColumnarReplicaId() {
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "CatalogStore::AllocateColumnarReplicaId called with null RocksEngine");
+  }
+
+  std::lock_guard<std::mutex> lock(replica_id_mu_);
+  if (next_columnar_replica_id_ == std::numeric_limits<uint64_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "CatalogStore::AllocateColumnarReplicaId exhausted uint64_t IDs");
+  }
+
+  const uint64_t allocated = next_columnar_replica_id_;
+  const uint64_t persisted_next = allocated + 1;
+  if (Status st = engine_->PutSys(
+          kNextColumnarReplicaIdKey, std::to_string(persisted_next), sync_wal_);
+      !st.ok()) {
+    return st;
+  }
+
+  next_columnar_replica_id_ = persisted_next;
+  return allocated;
 }
 
 uint64_t CatalogStore::GetViewSchemaEpoch(
@@ -3000,6 +3086,16 @@ Status CatalogStore::StageTableMutationInTxn(
                                               flags.row_layout_rewritten);
   }
 
+  // Classify this mutation so commit-time epoch bumping separates pure
+  // columnar-replica metadata updates (`replica_only`, bumping ONLY
+  // `replica_epoch`) from schema-level DDL (bumping `schema_epoch`, plus
+  // `replica_epoch` whenever replica metadata also changed).
+  const bool replica_changed =
+      (cur->columnar_replica != updated->columnar_replica);
+  txn->ddl_journal().RecordTableEpochMutation(
+      tid, /*schema_mutated=*/!flags.replica_only,
+      /*replica_mutated=*/flags.replica_only || replica_changed);
+
   return Status::Ok();
 }
 
@@ -4373,7 +4469,23 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   // in `committed`.
   if (is_snapshot_isolated &&
       (base_snap.get() != committed.get() || base_pruned)) {
-    for (const StagedMetaWrite& mw : meta_writes) {
+    // Aggregate per-table epoch mutation flags across the transaction so a
+  // multi-action `ALTER TABLE` mixing schema DDL + replica options still bumps
+  // `schema_epoch` alongside `replica_epoch`, while pure replica-option DDL
+  // bumps strictly `replica_epoch`.
+  struct AggEpochMutation {
+    bool schema_mutated = false;
+    bool replica_mutated = false;
+  };
+  ankerl::unordered_dense::map<uint32_t, AggEpochMutation> table_epoch_muts;
+  for (const TxnDdlJournal::TableEpochMutation& mut :
+       ddl_journal.table_epoch_mutations()) {
+    auto& slot = table_epoch_muts[mut.table_id];
+    slot.schema_mutated = slot.schema_mutated || mut.schema_mutated;
+    slot.replica_mutated = slot.replica_mutated || mut.replica_mutated;
+  }
+
+  for (const StagedMetaWrite& mw : meta_writes) {
       char kind = 0;
       uint32_t obj_id = 0;
       if (!KeyCodec::DecodeMetaKey(mw.key, &kind, &obj_id) || obj_id == 0) {
@@ -4394,10 +4506,10 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       bool conflict = false;
       switch (kind) {
         case KeyCodec::kMetaTableKind: {
-          if (const auto bit = base_snap->table_schema_epochs.find(obj_id);
-              bit != base_snap->table_schema_epochs.end()) {
-            const auto lit = committed->table_schema_epochs.find(obj_id);
-            if (lit == committed->table_schema_epochs.end() ||
+          if (const auto bit = base_snap->table_epochs.find(obj_id);
+              bit != base_snap->table_epochs.end()) {
+            const auto lit = committed->table_epochs.find(obj_id);
+            if (lit == committed->table_epochs.end() ||
                 lit->second != bit->second) {
               conflict = true;
             }
@@ -4485,6 +4597,22 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   std::vector<SequenceManager::CommitLockGuard::SeqCommitOp> seq_ops;
   std::unordered_set<uint32_t> seen_seq_ops;
 
+  // Aggregate per-table epoch mutation flags across the transaction so a
+  // multi-action `ALTER TABLE` mixing schema DDL + replica options still bumps
+  // `schema_epoch` alongside `replica_epoch`, while pure replica-option DDL
+  // bumps strictly `replica_epoch`.
+  struct AggEpochMutation {
+    bool schema_mutated = false;
+    bool replica_mutated = false;
+  };
+  ankerl::unordered_dense::map<uint32_t, AggEpochMutation> table_epoch_muts;
+  for (const TxnDdlJournal::TableEpochMutation& mut :
+       ddl_journal.table_epoch_mutations()) {
+    auto& slot = table_epoch_muts[mut.table_id];
+    slot.schema_mutated = slot.schema_mutated || mut.schema_mutated;
+    slot.replica_mutated = slot.replica_mutated || mut.replica_mutated;
+  }
+
   for (const StagedMetaWrite& mw : meta_writes) {
     char kind = 0;
     uint32_t obj_id = 0;
@@ -4518,12 +4646,38 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     if (kind == KeyCodec::kMetaTableKind) {
       if (mw.is_delete) {
         dropped_committed_table_ids.push_back(obj_id);
-        next_snap->table_schema_epochs.erase(obj_id);
+        next_snap->table_epochs.erase(obj_id);
       } else {
         upserted_table_ids.push_back(obj_id);
-        uint64_t& ep = next_snap->table_schema_epochs[obj_id];
-        ep = (ep == 0u) ? 1u : (ep + 1u);
-        bumped_table_ids.insert(obj_id);
+        const auto ep_it = next_snap->table_epochs.find(obj_id);
+        if (ep_it == next_snap->table_epochs.end()) {
+          next_snap->table_epochs.emplace(obj_id, TableEpochPair{1u, 1u});
+          bumped_table_ids.insert(obj_id);
+        } else {
+          const auto mut_it = table_epoch_muts.find(obj_id);
+          const bool replica_only =
+              (mut_it != table_epoch_muts.end() &&
+               !mut_it->second.schema_mutated &&
+               mut_it->second.replica_mutated);
+          const auto old_tbl_it = committed->tables_by_id.find(obj_id);
+          const bool replica_spec_changed =
+              (old_tbl_it != committed->tables_by_id.end() &&
+               old_tbl_it->second != nullptr && delta.table != nullptr &&
+               old_tbl_it->second->columnar_replica !=
+                   delta.table->columnar_replica);
+
+          if (replica_only) {
+            ++ep_it->second.replica_epoch;
+          } else {
+            ++ep_it->second.schema_epoch;
+            if ((mut_it != table_epoch_muts.end() &&
+                 mut_it->second.replica_mutated) ||
+                replica_spec_changed) {
+              ++ep_it->second.replica_epoch;
+            }
+            bumped_table_ids.insert(obj_id);
+          }
+        }
       }
     } else if (kind == KeyCodec::kMetaViewKind) {
       if (mw.is_delete) {
@@ -5061,8 +5215,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           !next_snap->tables_by_id.contains(parent_tid)) {
         return;
       }
-      uint64_t& ep = next_snap->table_schema_epochs[parent_tid];
-      ep = (ep == 0u) ? 1u : (ep + 1u);
+      const auto ep_it = next_snap->table_epochs.find(parent_tid);
+      if (ep_it == next_snap->table_epochs.end()) {
+        next_snap->table_epochs.emplace(parent_tid, TableEpochPair{1u, 1u});
+      } else {
+        ++ep_it->second.schema_epoch;
+      }
       bumped_table_ids.insert(parent_tid);
     };
     if (old_fks != nullptr) {

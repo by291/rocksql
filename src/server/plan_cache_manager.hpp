@@ -42,12 +42,14 @@ namespace ast {
 struct Statement;
 }  // namespace ast
 
-// Per-table schema-epoch dependency tracked on cached plans and MDL target
-// lists. Unrelated table DDL in the same schema leaves `schema_epoch`
-// untouched, avoiding global plan-cache avalanches.
+// Per-table schema and replica epoch dependency tracked on cached plans and
+// MDL target lists. Unrelated table DDL in the same schema leaves both epochs
+// untouched, while pure columnar-replica option updates bump `replica_epoch`
+// (invalidating cached plans without bumping `schema_epoch`).
 struct TableEpochDep {
   uint32_t table_id = 0;
   uint64_t schema_epoch = 0;
+  uint64_t replica_epoch = 0;
 
   bool operator==(const TableEpochDep&) const = default;
 };

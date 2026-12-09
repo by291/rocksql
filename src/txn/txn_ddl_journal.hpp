@@ -77,6 +77,17 @@ class TxnDdlJournal {
     bool mark_rewritten = false;
   };
 
+  // Per-table catalog epoch mutation classification staged alongside `0x03`
+  // table upserts so commit-time epoch bumping distinguishes pure columnar
+  // replica option updates (`!schema_mutated && replica_mutated`, bumping ONLY
+  // `TableEpochPair::replica_epoch`) from schema-level DDL (`schema_mutated`,
+  // bumping `schema_epoch` and, when `replica_mutated`, also `replica_epoch`).
+  struct TableEpochMutation {
+    uint32_t table_id = 0;
+    bool schema_mutated = false;
+    bool replica_mutated = false;
+  };
+
   // Staged runtime state for an uncommitted sequence created in this
   // transaction or an existing sequence altered in this transaction.
   struct StagedSeqRuntime {
@@ -93,8 +104,9 @@ class TxnDdlJournal {
   // counters are recorded.
   [[nodiscard]] bool Empty() const noexcept {
     return deferred_drops_.empty() && dropped_data_prefixes_.empty() &&
-           table_write_effects_.empty() && truncated_table_ids_.empty() &&
-           staged_seq_runtimes_.empty() && staged_rowid_next_.empty();
+           table_write_effects_.empty() && table_epoch_mutations_.empty() &&
+           truncated_table_ids_.empty() && staged_seq_runtimes_.empty() &&
+           staged_rowid_next_.empty();
   }
 
   // --- Recording Mutators --------------------------------------------------
@@ -161,6 +173,29 @@ class TxnDdlJournal {
     }
     table_write_effects_.push_back(
         TableWriteEffect{table_id, clear_stats, mark_rewritten});
+  }
+
+  // Records whether an in-transaction table mutation changed schema metadata
+  // (`schema_mutated`) and/or columnar replica metadata (`replica_mutated`).
+  // Coalesced above the active savepoint watermark so `ROLLBACK TO SAVEPOINT`
+  // unwinds speculative schema/replica mutations cleanly.
+  void RecordTableEpochMutation(uint32_t table_id, bool schema_mutated,
+                                bool replica_mutated) {
+    if (table_id == 0 || (!schema_mutated && !replica_mutated)) {
+      return;
+    }
+    const size_t floor =
+        savepoints_.empty() ? 0 : savepoints_.back().table_epoch_mutations_len;
+    for (size_t i = table_epoch_mutations_.size(); i > floor; --i) {
+      TableEpochMutation& cur = table_epoch_mutations_[i - 1];
+      if (cur.table_id == table_id) {
+        cur.schema_mutated = cur.schema_mutated || schema_mutated;
+        cur.replica_mutated = cur.replica_mutated || replica_mutated;
+        return;
+      }
+    }
+    table_epoch_mutations_.push_back(
+        TableEpochMutation{table_id, schema_mutated, replica_mutated});
   }
 
   // Records logical `table_id` as truncated within this transaction (coalesced
@@ -319,6 +354,11 @@ class TxnDdlJournal {
     return table_write_effects_;
   }
 
+  [[nodiscard]] const std::vector<TableEpochMutation>& table_epoch_mutations()
+      const noexcept {
+    return table_epoch_mutations_;
+  }
+
   [[nodiscard]] const std::vector<uint32_t>& truncated_table_ids()
       const noexcept {
     return truncated_table_ids_;
@@ -341,6 +381,7 @@ class TxnDdlJournal {
         deferred_drops_.size(),
         dropped_data_prefixes_.size(),
         table_write_effects_.size(),
+        table_epoch_mutations_.size(),
         truncated_table_ids_.size(),
         staged_seq_runtimes_.size(),
     });
@@ -354,6 +395,7 @@ class TxnDdlJournal {
     deferred_drops_.resize(wm.deferred_drops_len);
     dropped_data_prefixes_.resize(wm.dropped_prefixes_len);
     table_write_effects_.resize(wm.table_effects_len);
+    table_epoch_mutations_.resize(wm.table_epoch_mutations_len);
     truncated_table_ids_.resize(wm.truncated_tables_len);
     staged_seq_runtimes_.resize(wm.seq_runtimes_len);
     // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
@@ -372,6 +414,7 @@ class TxnDdlJournal {
     deferred_drops_.clear();
     dropped_data_prefixes_.clear();
     table_write_effects_.clear();
+    table_epoch_mutations_.clear();
     truncated_table_ids_.clear();
     staged_seq_runtimes_.clear();
     staged_rowid_next_.clear();
@@ -383,6 +426,7 @@ class TxnDdlJournal {
     size_t deferred_drops_len = 0;
     size_t dropped_prefixes_len = 0;
     size_t table_effects_len = 0;
+    size_t table_epoch_mutations_len = 0;
     size_t truncated_tables_len = 0;
     size_t seq_runtimes_len = 0;
   };
@@ -390,6 +434,7 @@ class TxnDdlJournal {
   std::vector<DeferredDropOp> deferred_drops_;
   std::vector<DroppedDataPrefix> dropped_data_prefixes_;
   std::vector<TableWriteEffect> table_write_effects_;
+  std::vector<TableEpochMutation> table_epoch_mutations_;
   std::vector<uint32_t> truncated_table_ids_;
   std::vector<StagedSeqRuntime> staged_seq_runtimes_;
   std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;

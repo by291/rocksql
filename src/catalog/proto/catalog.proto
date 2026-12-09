@@ -209,8 +209,36 @@ message StorageGenerationEntryPb {
   bool pending_commit_ts_stamp = 3;
 }
 
+// Lifecycle state of an optional per-table native PAX columnar replica.
+enum ColumnarReplicaStatePb {
+  COLUMNAR_REPLICA_BACKFILLING = 0;
+  COLUMNAR_REPLICA_READY = 1;
+  COLUMNAR_REPLICA_DROPPING = 2;
+}
+
+// Outer block compression algorithm for native PAX columnar segments.
+enum ColumnarCompressionPb {
+  COLUMNAR_COMPRESSION_ZSTD = 0;
+  COLUMNAR_COMPRESSION_LZ4 = 1;
+  COLUMNAR_COMPRESSION_NONE = 2;
+}
+
+// Persisted configuration and lifecycle state for a table's optional native
+// PAX columnar replica (coexisting alongside its authoritative RocksDB row
+// store in `cf_data` / `cf_index`).
+message ColumnarReplicaSpecPb {
+  uint64 replica_id = 1;
+  ColumnarReplicaStatePb state = 2;
+  uint32 row_group_target_rows = 3;
+  ColumnarCompressionPb compression = 4;
+  bool auto_managed = 5;
+}
+
 // Complete persistent definition of a table (`cf_meta` key `0x03 0x01 <tid>`).
 message TableCatalogEntryPb {
+  reserved 18;
+  reserved "storage_format";
+
   uint32 table_id = 1;
   string schema_name = 2;
   string table_name = 3;
@@ -228,9 +256,9 @@ message TableCatalogEntryPb {
   repeated ExtendedStatDefPb extended_stats = 15;
   bool pending_min_compatible_read_ts_stamp = 16;
   repeated SchemaVersionEntryPb schema_history = 17;
-  uint32 storage_format = 18;
   uint32 storage_id = 19;
   repeated StorageGenerationEntryPb storage_history = 20;
+  ColumnarReplicaSpecPb columnar_replica = 21;
 }
 
 // =============================================================================
