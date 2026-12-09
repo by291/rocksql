@@ -123,6 +123,7 @@ target_link_libraries(rocksql_storage
 
 # 3. `rocksql_txn`: MVCC transactions, write buffer, spill store, locks, SSI, GC.
 add_library(rocksql_txn STATIC
+  src/txn/change_stream.cpp
   src/txn/commit_watermark_tracker.cpp
   src/txn/lock_manager.cpp
   src/txn/ssi_manager.cpp
@@ -485,6 +486,7 @@ if(BUILD_TESTING)
     tests/unit/cooperative_scheduler_test.cpp
     tests/unit/storage_codec_test.cpp
     tests/unit/index_codec_range_test.cpp
+    tests/unit/change_stream_test.cpp
     tests/unit/commit_watermark_tracker_test.cpp
     tests/unit/spill_store_test.cpp
     tests/unit/spill_engine_test.cpp
