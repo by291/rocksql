@@ -86,6 +86,12 @@ struct ReplicaSnapshot {
   uint64_t visible_ts = 0;
   uint64_t applied_ts = 0;
   uint64_t generation = 0;
+  // Minimum MVCC `read_ts` safely servable by this snapshot. Advanced to
+  // `ev.commit_ts` whenever `ChangeOp::TRUNCATE` clears pre-truncate segments
+  // so older historical `REPEATABLE READ` / `SERIALIZABLE` transactions fall
+  // back cleanly to `RowStoreScanSession` instead of reading empty post-
+  // truncate segments.
+  uint64_t min_visible_snapshot_ts = 0;
 };
 
 // Computes the sum of uncompressed Mini-Block payload bytes recorded in a
@@ -215,16 +221,24 @@ class ColumnarReplica {
       uint64_t safe_gc_ts, uint32_t min_segments,
       double delete_ratio_threshold) const;
 
-  // Cooperatively merges all current `.pax` segments into one clean segment
+  // Cooperatively merges current `.pax` segments into one clean segment
   // (physically purging deleted rows strictly where `delete_ts <= safe_gc_ts`
   // while preserving rows with `delete_ts > safe_gc_ts` for active historical
-  // snapshots), updates atomic `manifest.pb`, retires old segments via
-  // `unlink_on_destroy`, and increments `compaction_count_`.
+  // snapshots). Compaction I/O and cooperative scheduler yields execute
+  // strictly OUTSIDE `mutate_mu_` so concurrent `ReplicaSyncWorker` updates,
+  // `SegmentDeleteMap` mutations, and flushes proceed unobstructed; concurrent
+  // deletes arriving during compaction are carried over atomically before
+  // publishing the new `ReplicaSnapshot`, and concurrent `ADD/DROP COLUMN`
+  // schema evolutions (`schema_version` change) or `TRUNCATE`/`RESYNC` races
+  // abort cleanly.
   [[nodiscard]] Status Compact(
       const std::shared_ptr<const TableCatalogEntry>& table,
+      const std::function<std::shared_ptr<const TableCatalogEntry>()>&
+          fetch_latest_table,
       uint64_t safe_gc_ts, uint32_t min_segments, double delete_ratio_threshold,
       bool force, CooperativeScheduler* scheduler = nullptr,
-      const std::atomic<bool>* stop_flag = nullptr);
+      const std::atomic<bool>* stop_flag = nullptr,
+      const std::function<void()>& after_phase2_hook_for_test = nullptr);
 
   // Produces one telemetry row for `pg_catalog.rocksql_columnar_replicas`.
   [[nodiscard]] ColumnarReplicaTelemetryRow BuildTelemetryRow(
@@ -277,11 +291,15 @@ class ColumnarReplica {
   std::atomic<uint64_t> compaction_count_{0};
 
   // Serializes all stream polling, delta mutations, flushes, rebuilds, and
-  // compactions for this replica. Lock order: `mutate_mu_ -> snapshot_mu_`.
+  // compaction commit phases for this replica. Lock order: `mutate_mu_ ->
+  // snapshot_mu_`. Compaction I/O runs strictly OUTSIDE `mutate_mu_`.
   mutable std::mutex mutate_mu_;
   ChangeStream::Subscription sub_;
   uint64_t next_segment_id_ = 1;
   uint64_t generation_ = 0;
+  uint64_t min_visible_snapshot_ts_ = 0;
+  uint64_t structural_epoch_ = 0;
+  bool compacting_ = false;
 
   // Leaf mutex guarding `current_snapshot_` and `visible_ts_cv_`.
   mutable std::mutex snapshot_mu_;

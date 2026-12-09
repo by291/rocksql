@@ -117,8 +117,13 @@ std::string ColumnarManager::ReplicaDirPath(uint64_t replica_id) const {
 }
 
 void ColumnarManager::Stop() noexcept {
-  stopped_.store(true, std::memory_order_release);
-  sync_wake_requested_.store(false, std::memory_order_release);
+  {
+    // Serialize `stopped_ = true` under `task_mu_` so `TryEnterBackgroundTask`
+    // can never increment `in_flight_tasks_` after `Stop()` begins waiting.
+    std::lock_guard<std::mutex> lock(task_mu_);
+    stopped_.store(true, std::memory_order_seq_cst);
+  }
+  sync_wake_requested_.store(false, std::memory_order_seq_cst);
 
   // Mark all active replicas dropping first so any concurrent
   // `WaitForVisibleTs` callers wake up immediately.
@@ -539,20 +544,26 @@ void ColumnarManager::WakeSync() noexcept {
     return;
   }
 
-  sync_wake_requested_.store(true, std::memory_order_release);
+  // Total-order Dekker wakeup handshake paired with `RunCooperativeSyncPass()`
+  // (`seq_cst` store on `sync_wake_requested_` followed by `seq_cst` RMW on
+  // `sync_scheduled_`) prevents ARM64/x86-TSO StoreLoad reordering lost wakeups.
+  sync_wake_requested_.store(true, std::memory_order_seq_cst);
 
   if (scheduler_ == nullptr || scheduler_->IsStopping()) {
     return;
   }
 
-  if (!sync_scheduled_.exchange(true, std::memory_order_acq_rel)) {
-    EnterBackgroundTask();
+  if (!sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
+    if (!TryEnterBackgroundTask()) {
+      sync_scheduled_.store(false, std::memory_order_seq_cst);
+      return;
+    }
     const auto st = scheduler_->TrySubmit(
         WorkloadTier::L1_INTERACTIVE,
         [this]() { RunCooperativeSyncPass(); }, sync_fair_key_,
         /*bypass_queue_cap=*/true);
     if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-      sync_scheduled_.store(false, std::memory_order_release);
+      sync_scheduled_.store(false, std::memory_order_seq_cst);
       ExitBackgroundTask();
     }
   }
@@ -753,7 +764,10 @@ Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
       return Status::Ok();
     }
     if (!compaction_scheduled_.exchange(true, std::memory_order_acq_rel)) {
-      EnterBackgroundTask();
+      if (!TryEnterBackgroundTask()) {
+        compaction_scheduled_.store(false, std::memory_order_release);
+        return Status::Ok();
+      }
       const auto st = scheduler_->TrySubmit(
           WorkloadTier::L2_OLAP,
           [this, safe_gc_ts]() { RunCooperativeCompactionPass(safe_gc_ts); },
@@ -792,8 +806,19 @@ Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
       continue;
     }
 
+    Catalog* raw_catalog = catalog_;
+    const uint32_t rep_tid = rep->table_id();
+    auto fetch_latest =
+        [raw_catalog, rep_tid]() -> std::shared_ptr<const TableCatalogEntry> {
+      if (raw_catalog == nullptr) {
+        return nullptr;
+      }
+      auto r = raw_catalog->GetTableById(rep_tid);
+      return r.ok() ? r.value() : nullptr;
+    };
+
     if (Status st = rep->Compact(
-            table, safe_gc_ts, config_.compaction_min_segments,
+            table, fetch_latest, safe_gc_ts, config_.compaction_min_segments,
             config_.compaction_delete_ratio_threshold, /*force=*/false,
             scheduler_, &stopped_);
         !st.ok() && first_err.ok()) {
@@ -804,8 +829,9 @@ Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
   return first_err;
 }
 
-Status ColumnarManager::CompactReplica(uint32_t table_id, uint64_t safe_gc_ts,
-                                       bool force) {
+Status ColumnarManager::CompactReplica(
+    uint32_t table_id, uint64_t safe_gc_ts, bool force,
+    const std::function<void()>& after_phase2_hook_for_test) {
   const std::shared_ptr<ColumnarReplica> rep = GetReplica(table_id);
   if (rep == nullptr) {
     return Status::Ok();
@@ -823,9 +849,20 @@ Status ColumnarManager::CompactReplica(uint32_t table_id, uint64_t safe_gc_ts,
                          "ColumnarManager::CompactReplica: table not found");
   }
 
-  return rep->Compact(table, safe_gc_ts, config_.compaction_min_segments,
+  Catalog* raw_catalog = catalog_;
+  auto fetch_latest =
+      [raw_catalog, table_id]() -> std::shared_ptr<const TableCatalogEntry> {
+    if (raw_catalog == nullptr) {
+      return nullptr;
+    }
+    auto r = raw_catalog->GetTableById(table_id);
+    return r.ok() ? r.value() : nullptr;
+  };
+
+  return rep->Compact(table, fetch_latest, safe_gc_ts,
+                      config_.compaction_min_segments,
                       config_.compaction_delete_ratio_threshold, force,
-                      scheduler_, &stopped_);
+                      scheduler_, &stopped_, after_phase2_hook_for_test);
 }
 
 // =============================================================================
@@ -927,7 +964,7 @@ void ColumnarManager::RunCooperativeSyncPass() {
   } guard{this};
 
   while (!stopped_.load(std::memory_order_acquire) &&
-         sync_wake_requested_.exchange(false, std::memory_order_acq_rel)) {
+         sync_wake_requested_.exchange(false, std::memory_order_seq_cst)) {
     if (Status st = SyncAllNow(); !st.ok()) {
       if (st.sql_state() != SqlState::QUERY_CANCELED) {
         spdlog::warn("columnar_sync_pass_error sqlstate={} msg=\"{}\"",
@@ -937,12 +974,12 @@ void ColumnarManager::RunCooperativeSyncPass() {
     }
   }
 
-  sync_scheduled_.store(false, std::memory_order_release);
+  // Total-order Dekker clear + re-check paired with `WakeSync()` so a wake
+  // arriving right as the loop exits is never lost across StoreLoad reordering.
+  sync_scheduled_.store(false, std::memory_order_seq_cst);
 
-  // Close the check-then-clear race window if another `WakeSync()` arrived
-  // between the loop exit and clearing `sync_scheduled_`.
   if (!stopped_.load(std::memory_order_acquire) &&
-      sync_wake_requested_.load(std::memory_order_acquire)) {
+      sync_wake_requested_.load(std::memory_order_seq_cst)) {
     WakeSync();
   }
 }
@@ -1104,9 +1141,13 @@ Status ColumnarManager::ReplayDeltaTailIntoReplica(
       });
 }
 
-void ColumnarManager::EnterBackgroundTask() noexcept {
+bool ColumnarManager::TryEnterBackgroundTask() noexcept {
   std::lock_guard<std::mutex> lock(task_mu_);
+  if (stopped_.load(std::memory_order_acquire)) {
+    return false;
+  }
   ++in_flight_tasks_;
+  return true;
 }
 
 void ColumnarManager::ExitBackgroundTask() noexcept {

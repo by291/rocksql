@@ -112,6 +112,7 @@ class ColumnarScanSession final : public TableScanSession {
     uint32_t col_idx = 0;
     uint32_t col_id = 0;
     uint32_t output_slot = std::numeric_limits<uint32_t>::max();
+    bool use_single_col_rf_chunk = false;
     std::vector<uint32_t> pred_indices;
     std::vector<uint32_t> rf_indices;
   };
@@ -144,9 +145,11 @@ class ColumnarScanSession final : public TableScanSession {
     SelectionVector slice_sel;
     Vector pk_vec{LogicalType{TypeId::BYTEA}, kMiniBlockRows};
     std::vector<Vector> stage1_vecs;
+    std::vector<DataChunk> stage1_single_col_rf_chunks;
     DataChunk rf_chunk;
     DataChunk delta_needed_chunk;
     DataChunk delta_out_chunk;
+    std::vector<DataChunk> delta_single_col_rf_chunks;
 
     // Cooperative workload budget checkpoint counters.
     int64_t last_clock_ns = 0;

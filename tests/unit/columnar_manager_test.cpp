@@ -1471,5 +1471,370 @@ TEST(ColumnarManagerTest, ParallelWorkersActivatePrebuiltAndDeferredReclaim) {
   EXPECT_FALSE(fs::exists(replica_dir));
 }
 
+// =============================================================================
+// 9. Historical Snapshot Fallback Across TRUNCATE, Storage History &
+//    `min_compatible_read_ts`
+// =============================================================================
+
+TEST(ColumnarManagerTest,
+     HistoricalRepeatableReadAfterTruncateAndMinCompatibleTsFallsBack) {
+  TempDirGuard tmp("col_hist_truncate_fallback");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto table = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "trunc_hist_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+          MakeCol(1, "v", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      },
+      {"id"});
+
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
+
+  const uint64_t ts1 = CommitRowPut(
+      db->txn_manager(), *table, {Value::MakeInt4(1)},
+      {Value::MakeInt4(1), Value::MakeInt4(10)});
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  // Open a historical `REPEATABLE READ` snapshot BEFORE `ChangeOp::TRUNCATE`.
+  auto hist_txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                           AccessMode::READ_ONLY);
+  ASSERT_EQ(hist_txn->read_ts(), ts1);
+
+  auto rep = db->columnar_manager()->GetReplica(table->table_id);
+  ASSERT_NE(rep, nullptr);
+
+  // Apply `ChangeOp::TRUNCATE` at `ts1 + 1` -> advances
+  // `snapshot->min_visible_snapshot_ts` to `ts1 + 1`.
+  ChangeEvent trunc_ev;
+  trunc_ev.table_id = table->table_id;
+  trunc_ev.commit_ts = ts1 + 1;
+  trunc_ev.op = ChangeOp::TRUNCATE;
+  ASSERT_TRUE(rep->ApplySingleEvent(trunc_ev).ok());
+  EXPECT_EQ(rep->PinSnapshot()->min_visible_snapshot_ts, ts1 + 1);
+
+  // Historical `REPEATABLE READ` scan at `read_ts = ts1 < ts1 + 1` MUST fall
+  // back cleanly to RowStore instead of reading empty post-truncate segments!
+  {
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = hist_txn.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    EXPECT_TRUE(sess.NeedsRowStoreFallback());
+    EXPECT_TRUE(sess.Telemetry().fell_back_to_row_store);
+  }
+
+  // Also verify fallback when `table->min_compatible_read_ts > read_ts`.
+  {
+    auto incompatible_tbl = std::make_shared<TableCatalogEntry>(*table);
+    incompatible_tbl->min_compatible_read_ts = ts1 + 5;
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = incompatible_tbl;
+    req.projected_col_indices = {0, 1};
+    req.txn = hist_txn.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    EXPECT_TRUE(sess.NeedsRowStoreFallback());
+    EXPECT_TRUE(sess.Telemetry().fell_back_to_row_store);
+  }
+
+  // Also verify fallback when `effective_storage_id_for_read_ts(read_ts)`
+  // resolves to a prior pre-truncate `storage_history` generation.
+  {
+    auto hist_sid_tbl = std::make_shared<TableCatalogEntry>(*table);
+    hist_sid_tbl->storage_history.push_back(StorageGenerationEntry{
+        .storage_id = 999999u,
+        .replaced_commit_ts = ts1 + 1,
+        .pending_commit_ts_stamp = false,
+    });
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = hist_sid_tbl;
+    req.projected_col_indices = {0, 1};
+    req.txn = hist_txn.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    EXPECT_TRUE(sess.NeedsRowStoreFallback());
+    EXPECT_TRUE(sess.Telemetry().fell_back_to_row_store);
+  }
+
+  db->txn_manager()->Abort(hist_txn.get());
+}
+
+// =============================================================================
+// 10. Zero-Column Scan (`SELECT COUNT(*)`) With Single-Column & Composite RFs
+// =============================================================================
+
+TEST(ColumnarManagerTest, ZeroColumnScanWithSingleAndCompositeRuntimeFilters) {
+  TempDirGuard tmp("col_zero_col_rf");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto table = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "zero_col_rf_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+          MakeCol(1, "tag", LogicalType{TypeId::TEXT}, /*nullable=*/false),
+      },
+      {"id"});
+
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
+
+  // 1..10 flushed into `.pax` segment.
+  for (int32_t i = 1; i <= 10; ++i) {
+    (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(i)},
+                       {Value::MakeInt4(i), Value::MakeText("pax")});
+  }
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  // 11..15 buffered in `DeltaStore` (unflushed).
+  for (int32_t i = 11; i <= 15; ++i) {
+    (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(i)},
+                       {Value::MakeInt4(i), Value::MakeText("delta")});
+  }
+  ASSERT_TRUE(db->columnar_manager()->SyncTableNow(table->table_id).ok());
+
+  // 16..20 uncommitted in `RYOW` (`CommitStatement()`).
+  auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                      AccessMode::READ_WRITE);
+  for (int32_t i = 16; i <= 20; ++i) {
+    const std::string key = KeyCodec::EncodeTableLogicalKey(
+        table->effective_storage_id(),
+        std::vector<Value>{Value::MakeInt4(i)});
+    const std::string val = RowCodec::EncodeLiveRow(
+        table->schema_version,
+        std::vector<Value>{Value::MakeInt4(i), Value::MakeText("ryow")});
+    ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+  }
+  ASSERT_TRUE(txn->CommitStatement().ok());
+
+  // 10a. Single-column RF on `id` (`id % 2 == 0`) with ZERO projected columns!
+  //      Must filter `.pax` (5), `DeltaStore` (2), AND `RYOW` (3) -> 10 total!
+  {
+    PushedRuntimeFilter even_rf;
+    even_rf.col_idx = 0;
+    even_rf.col_id = 0;
+    even_rf.eval_fn = [](const DataChunk& chunk, SelectionVector* sel,
+                         uint32_t* count) {
+      ASSERT_EQ(chunk.column_count(), 1u);
+      UnifiedVectorFormat uf;
+      chunk.data(0).ToUnifiedFormat(chunk.size(), &uf);
+      const auto* data = uf.GetData<int32_t>();
+      SelectionVector next_sel;
+      next_sel.indices.reserve(*count);
+      for (uint32_t i = 0; i < *count; ++i) {
+        const uint32_t row = sel->empty() ? i : sel->get_index(i);
+        const uint32_t phys = uf.get_index(row);
+        if (uf.IsValid(phys) && (data[phys] % 2 == 0)) {
+          next_sel.indices.push_back(row);
+        }
+      }
+      *count = static_cast<uint32_t>(next_sel.indices.size());
+      sel->indices = std::move(next_sel.indices);
+    };
+
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {};
+    req.txn = txn.get();
+    req.pushed_rfs = {std::move(even_rf)};
+    ASSERT_TRUE(sess.Open(req).ok());
+    ASSERT_FALSE(sess.NeedsRowStoreFallback());
+
+    ASSERT_TRUE(sess.OpenWorker(0, 1).ok());
+    uint64_t total_count = 0;
+    DataChunk out;
+    for (;;) {
+      ASSERT_TRUE(sess.NextChunk(0, &out).ok());
+      if (out.size() == 0) {
+        break;
+      }
+      EXPECT_EQ(out.column_count(), 0u);
+      total_count += out.size();
+    }
+    sess.CloseWorker(0);
+
+    EXPECT_EQ(total_count, 10u);
+    const TableScanTelemetry t = sess.Telemetry();
+    EXPECT_EQ(t.rows_filtered_rf, 10u);
+    EXPECT_EQ(t.delta_rows_merged, 2u);
+  }
+
+  // 10b. Composite RF (`col_idx == kCompositeColSentinel`) on zero-column scan
+  //      cleanly signals RowStore fallback.
+  {
+    PushedRuntimeFilter comp_rf;
+    comp_rf.col_idx = PushedRuntimeFilter::kCompositeColSentinel;
+    comp_rf.col_id = PushedRuntimeFilter::kCompositeColSentinel;
+    comp_rf.eval_fn = [](const DataChunk&, SelectionVector*, uint32_t*) {};
+
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {};
+    req.txn = txn.get();
+    req.pushed_rfs = {std::move(comp_rf)};
+    ASSERT_TRUE(sess.Open(req).ok());
+    EXPECT_TRUE(sess.NeedsRowStoreFallback());
+    EXPECT_TRUE(sess.Telemetry().fell_back_to_row_store);
+  }
+
+  db->txn_manager()->Abort(txn.get());
+}
+
+// =============================================================================
+// 11. Lock-Free Compaction Outside `mutate_mu_`: Concurrent Delete Carry-Over &
+//     Concurrent DeltaStore Preservation
+// =============================================================================
+
+TEST(ColumnarManagerTest, LockFreeCompactionPreservesConcurrentDeletesAndPuts) {
+  TempDirGuard tmp("col_lockfree_compact");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto table = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "lf_compact_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+          MakeCol(1, "v", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      },
+      {"id"});
+
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
+
+  // Flush 2 segments: seg1 (1..5), seg2 (6..10).
+  for (int32_t i = 1; i <= 5; ++i) {
+    (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(i)},
+                       {Value::MakeInt4(i), Value::MakeInt4(i * 10)});
+  }
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  for (int32_t i = 6; i <= 10; ++i) {
+    (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(i)},
+                       {Value::MakeInt4(i), Value::MakeInt4(i * 10)});
+  }
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  // Delete ids 1, 2 before compaction (`safe_gc_ts = ts_old`).
+  (void)CommitRowDelete(db->txn_manager(), *table, {Value::MakeInt4(1)});
+  const uint64_t ts_old =
+      CommitRowDelete(db->txn_manager(), *table, {Value::MakeInt4(2)});
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  // Pin an active historical snapshot at `ts_old` (where id=4 and id=8=80 are
+  // STILL live!).
+  auto hist_txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                           AccessMode::READ_ONLY);
+  ASSERT_EQ(hist_txn->read_ts(), ts_old);
+
+  // Run compaction with a deterministic hook between Phase 2 (I/O) and Phase 3
+  // (commit): calling `SyncTableNow` right inside the hook proves `mutate_mu_`
+  // is NOT held across Phase 2 AND exercises concurrent `DELETE` (id=4),
+  // `UPDATE` (id=8 -> 888), and `INSERT` (id=11 -> 110) carry-over!
+  uint64_t ts_concurrent = 0;
+  ASSERT_TRUE(
+      db->columnar_manager()
+          ->CompactReplica(
+              table->table_id, /*safe_gc_ts=*/ts_old, /*force=*/true,
+              [&]() {
+                (void)CommitRowDelete(db->txn_manager(), *table,
+                                      {Value::MakeInt4(4)});
+                (void)CommitRowPut(
+                    db->txn_manager(), *table, {Value::MakeInt4(8)},
+                    {Value::MakeInt4(8), Value::MakeInt4(888)});
+                ts_concurrent = CommitRowPut(
+                    db->txn_manager(), *table, {Value::MakeInt4(11)},
+                    {Value::MakeInt4(11), Value::MakeInt4(110)});
+                ASSERT_TRUE(
+                    db->columnar_manager()->SyncTableNow(table->table_id).ok());
+              })
+          .ok());
+
+  auto rep = db->columnar_manager()->GetReplica(table->table_id);
+  ASSERT_NE(rep, nullptr);
+  EXPECT_EQ(rep->compaction_count(), 1u);
+  auto post_snap = rep->PinSnapshot();
+  ASSERT_EQ(post_snap->segments.size(), 1u);
+  // 10 original - 2 purged (1, 2) = 8 physical rows in compacted segment;
+  // 2 concurrent deletes (id=4 deleted, id=8 updated) carried over!
+  EXPECT_EQ(post_snap->segments[0]->row_count, 8u);
+  EXPECT_EQ(post_snap->segments[0]->delete_map->DeletedRowCount(), 2u);
+
+  // Historical `REPEATABLE READ` snapshot at `ts_old` STILL sees ids 3..10
+  // with original values (`id=4 -> 40`, `id=8 -> 80`)!
+  {
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = hist_txn.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    auto rows = DrainColumnarSession(&sess);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a[0].GetInt4() < b[0].GetInt4();
+    });
+    ASSERT_EQ(rows.size(), 8u);
+    EXPECT_EQ(rows[1][0].GetInt4(), 4);
+    EXPECT_EQ(rows[1][1].GetInt4(), 40);
+    EXPECT_EQ(rows[5][0].GetInt4(), 8);
+    EXPECT_EQ(rows[5][1].GetInt4(), 80);
+  }
+  db->txn_manager()->Abort(hist_txn.get());
+
+  // Current snapshot at `ts_concurrent` sees 8 live rows:
+  // (3,30), (5,50), (6,60), (7,70), (8,888), (9,90), (10,100), (11,110) —
+  // id=4 is deleted, id=8 is 888, id=11 is 110!
+  {
+    auto cur_txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                            AccessMode::READ_ONLY);
+    EXPECT_GE(cur_txn->read_ts(), ts_concurrent);
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = cur_txn.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    auto rows = DrainColumnarSession(&sess);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a[0].GetInt4() < b[0].GetInt4();
+    });
+    ASSERT_EQ(rows.size(), 8u);
+    std::vector<std::pair<int32_t, int32_t>> actual;
+    for (const auto& r : rows) {
+      actual.emplace_back(r[0].GetInt4(), r[1].GetInt4());
+    }
+    const std::vector<std::pair<int32_t, int32_t>> expected = {
+        {3, 30}, {5, 50}, {6, 60}, {7, 70},
+        {8, 888}, {9, 90}, {10, 100}, {11, 110},
+    };
+    EXPECT_EQ(actual, expected);
+    db->txn_manager()->Abort(cur_txn.get());
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

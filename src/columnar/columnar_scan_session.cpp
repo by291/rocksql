@@ -49,7 +49,7 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   pushed_predicates_ = req.pushed_predicates;
   pushed_rfs_ = req.pushed_rfs;
 
-  const uint32_t read_sid = table_->effective_storage_id();
+  const uint32_t read_sid = table_->effective_storage_id_for_read_ts(read_ts_);
   const std::string table_prefix = KeyCodec::EncodeTablePrefix(read_sid);
   const std::string table_prefix_end = KeyCodec::PrefixUpperBound(table_prefix);
 
@@ -66,9 +66,11 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Replica Lookup, Bounded Catch-Up & Zero-Drift Fallback
+  // 2. Replica Lookup, Historical Snapshot Safety & Bounded Catch-Up
   // ---------------------------------------------------------------------------
-  if (manager_ == nullptr || !table_->HasReadyColumnarReplica()) {
+  if (manager_ == nullptr || !table_->HasReadyColumnarReplica() ||
+      (table_->min_compatible_read_ts > 0 &&
+       read_ts_ < table_->min_compatible_read_ts)) {
     needs_row_store_fallback_ = true;
     closed_telemetry_.fell_back_to_row_store = true;
     opened_ = true;
@@ -104,6 +106,7 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   snapshot_ = replica->PinSnapshot();
   if (snapshot_ == nullptr || snapshot_->replica_id != expected_replica_id ||
       snapshot_->storage_id != read_sid || snapshot_->visible_ts < read_ts_ ||
+      read_ts_ < snapshot_->min_visible_snapshot_ts ||
       !replica->IsReadyForScan()) {
     snapshot_.reset();
     needs_row_store_fallback_ = true;
@@ -167,6 +170,20 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   // ---------------------------------------------------------------------------
   BuildColumnPlans();
 
+  // A composite Runtime Filter (`col_idx == kCompositeColSentinel`) indexes
+  // into projected output slots and cannot evaluate on a zero-column
+  // (`SELECT COUNT(*)`) output schema; fall back cleanly to RowStore.
+  if (projected_col_indices_.empty() && !composite_rf_indices_.empty()) {
+    snapshot_.reset();
+    delta_snapshot_ = DeltaSnapshot{};
+    ryow_overlay_.clear();
+    ryow_live_rows_.clear();
+    needs_row_store_fallback_ = true;
+    closed_telemetry_.fell_back_to_row_store = true;
+    opened_ = true;
+    return Status::Ok();
+  }
+
   for (uint32_t s = 0; s < snapshot_->segments.size(); ++s) {
     const std::shared_ptr<LiveSegment>& seg = snapshot_->segments[s];
     if (seg == nullptr || seg->reader == nullptr) {
@@ -226,9 +243,27 @@ Status ColumnarScanSession::OpenWorker(size_t worker_id, size_t num_workers) {
     w->delta_needed_chunk.Initialize(delta_needed_types_, max_batch_rows_);
   }
   w->stage1_vecs.reserve(stage1_groups_.size());
-  for (const Stage1ColGroup& grp : stage1_groups_) {
-    w->stage1_vecs.emplace_back(table_->columns[grp.col_idx].type,
-                                kMiniBlockRows);
+  w->stage1_single_col_rf_chunks.resize(stage1_groups_.size());
+  for (size_t g = 0; g < stage1_groups_.size(); ++g) {
+    const Stage1ColGroup& grp = stage1_groups_[g];
+    const LogicalType& col_type = table_->columns[grp.col_idx].type;
+    w->stage1_vecs.emplace_back(col_type, kMiniBlockRows);
+    if (grp.use_single_col_rf_chunk) {
+      const LogicalType single_type[1] = {col_type};
+      w->stage1_single_col_rf_chunks[g].Initialize(single_type, kMiniBlockRows);
+    }
+  }
+  if (projected_col_indices_.empty() && !pushed_rfs_.empty()) {
+    w->delta_single_col_rf_chunks.resize(pushed_rfs_.size());
+    for (size_t i = 0; i < pushed_rfs_.size(); ++i) {
+      const PushedRuntimeFilter& rf = pushed_rfs_[i];
+      if (rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel &&
+          rf.col_idx < table_->columns.size()) {
+        const LogicalType single_type[1] = {table_->columns[rf.col_idx].type};
+        w->delta_single_col_rf_chunks[i].Initialize(single_type,
+                                                    max_batch_rows_);
+      }
+    }
   }
 
   workers_[worker_id] = std::move(w);
@@ -494,11 +529,18 @@ void ColumnarScanSession::BuildColumnPlans() {
     }
     if (rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel &&
         rf.col_idx < table_->columns.size()) {
+      Stage1ColGroup& grp = get_or_add_group(rf.col_idx);
       const auto slot_it = col_idx_to_output_slot.find(rf.col_idx);
       if (slot_it != col_idx_to_output_slot.end()) {
-        get_or_add_group(rf.col_idx).rf_indices.push_back(i);
+        grp.rf_indices.push_back(i);
         continue;
       }
+      // Single-column RF on a non-projected column (including zero-column
+      // `SELECT COUNT(*)` scans): evaluate cleanly in Stage 1 via a dedicated
+      // 1-column `DataChunk` bound at slot 0.
+      grp.use_single_col_rf_chunk = true;
+      grp.rf_indices.push_back(i);
+      continue;
     }
     composite_rf_indices_.push_back(i);
   }
@@ -661,23 +703,34 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
         }
       }
 
-      if (local_count > 0 && !grp.rf_indices.empty() &&
-          grp.output_slot != kNoSlot) {
-        w->rf_chunk.data(grp.output_slot) = filter_vec;
-        w->rf_chunk.SetCardinality(mb_sel_count);
-        for (uint32_t rf_idx : grp.rf_indices) {
-          const PushedRuntimeFilter& rf = pushed_rfs_[rf_idx];
-          if (rf.always_false) {
-            w->telemetry.rows_filtered_rf += local_count;
-            local_count = 0;
-            break;
-          }
-          if (rf.eval_fn) {
-            const uint32_t before = local_count;
-            rf.eval_fn(w->rf_chunk, &local_sel, &local_count);
-            w->telemetry.rows_filtered_rf += (before - local_count);
-            if (local_count == 0) {
+      if (local_count > 0 && !grp.rf_indices.empty()) {
+        DataChunk* rf_eval_chunk = nullptr;
+        if (grp.output_slot != kNoSlot) {
+          w->rf_chunk.data(grp.output_slot) = filter_vec;
+          w->rf_chunk.SetCardinality(mb_sel_count);
+          rf_eval_chunk = &w->rf_chunk;
+        } else if (grp.use_single_col_rf_chunk) {
+          DataChunk& single_chunk = w->stage1_single_col_rf_chunks[g];
+          single_chunk.data(0) = filter_vec;
+          single_chunk.SetCardinality(mb_sel_count);
+          rf_eval_chunk = &single_chunk;
+        }
+
+        if (rf_eval_chunk != nullptr) {
+          for (uint32_t rf_idx : grp.rf_indices) {
+            const PushedRuntimeFilter& rf = pushed_rfs_[rf_idx];
+            if (rf.always_false) {
+              w->telemetry.rows_filtered_rf += local_count;
+              local_count = 0;
               break;
+            }
+            if (rf.eval_fn) {
+              const uint32_t before = local_count;
+              rf.eval_fn(*rf_eval_chunk, &local_sel, &local_count);
+              w->telemetry.rows_filtered_rf += (before - local_count);
+              if (local_count == 0) {
+                break;
+              }
             }
           }
         }
@@ -702,8 +755,9 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       continue;
     }
 
-    // Zero-column scan with filters (`SELECT COUNT(*) FROM t WHERE a = 5`).
-    if (projected_col_indices_.empty() && composite_rf_indices_.empty()) {
+    // Zero-column scan (`SELECT COUNT(*)` with optional predicates and
+    // single-column RFs): never touch uninitialized `w->mb_chunk`.
+    if (projected_col_indices_.empty()) {
       w->pending_zero_col_rows = mb_sel_count;
       return Status::Ok();
     }
@@ -890,6 +944,37 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
     }
 
     if (projected_col_indices_.empty()) {
+      // Evaluate all single-column Runtime Filters on `DeltaStore`/`RYOW` rows
+      // via dedicated 1-column chunks before emitting zero-column counts!
+      for (size_t i = 0; i < pushed_rfs_.size(); ++i) {
+        const PushedRuntimeFilter& rf = pushed_rfs_[i];
+        if (rf.always_false) {
+          w->telemetry.rows_filtered_rf += sel_count;
+          sel_count = 0;
+          break;
+        }
+        if (rf.eval_fn &&
+            rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel) {
+          const auto slot_it = col_idx_to_delta_slot_.find(rf.col_idx);
+          if (slot_it == col_idx_to_delta_slot_.end()) {
+            continue;
+          }
+          DataChunk& single_chunk = w->delta_single_col_rf_chunks[i];
+          single_chunk.data(0) = w->delta_needed_chunk.data(slot_it->second);
+          single_chunk.SetCardinality(batch_rows);
+          const uint32_t before = sel_count;
+          rf.eval_fn(single_chunk, &sel, &sel_count);
+          w->telemetry.rows_filtered_rf += (before - sel_count);
+          if (sel_count == 0) {
+            break;
+          }
+        }
+      }
+
+      if (sel_count == 0) {
+        continue;
+      }
+
       if (!is_ryow) {
         w->telemetry.delta_rows_merged += sel_count;
       }
@@ -908,7 +993,8 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
     }
     w->delta_out_chunk.SetCardinality(batch_rows);
 
-    for (const PushedRuntimeFilter& rf : pushed_rfs_) {
+    for (size_t i = 0; i < pushed_rfs_.size(); ++i) {
+      const PushedRuntimeFilter& rf = pushed_rfs_[i];
       if (rf.always_false) {
         w->telemetry.rows_filtered_rf += sel_count;
         sel_count = 0;
@@ -916,7 +1002,25 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
       }
       if (rf.eval_fn) {
         const uint32_t before = sel_count;
-        rf.eval_fn(w->delta_out_chunk, &sel, &sel_count);
+        if (rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel &&
+            std::find(projected_col_indices_.begin(),
+                      projected_col_indices_.end(),
+                      rf.col_idx) == projected_col_indices_.end()) {
+          // Single-column RF targeting a non-projected column on a non-empty
+          // projection: evaluate via a 1-column chunk on the decoded column.
+          const auto slot_it = col_idx_to_delta_slot_.find(rf.col_idx);
+          if (slot_it != col_idx_to_delta_slot_.end()) {
+            const LogicalType single_type[1] = {
+                table_->columns[rf.col_idx].type};
+            DataChunk single_chunk;
+            single_chunk.Initialize(single_type, batch_rows);
+            single_chunk.data(0) = w->delta_needed_chunk.data(slot_it->second);
+            single_chunk.SetCardinality(batch_rows);
+            rf.eval_fn(single_chunk, &sel, &sel_count);
+          }
+        } else {
+          rf.eval_fn(w->delta_out_chunk, &sel, &sel_count);
+        }
         w->telemetry.rows_filtered_rf += (before - sel_count);
         if (sel_count == 0) {
           break;

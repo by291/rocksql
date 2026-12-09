@@ -193,8 +193,9 @@ class ColumnarManager {
 
   // Compacts one specific table's replica (`force = true` bypasses segment
   // count and delete-ratio thresholds).
-  [[nodiscard]] Status CompactReplica(uint32_t table_id, uint64_t safe_gc_ts,
-                                      bool force = false);
+  [[nodiscard]] Status CompactReplica(
+      uint32_t table_id, uint64_t safe_gc_ts, bool force = false,
+      const std::function<void()>& after_phase2_hook_for_test = nullptr);
 
   // --- Watermark & Telemetry ------------------------------------------------
 
@@ -227,7 +228,7 @@ class ColumnarManager {
       const std::shared_ptr<ColumnarReplica>& replica,
       const std::shared_ptr<const TableCatalogEntry>& table, uint64_t min_ts,
       uint64_t max_ts) const;
-  void EnterBackgroundTask() noexcept;
+  [[nodiscard]] bool TryEnterBackgroundTask() noexcept;
   void ExitBackgroundTask() noexcept;
 
   StorageAccess* storage_ = nullptr;

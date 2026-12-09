@@ -11,7 +11,10 @@
 #include <chrono>
 #include <filesystem>
 #include <limits>
+#include <unordered_set>
 #include <utility>
+
+#include <ankerl/unordered_dense.h>
 
 #include "catalog/table_row_codec.hpp"
 #include "columnar/pax_segment_writer.hpp"
@@ -455,50 +458,89 @@ bool ColumnarReplica::IsCompactionEligible(
 }
 
 Status ColumnarReplica::Compact(
-    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t safe_gc_ts,
-    uint32_t min_segments, double delete_ratio_threshold, bool force,
-    CooperativeScheduler* scheduler, const std::atomic<bool>* stop_flag) {
+    const std::shared_ptr<const TableCatalogEntry>& table,
+    const std::function<std::shared_ptr<const TableCatalogEntry>()>&
+        fetch_latest_table,
+    uint64_t safe_gc_ts, uint32_t min_segments, double delete_ratio_threshold,
+    bool force, CooperativeScheduler* scheduler,
+    const std::atomic<bool>* stop_flag,
+    const std::function<void()>& after_phase2_hook_for_test) {
   if (table == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ColumnarReplica::Compact: null table");
   }
 
-  std::lock_guard<std::mutex> lock(mutate_mu_);
-  if (state_.load(std::memory_order_acquire) ==
-          ColumnarReplicaState::DROPPING ||
-      current_snapshot_ == nullptr) {
-    return Status::Ok();
-  }
+  // ---------------------------------------------------------------------------
+  // Phase 1 (brief lock under `mutate_mu_`): snapshot base segments, check
+  // eligibility, reserve `new_seg_id`, and release `mutate_mu_` strictly BEFORE
+  // issuing any compaction disk I/O or scheduler yields!
+  // ---------------------------------------------------------------------------
+  std::vector<std::shared_ptr<LiveSegment>> base_segments;
+  uint64_t base_structural_epoch = 0;
+  uint64_t new_seg_id = 0;
+  const uint16_t base_schema_version = table->schema_version;
 
-  const std::vector<std::shared_ptr<LiveSegment>>& old_segments =
-      current_snapshot_->segments;
-  if (old_segments.empty()) {
-    return Status::Ok();
-  }
-
-  if (!force) {
-    bool eligible = (min_segments > 0 && old_segments.size() >= min_segments);
-    if (!eligible) {
-      uint64_t total_rows = 0;
-      uint64_t reclaimable_deleted = 0;
-      for (const std::shared_ptr<LiveSegment>& seg : old_segments) {
-        total_rows += seg->row_count;
-        if (seg->delete_map != nullptr) {
-          reclaimable_deleted +=
-              seg->delete_map->CountDeletedAtOrBefore(safe_gc_ts);
-        }
-      }
-      eligible = (total_rows > 0 && reclaimable_deleted > 0 &&
-                  (static_cast<double>(reclaimable_deleted) /
-                   static_cast<double>(total_rows)) >= delete_ratio_threshold);
-    }
-    if (!eligible) {
+  {
+    std::lock_guard<std::mutex> lock(mutate_mu_);
+    if (compacting_ ||
+        state_.load(std::memory_order_acquire) ==
+            ColumnarReplicaState::DROPPING ||
+        current_snapshot_ == nullptr) {
       return Status::Ok();
     }
+
+    const std::vector<std::shared_ptr<LiveSegment>>& cur_segs =
+        current_snapshot_->segments;
+    if (cur_segs.empty()) {
+      return Status::Ok();
+    }
+
+    if (!force) {
+      bool eligible = (min_segments > 0 && cur_segs.size() >= min_segments);
+      if (!eligible) {
+        uint64_t total_rows = 0;
+        uint64_t reclaimable_deleted = 0;
+        for (const std::shared_ptr<LiveSegment>& seg : cur_segs) {
+          total_rows += seg->row_count;
+          if (seg->delete_map != nullptr) {
+            reclaimable_deleted +=
+                seg->delete_map->CountDeletedAtOrBefore(safe_gc_ts);
+          }
+        }
+        eligible =
+            (total_rows > 0 && reclaimable_deleted > 0 &&
+             (static_cast<double>(reclaimable_deleted) /
+              static_cast<double>(total_rows)) >= delete_ratio_threshold);
+      }
+      if (!eligible) {
+        return Status::Ok();
+      }
+    }
+
+    compacting_ = true;
+    base_segments = cur_segs;
+    base_structural_epoch = structural_epoch_;
+    new_seg_id = next_segment_id_++;
   }
 
-  // Prepare output schema matching the table's CURRENT live columns (drops
-  // obsolete `DROP COLUMN` data and materializes `ADD COLUMN` defaults).
+  // Always clear `compacting_` under `mutate_mu_` on any early return or error.
+  struct CompactingGuard {
+    ColumnarReplica* self;
+    bool active = true;
+    ~CompactingGuard() {
+      if (active) {
+        std::lock_guard<std::mutex> lock(self->mutate_mu_);
+        self->compacting_ = false;
+      }
+    }
+  } compacting_guard{this};
+
+  // ---------------------------------------------------------------------------
+  // Phase 2 (strictly OUTSIDE `mutate_mu_`): stream surviving rows from
+  // `base_segments` into the new compacted `.pax` file while `ReplicaSyncWorker`
+  // continues updating `DeltaStore`, marking `SegmentDeleteMap`, and flushing
+  // new segments unobstructed!
+  // ---------------------------------------------------------------------------
   const size_t ncols = table->columns.size();
   std::vector<LogicalType> col_types;
   col_types.reserve(ncols);
@@ -506,7 +548,6 @@ Status ColumnarReplica::Compact(
     col_types.push_back(col.type);
   }
 
-  const uint64_t new_seg_id = next_segment_id_++;
   const std::string new_pax_filename = FormatPaxFilename(new_seg_id);
   const std::string new_pax_path =
       (fs::path(replica_dir_) / new_pax_filename).string();
@@ -523,6 +564,12 @@ Status ColumnarReplica::Compact(
   auto new_del_map = std::make_shared<SegmentDeleteMap>(memory_pool_);
   uint64_t next_new_row_id = 0;
 
+  // Maps `old_global_row_id -> new_row_id` per `base_segments[s]` so any
+  // concurrent `UPDATE`/`DELETE` arriving on `base_segments[s]` during Phase 2
+  // is carried over with exact `delete_ts` into `new_del_map` in Phase 3!
+  std::vector<ankerl::unordered_dense::map<uint32_t, uint32_t>> old_to_new(
+      base_segments.size());
+
   DataChunk mb_chunk;
   mb_chunk.Initialize(col_types, kMiniBlockRows);
   Vector pk_vec(LogicalType{TypeId::BYTEA}, kMiniBlockRows);
@@ -531,7 +578,8 @@ Status ColumnarReplica::Compact(
   std::vector<std::string_view> kept_pks;
   std::vector<uint64_t> kept_commit_ts;
 
-  for (const std::shared_ptr<LiveSegment>& seg : old_segments) {
+  for (size_t s = 0; s < base_segments.size(); ++s) {
+    const std::shared_ptr<LiveSegment>& seg = base_segments[s];
     if (seg == nullptr || seg->reader == nullptr) {
       continue;
     }
@@ -586,19 +634,20 @@ Status ColumnarReplica::Compact(
             continue;
           }
 
+          if (next_new_row_id > std::numeric_limits<uint32_t>::max()) {
+            writer.Abort();
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "ColumnarReplica::Compact: compacted row_id exceeds u32");
+          }
+
+          const uint32_t new_rid = static_cast<uint32_t>(next_new_row_id++);
           keep_sel.indices.push_back(r);
           kept_commit_ts.push_back(commit_ts_buf[r]);
+          old_to_new[s].emplace(old_gid, new_rid);
           if (del_ts.has_value()) {
-            if (next_new_row_id > std::numeric_limits<uint32_t>::max()) {
-              writer.Abort();
-              return Status::Error(
-                  SqlState::INTERNAL_ERROR,
-                  "ColumnarReplica::Compact: compacted row_id exceeds u32");
-            }
-            new_del_map->MarkRowDeleted(static_cast<uint32_t>(next_new_row_id),
-                                        *del_ts);
+            new_del_map->MarkRowDeleted(new_rid, *del_ts);
           }
-          ++next_new_row_id;
         }
 
         const uint32_t keep_count =
@@ -644,7 +693,7 @@ Status ColumnarReplica::Compact(
     }
   }
 
-  std::vector<std::shared_ptr<LiveSegment>> new_segments;
+  std::shared_ptr<LiveSegment> created_seg;
   if (writer.total_rows_written() > 0) {
     auto meta_res = writer.Finish();
     if (!meta_res.ok()) {
@@ -660,56 +709,153 @@ Status ColumnarReplica::Compact(
       return reader_res.status();
     }
 
-    auto live = std::make_shared<LiveSegment>();
-    live->segment_id = new_seg_id;
-    live->pax_filename = new_pax_filename;
-    live->pax_path = new_pax_path;
-    live->reader = std::move(reader_res).value();
-    live->delete_map = new_del_map;
-    live->row_count = meta.total_rows;
-    live->file_size_bytes = meta.file_size_bytes;
-    live->uncompressed_bytes = ComputeSegmentUncompressedBytes(meta.footer);
-    live->min_commit_ts = meta.min_commit_ts;
-    live->max_commit_ts = meta.max_commit_ts;
-
-    if (!new_del_map->Empty()) {
-      if (Status del_st = new_del_map->SaveAtomic(new_del_path); !del_st.ok()) {
-        std::error_code ec;
-        fs::remove(new_pax_path, ec);
-        return del_st;
-      }
-      new_del_map->ClearDirty();
-      live->del_filename = new_del_filename;
-      live->del_path = new_del_path;
-    }
-
-    new_segments.push_back(std::move(live));
+    created_seg = std::make_shared<LiveSegment>();
+    created_seg->segment_id = new_seg_id;
+    created_seg->pax_filename = new_pax_filename;
+    created_seg->pax_path = new_pax_path;
+    created_seg->reader = std::move(reader_res).value();
+    created_seg->delete_map = new_del_map;
+    created_seg->row_count = meta.total_rows;
+    created_seg->file_size_bytes = meta.file_size_bytes;
+    created_seg->uncompressed_bytes =
+        ComputeSegmentUncompressedBytes(meta.footer);
+    created_seg->min_commit_ts = meta.min_commit_ts;
+    created_seg->max_commit_ts = meta.max_commit_ts;
   } else {
     writer.Abort();
   }
 
+  // Deterministic test hook executed strictly between Phase 2 and Phase 3
+  // (while `mutate_mu_` is NOT held) to exercise concurrent mutations arriving
+  // mid-compaction.
+  if (after_phase2_hook_for_test) {
+    after_phase2_hook_for_test();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3 (re-acquire `mutate_mu_`): validate schema & structural epoch,
+  // carry over concurrent deletes from `base_segments` into `new_del_map`,
+  // preserve any newer segments flushed after `base_segments`, and commit
+  // atomic `manifest.pb`!
+  // ---------------------------------------------------------------------------
+  std::lock_guard<std::mutex> lock(mutate_mu_);
+  compacting_ = false;
+  compacting_guard.active = false;
+
+  auto abort_compacted = [&]() {
+    if (created_seg != nullptr) {
+      created_seg->unlink_on_destroy.store(true, std::memory_order_release);
+      created_seg.reset();
+    }
+  };
+
+  if (state_.load(std::memory_order_acquire) ==
+          ColumnarReplicaState::DROPPING ||
+      current_snapshot_ == nullptr ||
+      structural_epoch_ != base_structural_epoch) {
+    abort_compacted();
+    return Status::Ok();
+  }
+
+  // Verify the table's schema did not evolve (`ADD/DROP COLUMN`) and replica
+  // identity did not change while Phase 2 ran outside `mutate_mu_`.
+  if (fetch_latest_table) {
+    const std::shared_ptr<const TableCatalogEntry> latest_table =
+        fetch_latest_table();
+    if (latest_table == nullptr || !latest_table->HasReadyColumnarReplica() ||
+        latest_table->columnar_replica->replica_id != replica_id_ ||
+        latest_table->schema_version != base_schema_version) {
+      abort_compacted();
+      return Status::Ok();
+    }
+  }
+
+  std::unordered_set<uint64_t> base_seg_ids;
+  base_seg_ids.reserve(base_segments.size());
+  for (const std::shared_ptr<LiveSegment>& seg : base_segments) {
+    if (seg != nullptr) {
+      base_seg_ids.insert(seg->segment_id);
+    }
+  }
+
+  // Carry over every timestamped deletion that arrived on `base_segments[s]`
+  // during Phase 2 into `new_del_map` via `old_to_new[s]`.
+  if (created_seg != nullptr) {
+    for (size_t s = 0; s < base_segments.size(); ++s) {
+      const std::shared_ptr<LiveSegment>& old_seg = base_segments[s];
+      if (old_seg == nullptr || old_seg->delete_map == nullptr ||
+          old_seg->delete_map->Empty()) {
+        continue;
+      }
+      for (const auto& [old_gid, del_ts] :
+           old_seg->delete_map->SnapshotEntries()) {
+        const auto map_it = old_to_new[s].find(old_gid);
+        if (map_it != old_to_new[s].end()) {
+          new_del_map->MarkRowDeleted(map_it->second, del_ts);
+        }
+      }
+    }
+  }
+
+  // Persist `new_del_map` if non-empty, deferring `created_seg->del_filename` /
+  // `ClearDirty()` until strictly AFTER `ColumnarManifest::SaveAtomic` commits.
+  bool wrote_new_del = false;
+  if (created_seg != nullptr && !new_del_map->Empty()) {
+    if (Status del_st = new_del_map->SaveAtomic(new_del_path); !del_st.ok()) {
+      abort_compacted();
+      return del_st;
+    }
+    wrote_new_del = true;
+  }
+
+  // Merge `[created_seg]` with any newer segments flushed into
+  // `current_snapshot_->segments` while Phase 2 was running.
+  std::vector<std::shared_ptr<LiveSegment>> merged_segments;
+  merged_segments.reserve(current_snapshot_->segments.size() + 1);
+  if (created_seg != nullptr) {
+    merged_segments.push_back(created_seg);
+  }
+  for (const std::shared_ptr<LiveSegment>& seg : current_snapshot_->segments) {
+    if (seg != nullptr && !base_seg_ids.contains(seg->segment_id)) {
+      merged_segments.push_back(seg);
+    }
+  }
+
   const uint64_t new_gen = generation_ + 1;
   const uint64_t cur_applied = applied_ts_.load(std::memory_order_acquire);
-  const ColumnarManifest manifest =
-      BuildManifestFromSegmentsLocked(new_segments, cur_applied, new_gen);
+  ColumnarManifest manifest =
+      BuildManifestFromSegmentsLocked(merged_segments, cur_applied, new_gen);
+  if (wrote_new_del && !manifest.segments.empty() &&
+      manifest.segments[0].segment_id == new_seg_id) {
+    manifest.segments[0].del_filename = new_del_filename;
+  }
+
   if (Status st = ColumnarManifest::SaveAtomic(replica_dir_, manifest);
       !st.ok()) {
-    for (const auto& seg : new_segments) {
-      seg->unlink_on_destroy.store(true, std::memory_order_release);
+    if (wrote_new_del) {
+      std::error_code ec;
+      fs::remove(new_del_path, ec);
     }
+    abort_compacted();
     return st;
   }
 
-  // Mark obsolete pre-compaction segments for RAII unlink once all pinned
-  // older `ReplicaSnapshot`s finish scanning.
-  for (const std::shared_ptr<LiveSegment>& old_seg : old_segments) {
+  // Manifest committed durably: finalize `.del` metadata and retire replaced
+  // `base_segments` via `unlink_on_destroy`.
+  if (wrote_new_del && created_seg != nullptr) {
+    created_seg->del_filename = new_del_filename;
+    created_seg->del_path = new_del_path;
+    new_del_map->ClearDirty();
+  }
+  for (const std::shared_ptr<LiveSegment>& old_seg : base_segments) {
     if (old_seg != nullptr) {
       old_seg->unlink_on_destroy.store(true, std::memory_order_release);
     }
   }
 
   generation_ = new_gen;
-  PublishSnapshotLocked(std::move(new_segments), current_snapshot_->delta_store,
+  PublishSnapshotLocked(std::move(merged_segments),
+                        current_snapshot_->delta_store,
                         visible_ts_.load(std::memory_order_acquire),
                         cur_applied, new_gen);
   compaction_count_.fetch_add(1, std::memory_order_release);
@@ -978,6 +1124,9 @@ Status ColumnarReplica::ApplyEventLocked(const ChangeEvent& ev) {
     }
 
     generation_ = new_gen;
+    ++structural_epoch_;
+    min_visible_snapshot_ts_ =
+        std::max(min_visible_snapshot_ts_, ev.commit_ts);
     auto fresh_delta = std::make_shared<DeltaStore>(memory_pool_);
     const uint64_t new_vis =
         std::max(visible_ts_.load(std::memory_order_acquire), ev.commit_ts);
@@ -1083,8 +1232,19 @@ Status ColumnarReplica::FlushDeltaLocked(
   }
 
   // Persist every dirty companion `.del` map atomically before publishing the
-  // updated `manifest.pb`.
-  for (const std::shared_ptr<LiveSegment>& seg : new_segments) {
+  // updated `manifest.pb`, deferring `seg->del_filename` / `seg->del_path`
+  // updates and `ClearDirty()` until strictly AFTER `SaveAtomic` succeeds so a
+  // failed manifest write never loses dirty `.del` tracking!
+  struct PendingDelUpdate {
+    size_t seg_idx = 0;
+    std::string del_filename;
+    std::string del_path;
+    bool clear_only = false;
+  };
+  std::vector<PendingDelUpdate> pending_del_updates;
+
+  for (size_t i = 0; i < new_segments.size(); ++i) {
+    const std::shared_ptr<LiveSegment>& seg = new_segments[i];
     if (seg == nullptr || seg->delete_map == nullptr) {
       continue;
     }
@@ -1092,7 +1252,10 @@ Status ColumnarReplica::FlushDeltaLocked(
       continue;
     }
     if (seg->delete_map->Empty()) {
-      seg->delete_map->ClearDirty();
+      pending_del_updates.push_back(PendingDelUpdate{
+          .seg_idx = i,
+          .clear_only = true,
+      });
       continue;
     }
 
@@ -1105,21 +1268,41 @@ Status ColumnarReplica::FlushDeltaLocked(
       }
       return del_st;
     }
-    seg->del_filename = del_filename;
-    seg->del_path = del_path;
-    seg->delete_map->ClearDirty();
+    pending_del_updates.push_back(PendingDelUpdate{
+        .seg_idx = i,
+        .del_filename = del_filename,
+        .del_path = del_path,
+        .clear_only = false,
+    });
   }
 
   const uint64_t new_gen = generation_ + 1;
   const uint64_t new_applied = std::max(cur_applied, flush_applied_ts);
-  const ColumnarManifest manifest =
+  ColumnarManifest manifest =
       BuildManifestFromSegmentsLocked(new_segments, new_applied, new_gen);
+  for (const PendingDelUpdate& upd : pending_del_updates) {
+    if (!upd.clear_only && upd.seg_idx < manifest.segments.size()) {
+      manifest.segments[upd.seg_idx].del_filename = upd.del_filename;
+    }
+  }
+
   if (Status st = ColumnarManifest::SaveAtomic(replica_dir_, manifest);
       !st.ok()) {
     if (created_seg != nullptr) {
       created_seg->unlink_on_destroy.store(true, std::memory_order_release);
     }
     return st;
+  }
+
+  // Manifest committed durably: apply pending `.del` metadata and clear dirty
+  // flags now.
+  for (const PendingDelUpdate& upd : pending_del_updates) {
+    const std::shared_ptr<LiveSegment>& seg = new_segments[upd.seg_idx];
+    if (!upd.clear_only) {
+      seg->del_filename = upd.del_filename;
+      seg->del_path = upd.del_path;
+    }
+    seg->delete_map->ClearDirty();
   }
 
   generation_ = new_gen;
@@ -1161,6 +1344,7 @@ Status ColumnarReplica::RebuildFromStorageLocked(
 
   next_segment_id_ = next_seg_id;
   generation_ = new_gen;
+  ++structural_epoch_;
   auto fresh_delta = std::make_shared<DeltaStore>(memory_pool_);
   const uint64_t new_vis =
       std::max(visible_ts_.load(std::memory_order_acquire), snapshot_ts);
@@ -1217,6 +1401,7 @@ void ColumnarReplica::PublishSnapshotLocked(
   next->visible_ts = new_visible_ts;
   next->applied_ts = new_applied_ts;
   next->generation = new_generation;
+  next->min_visible_snapshot_ts = min_visible_snapshot_ts_;
 
   {
     std::lock_guard<std::mutex> snap_lock(snapshot_mu_);
