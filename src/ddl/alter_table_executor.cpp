@@ -588,8 +588,11 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
       pk_probe.push_back(it->second);
     }
     if (pk_matches) {
+      const uint32_t psid =
+          parent.effective_storage_id_for_read_ts(txn.read_ts());
+      txn.RecordStorageTableMapping(psid, parent.table_id);
       const std::string pk_key =
-          KeyCodec::EncodeTableLogicalKey(parent.table_id, pk_probe);
+          KeyCodec::EncodeTableLogicalKey(psid, pk_probe);
       auto get_res = txn.Get(pk_key);
       if (!get_res.ok()) {
         return get_res.status();
@@ -634,10 +637,12 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
       continue;
     }
 
+    const uint32_t psid =
+        parent.effective_storage_id_for_read_ts(txn.read_ts());
+    txn.RecordStorageTableMapping(psid, parent.table_id);
     bool has_null = false;
     const std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-        parent.table_id, idx.index_id, idx_vals, is_desc, /*pk_vals=*/{},
-        &has_null);
+        psid, idx.index_id, idx_vals, is_desc, /*pk_vals=*/{}, &has_null);
     auto get_res = txn.Get(idx_key);
     if (!get_res.ok()) {
       return get_res.status();
@@ -658,8 +663,10 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
   std::vector<LogicalType> p_user_types;
   BuildTableTypes(parent, &p_full_types, &p_full_indices, &p_user_types);
 
-  auto p_iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(parent.table_id),
-                             kOlapScanReadOptions);
+  const uint32_t psid = parent.effective_storage_id_for_read_ts(txn.read_ts());
+  txn.RecordStorageTableMapping(psid, parent.table_id);
+  auto p_iter =
+      txn.ScanPrefix(KeyCodec::EncodeTablePrefix(psid), kOlapScanReadOptions);
   if (!p_iter) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ALTER TABLE FK check failed to open parent iterator");
@@ -829,8 +836,10 @@ void PopulateNewConstraintFlags(const TableCatalogEntry& old_tbl,
 // `txn` (opens one prefix seek and closes immediately).
 Result<bool> HasAnyLiveRow(const TableCatalogEntry& tbl,
                            const Transaction& txn) {
-  auto iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(tbl.table_id),
-                             kOlapScanReadOptions);
+  const uint32_t sid = tbl.effective_storage_id_for_read_ts(txn.read_ts());
+  txn.RecordStorageTableMapping(sid, tbl.table_id);
+  auto iter =
+      txn.ScanPrefix(KeyCodec::EncodeTablePrefix(sid), kOlapScanReadOptions);
   if (!iter) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ALTER TABLE failed to open table existence iterator");
@@ -854,8 +863,10 @@ Status StreamValidateTableRows(
   std::vector<LogicalType> user_types;
   BuildTableTypes(tbl, &full_types, &full_indices, &user_types);
 
-  auto iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(tbl.table_id),
-                             kOlapScanReadOptions);
+  const uint32_t sid = tbl.effective_storage_id_for_read_ts(txn.read_ts());
+  txn.RecordStorageTableMapping(sid, tbl.table_id);
+  auto iter =
+      txn.ScanPrefix(KeyCodec::EncodeTablePrefix(sid), kOlapScanReadOptions);
   if (!iter) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ALTER TABLE failed to open validation scan iterator");
@@ -1136,8 +1147,14 @@ Status StreamRewriteNonPkTable(
   std::vector<LogicalType> old_user_types;
   BuildTableTypes(old_tbl, &old_full_types, &old_full_indices, &old_user_types);
 
+  const uint32_t read_sid =
+      old_tbl.effective_storage_id_for_read_ts(txn->read_ts());
+  const uint32_t write_sid = new_tbl.effective_storage_id();
+  txn->RecordStorageTableMapping(read_sid, old_tbl.table_id);
+  txn->RecordStorageTableMapping(write_sid, new_tbl.table_id);
+
   {
-    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(old_tbl.table_id),
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(read_sid),
                                 kOlapScanReadOptions);
     if (!iter) {
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1180,7 +1197,7 @@ Status StreamRewriteNonPkTable(
         (void)detail::EncodePkFromRowValues(new_tbl, new_row, &pk_vals);
         for (const IndexCatalogEntry& idx : new_tbl.indexes) {
           detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-              new_tbl.table_id, idx, new_row, pk_vals);
+              write_sid, idx, new_row, pk_vals);
           if (rec.is_unique_non_null) {
             auto dup_res = txn->HasPendingStatementWrite(rec.key);
             if (!dup_res.ok()) {
@@ -1251,9 +1268,15 @@ Status StreamRewritePkChangingTable(
 
   SpillableRowStream row_stream(exec_ctx);
 
+  const uint32_t read_sid =
+      old_tbl.effective_storage_id_for_read_ts(txn->read_ts());
+  const uint32_t write_sid = new_tbl.effective_storage_id();
+  txn->RecordStorageTableMapping(read_sid, old_tbl.table_id);
+  txn->RecordStorageTableMapping(write_sid, new_tbl.table_id);
+
   // --- Stage 1: Transform, spool new rows, and tombstone old PK keys ---
   {
-    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(old_tbl.table_id),
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(read_sid),
                                 kOlapScanReadOptions);
     if (!iter) {
       return Status::Error(
@@ -1361,7 +1384,7 @@ Status StreamRewritePkChangingTable(
 
       for (const IndexCatalogEntry& idx : new_tbl.indexes) {
         detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-            new_tbl.table_id, idx, row, pk_vals);
+            write_sid, idx, row, pk_vals);
         if (rec.is_unique_non_null) {
           auto dup_res = txn->HasPendingStatementWrite(rec.key);
           if (!dup_res.ok()) {
@@ -1795,10 +1818,16 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
   std::vector<LogicalType> user_types;
   BuildTableTypes(cur, &full_types, &full_indices, &user_types);
 
+  const uint32_t read_sid =
+      cur.effective_storage_id_for_read_ts(txn->read_ts());
+  const uint32_t write_sid = cur.effective_storage_id();
+  txn->RecordStorageTableMapping(read_sid, cur.table_id);
+  txn->RecordStorageTableMapping(write_sid, cur.table_id);
+
   // Stream base-table rows with bounded duplicate detection via spillable
   // statement write buffer (`HasPendingStatementWrite`), O(1) RAM.
   {
-    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(cur.table_id),
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(read_sid),
                                 kOlapScanReadOptions);
     if (!iter) {
       return Status::Error(
@@ -1825,7 +1854,7 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
 
       (void)detail::EncodePkFromRowValues(cur, row, &pk_vals);
       detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-          cur.table_id, new_idx, row, pk_vals);
+          write_sid, new_idx, row, pk_vals);
       if (rec.is_unique_non_null) {
         auto dup_res = txn->HasPendingStatementWrite(rec.key);
         if (!dup_res.ok()) {
@@ -2640,8 +2669,14 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       std::vector<LogicalType> old_user_types;
       BuildTableTypes(cur, &old_full_types, &old_full_indices, &old_user_types);
 
+      const uint32_t read_sid =
+          cur.effective_storage_id_for_read_ts(txn->read_ts());
+      const uint32_t write_sid = updated.effective_storage_id();
+      txn->RecordStorageTableMapping(read_sid, cur.table_id);
+      txn->RecordStorageTableMapping(write_sid, updated.table_id);
+
       {
-        auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(cur.table_id),
+        auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(read_sid),
                                     kOlapScanReadOptions);
         if (!iter) {
           return Status::Error(
@@ -2672,7 +2707,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
           synthetic_row[insert_pos] = fill_val;
 
           detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-              updated.table_id, new_idx, synthetic_row, pk_vals);
+              write_sid, new_idx, synthetic_row, pk_vals);
           if (rec.is_unique_non_null) {
             auto dup_res = txn->HasPendingStatementWrite(rec.key);
             if (!dup_res.ok()) {

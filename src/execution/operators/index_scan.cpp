@@ -408,8 +408,8 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
 // Encodes `resolved` point lookups into sorted, deduplicated RocksDB logical
 // keys (`out_keys`), reversing order when `reverse_for_backward` is true.
 [[nodiscard]] Status BuildSortedPointKeys(
-    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
-    const std::vector<bool>& idx_is_desc,
+    const TableCatalogEntry& table, uint32_t storage_id,
+    const PhysicalIndexScanSpec& spec, const std::vector<bool>& idx_is_desc,
     std::span<const PhysicalIndexScan::ResolvedRange> resolved,
     bool reverse_for_backward, std::vector<std::string>* out_keys,
     TrackedReservation* keys_res = nullptr,
@@ -457,8 +457,7 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
             SqlState::INTERNAL_ERROR,
             "PhysicalIndexScan: PK point lookup arity mismatch");
       }
-      encoded_key =
-          KeyCodec::EncodeTableLogicalKey(table.table_id, rng.eq_prefix);
+      encoded_key = KeyCodec::EncodeTableLogicalKey(storage_id, rng.eq_prefix);
     } else {
       const IndexCatalogEntry& idx = *spec.index;
       if (!idx.is_unique || rng.eq_prefix.size() != idx.key_columns.size()) {
@@ -469,7 +468,7 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
             "key");
       }
       encoded_key = KeyCodec::EncodeIndexSearchPrefix(
-          table.table_id, idx.index_id, /*is_unique=*/true, rng.eq_prefix,
+          storage_id, idx.index_id, /*is_unique=*/true, rng.eq_prefix,
           idx_is_desc);
     }
     const bool large_key = (encoded_key.capacity() >= 4096u);
@@ -590,6 +589,8 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
     hit_key_indices.reserve(key_views.size());
   }
 
+  const uint32_t read_sid =
+      ctx.table->effective_storage_id_for_read_ts(ctx.txn->read_ts());
   for (size_t i = 0; i < key_views.size(); ++i) {
     if (!lookup_vals[i].has_value()) {
       continue;
@@ -597,9 +598,8 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
 
     std::string table_pk_key;
     if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
-            ctx.table->table_id, key_views[i], *lookup_vals[i],
-            /*is_unique=*/true, ctx.idx_types, *ctx.idx_is_desc, ctx.pk_types,
-            &table_pk_key);
+            read_sid, key_views[i], *lookup_vals[i], /*is_unique=*/true,
+            ctx.idx_types, *ctx.idx_is_desc, ctx.pk_types, &table_pk_key);
         !st.ok()) {
       return st;
     }
@@ -768,11 +768,12 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
           break;
         }
 
+        const uint32_t read_sid =
+            ctx.table->effective_storage_id_for_read_ts(ctx.txn->read_ts());
         std::string table_pk_key;
         if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
-                ctx.table->table_id, it->LogicalKey(), it->Value(),
-                ctx.index->is_unique, ctx.idx_types, *ctx.idx_is_desc,
-                ctx.pk_types, &table_pk_key);
+                read_sid, it->LogicalKey(), it->Value(), ctx.index->is_unique,
+                ctx.idx_types, *ctx.idx_is_desc, ctx.pk_types, &table_pk_key);
             !st.ok()) {
           clear_batch_pk_keys();
           on_cancelled();
@@ -1153,6 +1154,10 @@ Status PhysicalIndexScan::BatchPointLookup(
   std::unordered_map<std::string, uint32_t> key_to_unique;
   key_to_unique.reserve(outer_count);
 
+  const uint32_t read_sid =
+      table_->effective_storage_id_for_read_ts(txn_->read_ts());
+  txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+
   std::vector<uint32_t> outer_to_unique(outer_count, kNoMatch);
   std::vector<Value> key_vals(key_arity);
 
@@ -1172,10 +1177,10 @@ Status PhysicalIndexScan::BatchPointLookup(
 
     std::string encoded_key =
         !spec_.index.has_value()
-            ? KeyCodec::EncodeTableLogicalKey(table_->table_id, key_vals)
-            : KeyCodec::EncodeIndexSearchPrefix(
-                  table_->table_id, spec_.index->index_id, /*is_unique=*/true,
-                  key_vals, idx_is_desc_);
+            ? KeyCodec::EncodeTableLogicalKey(read_sid, key_vals)
+            : KeyCodec::EncodeIndexSearchPrefix(read_sid, spec_.index->index_id,
+                                                /*is_unique=*/true, key_vals,
+                                                idx_is_desc_);
 
     auto [it, inserted] = key_to_unique.emplace(
         encoded_key, static_cast<uint32_t>(unique_keys.size()));
@@ -1664,8 +1669,12 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
 }
 
 Status PhysicalIndexScan::InitPointLookups() {
+  const uint32_t read_sid =
+      table_->effective_storage_id_for_read_ts(txn_->read_ts());
+  txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+
   if (Status st = BuildSortedPointKeys(
-          *table_, spec_, idx_is_desc_, resolved_ranges_,
+          *table_, read_sid, spec_, idx_is_desc_, resolved_ranges_,
           spec_.scan_direction == ScanDirection::BACKWARD, &point_keys_,
           &keys_res_, &batch_pk_keys_);
       !st.ok()) {
@@ -1762,10 +1771,12 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
         continue;
       }
 
+      const uint32_t read_sid =
+          table_->effective_storage_id_for_read_ts(txn_->read_ts());
       std::string pk_key;
       if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
-              table_->table_id, lk, *idx_res.value(), /*is_unique=*/true,
-              idx_types_, idx_is_desc_, pk_types_, &pk_key);
+              read_sid, lk, *idx_res.value(), /*is_unique=*/true, idx_types_,
+              idx_is_desc_, pk_types_, &pk_key);
           !st.ok()) {
         return st;
       }
@@ -1835,8 +1846,10 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 Status PhysicalIndexScan::BuildCoalescedScanRanges(
     const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
     const std::vector<ResolvedRange>& resolved_ranges,
-    std::vector<ScanRange>* out_ranges) {
+    std::vector<ScanRange>* out_ranges, uint32_t storage_id) {
   out_ranges->clear();
+  const uint32_t eff_sid =
+      (storage_id != 0) ? storage_id : table.effective_storage_id();
 
   std::vector<bool> idx_is_desc;
   if (spec.index.has_value()) {
@@ -1907,8 +1920,8 @@ Status PhysicalIndexScan::BuildCoalescedScanRanges(
 
       const std::string base_prefix =
           rng.eq_prefix.empty()
-              ? KeyCodec::EncodeTablePrefix(table.table_id)
-              : KeyCodec::EncodeTableLogicalKey(table.table_id, rng.eq_prefix);
+              ? KeyCodec::EncodeTablePrefix(eff_sid)
+              : KeyCodec::EncodeTableLogicalKey(eff_sid, rng.eq_prefix);
       auto [start_key, end_key] = BuildRangeForBasePrefix(
           base_prefix, rng.range_low, rng.range_high, /*rcol_is_desc=*/false);
       push_if_non_empty(&main_ranges, std::move(start_key), std::move(end_key));
@@ -1934,7 +1947,7 @@ Status PhysicalIndexScan::BuildCoalescedScanRanges(
     if (idx.is_unique && matched_prefix < key_col_count &&
         !all_index_cols_not_null() && !exclude_nulls) {
       std::string null_part_prefix =
-          KeyCodec::EncodeIndexPrefix(table.table_id, idx.index_id);
+          KeyCodec::EncodeIndexPrefix(eff_sid, idx.index_id);
       null_part_prefix.push_back(
           static_cast<char>(KeyCodec::kUniqueNullMarker));
       for (size_t i = 0; i < rng.eq_prefix.size(); ++i) {
@@ -1949,8 +1962,7 @@ Status PhysicalIndexScan::BuildCoalescedScanRanges(
     }
 
     const std::string main_prefix = KeyCodec::EncodeIndexSearchPrefix(
-        table.table_id, idx.index_id, idx.is_unique, rng.eq_prefix,
-        idx_is_desc);
+        eff_sid, idx.index_id, idx.is_unique, rng.eq_prefix, idx_is_desc);
     const bool narrow_main_non_null =
         exclude_nulls && !(split_single_col_unique && rng.eq_prefix.empty());
     auto [main_start, main_end] = BuildRangeForBasePrefix(
@@ -2027,8 +2039,12 @@ Status PhysicalIndexScan::BuildCoalescedScanRanges(
 }
 
 Status PhysicalIndexScan::InitRangeScans() {
+  const uint32_t read_sid =
+      table_->effective_storage_id_for_read_ts(txn_->read_ts());
+  txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+
   if (Status st = BuildCoalescedScanRanges(*table_, spec_, resolved_ranges_,
-                                           &scan_ranges_);
+                                           &scan_ranges_, read_sid);
       !st.ok()) {
     return st;
   }
@@ -2563,11 +2579,16 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
     }
   }
 
+  const uint32_t read_sid =
+      table_->effective_storage_id_for_read_ts(txn_->read_ts());
+  txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+
   // Branch A: Point lookups (`WHERE pk IN (...)` / `WHERE u IN (...)`).
   // Guardrail G1 keeps single-key and small `IN` (< 256 keys) strictly
   // sequential (`effective_workers_cap = 1`, zero SSI work performed here).
   if (all_points) {
-    if (Status st = BuildSortedPointKeys(*table_, spec_, idx_is_desc_, resolved,
+    if (Status st = BuildSortedPointKeys(*table_, read_sid, spec_, idx_is_desc_,
+                                         resolved,
                                          /*reverse_for_backward=*/false,
                                          &global->point_keys,
                                          &global->keys_res);
@@ -2607,8 +2628,8 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   // Branch B: Range scans — coalesce overlapping ranges, then split wide
   // ranges across SST interior keys via `RocksEngine::CollectRangeSplitKeys`.
   std::vector<ScanRange> coalesced;
-  if (Status st =
-          BuildCoalescedScanRanges(*table_, spec_, resolved, &coalesced);
+  if (Status st = BuildCoalescedScanRanges(*table_, spec_, resolved, &coalesced,
+                                           read_sid);
       !st.ok()) {
     return st;
   }

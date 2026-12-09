@@ -726,7 +726,13 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
 
   // 4. Perform direct MVCC storage lookup (handles `TxnWriteBuffer` RYOW and
   //    `SERIALIZABLE` SSI point `SIRead` recording automatically) and decode
-  //    only `plan.needed_col_indices`.
+  //    only `plan.needed_col_indices`. Resolve physical `storage_id` at
+  //    execution time against `txn->read_ts()` so cached `PointPlan`s route
+  //    older MVCC snapshots to their pre-`TRUNCATE` generation accurately.
+  const uint32_t read_sid =
+      plan.table->effective_storage_id_for_read_ts(txn->read_ts());
+  txn->RecordStorageTableMapping(read_sid, plan.table->table_id);
+
   std::vector<Value> needed_vals;
   if (!plan.unique_index.has_value()) {
     if (key_vals.size() != plan.table->pk_col_indices.size()) {
@@ -736,7 +742,7 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
     }
 
     const std::string pk_key =
-        KeyCodec::EncodeTableLogicalKey(plan.table->table_id, key_vals);
+        KeyCodec::EncodeTableLogicalKey(read_sid, key_vals);
     auto row_res = txn->Get(pk_key, kOltpScanReadOptions);
     if (!row_res.ok()) {
       return row_res.status();
@@ -761,7 +767,7 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
     }
 
     const std::string idx_key = KeyCodec::EncodeIndexSearchPrefix(
-        plan.table->table_id, idx.index_id, /*is_unique=*/true, key_vals,
+        read_sid, idx.index_id, /*is_unique=*/true, key_vals,
         plan.idx_is_desc);
     auto idx_res = txn->Get(idx_key, kOltpScanReadOptions);
     if (!idx_res.ok()) {
@@ -792,9 +798,8 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
     } else {
       std::string pk_key;
       if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
-              plan.table->table_id, idx_key, *idx_res.value(),
-              /*is_unique=*/true, plan.idx_types, plan.idx_is_desc,
-              plan.pk_types, &pk_key);
+              read_sid, idx_key, *idx_res.value(), /*is_unique=*/true,
+              plan.idx_types, plan.idx_is_desc, plan.pk_types, &pk_key);
           !st.ok()) {
         return st;
       }

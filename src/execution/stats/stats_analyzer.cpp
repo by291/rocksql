@@ -943,7 +943,11 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
     projected_cols.push_back(static_cast<uint32_t>(i));
   }
 
-  const std::string table_prefix = KeyCodec::EncodeTablePrefix(table.table_id);
+  const uint32_t read_sid =
+      table.effective_storage_id_for_read_ts(txn.read_ts());
+  txn.RecordStorageTableMapping(read_sid, table.table_id);
+
+  const std::string table_prefix = KeyCodec::EncodeTablePrefix(read_sid);
   std::unique_ptr<TxnIterator> iter =
       txn.ScanPrefix(table_prefix, kOlapScanReadOptions);
   if (!iter) {

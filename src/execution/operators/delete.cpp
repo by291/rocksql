@@ -176,6 +176,9 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
                                  !has_incoming_fks_ &&
                                  returning_state_ == nullptr;
 
+  const uint32_t write_sid = table_->effective_storage_id();
+  txn_->RecordStorageTableMapping(write_sid, table_->table_id);
+
   std::vector<Value> row_vals;
   std::vector<Value> pk_vals;
   std::vector<Value> returning_row;
@@ -193,7 +196,7 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       pk_vals.push_back(chunk.data(target_col_slots_[pk_idx]).GetValue(r));
     }
     const std::string old_pk_key =
-        KeyCodec::EncodeTableLogicalKey(table_->table_id, pk_vals);
+        KeyCodec::EncodeTableLogicalKey(write_sid, pk_vals);
 
     // PostgreSQL `DELETE ... USING` deduplication: when multiple joined `USING`
     // rows match the same target row, delete the target row at most once (on
@@ -286,8 +289,7 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     // derived from the authoritative (possibly EPQ-refreshed) `row_vals`.
     for (const IndexCatalogEntry& idx : table_->indexes) {
       const detail::EncodedIndexRecord idx_rec =
-          detail::EncodeIndexRecordFromRow(table_->table_id, idx, row_vals,
-                                           pk_vals);
+          detail::EncodeIndexRecordFromRow(write_sid, idx, row_vals, pk_vals);
       if (Status st = txn_->BufferDelete(idx_rec.key); !st.ok()) {
         return st;
       }

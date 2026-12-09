@@ -173,6 +173,8 @@ class Catalog final : public TxnCommitParticipant {
                                       std::string_view name, bool if_exists,
                                       Transaction* txn);
 
+  [[nodiscard]] Status TruncateTableInTxn(uint32_t table_id, Transaction* txn);
+
   [[nodiscard]] Result<IndexCatalogEntry> CreateIndexInTxn(
       const CreateIndexRequest& req, Transaction* txn,
       SessionActivity* activity = nullptr);

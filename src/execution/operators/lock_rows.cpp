@@ -51,7 +51,8 @@ std::string EncodePkFromRowValues(const TableCatalogEntry& table,
   for (uint32_t pk_idx : table.pk_col_indices) {
     out_pk_vals->push_back(row[pk_idx]);
   }
-  return KeyCodec::EncodeTableLogicalKey(table.table_id, *out_pk_vals);
+  return KeyCodec::EncodeTableLogicalKey(table.effective_storage_id(),
+                                         *out_pk_vals);
 }
 
 EncodedIndexRecord EncodeIndexRecordFromRow(uint32_t table_id,
@@ -92,9 +93,11 @@ Status RecordRowIndexConflictTs(const TableCatalogEntry& table,
   if (txn == nullptr) {
     return Status::Ok();
   }
+  const uint32_t sid = table.effective_storage_id();
+  txn->RecordStorageTableMapping(sid, table.table_id);
   for (const IndexCatalogEntry& idx : table.indexes) {
     const EncodedIndexRecord rec =
-        EncodeIndexRecordFromRow(table.table_id, idx, row, pk_vals);
+        EncodeIndexRecordFromRow(sid, idx, row, pk_vals);
     if (Status st = txn->RecordReadCommittedConflictTs(rec.key, conflict_ts);
         !st.ok()) {
       return st;
@@ -135,6 +138,22 @@ Result<PostLockCheckResult> CheckPostLockRow(
   }
   if (has_local.value()) {
     return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
+  }
+
+  // If O(1) `TRUNCATE TABLE` swapped `table.storage_id` at a commit timestamp
+  // strictly newer than `txn->read_ts()`, every row scanned from the prior
+  // storage generation was concurrently deleted:
+  //   - `REPEATABLE READ` / `SERIALIZABLE` raise `40001 SERIALIZATION_FAILURE`
+  //     (exact parity with per-row tombstone deletion).
+  //   - `READ COMMITTED` skips the row (`SKIP_ROW`).
+  if (table.effective_storage_id_for_read_ts(txn->read_ts()) !=
+      table.effective_storage_id()) {
+    if (txn->isolation_level() != IsolationLevel::READ_COMMITTED) {
+      return Status::Error(
+          SqlState::SERIALIZATION_FAILURE,
+          "could not serialize access due to concurrent update");
+    }
+    return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}};
   }
 
   // Fast O(1) conflict-free short-circuit: the upstream scan already confirmed
@@ -371,8 +390,10 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
         pk_vals.push_back(input.data(pk_pos).GetValue(r));
       }
 
+      const uint32_t sid = target.table->effective_storage_id();
+      txn_->RecordStorageTableMapping(sid, target.table->table_id);
       const std::string logical_key =
-          KeyCodec::EncodeTableLogicalKey(target.table->table_id, pk_vals);
+          KeyCodec::EncodeTableLogicalKey(sid, pk_vals);
 
       const auto lock_t0 = record_lock_wait
                                ? std::chrono::steady_clock::now()

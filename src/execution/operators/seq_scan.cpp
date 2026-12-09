@@ -158,10 +158,11 @@ void ComputeLateMatPlan(std::span<const uint32_t> projected_col_indices,
 //     `out_end` so composite PK suffixes `(tight_max, pk1, ...)` are preserved.
 //   - Sets `*out_empty = true` when multi-RF intersection proves `min > max`.
 void ComputeNarrowedTableRange(const TableCatalogEntry& table,
+                               uint32_t storage_id,
                                std::span<const ActiveRuntimeFilter> active_rfs,
                                std::string* out_start, std::string* out_end,
                                bool* out_empty) {
-  const std::string table_prefix = KeyCodec::EncodeTablePrefix(table.table_id);
+  const std::string table_prefix = KeyCodec::EncodeTablePrefix(storage_id);
   *out_start = table_prefix;
   *out_end = KeyCodec::PrefixUpperBound(table_prefix);
   *out_empty = false;
@@ -930,12 +931,18 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
         return false;
       }
 
+      // Resolve MVCC-accurate physical `storage_id` for `txn_->read_ts()` and
+      // register the mapping so SSI predicate locks key by logical `table_id`.
+      const uint32_t read_sid =
+          table_->effective_storage_id_for_read_ts(txn_->read_ts());
+      txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+
       // Narrow the table scan key range when active Runtime Filters constrain
       // the leading Primary Key column (`pk_col_indices[0]`).
       std::string narrowed_start;
       std::string narrowed_end;
       bool range_empty = false;
-      ComputeNarrowedTableRange(*table_, active_rfs_, &narrowed_start,
+      ComputeNarrowedTableRange(*table_, read_sid, active_rfs_, &narrowed_start,
                                 &narrowed_end, &range_empty);
       if (range_empty) {
         rf_short_circuited_ = true;
@@ -1453,14 +1460,19 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
     return global;
   }
 
-  // 2. Narrow table scan range using leading PK Min/Max Runtime Filters.
+  // 2. Resolve MVCC-accurate physical `storage_id` for `txn_->read_ts()` and
+  //    narrow table scan range using leading PK Min/Max Runtime Filters.
   //    On disjoint multi-RF bounds (`min > max`), short-circuit immediately
   //    BEFORE `RecordSsiReadRange` and split-key collection (0 seeks, 0 locks).
+  const uint32_t read_sid =
+      table_->effective_storage_id_for_read_ts(txn_->read_ts());
+  txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+
   std::string narrowed_start;
   std::string narrowed_end;
   bool range_empty = false;
-  ComputeNarrowedTableRange(*table_, global->active_rfs, &narrowed_start,
-                            &narrowed_end, &range_empty);
+  ComputeNarrowedTableRange(*table_, read_sid, global->active_rfs,
+                            &narrowed_start, &narrowed_end, &range_empty);
   if (range_empty) {
     global->short_circuited = true;
     global->active_rfs.clear();
@@ -1487,7 +1499,7 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
   if (txn_->storage_access() != nullptr && num_workers > 1) {
     std::vector<std::string> raw_splits =
         txn_->storage_access()->CollectTableSplitKeys(
-            table_->table_id, static_cast<size_t>(num_workers) * 4);
+            read_sid, static_cast<size_t>(num_workers) * 4);
     split_keys.reserve(raw_splits.size());
     for (std::string& sk : raw_splits) {
       if (sk > narrowed_start && sk < narrowed_end) {

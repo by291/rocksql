@@ -1591,14 +1591,17 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   }
 
   // Compute deferred physical drop ranges when `tid` existed in the committed
-  // snapshot (covering both committed table rows and committed index prefixes).
+  // snapshot (covering both committed table rows and committed index prefixes
+  // under the committed physical `storage_id`).
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
   uint32_t dropped_committed_tid = 0;
+  uint32_t committed_sid = 0;
   if (const auto cit = committed->tables_by_id.find(tid);
       cit != committed->tables_by_id.end() && cit->second != nullptr) {
     dropped_committed_tid = tid;
+    committed_sid = cit->second->effective_storage_id();
     if (Status st = AppendTableAndIndexDeleteRanges(
-            tid, *cit->second, "CatalogStore::DropTableInTxn",
+            committed_sid, *cit->second, "CatalogStore::DropTableInTxn",
             &deferred_ranges);
         !st.ok()) {
       return st;
@@ -1618,12 +1621,114 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   }
 
   // Record data-prefix filter (for ALL dropped tables, both same-txn created
-  // and pre-existing committed) and deferred physical drop (for committed).
-  txn->ddl_journal().RecordDroppedTableDataPrefix(tid);
+  // and pre-existing committed, across both active and committed physical
+  // storage generations) and deferred physical drop (for committed).
+  const uint32_t target_sid = target->effective_storage_id();
+  txn->ddl_journal().RecordDroppedTableDataPrefix(target_sid);
+  if (committed_sid != 0 && committed_sid != target_sid) {
+    txn->ddl_journal().RecordDroppedTableDataPrefix(committed_sid);
+  }
   if (dropped_committed_tid != 0) {
     txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
                                           dropped_committed_tid);
   }
+  return Status::Ok();
+}
+
+Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
+  if (engine_ == nullptr || txn == nullptr || table_id == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "CatalogStore::TruncateTableInTxn called with invalid arguments");
+  }
+  if (txn->state() != Transaction::State::ACTIVE) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "CatalogStore::TruncateTableInTxn called on non-active transaction");
+  }
+  if (txn->is_read_only()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute TRUNCATE in a read-only transaction");
+  }
+
+  auto snap = VisibleSnapshot(txn);
+  auto committed = CommittedSnapshot();
+
+  const auto tbl_it = snap->tables_by_id.find(table_id);
+  if (tbl_it == snap->tables_by_id.end() || tbl_it->second == nullptr) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "relation with table_id " + std::to_string(table_id) +
+                             " does not exist");
+  }
+  const std::shared_ptr<const TableCatalogEntry> old_table = tbl_it->second;
+
+  auto new_sid_res = seq_mgr_->AllocateTableId();
+  if (!new_sid_res.ok()) {
+    return new_sid_res.status();
+  }
+  const uint32_t new_storage_id = new_sid_res.value();
+  const uint32_t old_storage_id = old_table->effective_storage_id();
+
+  TableCatalogEntry updated = *old_table;
+  updated.storage_id = new_storage_id;
+
+  // When `old_storage_id` is the committed physical generation on disk:
+  //   1. Prune obsolete `storage_history` entries already below RocksDB's
+  //      `FullHistoryTsLow()` GC watermark so `storage_history` stays bounded.
+  //   2. Append `{old_storage_id, 0, pending_commit_ts_stamp = true}` (stamped
+  //      to `effective_commit_ts` at COMMIT) so older `REPEATABLE READ`
+  //      snapshots continue scanning `old_storage_id` cleanly.
+  //   3. Enqueue `[old_storage_id data + index ranges]` into `DeferredDropQueue`
+  //      so physical space is reclaimed once all older snapshots complete.
+  std::vector<std::pair<std::string, std::string>> deferred_ranges;
+  const auto cit = committed->tables_by_id.find(table_id);
+  if (cit != committed->tables_by_id.end() && cit->second != nullptr &&
+      cit->second->effective_storage_id() == old_storage_id) {
+    const uint64_t gc_low = engine_->FullHistoryTsLow();
+    std::erase_if(updated.storage_history,
+                  [gc_low](const StorageGenerationEntry& gen) {
+                    return !gen.pending_commit_ts_stamp &&
+                           gen.replaced_commit_ts <= gc_low;
+                  });
+    updated.storage_history.push_back(StorageGenerationEntry{
+        .storage_id = old_storage_id,
+        .replaced_commit_ts = 0,
+        .pending_commit_ts_stamp = true,
+    });
+
+    if (Status st = AppendTableAndIndexDeleteRanges(
+            old_storage_id, *cit->second, "CatalogStore::TruncateTableInTxn",
+            &deferred_ranges);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  auto tbl_pb = catalog_detail::SerializeTableProto(updated);
+  if (!tbl_pb.ok()) {
+    return tbl_pb.status();
+  }
+
+  if (Status st = txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(table_id),
+                                    std::move(tbl_pb).value());
+      !st.ok()) {
+    return st;
+  }
+
+  if (!deferred_ranges.empty()) {
+    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
+                                          /*dropped_committed_table_id=*/0);
+  }
+  txn->ddl_journal().RecordDroppedTableDataPrefix(old_storage_id);
+  txn->ddl_journal().RecordTableWriteEffect(table_id, /*clear_stats=*/true,
+                                            /*mark_rewritten=*/false);
+  txn->ddl_journal().RecordTruncatedTable(table_id);
+
+  // Register the newly allocated physical `storage_id` so subsequent writes in
+  // the same transaction immediately map back to logical `table_id`.
+  txn->RecordStorageTableMapping(new_storage_id, table_id);
+
   return Status::Ok();
 }
 
@@ -1756,8 +1861,13 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     projected_cols.push_back(pk_idx);
   }
 
-  const std::string table_prefix =
-      KeyCodec::EncodeTablePrefix(old_table_ptr->table_id);
+  const uint32_t read_sid =
+      old_table_ptr->effective_storage_id_for_read_ts(txn->read_ts());
+  const uint32_t write_sid = old_table_ptr->effective_storage_id();
+  txn->RecordStorageTableMapping(read_sid, old_table_ptr->table_id);
+  txn->RecordStorageTableMapping(write_sid, old_table_ptr->table_id);
+
+  const std::string table_prefix = KeyCodec::EncodeTablePrefix(read_sid);
   std::unique_ptr<TxnIterator> iter =
       txn->ScanPrefix(table_prefix, kOlapScanReadOptions);
   if (!iter) {
@@ -1791,8 +1901,7 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     if (req.is_unique) {
       bool has_null = false;
       std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-          old_table_ptr->table_id, assigned_index_id, idx_vals, is_desc,
-          pk_vals, &has_null);
+          write_sid, assigned_index_id, idx_vals, is_desc, pk_vals, &has_null);
       if (!has_null) {
         auto dup_res = txn->HasPendingStatementWrite(idx_key);
         if (!dup_res.ok()) {
@@ -1818,8 +1927,7 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
       }
     } else {
       std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
-          old_table_ptr->table_id, assigned_index_id, idx_vals, is_desc,
-          pk_vals);
+          write_sid, assigned_index_id, idx_vals, is_desc, pk_vals);
       std::string idx_val =
           KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
       if (Status st = txn->BufferPut(std::move(idx_key), std::move(idx_val),
@@ -1929,10 +2037,12 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
   }
 
   // Enqueue deferred physical range drop if this index existed on disk in the
-  // committed snapshot.
+  // committed snapshot (using the committed physical `storage_id`).
   bool existed_committed = false;
+  uint32_t committed_sid = 0;
   if (const auto cit = committed->tables_by_id.find(tid);
       cit != committed->tables_by_id.end() && cit->second != nullptr) {
+    committed_sid = cit->second->effective_storage_id();
     for (const IndexCatalogEntry& cidx : cit->second->indexes) {
       if (cidx.index_id == iid) {
         existed_committed = true;
@@ -1943,7 +2053,8 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
 
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
   if (existed_committed) {
-    const std::string idx_prefix = KeyCodec::EncodeIndexPrefix(tid, iid);
+    const std::string idx_prefix =
+        KeyCodec::EncodeIndexPrefix(committed_sid, iid);
     auto upper = ComputePrefixUpper(idx_prefix, "CatalogStore::DropIndexInTxn");
     if (!upper.ok()) {
       return upper.status();
@@ -1957,7 +2068,11 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
     return st;
   }
 
-  txn->ddl_journal().RecordDroppedIndexDataPrefix(tid, iid);
+  const uint32_t owner_sid = owner->effective_storage_id();
+  txn->ddl_journal().RecordDroppedIndexDataPrefix(owner_sid, iid);
+  if (committed_sid != 0 && committed_sid != owner_sid) {
+    txn->ddl_journal().RecordDroppedIndexDataPrefix(committed_sid, iid);
+  }
   if (!deferred_ranges.empty()) {
     txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges));
   }
@@ -2092,19 +2207,23 @@ Status CatalogStore::StageTableMutationInTxn(
     return tbl_pb.status();
   }
 
-  // Compute deferred drop ranges for any replaced/dropped committed indexes.
+  // Compute deferred drop ranges for any replaced/dropped committed indexes
+  // under the committed physical `storage_id`.
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
+  uint32_t committed_sid = 0;
   if (!flags.replaced_or_dropped_index_ids.empty()) {
     std::unordered_set<uint32_t> committed_iids;
     if (const auto cit = committed->tables_by_id.find(tid);
         cit != committed->tables_by_id.end() && cit->second != nullptr) {
+      committed_sid = cit->second->effective_storage_id();
       for (const IndexCatalogEntry& cidx : cit->second->indexes) {
         committed_iids.insert(cidx.index_id);
       }
     }
     for (uint32_t old_iid : flags.replaced_or_dropped_index_ids) {
       if (committed_iids.contains(old_iid)) {
-        const std::string idx_prefix = KeyCodec::EncodeIndexPrefix(tid, old_iid);
+        const std::string idx_prefix =
+            KeyCodec::EncodeIndexPrefix(committed_sid, old_iid);
         auto upper = ComputePrefixUpper(
             idx_prefix, "CatalogStore::StageTableMutationInTxn");
         if (!upper.ok()) {
@@ -2121,8 +2240,17 @@ Status CatalogStore::StageTableMutationInTxn(
     return st;
   }
 
+  const uint32_t cur_sid = cur->effective_storage_id();
+  const uint32_t upd_sid = updated->effective_storage_id();
   for (uint32_t old_iid : flags.replaced_or_dropped_index_ids) {
-    txn->ddl_journal().RecordDroppedIndexDataPrefix(tid, old_iid);
+    txn->ddl_journal().RecordDroppedIndexDataPrefix(cur_sid, old_iid);
+    if (upd_sid != cur_sid) {
+      txn->ddl_journal().RecordDroppedIndexDataPrefix(upd_sid, old_iid);
+    }
+    if (committed_sid != 0 && committed_sid != cur_sid &&
+        committed_sid != upd_sid) {
+      txn->ddl_journal().RecordDroppedIndexDataPrefix(committed_sid, old_iid);
+    }
   }
   if (!deferred_ranges.empty()) {
     txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges));

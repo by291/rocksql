@@ -263,7 +263,11 @@ Status PhysicalMultiIndexScan::EnterSeqScanFallback() {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PhysicalMultiIndexScan fallback missing table/txn");
   }
-  const std::string start_key = KeyCodec::EncodeTablePrefix(table_->table_id);
+  const uint32_t read_sid =
+      table_->effective_storage_id_for_read_ts(txn_->read_ts());
+  txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+
+  const std::string start_key = KeyCodec::EncodeTablePrefix(read_sid);
   const std::string end_key = KeyCodec::PrefixUpperBound(start_key);
   {
     ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
@@ -300,6 +304,10 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
     return Status::Ok();
   }
 
+  const uint32_t read_sid =
+      table_->effective_storage_id_for_read_ts(txn_->read_ts());
+  txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+
   // Evaluate bounds and build coalesced RocksDB ranges for every branch FIRST
   // so `BITMAP_AND` short-circuits immediately with 0 scans if any branch
   // resolves to 0 ranges (e.g., `$1 = NULL` or inverted bounds).
@@ -314,7 +322,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
     }
     std::vector<PhysicalIndexScan::ScanRange> scan_ranges;
     if (Status st = PhysicalIndexScan::BuildCoalescedScanRanges(
-            *table_, spec, resolved, &scan_ranges);
+            *table_, spec, resolved, &scan_ranges, read_sid);
         !st.ok()) {
       return st;
     }
@@ -524,7 +532,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
             pk_key = std::string(iter->LogicalKey());
           } else {
             if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
-                    table_->table_id, iter->LogicalKey(), iter->Value(),
+                    read_sid, iter->LogicalKey(), iter->Value(),
                     spec.index->is_unique, idx_types, idx_is_desc, pk_types_,
                     &pk_key);
                 !st.ok()) {

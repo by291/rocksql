@@ -451,8 +451,9 @@ FkEnforcer::FindParentRowPkIncludingStatement(
       pk_probe.push_back(it->second);
     }
     if (matches_pk) {
-      std::string pk_key =
-          KeyCodec::EncodeTableLogicalKey(parent_table.table_id, pk_probe);
+      const uint32_t psid = parent_table.effective_storage_id();
+      txn_->RecordStorageTableMapping(psid, parent_table.table_id);
+      std::string pk_key = KeyCodec::EncodeTableLogicalKey(psid, pk_probe);
       auto get_res = read_for_parent_lookup(pk_key);
       if (!get_res.ok()) {
         return get_res.status();
@@ -495,9 +496,11 @@ FkEnforcer::FindParentRowPkIncludingStatement(
       continue;
     }
 
+    const uint32_t psid = parent_table.effective_storage_id();
+    txn_->RecordStorageTableMapping(psid, parent_table.table_id);
     bool has_null = false;
     const std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-        parent_table.table_id, idx.index_id, idx_vals, is_desc, {}, &has_null);
+        psid, idx.index_id, idx_vals, is_desc, {}, &has_null);
     auto get_res = read_for_parent_lookup(idx_key);
     if (!get_res.ok()) {
       return get_res.status();
@@ -517,8 +520,8 @@ FkEnforcer::FindParentRowPkIncludingStatement(
     if (!dec_idx.ok()) {
       return dec_idx.status();
     }
-    return std::optional<std::string>(KeyCodec::EncodeTableLogicalKey(
-        parent_table.table_id, dec_idx.value().pk_vals));
+    return std::optional<std::string>(
+        KeyCodec::EncodeTableLogicalKey(psid, dec_idx.value().pk_vals));
   }
 
   // Fallback scan over parent table prefix (only reached when the covering
@@ -528,9 +531,11 @@ FkEnforcer::FindParentRowPkIncludingStatement(
   std::vector<uint32_t> all_indices;
   detail::BuildFullTableSchemaTypes(parent_table, &full_types, &all_indices);
 
+  const uint32_t psid = parent_table.effective_storage_id();
+  txn_->RecordStorageTableMapping(psid, parent_table.table_id);
   std::optional<std::string> matched_parent_key;
   Status scan_st = txn_->ForEachPrefixIncludingLatest(
-      KeyCodec::EncodeTablePrefix(parent_table.table_id),
+      KeyCodec::EncodeTablePrefix(psid),
       [&](const Transaction::LatestMergedEntryView& entry) -> Result<bool> {
         if (entry.from_post_snapshot_commit &&
             txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
@@ -648,8 +653,10 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
                        &encoded_leading);
     }
 
+    const uint32_t csid = child_table.effective_storage_id();
+    txn_->RecordStorageTableMapping(csid, child_table.table_id);
     const std::string idx_base =
-        KeyCodec::EncodeIndexPrefix(child_table.table_id, best_idx->index_id);
+        KeyCodec::EncodeIndexPrefix(csid, best_idx->index_id);
     std::vector<std::string> scan_prefixes;
     if (best_idx->is_unique) {
       // Non-NULL partition (`0x01`) + partial-NULL partition (`0x00`, when the
@@ -682,7 +689,7 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
               return dec_idx.status();
             }
             std::string child_pk_key = KeyCodec::EncodeTableLogicalKey(
-                child_table.table_id, dec_idx.value().pk_vals);
+                csid, dec_idx.value().pk_vals);
             if (seen_pks.contains(child_pk_key)) {
               return true;
             }
@@ -756,8 +763,10 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
   }
 
   // Table prefix scan fallback (used when no child index covers `fk.col_ids`).
+  const uint32_t csid = child_table.effective_storage_id();
+  txn_->RecordStorageTableMapping(csid, child_table.table_id);
   Status table_scan_st = txn_->ForEachPrefixIncludingLatest(
-      KeyCodec::EncodeTablePrefix(child_table.table_id),
+      KeyCodec::EncodeTablePrefix(csid),
       [&](const Transaction::LatestMergedEntryView& entry) -> Result<bool> {
         if (deleted_row_tokens_.contains(
                 MakeRowToken(child_table.table_id, entry.logical_key))) {
@@ -934,9 +943,11 @@ Status FkEnforcer::ApplyChildWaveDelete(
       }
       return st;
     }
+    const uint32_t csid = child_table->effective_storage_id();
+    txn_->RecordStorageTableMapping(csid, child_table->table_id);
     for (const IndexCatalogEntry& idx : child_table->indexes) {
       detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-          child_table->table_id, idx, eff_row, pk_vals);
+          csid, idx, eff_row, pk_vals);
       if (Status st = txn_->BufferDelete(rec.key); !st.ok()) {
         deleted_tokens_res_.Release(tok_bytes);
         if (next_wave_res != nullptr) {
@@ -1220,6 +1231,8 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   // Phase B: Tombstone ALL vacated old PK keys and old index keys first so
   // batch shifts like `1->2, 2->3` on a `UNIQUE` or PK FK column never falsely
   // collide with each other.
+  const uint32_t csid = child_table->effective_storage_id();
+  txn_->RecordStorageTableMapping(csid, child_table->table_id);
   for (const PlannedChildMutation& pm : plan) {
     if (pm.old_pk_key != pm.new_pk_key) {
       if (Status st = txn_->BufferDelete(pm.old_pk_key); !st.ok()) {
@@ -1228,7 +1241,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     }
     for (const IndexCatalogEntry& idx : child_table->indexes) {
       detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-          child_table->table_id, idx, pm.old_row, pm.old_pk_vals);
+          csid, idx, pm.old_row, pm.old_pk_vals);
       if (Status st = txn_->BufferDelete(old_rec.key); !st.ok()) {
         return st;
       }
@@ -1321,7 +1334,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     std::vector<UniqueDstCheck> unique_dsts;
     for (const IndexCatalogEntry& idx : child_table->indexes) {
       detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-          child_table->table_id, idx, pm.new_row, pm.new_pk_vals);
+          csid, idx, pm.new_row, pm.new_pk_vals);
       if (new_rec.is_unique_non_null) {
         unique_dsts.push_back(
             UniqueDstCheck{idx.index_id, new_rec.key, idx.index_name});

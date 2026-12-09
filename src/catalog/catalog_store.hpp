@@ -269,6 +269,14 @@ class CatalogStore {
                                       std::string_view name, bool if_exists,
                                       Transaction* txn);
 
+  // O(1) transactional `TRUNCATE TABLE` via physical `storage_id` swap:
+  // allocates a fresh monotonic `storage_id`, appends the prior committed
+  // generation to `storage_history` (stamped to `effective_commit_ts` at
+  // commit for MVCC `REPEATABLE READ` isolation), enqueues `DeferredDrop` for
+  // the replaced committed prefix, records `DroppedTableDataPrefix` /
+  // `TableWriteEffect` / `TruncatedTable`, and stages the updated table entry.
+  [[nodiscard]] Status TruncateTableInTxn(uint32_t table_id, Transaction* txn);
+
   [[nodiscard]] Result<IndexCatalogEntry> CreateIndexInTxn(
       const CreateIndexRequest& req, Transaction* txn,
       SessionActivity* activity = nullptr);

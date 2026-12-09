@@ -1055,9 +1055,10 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
     }
 
-    // Buffer MVCC tombstones for all live rows and secondary/unique index keys
-    // with cooperative cancellation checks every `kDdlCancelCheckStride` rows,
-    // invalidate optimizer stats, and transactionally restart owned sequences.
+    // Perform O(1) physical `storage_id` swap per target table (writing only
+    // 1 `cf_meta` put + deferred-drop range entry instead of O(N) row/index
+    // tombstones), invalidate optimizer stats, and transactionally restart
+    // owned sequences when `RESTART IDENTITY` is requested.
     for (uint32_t tid : target_order) {
       if (ctx.activity != nullptr) {
         if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
@@ -1077,61 +1078,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return st;
       }
 
-      {
-        const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(tid);
-        auto iter = txn->ScanPrefix(tbl_prefix, kOlapScanReadOptions);
-        if (!iter) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "TRUNCATE failed to open table scan iterator");
-        }
-
-        uint64_t rows_scanned = 0;
-        for (; iter->Valid(); iter->Next()) {
-          if (ctx.activity != nullptr &&
-              (rows_scanned++ % kDdlCancelCheckStride) == 0) {
-            if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
-              return st;
-            }
-          }
-          if (Status st = txn->BufferDelete(std::string(iter->LogicalKey()));
-              !st.ok()) {
-            return st;
-          }
-        }
-        if (!iter->status().ok()) {
-          return iter->status();
-        }
-      }
-
-      for (const IndexCatalogEntry& idx : tbl.indexes) {
-        const std::string idx_prefix =
-            KeyCodec::EncodeIndexPrefix(tid, idx.index_id);
-        auto idx_iter = txn->ScanPrefix(idx_prefix, kOlapScanReadOptions);
-        if (!idx_iter) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "TRUNCATE failed to open index scan iterator");
-        }
-
-        uint64_t keys_scanned = 0;
-        for (; idx_iter->Valid(); idx_iter->Next()) {
-          if (ctx.activity != nullptr &&
-              (keys_scanned++ % kDdlCancelCheckStride) == 0) {
-            if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
-              return st;
-            }
-          }
-          if (Status st =
-                  txn->BufferDelete(std::string(idx_iter->LogicalKey()));
-              !st.ok()) {
-            return st;
-          }
-        }
-        if (!idx_iter->status().ok()) {
-          return idx_iter->status();
-        }
-      }
-
-      if (Status st = catalog->ClearTableStatsInTxn(tid, txn); !st.ok()) {
+      if (Status st = catalog->TruncateTableInTxn(tid, txn); !st.ok()) {
         return st;
       }
 

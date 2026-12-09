@@ -36,7 +36,9 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/change_stream.hpp"
 #include "txn/txn.hpp"
+#include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -1535,6 +1537,424 @@ TEST(AlterTruncateCtasFkTest,
                 .rows[0][0]
                 .GetInt4(),
             0);
+}
+
+TEST(AlterTruncateCtasFkTest, O1TruncateZeroDataTombstonesAndVacuumReclamation) {
+  P22bTestDb env("o1_truncate_vacuum");
+
+  env.MustExec(
+      "CREATE TABLE big_trunc (id INT PRIMARY KEY, k INT UNIQUE, pad TEXT)");
+  env.MustExec("CREATE INDEX idx_big_trunc_pad ON big_trunc (pad)");
+
+  // Populate 2,500 rows with secondary + unique indexes.
+  env.MustExec(
+      "INSERT INTO big_trunc "
+      "SELECT g, g * 10, 'pad_' || g::TEXT "
+      "FROM generate_series(1, 2500) AS g");
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM big_trunc").rows[0][0].GetInt8(),
+            2500);
+
+  auto pre_tbl = env.db->catalog()->GetTable("public", "big_trunc").value();
+  const uint32_t tid = pre_tbl->table_id;
+  const uint32_t old_sid = pre_tbl->effective_storage_id();
+  EXPECT_EQ(old_sid, tid);
+
+  // Execute TRUNCATE through `ddl::ExecuteDdlStatement` inside an explicit
+  // transaction so we can inspect `TxnWriteBuffer` BEFORE commit and prove
+  // zero row/index tombstones were buffered (only 1 `cf_meta` put!).
+  {
+    auto parsed = Parser::Parse("TRUNCATE TABLE big_trunc");
+    ASSERT_TRUE(parsed.ok());
+
+    auto txn = env.db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
+                                            AccessMode::READ_WRITE);
+    ddl::DdlContext ctx;
+    ctx.catalog = env.db->catalog();
+    ctx.txn = txn.get();
+    ctx.memory_pool = env.db->memory_pool();
+    ctx.spill_engine = env.db->spill_engine();
+    ctx.spill_dir = env.db->spill_dir();
+
+    auto res = ddl::ExecuteDdlStatement(*parsed.value()[0], ctx);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value().command_tag, "TRUNCATE TABLE");
+
+    // Strictly O(1) write buffer: 1 `cf_meta` put, zero data/index tombstones!
+    EXPECT_EQ(txn->write_count(), 1u);
+    EXPECT_FALSE(txn->has_uncommitted_statement_writes());
+    ASSERT_EQ(txn->ddl_journal().deferred_drops().size(), 1u);
+    EXPECT_EQ(txn->ddl_journal().truncated_table_ids(),
+              (std::vector<uint32_t>{tid}));
+
+    ASSERT_TRUE(env.db->txn_manager()->Commit(txn.get(), env.db->catalog()).ok());
+  }
+
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM big_trunc").rows[0][0].GetInt8(),
+            0);
+
+  auto post_tbl = env.db->catalog()->GetTable("public", "big_trunc").value();
+  const uint32_t new_sid = post_tbl->effective_storage_id();
+  EXPECT_NE(new_sid, old_sid);
+  ASSERT_EQ(post_tbl->storage_history.size(), 1u);
+  EXPECT_EQ(post_tbl->storage_history[0].storage_id, old_sid);
+  EXPECT_GT(post_tbl->storage_history[0].replaced_commit_ts, 0u);
+  EXPECT_FALSE(post_tbl->storage_history[0].pending_commit_ts_stamp);
+  EXPECT_GE(env.db->catalog()->PendingDeferredDropCount(), 1u);
+
+  // Run VACUUM to reclaim deferred drops and verify the old physical prefix
+  // (`old_sid`) has 0 remaining keys in RocksDB!
+  env.MustExec("VACUUM");
+  EXPECT_EQ(env.db->catalog()->PendingDeferredDropCount(), 0u);
+
+  const std::string old_pfx = KeyCodec::EncodeTablePrefix(old_sid);
+  const std::string old_end = KeyCodec::PrefixUpperBound(old_pfx);
+  auto check_txn = env.db->txn_manager()->Begin();
+  auto raw_iter = check_txn->ScanRange(old_pfx, old_end);
+  ASSERT_TRUE(raw_iter != nullptr);
+  EXPECT_FALSE(raw_iter->Valid());
+  raw_iter.reset();
+  env.db->txn_manager()->Abort(check_txn.get());
+}
+
+TEST(AlterTruncateCtasFkTest, TruncateSavepointRollbackAndDoubleTruncateInTxn) {
+  P22bTestDb env("truncate_savepoint");
+
+  env.MustExec(
+      "CREATE TABLE sp_t (id INT PRIMARY KEY, v INT UNIQUE, tag TEXT)");
+  env.MustExec("INSERT INTO sp_t VALUES (1, 10, 'init1'), (2, 20, 'init2')");
+
+  // 1. BEGIN; INSERT; SAVEPOINT sp1; TRUNCATE; INSERT; SELECT;
+  //    ROLLBACK TO SAVEPOINT sp1; SELECT; COMMIT;
+  env.MustExec("BEGIN");
+  env.MustExec("INSERT INTO sp_t VALUES (3, 30, 'pre_sp')");
+  env.MustExec("SAVEPOINT sp1");
+  env.MustExec("TRUNCATE TABLE sp_t");
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM sp_t").rows[0][0].GetInt8(), 0);
+  env.MustExec("INSERT INTO sp_t VALUES (100, 1000, 'post_trunc')");
+  auto mid = env.MustExec("SELECT id, tag FROM sp_t ORDER BY id");
+  ASSERT_EQ(mid.rows.size(), 1u);
+  EXPECT_EQ(mid.rows[0][0].GetInt4(), 100);
+  EXPECT_EQ(mid.rows[0][1].GetText(), "post_trunc");
+
+  env.MustExec("ROLLBACK TO SAVEPOINT sp1");
+  auto after_rb = env.MustExec("SELECT id, tag FROM sp_t ORDER BY id");
+  ASSERT_EQ(after_rb.rows.size(), 3u);
+  EXPECT_EQ(after_rb.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(after_rb.rows[1][0].GetInt4(), 2);
+  EXPECT_EQ(after_rb.rows[2][0].GetInt4(), 3);
+  env.MustExec("COMMIT");
+
+  // Verify post-commit rows via PK and unique index lookups.
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM sp_t").rows[0][0].GetInt8(), 3);
+  EXPECT_EQ(
+      env.MustExec("SELECT tag FROM sp_t WHERE v = 30").rows[0][0].GetText(),
+      "pre_sp");
+  EXPECT_TRUE(
+      env.MustExec("SELECT tag FROM sp_t WHERE id = 100").rows.empty());
+
+  // 2. Double TRUNCATE inside one transaction discards intermediate generation
+  //    writes cleanly and commits only the final generation's rows.
+  env.MustExec("BEGIN");
+  env.MustExec("TRUNCATE TABLE sp_t");
+  env.MustExec("INSERT INTO sp_t VALUES (50, 500, 'mid_gen')");
+  env.MustExec("TRUNCATE TABLE sp_t");
+  env.MustExec("INSERT INTO sp_t VALUES (60, 600, 'final_gen')");
+  env.MustExec("COMMIT");
+
+  auto final_rows = env.MustExec("SELECT id, v, tag FROM sp_t ORDER BY id");
+  ASSERT_EQ(final_rows.rows.size(), 1u);
+  EXPECT_EQ(final_rows.rows[0][0].GetInt4(), 60);
+  EXPECT_EQ(final_rows.rows[0][1].GetInt4(), 600);
+  EXPECT_EQ(final_rows.rows[0][2].GetText(), "final_gen");
+}
+
+TEST(AlterTruncateCtasFkTest, SerializableWriteSkewAndRepeatableReadDmlAcrossTruncate) {
+  P22bTestDb env("truncate_ssi_skew");
+
+  env.MustExec("CREATE TABLE other_t (id INT PRIMARY KEY)");
+  env.MustExec("CREATE TABLE ssi_t (id INT PRIMARY KEY, v INT)");
+  env.MustExec("CREATE TABLE ssi_u (id INT PRIMARY KEY, v INT)");
+  env.MustExec("INSERT INTO ssi_t VALUES (1, 10), (2, 20)");
+  env.MustExec("INSERT INTO ssi_u VALUES (1, 100)");
+
+  // Case 1: T1 (`SERIALIZABLE`) begins without touching `ssi_t` (no MDL on
+  // `ssi_t`). T2 (`SERIALIZABLE`) reads `ssi_u`, truncates `ssi_t`, and
+  // commits. T1 then reads `ssi_t` (at `old_storage_id`), writes `ssi_u`, and
+  // attempts COMMIT -> MUST fail with `40001`!
+  {
+    auto t1 = env.db->CreateSession();
+    auto t2 = env.db->CreateSession();
+
+    P22bTestDb::MustExecOn(t1.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    P22bTestDb::MustExecOn(t1.get(), "SELECT COUNT(*) FROM other_t");
+
+    P22bTestDb::MustExecOn(t2.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    P22bTestDb::MustExecOn(t2.get(), "SELECT v FROM ssi_u WHERE id = 1");
+    P22bTestDb::MustExecOn(t2.get(), "TRUNCATE TABLE ssi_t");
+    P22bTestDb::MustExecOn(t2.get(), "COMMIT");
+
+    // T1 reads pre-truncate rows from `old_storage_id`.
+    EXPECT_EQ(P22bTestDb::MustExecOn(t1.get(), "SELECT COUNT(*) FROM ssi_t")
+                  .rows[0][0]
+                  .GetInt8(),
+              2);
+    P22bTestDb::MustExecOn(t1.get(), "UPDATE ssi_u SET v = 101 WHERE id = 1");
+    Status commit_st = P22bTestDb::ExecStatusOn(t1.get(), "COMMIT");
+    EXPECT_EQ(commit_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    (void)P22bTestDb::ExecStatusOn(t1.get(), "ROLLBACK");
+  }
+
+  // Case 2: Post-`TRUNCATE` writer `T3` vs pre-`TRUNCATE` reader `T1` write
+  // skew across physical storage generations (point lookup on `old_storage_id`
+  // vs insert on `new_storage_id`) -> MUST fail with `40001`!
+  env.MustExec("INSERT INTO ssi_t VALUES (1, 10), (2, 20)");
+  {
+    auto t1 = env.db->CreateSession();
+    auto t2 = env.db->CreateSession();
+    auto t3 = env.db->CreateSession();
+
+    P22bTestDb::MustExecOn(t1.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    P22bTestDb::MustExecOn(t1.get(), "SELECT COUNT(*) FROM other_t");
+
+    // T2 (READ COMMITTED) truncates `ssi_t` and commits.
+    P22bTestDb::MustExecOn(t2.get(), "TRUNCATE TABLE ssi_t");
+
+    // T3 (SERIALIZABLE) reads `ssi_u`, writes row id=1 into `ssi_t`'s NEW
+    // `storage_id`, and commits.
+    P22bTestDb::MustExecOn(t3.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    P22bTestDb::MustExecOn(t3.get(), "SELECT v FROM ssi_u WHERE id = 1");
+    P22bTestDb::MustExecOn(t3.get(), "INSERT INTO ssi_t VALUES (1, 999)");
+    P22bTestDb::MustExecOn(t3.get(), "COMMIT");
+
+    // T1 (older snapshot) point-reads id=1 from `ssi_t`'s OLD `storage_id`
+    // and updates `ssi_u` -> logical `table_id` SSI normalization detects the
+    // cross-generation rw-antidependency (`40001`)!
+    EXPECT_EQ(
+        P22bTestDb::MustExecOn(t1.get(), "SELECT v FROM ssi_t WHERE id = 1")
+            .rows[0][0]
+            .GetInt4(),
+        10);
+    P22bTestDb::MustExecOn(t1.get(), "UPDATE ssi_u SET v = 202 WHERE id = 1");
+    Status commit_st = P22bTestDb::ExecStatusOn(t1.get(), "COMMIT");
+    EXPECT_EQ(commit_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
+    (void)P22bTestDb::ExecStatusOn(t1.get(), "ROLLBACK");
+  }
+
+  // Case 3: REPEATABLE READ `UPDATE` / `DELETE` / `SELECT ... FOR UPDATE` on a
+  // table truncated after snapshot pin must raise `40001` instead of silently
+  // writing into an obsolete or new storage generation.
+  env.MustExec("TRUNCATE TABLE ssi_t");
+  env.MustExec("INSERT INTO ssi_t VALUES (1, 10), (2, 20)");
+  {
+    auto rr = env.db->CreateSession();
+    P22bTestDb::MustExecOn(rr.get(),
+                           "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    P22bTestDb::MustExecOn(rr.get(), "SELECT COUNT(*) FROM other_t");
+
+    env.MustExec("TRUNCATE TABLE ssi_t");
+
+    EXPECT_EQ(
+        P22bTestDb::ExecStatusOn(rr.get(), "UPDATE ssi_t SET v = 50 WHERE id = 1")
+            .sql_state(),
+        SqlState::SERIALIZATION_FAILURE);
+    P22bTestDb::MustExecOn(rr.get(), "ROLLBACK");
+  }
+}
+
+TEST(AlterTruncateCtasFkTest, PointPlanCacheInvalidationMvccAndChangeStreamTruncateEvent) {
+  P22bTestDb env("truncate_point_plan_cdc");
+
+  env.MustExec("CREATE TABLE other_t (id INT PRIMARY KEY)");
+  env.MustExec(
+      "CREATE TABLE pt_t (id INT PRIMARY KEY, u INT UNIQUE, v TEXT)");
+  env.MustExec("INSERT INTO pt_t VALUES (1, 100, 'before1'), (2, 200, 'before2')");
+
+  const uint32_t tid =
+      env.db->catalog()->GetTable("public", "pt_t").value()->table_id;
+
+  // Warm prepared `PointPlan` queries for both PK and unique secondary index.
+  ASSERT_TRUE(
+      env.session->Parse("pk_pt", "SELECT v FROM pt_t WHERE id = $1", {}).ok());
+  ASSERT_TRUE(
+      env.session->Parse("uq_pt", "SELECT v FROM pt_t WHERE u = $1", {}).ok());
+
+  auto run_prepared = [](Session* s, const std::string& stmt,
+                         const std::string& arg) -> PortalExecuteResult {
+    EXPECT_TRUE(s->BindText("", stmt, {arg}).ok());
+    auto res = s->ExecutePortal("", 0);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    return std::move(res).value();
+  };
+
+  EXPECT_EQ(run_prepared(env.session.get(), "pk_pt", "1").rows[0][0].GetText(),
+            "before1");
+  EXPECT_EQ(run_prepared(env.session.get(), "uq_pt", "200").rows[0][0].GetText(),
+            "before2");
+
+  // Pin an older REPEATABLE READ session BEFORE `TRUNCATE`.
+  auto rr = env.db->CreateSession();
+  P22bTestDb::MustExecOn(rr.get(),
+                         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  P22bTestDb::MustExecOn(rr.get(), "SELECT COUNT(*) FROM other_t");
+
+  // Subscribe to `ChangeStream` for logical `tid`.
+  auto sub = env.db->change_stream()->Subscribe({tid});
+
+  // Execute `TRUNCATE TABLE pt_t` + insert a new row into the swapped storage.
+  env.MustExec("TRUNCATE TABLE pt_t");
+  env.MustExec("INSERT INTO pt_t VALUES (1, 100, 'after1')");
+
+  // Cached prepared `PointPlan`s invalidate via `schema_epoch` and observe the
+  // new generation immediately.
+  EXPECT_EQ(run_prepared(env.session.get(), "pk_pt", "1").rows[0][0].GetText(),
+            "after1");
+  EXPECT_TRUE(run_prepared(env.session.get(), "pk_pt", "2").rows.empty());
+  EXPECT_EQ(run_prepared(env.session.get(), "uq_pt", "100").rows[0][0].GetText(),
+            "after1");
+  EXPECT_TRUE(run_prepared(env.session.get(), "uq_pt", "200").rows.empty());
+
+  // Older REPEATABLE READ snapshot executing `PointPlan`s routes through
+  // `effective_storage_id_for_read_ts(rr.read_ts)` and sees pre-truncate rows!
+  EXPECT_EQ(P22bTestDb::MustExecOn(rr.get(), "SELECT v FROM pt_t WHERE id = 1")
+                .rows[0][0]
+                .GetText(),
+            "before1");
+  EXPECT_EQ(P22bTestDb::MustExecOn(rr.get(), "SELECT v FROM pt_t WHERE u = 200")
+                .rows[0][0]
+                .GetText(),
+            "before2");
+  P22bTestDb::MustExecOn(rr.get(), "COMMIT");
+
+  // Poll `ChangeStream`: must deliver `ChangeOp::TRUNCATE` then `ChangeOp::PUT`,
+  // BOTH keyed by logical `tid` (never physical `storage_id`!).
+  std::vector<ChangeBatch> batches;
+  EXPECT_EQ(env.db->change_stream()->Poll(&sub, /*timeout_ms=*/0, &batches),
+            ChangePollStatus::OK);
+  std::vector<ChangeEvent> events;
+  for (const ChangeBatch& b : batches) {
+    for (const ChangeEvent& ev : b.events) {
+      events.push_back(ev);
+    }
+  }
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(events[0].table_id, tid);
+  EXPECT_EQ(events[0].op, ChangeOp::TRUNCATE);
+  EXPECT_EQ(events[1].table_id, tid);
+  EXPECT_EQ(events[1].op, ChangeOp::PUT);
+
+  // Same-transaction `TRUNCATE` + `INSERT` emits `TRUNCATE` strictly BEFORE
+  // `PUT` in the same `ChangeBatch`.
+  env.MustExec("BEGIN");
+  env.MustExec("TRUNCATE TABLE pt_t");
+  env.MustExec("INSERT INTO pt_t VALUES (9, 900, 'same_txn')");
+  env.MustExec("COMMIT");
+
+  batches.clear();
+  EXPECT_EQ(env.db->change_stream()->Poll(&sub, /*timeout_ms=*/0, &batches),
+            ChangePollStatus::OK);
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches[0].events.size(), 2u);
+  EXPECT_EQ(batches[0].events[0].table_id, tid);
+  EXPECT_EQ(batches[0].events[0].op, ChangeOp::TRUNCATE);
+  EXPECT_EQ(batches[0].events[1].table_id, tid);
+  EXPECT_EQ(batches[0].events[1].op, ChangeOp::PUT);
+}
+
+TEST(AlterTruncateCtasFkTest, FullLifecycleOnPostTruncateSwappedStorageIdAcrossReopen) {
+  P22bTestDb env("post_truncate_lifecycle");
+
+  env.MustExec(
+      "CREATE TABLE parent_t (id INT PRIMARY KEY, code INT UNIQUE, name TEXT)");
+  env.MustExec(
+      "CREATE TABLE child_t ("
+      "  id INT PRIMARY KEY, "
+      "  p_id INT REFERENCES parent_t(id) ON DELETE CASCADE ON UPDATE CASCADE, "
+      "  val INT"
+      ")");
+  env.MustExec("INSERT INTO parent_t VALUES (1, 10, 'old')");
+  env.MustExec("INSERT INTO child_t VALUES (1, 1, 100)");
+
+  // Truncate both tables so both have `storage_id != table_id`.
+  env.MustExec("TRUNCATE TABLE parent_t CASCADE");
+
+  auto p_meta = env.db->catalog()->GetTable("public", "parent_t").value();
+  auto c_meta = env.db->catalog()->GetTable("public", "child_t").value();
+  EXPECT_NE(p_meta->effective_storage_id(), p_meta->table_id);
+  EXPECT_NE(c_meta->effective_storage_id(), c_meta->table_id);
+
+  // Exercise INSERT, ON CONFLICT DO UPDATE, UPDATE (PK + unique + FK cascade),
+  // DELETE (FK cascade), CREATE INDEX, IndexScan, ANALYZE, and ALTER TABLE on
+  // tables with `storage_id != table_id`.
+  env.MustExec(
+      "INSERT INTO parent_t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')");
+  env.MustExec("INSERT INTO child_t VALUES (10, 1, 5), (20, 2, 6), (30, 3, 7)");
+
+  env.MustExec(
+      "INSERT INTO parent_t VALUES (2, 20, 'b_upsert') "
+      "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name");
+  env.MustExec("UPDATE parent_t SET id = 22, code = 220 WHERE id = 2");
+  env.MustExec("DELETE FROM parent_t WHERE id = 3");
+
+  env.MustExec("CREATE INDEX idx_parent_name ON parent_t (name)");
+  env.MustExec("CREATE INDEX idx_child_val ON child_t (val)");
+  env.MustExec("ANALYZE parent_t");
+  env.MustExec("ANALYZE child_t");
+
+  // O(1) ADD COLUMN + full-table rewrite ALTER COLUMN TYPE on swapped table.
+  env.MustExec("ALTER TABLE parent_t ADD COLUMN extra INT DEFAULT 7");
+  env.MustExec("ALTER TABLE child_t ALTER COLUMN val TYPE BIGINT");
+
+  // Reopen database from disk and verify full durability and index parity.
+  env.Open();
+
+  auto p_reopen = env.db->catalog()->GetTable("public", "parent_t").value();
+  EXPECT_NE(p_reopen->effective_storage_id(), p_reopen->table_id);
+
+  auto p_rows = env.MustExec(
+      "SELECT id, code, name, extra FROM parent_t ORDER BY id");
+  ASSERT_EQ(p_rows.rows.size(), 2u);
+  EXPECT_EQ(p_rows.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(p_rows.rows[0][1].GetInt4(), 10);
+  EXPECT_EQ(p_rows.rows[0][2].GetText(), "a");
+  EXPECT_EQ(p_rows.rows[0][3].GetInt4(), 7);
+  EXPECT_EQ(p_rows.rows[1][0].GetInt4(), 22);
+  EXPECT_EQ(p_rows.rows[1][1].GetInt4(), 220);
+  EXPECT_EQ(p_rows.rows[1][2].GetText(), "b_upsert");
+  EXPECT_EQ(p_rows.rows[1][3].GetInt4(), 7);
+
+  // Verify secondary index scan on post-truncate table.
+  EXPECT_EQ(
+      env.MustExec("SELECT id FROM parent_t WHERE name = 'b_upsert'")
+          .rows[0][0]
+          .GetInt4(),
+      22);
+  EXPECT_EQ(
+      env.MustExec("SELECT p_id FROM child_t WHERE val = 6")
+          .rows[0][0]
+          .GetInt4(),
+      22);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM child_t").rows[0][0].GetInt8(),
+            2);
+
+  // Verify DROP TABLE + VACUUM reclaims the swapped physical `storage_id`!
+  const uint32_t dropped_sid = p_reopen->effective_storage_id();
+  env.MustExec("DROP TABLE child_t");
+  env.MustExec("DROP TABLE parent_t");
+  env.MustExec("VACUUM");
+  EXPECT_EQ(env.db->catalog()->PendingDeferredDropCount(), 0u);
+
+  const std::string pfx = KeyCodec::EncodeTablePrefix(dropped_sid);
+  const std::string end = KeyCodec::PrefixUpperBound(pfx);
+  auto check_txn = env.db->txn_manager()->Begin();
+  auto raw_iter = check_txn->ScanRange(pfx, end);
+  ASSERT_TRUE(raw_iter != nullptr);
+  EXPECT_FALSE(raw_iter->Valid());
+  raw_iter.reset();
+  env.db->txn_manager()->Abort(check_txn.get());
 }
 
 }  // namespace

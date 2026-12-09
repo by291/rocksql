@@ -164,6 +164,10 @@ Status Catalog::DropTableInTxn(std::string_view schema, std::string_view name,
   return store_->DropTableInTxn(schema, name, if_exists, txn);
 }
 
+Status Catalog::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
+  return store_->TruncateTableInTxn(table_id, txn);
+}
+
 Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
     const CreateIndexRequest& req, Transaction* txn,
     SessionActivity* activity) {

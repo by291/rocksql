@@ -147,16 +147,16 @@ detail::EncodedIndexRecord EncodeIndexRecordFromColumnarRow(
     is_desc.push_back(kc.is_desc);
   }
 
+  const uint32_t write_sid = table.effective_storage_id();
   detail::EncodedIndexRecord rec;
   if (idx.is_unique) {
     bool has_null = false;
-    rec.key = KeyCodec::EncodeUniqueIndexKey(table.table_id, idx.index_id,
-                                             idx_vals, is_desc, pk_vals,
-                                             &has_null);
+    rec.key = KeyCodec::EncodeUniqueIndexKey(write_sid, idx.index_id, idx_vals,
+                                             is_desc, pk_vals, &has_null);
     rec.is_unique_non_null = !has_null;
     rec.val = KeyCodec::EncodeIndexValue(rec.is_unique_non_null, pk_vals);
   } else {
-    rec.key = KeyCodec::EncodeNonUniqueIndexKey(table.table_id, idx.index_id,
+    rec.key = KeyCodec::EncodeNonUniqueIndexKey(write_sid, idx.index_id,
                                                 idx_vals, is_desc, pk_vals);
     rec.is_unique_non_null = false;
     rec.val = KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
@@ -436,12 +436,15 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
     return st;
   }
 
+  const uint32_t write_sid = table_->effective_storage_id();
+  txn_->RecordStorageTableMapping(write_sid, table_->table_id);
+
   for (size_t idx_i : affected_index_indices_) {
     const IndexCatalogEntry& idx = table_->indexes[idx_i];
     detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-        table_->table_id, idx, old_row, *pk_vals);
+        write_sid, idx, old_row, *pk_vals);
     detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-        table_->table_id, idx, new_row, *pk_vals);
+        write_sid, idx, new_row, *pk_vals);
 
     if (old_rec.key != new_rec.key) {
       if (Status st = txn_->BufferDelete(std::move(old_rec.key)); !st.ok()) {
@@ -615,6 +618,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   bool any_skipped = false;
   bool any_epq_refreshed = false;
 
+  const uint32_t write_sid = table_->effective_storage_id();
+  txn_->RecordStorageTableMapping(write_sid, table_->table_id);
+
   std::vector<Value> pk_vals;
   pk_vals.reserve(table_->pk_col_indices.size());
 
@@ -630,7 +636,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       pk_vals.push_back(chunk.data(target_col_slots_[pk_idx]).GetValue(r));
     }
     const std::string old_pk_key =
-        KeyCodec::EncodeTableLogicalKey(table_->table_id, pk_vals);
+        KeyCodec::EncodeTableLogicalKey(write_sid, pk_vals);
 
     // PostgreSQL `UPDATE ... FROM` semantics: when multiple joined `FROM` rows
     // match the same target row, only the first matched row updates the target;

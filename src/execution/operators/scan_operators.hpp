@@ -612,8 +612,8 @@ class PhysicalIndexScan final : public PhysicalSource {
 
   [[nodiscard]] static Status BuildCoalescedScanRanges(
       const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
-      const std::vector<ResolvedRange>& resolved,
-      std::vector<ScanRange>* out);
+      const std::vector<ResolvedRange>& resolved, std::vector<ScanRange>* out,
+      uint32_t storage_id = 0);
 
   // Resets scan cursor state and installs pre-evaluated `ranges` for a fresh
   // probe cycle (closing any active `TxnIterator` first).

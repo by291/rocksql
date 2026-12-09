@@ -554,6 +554,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     const IndexCatalogEntry* idx = nullptr;
   };
 
+  const uint32_t write_sid = table_->effective_storage_id();
+  txn_->RecordStorageTableMapping(write_sid, table_->table_id);
+
   std::vector<UniqueKeyCandidate> all_unique_keys;
   std::vector<Value> proposed_pk_vals;
   std::string proposed_pk_key;
@@ -564,7 +567,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       proposed_pk_vals.push_back(excluded_user_row[pk_idx]);
     }
     proposed_pk_key =
-        KeyCodec::EncodeTableLogicalKey(table_->table_id, proposed_pk_vals);
+        KeyCodec::EncodeTableLogicalKey(write_sid, proposed_pk_vals);
   }
 
   std::vector<const IndexCatalogEntry*> sorted_unique_indexes;
@@ -594,7 +597,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     // and no conflict can occur on this unique index.
     bool has_null = false;
     std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-        table_->table_id, idx->index_id, idx_vals, idx_desc,
+        write_sid, idx->index_id, idx_vals, idx_desc,
         std::span<const Value>{}, &has_null);
     if (!has_null) {
       const bool is_arbiter =
@@ -776,7 +779,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           }
 
           const std::string conflict_pk_key = KeyCodec::EncodeTableLogicalKey(
-              table_->table_id, dec_idx.value().pk_vals);
+              write_sid, dec_idx.value().pk_vals);
           auto pk_lock = txn_->AcquireRowLock(
               conflict_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
               LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
@@ -816,8 +819,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             return dec_row.status();
           }
           const detail::EncodedIndexRecord verify_rec =
-              detail::EncodeIndexRecordFromRow(table_->table_id, idx,
-                                               dec_row.value(),
+              detail::EncodeIndexRecordFromRow(write_sid, idx, dec_row.value(),
                                                dec_idx.value().pk_vals);
           if (!verify_rec.is_unique_non_null ||
               verify_rec.key != hit_arbiter->key) {
@@ -859,7 +861,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         }
 
         conflict_pk_key = KeyCodec::EncodeTableLogicalKey(
-            table_->table_id, dec_idx.value().pk_vals);
+            write_sid, dec_idx.value().pk_vals);
 
         auto pk_lock = txn_->AcquireRowLock(
             conflict_pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
@@ -930,8 +932,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       // moved its unique column to another value before we locked its PK).
       if (!hit_arbiter->is_pk) {
         const detail::EncodedIndexRecord verify_rec =
-            detail::EncodeIndexRecordFromRow(table_->table_id,
-                                             *hit_arbiter->idx,
+            detail::EncodeIndexRecordFromRow(write_sid, *hit_arbiter->idx,
                                              existing_full_row, old_pk_vals);
         if (!verify_rec.is_unique_non_null ||
             verify_rec.key != hit_arbiter->key) {
@@ -1040,9 +1041,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       for (const IndexCatalogEntry* idx_ptr : sorted_all_indexes) {
         const IndexCatalogEntry& idx = *idx_ptr;
         detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-            table_->table_id, idx, existing_full_row, old_pk_vals);
+            write_sid, idx, existing_full_row, old_pk_vals);
         detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-            table_->table_id, idx, updated_full_row, new_pk_vals);
+            write_sid, idx, updated_full_row, new_pk_vals);
 
         if (old_rec.key != new_rec.key) {
           if (new_rec.is_unique_non_null) {
@@ -1302,7 +1303,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
     for (const IndexCatalogEntry& idx : table_->indexes) {
       detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-          table_->table_id, idx, full_row_values, pk_vals);
+          write_sid, idx, full_row_values, pk_vals);
       if (rec.is_unique_non_null) {
         auto idx_exists = KeyExistsForInsertCheck(rec.key);
         if (!idx_exists.ok()) {
@@ -1464,8 +1465,10 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       pk_values.push_back(full_row_values[pk_idx]);
     }
 
-    std::string pk_key =
-        KeyCodec::EncodeTableLogicalKey(table_->table_id, pk_values);
+    const uint32_t write_sid = table_->effective_storage_id();
+    txn_->RecordStorageTableMapping(write_sid, table_->table_id);
+
+    std::string pk_key = KeyCodec::EncodeTableLogicalKey(write_sid, pk_values);
 
     auto pending_pk = txn_->HasPendingStatementWrite(pk_key);
     if (!pending_pk.ok()) {
@@ -1512,7 +1515,7 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       if (idx.is_unique) {
         bool has_null = false;
         std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
-            table_->table_id, idx.index_id, idx_values, idx_is_desc, pk_values,
+            write_sid, idx.index_id, idx_values, idx_is_desc, pk_values,
             &has_null);
 
         if (!has_null) {
@@ -1545,7 +1548,7 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
             StagedIndexPut{std::move(idx_key), std::move(idx_val)});
       } else {
         std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
-            table_->table_id, idx.index_id, idx_values, idx_is_desc, pk_values);
+            write_sid, idx.index_id, idx_values, idx_is_desc, pk_values);
         std::string idx_val =
             KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_values);
         staged_index_puts.push_back(

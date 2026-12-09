@@ -160,6 +160,8 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   delta_projected_bytes +=
       plan.new_pk_key.size() + plan.new_encoded_row.size() + sizeof(uint64_t);
 
+  const uint32_t write_sid = table_->effective_storage_id();
+  txn_->RecordStorageTableMapping(write_sid, table_->table_id);
   const size_t k = affected_index_indices_.size();
   plan.old_idx.reserve(k);
   plan.new_idx.reserve(k);
@@ -167,9 +169,9 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
     const IndexCatalogEntry& idx =
         table_->indexes[affected_index_indices_[j]];
     detail::EncodedIndexRecord old_rec = detail::EncodeIndexRecordFromRow(
-        table_->table_id, idx, old_row, *old_pk_vals);
+        write_sid, idx, old_row, *old_pk_vals);
     detail::EncodedIndexRecord new_rec = detail::EncodeIndexRecordFromRow(
-        table_->table_id, idx, new_row, *new_pk_vals);
+        write_sid, idx, new_row, *new_pk_vals);
 
     if (old_rec.key != new_rec.key) {
       delta_projected_bytes +=
