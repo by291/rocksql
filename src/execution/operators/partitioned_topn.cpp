@@ -1122,4 +1122,268 @@ void PartitionedTopNSource::Close() noexcept {
   }
 }
 
+// =============================================================================
+// StreamingPartitionedTopNOp (O(1)-RAM Pre-Sorted Mode)
+// =============================================================================
+
+StreamingPartitionedTopNOp::StreamingPartitionedTopNOp(
+    PartitionedTopNFunc func_kind, int64_t limit_k,
+    std::vector<std::unique_ptr<PhysicalExpr>> partition_by,
+    std::vector<PhysicalOrderByItem> order_by,
+    std::vector<LogicalType> child_types, std::vector<LogicalType> output_types,
+    const ExecContext* exec_ctx)
+    : func_kind_(func_kind),
+      limit_k_(limit_k),
+      partition_by_(std::move(partition_by)),
+      order_by_(std::move(order_by)),
+      child_types_(std::move(child_types)),
+      output_types_(std::move(output_types)),
+      exec_ctx_(exec_ctx),
+      part_exec_(exec_ctx),
+      order_exec_(exec_ctx) {
+  std::vector<LogicalType> part_types;
+  part_types.reserve(partition_by_.size());
+  part_vecs_.reserve(partition_by_.size());
+  for (const auto& p : partition_by_) {
+    if (p == nullptr) {
+      part_exec_valid_ = false;
+      part_exec_.ClearExpressions();
+      part_vecs_.clear();
+      break;
+    }
+    part_exec_.AddExpression(*p);
+    part_vecs_.emplace_back(p->return_type, kStandardVectorSize);
+    part_types.push_back(p->return_type);
+  }
+  if (!part_types.empty()) {
+    part_layout_ = RowLayout(std::move(part_types));
+  }
+
+  std::vector<LogicalType> order_types;
+  order_types.reserve(order_by_.size());
+  order_vecs_.reserve(order_by_.size());
+  for (const PhysicalOrderByItem& ob : order_by_) {
+    if (ob.expr == nullptr) {
+      order_exec_valid_ = false;
+      order_exec_.ClearExpressions();
+      order_vecs_.clear();
+      break;
+    }
+    order_exec_.AddExpression(*ob.expr);
+    order_vecs_.emplace_back(ob.expr->return_type, kStandardVectorSize);
+    order_types.push_back(ob.expr->return_type);
+  }
+  if (!order_types.empty()) {
+    order_layout_ = RowLayout(std::move(order_types));
+  }
+}
+
+void StreamingPartitionedTopNOp::Close() noexcept {
+  has_prev_ = false;
+  part_exhausted_ = false;
+  row_in_part_ = 0;
+  current_rank_ = 0;
+  for (Vector& v : part_vecs_) {
+    v.ReleaseSharedRef();
+  }
+  for (Vector& v : order_vecs_) {
+    v.ReleaseSharedRef();
+  }
+}
+
+Result<OperatorResult> StreamingPartitionedTopNOp::Execute(
+    const DataChunk& input, DataChunk* output) {
+  if (output == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StreamingPartitionedTopNOp::Execute called with null output");
+  }
+
+  const size_t row_count = input.size();
+  if (limit_k_ <= 0) {
+    output->Reset();
+    output->SetCardinality(0);
+    return OperatorResult::FINISHED;
+  }
+
+  if (row_count == 0) {
+    output->Reset();
+    output->SetCardinality(0);
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      return st;
+    }
+  }
+
+  const size_t P = partition_by_.size();
+  const size_t O = order_by_.size();
+  const size_t C = child_types_.size();
+
+  if (input.column_count() != C || output_types_.size() != C + 1) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StreamingPartitionedTopNOp::Execute: chunk column count mismatch");
+  }
+
+  if (P == 0 && part_exhausted_) {
+    output->Reset();
+    output->SetCardinality(0);
+    return OperatorResult::FINISHED;
+  }
+
+  if (P > 0 && (!part_exec_valid_ || part_exec_.expression_count() != P)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StreamingPartitionedTopNOp::Execute encountered null partition_by "
+        "expr");
+  }
+  if (O > 0 && (!order_exec_valid_ || order_exec_.expression_count() != O)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StreamingPartitionedTopNOp::Execute encountered null order_by expr");
+  }
+
+  // RAII guard ensures reusable `part_vecs_` and `order_vecs_` release any
+  // shallow shared references into `input` on every exit path.
+  struct StreamRefGuard {
+    std::vector<Vector>* part_vecs;
+    std::vector<Vector>* order_vecs;
+    ~StreamRefGuard() noexcept {
+      for (Vector& v : *part_vecs) {
+        v.ReleaseSharedRef();
+      }
+      for (Vector& v : *order_vecs) {
+        v.ReleaseSharedRef();
+      }
+    }
+  } ref_guard{&part_vecs_, &order_vecs_};
+
+  for (size_t i = 0; i < P; ++i) {
+    if (Status st = part_exec_.EvaluateExpression(i, input, &part_vecs_[i]);
+        !st.ok()) {
+      return st;
+    }
+  }
+  for (size_t i = 0; i < O; ++i) {
+    if (Status st = order_exec_.EvaluateExpression(i, input, &order_vecs_[i]);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  SelectionVector sel;
+  sel.reserve(row_count);
+  std::vector<int64_t> ranks;
+  ranks.reserve(row_count);
+
+  const std::span<const Vector> part_span(part_vecs_);
+  const std::span<const Vector> order_span(order_vecs_);
+
+  for (size_t r = 0; r < row_count; ++r) {
+    // SQL window partition equality treats NULL == NULL (`IS NOT DISTINCT
+    // FROM`), matching `RowLayout::EqualCompactRowRangeToVectors`.
+    const bool new_part =
+        !has_prev_ ||
+        (P > 0 && !part_layout_.EqualCompactRowRangeToVectors(
+                      prev_part_key_.Data(), 0, part_span, r));
+
+    if (new_part) {
+      has_prev_ = true;
+      row_in_part_ = 1;
+      current_rank_ = 1;
+      part_exhausted_ = false;
+      if (P > 0) {
+        part_layout_.PackVectorTupleToBuffer(part_span, r, &prev_part_key_);
+      }
+      if (O > 0 && func_kind_ != PartitionedTopNFunc::ROW_NUMBER) {
+        order_layout_.PackVectorTupleToBuffer(order_span, r, &prev_order_key_);
+      }
+      sel.indices.push_back(static_cast<uint32_t>(r));
+      ranks.push_back(1);
+      continue;
+    }
+
+    if (part_exhausted_) {
+      if (P == 0) {
+        break;
+      }
+      continue;
+    }
+
+    ++row_in_part_;
+    if (func_kind_ == PartitionedTopNFunc::ROW_NUMBER) {
+      current_rank_ = row_in_part_;
+      if (current_rank_ > limit_k_) {
+        part_exhausted_ = true;
+        if (P == 0) {
+          break;
+        }
+        continue;
+      }
+    } else {
+      // `RANK` and `DENSE_RANK` treat peer rows with identical order keys
+      // (including NULL == NULL) as sharing the same rank.
+      const bool same_order =
+          (O == 0) || order_layout_.EqualCompactRowRangeToVectors(
+                          prev_order_key_.Data(), 0, order_span, r);
+      if (!same_order) {
+        if (func_kind_ == PartitionedTopNFunc::RANK) {
+          current_rank_ = row_in_part_;
+        } else {
+          ++current_rank_;
+        }
+        if (current_rank_ > limit_k_) {
+          part_exhausted_ = true;
+          if (P == 0) {
+            break;
+          }
+          continue;
+        }
+        if (O > 0) {
+          order_layout_.PackVectorTupleToBuffer(order_span, r,
+                                                &prev_order_key_);
+        }
+      }
+    }
+
+    sel.indices.push_back(static_cast<uint32_t>(r));
+    ranks.push_back(current_rank_);
+  }
+
+  const size_t kept_count = sel.size();
+  if (output->column_count() != C + 1 || output->capacity() < kept_count) {
+    output->Initialize(output_types_,
+                       std::max(kept_count, kStandardVectorSize));
+  } else {
+    output->Reset();
+  }
+
+  if (kept_count == 0) {
+    output->SetCardinality(0);
+    return (P == 0 && part_exhausted_) ? OperatorResult::FINISHED
+                                       : OperatorResult::NEED_MORE_INPUT;
+  }
+
+  if (kept_count == row_count) {
+    for (size_t c = 0; c < C; ++c) {
+      output->data(c).Reference(input.data(c));
+    }
+  } else {
+    for (size_t c = 0; c < C; ++c) {
+      output->data(c).ReferenceAndSlice(input.data(c), sel, kept_count);
+    }
+  }
+
+  for (size_t i = 0; i < kept_count; ++i) {
+    output->data(C).SetInt8(i, ranks[i]);
+  }
+  output->SetCardinality(kept_count);
+
+  return (P == 0 && part_exhausted_) ? OperatorResult::FINISHED
+                                     : OperatorResult::NEED_MORE_INPUT;
+}
+
 }  // namespace rocksql

@@ -780,17 +780,24 @@ struct PhysicalPartitionedTopNNode : PhysicalPlanNode {
   std::vector<std::unique_ptr<PhysicalExpr>> partition_by;
   std::vector<PhysicalOrderByItem> order_by;
 
+  // When true, `children[0]` already delivers rows ordered by
+  // `(partition_by, order_by)` so execution runs in O(1)-RAM streaming mode
+  // (zero pipeline breaker, zero hash-partition map, preserving input order).
+  bool input_presorted = false;
+
   PhysicalPartitionedTopNNode(PartitionedTopNFunc fk, int64_t k,
                               std::vector<std::unique_ptr<PhysicalExpr>> part_by,
                               std::vector<PhysicalOrderByItem> ord_by,
                               std::vector<ColumnSchema> out_schema,
-                              std::unique_ptr<PhysicalPlanNode> child)
+                              std::unique_ptr<PhysicalPlanNode> child,
+                              bool input_presorted_in = false)
       : PhysicalPlanNode(PhysicalPlanKind::PARTITIONED_TOP_N,
                          std::move(out_schema)),
         func_kind(fk),
         limit_k(k),
         partition_by(std::move(part_by)),
-        order_by(std::move(ord_by)) {
+        order_by(std::move(ord_by)),
+        input_presorted(input_presorted_in) {
     children.push_back(std::move(child));
   }
 };

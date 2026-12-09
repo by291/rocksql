@@ -21,9 +21,11 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "optimizer/cost_model.hpp"
+#include "optimizer/logical_properties.hpp"
+#include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
-#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -782,6 +784,220 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   }
 
   s.reset();
+  db.reset();
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(OptimizerTest, PhysicalSeqScanPreserveOrderAndSecondaryIndexWidthCost) {
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 42;
+  tbl->schema_name = "public";
+  tbl->table_name = "cost_tbl";
+  tbl->schema_version = 1;
+  tbl->columns = {
+      ColumnDef{1, "id", LogicalType{TypeId::INT4}, false, {}, {}},
+      ColumnDef{2, "narrow_k", LogicalType{TypeId::INT4}, false, {}, {}},
+      ColumnDef{3, "wide_k", LogicalType{TypeId::TEXT}, false, {}, {}},
+      ColumnDef{4, "payload", LogicalType{TypeId::TEXT}, false, {}, {}},
+  };
+  tbl->pk_col_indices = {0};
+
+  IndexCatalogEntry narrow_idx;
+  narrow_idx.index_id = 101;
+  narrow_idx.index_name = "idx_narrow";
+  narrow_idx.key_columns = {IndexColumnDef{1, false}};
+
+  IndexCatalogEntry wide_idx;
+  wide_idx.index_id = 102;
+  wide_idx.index_name = "idx_wide";
+  wide_idx.key_columns = {IndexColumnDef{2, false}};
+
+  tbl->indexes = {narrow_idx, wide_idx};
+
+  // Build synthetic TableStats where `wide_k` averages 512 bytes and `payload`
+  // averages 128 bytes across 50,000 rows.
+  auto make_cs = [](uint32_t cid, uint64_t ndv, uint32_t width) {
+    ColumnStats cs;
+    cs.col_id = cid;
+    cs.null_frac = 0.0;
+    cs.ndv = ndv;
+    cs.avg_width = width;
+    return cs;
+  };
+  auto stats = std::make_shared<TableStats>();
+  stats->table_id = tbl->table_id;
+  stats->row_count = 50000;
+  stats->column_stats = {
+      make_cs(1, 50000, 4),
+      make_cs(2, 5000, 4),
+      make_cs(3, 5000, 512),
+      make_cs(4, 50000, 128),
+  };
+  stats->BuildEncodedCaches();
+
+  // 1. `PhysicalSeqScan` with `preserve_order = true` MUST NOT apply parallel
+  //    worker speedup (matching `PhysicalSeqScan::SupportsParallel()`).
+  {
+    std::vector<ColumnSchema> schema{{"id", LogicalType{TypeId::INT4}},
+                                     {"payload", LogicalType{TypeId::TEXT}}};
+    PhysicalSeqScanNode scan_par(tbl, {0, 3}, schema);
+    scan_par.preserve_order = false;
+
+    PhysicalSeqScanNode scan_ord(tbl, {0, 3}, schema);
+    scan_ord.preserve_order = true;
+
+    LogicalProperties lp;
+    lp.estimated_rows = 50000.0;
+
+    OptimizerContext ctx_4w;
+    ctx_4w.config.max_parallel_workers = 4;
+    OptimizerContext ctx_1w;
+    ctx_1w.config.max_parallel_workers = 1;
+
+    const CostEstimate est_par_4w =
+        CostModel::EstimatePhysicalNode(scan_par, ctx_4w, &lp);
+    const CostEstimate est_ord_4w =
+        CostModel::EstimatePhysicalNode(scan_ord, ctx_4w, &lp);
+    const CostEstimate est_ord_1w =
+        CostModel::EstimatePhysicalNode(scan_ord, ctx_1w, &lp);
+
+    EXPECT_DOUBLE_EQ(est_ord_4w.cost, est_ord_1w.cost);
+    EXPECT_GT(est_ord_4w.cost, est_par_4w.cost);
+  }
+
+  // 2. Non-covering secondary index scan must include `cf_index` entry width
+  //    (`access_width_bytes`) alongside `cf_data` point-lookup cost so a wide
+  //    secondary index is strictly more expensive than a narrow one and crosses
+  //    over to `SeqScan` at a lower selectivity.
+  {
+    const CostParameters params = kDefaultCostParameters;
+
+    IndexScanSpec narrow_spec;
+    narrow_spec.index = narrow_idx;
+    narrow_spec.is_covering = false;
+    narrow_spec.ranges.emplace_back();
+
+    IndexScanSpec wide_spec;
+    wide_spec.index = wide_idx;
+    wide_spec.is_covering = false;
+    wide_spec.ranges.emplace_back();
+
+    const double scan_rows = 5000.0;
+    const StorageAccessPath narrow_path = CostModel::BuildIndexScanAccessPath(
+        *tbl, narrow_spec, scan_rows, stats, /*preserve_order=*/false);
+    const StorageAccessPath wide_path = CostModel::BuildIndexScanAccessPath(
+        *tbl, wide_spec, scan_rows, stats, /*preserve_order=*/false);
+
+    EXPECT_GT(wide_path.access_width_bytes, narrow_path.access_width_bytes);
+    const CostEstimate narrow_est =
+        CostModel::EstimateAccessPathCost(narrow_path, params, /*workers=*/1);
+    const CostEstimate wide_est =
+        CostModel::EstimateAccessPathCost(wide_path, params, /*workers=*/1);
+    EXPECT_GT(wide_est.cost, narrow_est.cost);
+
+    // At 22% selectivity (11,000 / 50,000 rows), narrow non-covering index
+    // still beats SeqScan while the 512B wide secondary index crosses over to
+    // SeqScan because of its `cf_index` scan width.
+    const StorageAccessPath seq_path = CostModel::BuildSeqScanAccessPath(
+        *tbl, {0, 1, 2, 3}, 50000.0, stats, /*supports_parallel=*/false);
+    const double seq_cost =
+        CostModel::EstimateAccessPathCost(seq_path, params, /*workers=*/1).cost;
+
+    const StorageAccessPath narrow_22 = CostModel::BuildIndexScanAccessPath(
+        *tbl, narrow_spec, 11000.0, stats, /*preserve_order=*/false);
+    const StorageAccessPath wide_22 = CostModel::BuildIndexScanAccessPath(
+        *tbl, wide_spec, 11000.0, stats, /*preserve_order=*/false);
+
+    EXPECT_LT(
+        CostModel::EstimateAccessPathCost(narrow_22, params, /*workers=*/1)
+            .cost,
+        seq_cost);
+    EXPECT_GT(
+        CostModel::EstimateAccessPathCost(wide_22, params, /*workers=*/1).cost,
+        seq_cost);
+  }
+}
+
+TEST(OptimizerTest, DphypIndexScanParallelEligibilityAndPartitionedTopNCost) {
+  // 1. Verify `EstimatePartitionedTopNCost` distinguishes hash-partitioned
+  //    map + K-heap overhead from O(1)-RAM streaming pre-sorted mode.
+  {
+    const CostParameters params = kDefaultCostParameters;
+    const CostEstimate child_est{20000.0, 20000.0, 0.0};
+    const CostEstimate hash_est = CostModel::EstimatePartitionedTopNCost(
+        child_est, /*out_rows=*/200.0, /*limit_per_partition=*/4,
+        /*row_width_bytes=*/64.0, /*work_mem_bytes=*/64ULL * 1024ULL * 1024ULL,
+        params, /*input_presorted=*/false, /*has_partition_keys=*/true);
+    const CostEstimate stream_est = CostModel::EstimatePartitionedTopNCost(
+        child_est, /*out_rows=*/200.0, /*limit_per_partition=*/4,
+        /*row_width_bytes=*/64.0, /*work_mem_bytes=*/64ULL * 1024ULL * 1024ULL,
+        params, /*input_presorted=*/true, /*has_partition_keys=*/true);
+
+    EXPECT_LT(stream_est.cost, hash_est.cost);
+    EXPECT_DOUBLE_EQ(stream_est.startup_cost, child_est.startup_cost);
+    EXPECT_DOUBLE_EQ(hash_est.startup_cost, hash_est.cost);
+  }
+
+  // 2. Verify DPhyp treats an unordered parallel-eligible PK range `IndexScan`
+  //    leaf consistently with `PhysicalIndexScan::SupportsParallel()` inside a
+  //    multi-table join under `max_parallel_workers = 4`.
+  auto tmp = std::filesystem::temp_directory_path() / "rocksql_dphyp_idx_par";
+  std::filesystem::remove_all(tmp);
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.max_parallel_workers_per_gather = 4;
+  auto db = Database::Open(cfg).value();
+  auto sess = std::make_unique<Session>(db.get());
+
+  ASSERT_TRUE(
+      sess->Execute(
+              "CREATE TABLE dp_fact (id INT PRIMARY KEY, dim_id INT NOT NULL, "
+              "v INT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "CREATE TABLE dp_dim (id INT PRIMARY KEY, label TEXT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO dp_fact "
+                    "SELECT g, (g % 200) + 1, g FROM generate_series(1, 20000) "
+                    "AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO dp_dim "
+                    "SELECT g, 'lbl_' || g::TEXT FROM generate_series(1, 200) "
+                    "AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE dp_fact").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE dp_dim").ok());
+
+  const std::string sql =
+      "SELECT COUNT(*) FROM dp_fact f JOIN dp_dim d ON f.dim_id = d.id "
+      "WHERE f.id >= 1 AND f.id <= 10000";
+  auto stmts = Parser::Parse(sql).value();
+  auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+  auto logical = Planner::CreateLogicalPlan(*bound).value();
+
+  OptimizerContext ctx_4w;
+  ctx_4w.catalog = db->catalog()->View();
+  ctx_4w.config.max_parallel_workers = 4;
+  auto opt_4w = Planner::OptimizeLogicalPlan(std::move(logical), ctx_4w);
+  auto phys_4w = Planner::CreatePhysicalPlan(*opt_4w, ctx_4w).value();
+  const std::string exp = Planner::FormatExplain(*phys_4w);
+  EXPECT_NE(exp.find("IndexScan on dp_fact"), std::string::npos) << exp;
+  EXPECT_NE(exp.find("HashJoin"), std::string::npos) << exp;
+
+  // Verify actual query execution parity at DOP=4 vs DOP=1.
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());
+  auto qr4 = sess->Execute(sql).value()[0];
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 1").ok());
+  auto qr1 = sess->Execute(sql).value()[0];
+  ASSERT_EQ(qr4.rows.size(), 1u);
+  ASSERT_EQ(qr1.rows.size(), 1u);
+  EXPECT_EQ(qr4.rows[0][0].GetInt8(), 10000);
+  EXPECT_EQ(qr4.rows[0][0].GetInt8(), qr1.rows[0][0].GetInt8());
+
+  sess.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }

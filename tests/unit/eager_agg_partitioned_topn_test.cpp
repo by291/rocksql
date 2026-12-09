@@ -861,5 +861,149 @@ TEST(EagerAggPartitionedTopNTest,
   EXPECT_EQ(res.status().sql_state(), SqlState::DIVISION_BY_ZERO);
 }
 
+TEST(EagerAggPartitionedTopNTest,
+     PartitionedTopNStreamingPresortedModesNullsMultiChunkAndSortElimination) {
+  auto db = OpenFreshDb("rocksql_ptn_streaming_presorted");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  // 1. Covering composite index on `(dept ASC, score DESC)` enables streaming
+  //    pre-sorted `PartitionedTopN` (`presorted=true`) directly over an ordered
+  //    `IndexScan`, eliminating BOTH the hash-partition heap AND enclosing
+  //    `ORDER BY dept, score DESC` `PhysicalSort`!
+  ExecOk(sess,
+         "CREATE TABLE ptn_idx ("
+         "  id INT PRIMARY KEY,"
+         "  dept INT,"
+         "  score INT"
+         ")");
+  ExecOk(sess,
+         "CREATE INDEX idx_ptn_dept_score ON ptn_idx (dept ASC, score DESC)");
+
+  // Insert 3,200 rows spanning:
+  //   - A multi-chunk partition (`dept = 1`, 2,500 rows > 2048 chunk size) with
+  //     duplicate scores to exercise tie groups for `RANK`/`DENSE_RANK`
+  //   - NULL partition keys (`dept IS NULL`, 150 rows) AND NULL order keys
+  //     (`score IS NULL`, both in `dept = 2` and `dept IS NULL`) to verify
+  //     exact SQL `NULL == NULL` grouping and peer equality
+  //   - Multiple normal partitions (`dept = 2..10`)
+  ExecOk(sess,
+         "INSERT INTO ptn_idx "
+         "SELECT g, 1, (g % 50) * 10 FROM generate_series(1, 2500) AS g");
+  ExecOk(sess,
+         "INSERT INTO ptn_idx "
+         "SELECT 2500 + g, "
+         "  CASE WHEN g <= 150 THEN NULL::INT ELSE 2 + (g % 9) END, "
+         "  CASE WHEN g % 7 = 0 THEN NULL::INT ELSE (g % 25) * 10 END "
+         "FROM generate_series(1, 700) AS g");
+  ExecOk(sess, "ANALYZE ptn_idx");
+
+  // 1a. `ROW_NUMBER` with `ORDER BY dept, score DESC` eliminates `Sort` and
+  //     selects streaming `presorted=true` directly over `IndexScan`.
+  {
+    const std::string sql =
+        "SELECT dept, score, rn FROM ("
+        "  SELECT dept, score, "
+        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC) "
+        "           AS rn "
+        "  FROM ptn_idx"
+        ") s WHERE rn <= 3 ORDER BY dept, score DESC";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_NE(exp.find("PartitionedTopN [ROW_NUMBER, k=3"), std::string::npos)
+        << exp;
+    EXPECT_NE(exp.find("presorted=true"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("IndexScan on ptn_idx"), std::string::npos) << exp;
+    EXPECT_EQ(exp.find("Sort ("), std::string::npos)
+        << "Expected enclosing Sort elimination with ordered IndexScan:\n"
+        << exp;
+
+    auto qr = AssertPartitionedTopNMatchesBaseline(sess, sql);
+    // 10 non-null partitions (1..10) + 1 NULL partition = 11 partitions * 3 rows.
+    EXPECT_EQ(qr.rows.size(), 33u);
+  }
+
+  // 1b. `RANK` with ties, NULL partitions, NULL order keys, and multi-chunk
+  //     partitions must match exact `Window + Filter` baseline.
+  {
+    const std::string sql =
+        "SELECT dept, score, rk FROM ("
+        "  SELECT dept, score, "
+        "         RANK() OVER (PARTITION BY dept ORDER BY score DESC) AS rk "
+        "  FROM ptn_idx"
+        ") s WHERE rk <= 3 ORDER BY dept, score DESC";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_NE(exp.find("PartitionedTopN [RANK, k=3"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("presorted=true"), std::string::npos) << exp;
+    EXPECT_EQ(exp.find("Sort ("), std::string::npos) << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql);
+  }
+
+  // 1c. `DENSE_RANK` with ties, NULL partitions, NULL order keys, and
+  //     multi-chunk partitions must match exact `Window + Filter` baseline.
+  {
+    const std::string sql =
+        "SELECT dept, score, drk FROM ("
+        "  SELECT dept, score, "
+        "         DENSE_RANK() OVER (PARTITION BY dept ORDER BY score DESC) "
+        "           AS drk "
+        "  FROM ptn_idx"
+        ") s WHERE drk <= 2 ORDER BY dept, score DESC";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_NE(exp.find("PartitionedTopN [DENSE_RANK, k=2"), std::string::npos)
+        << exp;
+    EXPECT_NE(exp.find("presorted=true"), std::string::npos) << exp;
+    EXPECT_EQ(exp.find("Sort ("), std::string::npos) << exp;
+    AssertPartitionedTopNMatchesBaseline(sess, sql);
+  }
+
+  // 1d. Empty input table under streaming pre-sorted mode emits 0 rows cleanly.
+  {
+    ExecOk(sess,
+           "CREATE TABLE ptn_empty (id INT PRIMARY KEY, dept INT, score INT)");
+    ExecOk(sess,
+           "CREATE INDEX idx_ptn_empty ON ptn_empty (dept ASC, score DESC)");
+    ExecOk(sess, "ANALYZE ptn_empty");
+
+    const std::string sql =
+        "SELECT dept, score, rn FROM ("
+        "  SELECT dept, score, "
+        "         ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC) "
+        "           AS rn "
+        "  FROM ptn_empty"
+        ") s WHERE rn <= 2 ORDER BY dept, score DESC";
+    auto qr = AssertPartitionedTopNMatchesBaseline(sess, sql);
+    EXPECT_TRUE(qr.rows.empty());
+  }
+
+  // 2. Unindexed table without matching order must stay in hash-partitioned
+  //    mode (no `presorted=true`, no full-input `Sort`).
+  {
+    ExecOk(sess,
+           "CREATE TABLE ptn_unidx (id INT PRIMARY KEY, grp INT, val INT)");
+    ExecOk(sess,
+           "INSERT INTO ptn_unidx "
+           "SELECT g, g % 20, g * 7 % 1000 FROM generate_series(1, 2000) AS g");
+    ExecOk(sess, "ANALYZE ptn_unidx");
+
+    const std::string sql =
+        "SELECT grp, val, rn FROM ("
+        "  SELECT grp, val, "
+        "         ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC) AS rn "
+        "  FROM ptn_unidx"
+        ") s WHERE rn <= 2";
+    const std::string exp = ExplainPlan(sess, sql);
+    EXPECT_NE(exp.find("PartitionedTopN [ROW_NUMBER, k=2"), std::string::npos)
+        << exp;
+    EXPECT_EQ(exp.find("presorted=true"), std::string::npos) << exp;
+    EXPECT_EQ(exp.find("Sort ("), std::string::npos) << exp;
+
+    // Verify exact multiset parity against `enable_partitioned_topn = off`.
+    const std::string ordered_sql = sql + " ORDER BY grp, rn";
+    AssertPartitionedTopNMatchesBaseline(sess, ordered_sql);
+  }
+
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

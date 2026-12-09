@@ -236,11 +236,26 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
       } else if (node.kind == PhysicalPlanKind::PARTITIONED_TOP_N) {
         const auto& ptn =
             static_cast<const PhysicalPartitionedTopNNode&>(node);
+        std::vector<LogicalType> child_types =
+            ExtractSchemaTypes(ptn.children[0]->schema);
+        if (ptn.input_presorted) {
+          // Single-operator O(1)-RAM streaming pre-sorted mode: append
+          // directly onto the active pipeline with zero breaker stage.
+          out = std::move(child);
+          out.dml_returning_state.reset();
+          out.row_count_fn = nullptr;
+          out.must_run_serial = true;
+          out.ops.push_back(std::make_unique<StreamingPartitionedTopNOp>(
+              ptn.func_kind, ptn.limit_k, ClonePhysicalExprs(ptn.partition_by),
+              CloneOrderBy(ptn.order_by), std::move(child_types),
+              std::move(out_types), ctx.exec_ctx));
+          out.op_plans.push_back(&node);
+          return out;
+        }
+
         auto state = std::make_shared<PartitionedTopNState>(
             ptn.func_kind, ptn.limit_k, ctx.exec_ctx, ctx.telemetry, &node);
         RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
-        std::vector<LogicalType> child_types =
-            ExtractSchemaTypes(ptn.children[0]->schema);
         out = EmitBreaker(
             ctx, std::move(child),
             std::make_unique<PartitionedTopNSink>(

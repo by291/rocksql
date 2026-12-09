@@ -706,6 +706,13 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
       case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN:
         cur = cur->children.empty() ? nullptr : cur->children[0].get();
         break;
+      case PhysicalPlanKind::PARTITIONED_TOP_N:
+        if (!static_cast<const PhysicalPartitionedTopNNode*>(cur)
+                 ->input_presorted) {
+          return;
+        }
+        cur = cur->children.empty() ? nullptr : cur->children[0].get();
+        break;
       case PhysicalPlanKind::CTE_ANCHOR:
         cur = (cur->children.size() >= 2) ? cur->children[1].get() : nullptr;
         break;
@@ -1516,10 +1523,11 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::PARTITIONED_TOP_N: {
       const auto& ptn = static_cast<const LogicalPartitionedTopN&>(logical);
-      auto child = LowerSingleChild(ptn, "LogicalPartitionedTopN", OrderSpec{},
-                                    std::nullopt, lctx);
-      if (!child.ok()) {
-        return child.status();
+      if (ptn.children.size() != 1 || ptn.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Planner::CreatePhysicalPlan: LogicalPartitionedTopN expected 1 "
+            "child");
       }
 
       auto slots_res = BuildSlotMap(ptn.children[0]->bindings,
@@ -1529,31 +1537,163 @@ Result<LoweredPlan> LowerLogicalNode(
       }
       const SlotMap& child_slots = slots_res.value();
 
-      auto phys_part_res =
+      // Candidate 1: Hash-partitioned O(N log K) breaker (`input_presorted =
+      // false`, empty child required order). When `partition_by` is empty, the
+      // single partition emits in exact `order_by` order (enabling enclosing
+      // `ORDER BY` sort elimination); otherwise output is unsorted.
+      auto hash_child = LowerSingleChild(ptn, "LogicalPartitionedTopN",
+                                         OrderSpec{}, std::nullopt, lctx);
+      if (!hash_child.ok()) {
+        return hash_child.status();
+      }
+
+      auto hash_part_res =
           LowerBoundExprListToPhysical(ptn.partition_by, child_slots, lctx);
-      if (!phys_part_res.ok()) {
-        return phys_part_res.status();
+      if (!hash_part_res.ok()) {
+        return hash_part_res.status();
       }
 
-      auto phys_order_res = LowerOrderByItems(ptn.order_by, child_slots, lctx);
-      if (!phys_order_res.ok()) {
-        return phys_order_res.status();
+      auto hash_order_res = LowerOrderByItems(ptn.order_by, child_slots, lctx);
+      if (!hash_order_res.ok()) {
+        return hash_order_res.status();
       }
 
-      // When `partition_by` is empty, `PhysicalPartitionedTopN` emits the
-      // single partition in exact ascending `order_by` order (both in-memory
-      // and in spill fallback), enabling enclosing `ORDER BY` sort elimination!
+      PhysicalProperties hash_props;
       if (ptn.partition_by.empty() && !ptn.order_by.empty()) {
-        out_props = DeriveSortProperties(child.value().props, ptn.order_by);
-      } else {
-        out_props = PhysicalProperties{};
+        hash_props =
+            DeriveSortProperties(hash_child.value().props, ptn.order_by);
       }
 
-      phys = std::make_unique<PhysicalPartitionedTopNNode>(
-          ptn.func_kind, ptn.limit_k, std::move(phys_part_res).value(),
-          std::move(phys_order_res).value(), ptn.schema,
-          std::move(child.value().node));
-      break;
+      auto hash_phys = std::make_unique<PhysicalPartitionedTopNNode>(
+          ptn.func_kind, ptn.limit_k, std::move(hash_part_res).value(),
+          std::move(hash_order_res).value(), ptn.schema,
+          std::move(hash_child.value().node), /*input_presorted_in=*/false);
+      AnnotateNodeCost(hash_phys.get(), lctx, LookupLogicalProps(logical, lctx));
+
+      if (ptn.partition_by.empty()) {
+        return LoweredPlan{std::move(hash_phys), std::move(hash_props)};
+      }
+
+      // Candidate 2: Single-operator streaming pre-sorted mode
+      // (`input_presorted = true`, O(1)-RAM per-partition ranking). Probe child
+      // with `(partition_by, order_by)` order; preserve `(partition_by,
+      // order_by)` output order so an already-ordered `IndexScan` or PK
+      // `SeqScan` eliminates both the hash heap AND any enclosing
+      // `PhysicalSort`.
+      const OrderSpec presorted_req = BuildWindowRequiredOrder(
+          ptn.table_index, ptn.partition_by, ptn.order_by, required_order);
+      const bool child_has_join = SubtreeContainsJoin(ptn.children[0].get());
+      const bool can_probe_ordered =
+          !presorted_req.Empty() &&
+          (!child_has_join || (lctx.merge_explore_budget != nullptr &&
+                               *lctx.merge_explore_budget > 0));
+      if (can_probe_ordered) {
+        if (child_has_join && lctx.merge_explore_budget != nullptr &&
+            *lctx.merge_explore_budget > 0) {
+          --(*lctx.merge_explore_budget);
+        }
+
+        auto ord_child_res = LowerSingleChild(ptn, "LogicalPartitionedTopN",
+                                              presorted_req, std::nullopt, lctx);
+        if (!ord_child_res.ok()) {
+          return ord_child_res.status();
+        }
+        std::unique_ptr<PhysicalPlanNode> ord_input =
+            std::move(ord_child_res.value().node);
+        PhysicalProperties ord_props = std::move(ord_child_res.value().props);
+
+        if (WindowOrderSatisfied(ord_props, ptn.partition_by, ptn.order_by)) {
+          MarkSubtreePreserveOrder(ord_input.get());
+        } else {
+          std::vector<BoundOrderByItem> logical_sort_items;
+          logical_sort_items.reserve(ptn.partition_by.size() +
+                                     ptn.order_by.size());
+
+          std::vector<bool> part_emitted(ptn.partition_by.size(), false);
+          for (const OrderKey& pk : required_order.keys) {
+            size_t match_idx = ptn.partition_by.size();
+            for (size_t i = 0; i < ptn.partition_by.size(); ++i) {
+              if (!part_emitted[i] && ptn.partition_by[i] != nullptr &&
+                  ptn.partition_by[i]->kind == BoundExprKind::COLUMN_REF &&
+                  static_cast<const BoundColumnRefExpr&>(*ptn.partition_by[i])
+                          .binding == pk.binding) {
+                match_idx = i;
+                break;
+              }
+            }
+            if (match_idx == ptn.partition_by.size()) {
+              break;
+            }
+            part_emitted[match_idx] = true;
+            logical_sort_items.push_back(BoundOrderByItem{
+                ptn.partition_by[match_idx]->Clone(),
+                pk.is_desc,
+                pk.nulls_first,
+            });
+          }
+          for (size_t i = 0; i < ptn.partition_by.size(); ++i) {
+            if (!part_emitted[i]) {
+              logical_sort_items.push_back(BoundOrderByItem{
+                  ptn.partition_by[i]->Clone(),
+                  /*is_desc=*/false,
+                  /*nulls_first=*/false,
+              });
+            }
+          }
+          for (const BoundOrderByItem& ob : ptn.order_by) {
+            logical_sort_items.push_back(BoundOrderByItem{
+                ob.expr->Clone(),
+                ob.is_desc,
+                ob.nulls_first,
+            });
+          }
+
+          auto sort_items_res =
+              LowerOrderByItems(logical_sort_items, child_slots, lctx);
+          if (!sort_items_res.ok()) {
+            return sort_items_res.status();
+          }
+
+          auto sort_node = std::make_unique<PhysicalSortNode>(
+              std::move(sort_items_res).value(), std::move(ord_input));
+          AnnotateNodeCost(sort_node.get(), lctx);
+          ord_props = DeriveSortProperties(ord_props, logical_sort_items);
+          ord_input = std::move(sort_node);
+        }
+
+        auto ord_part_res =
+            LowerBoundExprListToPhysical(ptn.partition_by, child_slots, lctx);
+        if (!ord_part_res.ok()) {
+          return ord_part_res.status();
+        }
+        auto ord_order_res = LowerOrderByItems(ptn.order_by, child_slots, lctx);
+        if (!ord_order_res.ok()) {
+          return ord_order_res.status();
+        }
+
+        auto ord_phys = std::make_unique<PhysicalPartitionedTopNNode>(
+            ptn.func_kind, ptn.limit_k, std::move(ord_part_res).value(),
+            std::move(ord_order_res).value(), ptn.schema, std::move(ord_input),
+            /*input_presorted_in=*/true);
+        AnnotateNodeCost(ord_phys.get(), lctx,
+                         LookupLogicalProps(logical, lctx));
+
+        const bool hash_sat =
+            required_order.Empty() || OrderSatisfies(hash_props, required_order);
+        const bool ord_sat =
+            required_order.Empty() || OrderSatisfies(ord_props, required_order);
+
+        const double hash_eff_cost = ComputeEffectiveOrderedCost(
+            *hash_phys, hash_sat, enclosing_limit_rows, lctx);
+        const double ord_eff_cost = ComputeEffectiveOrderedCost(
+            *ord_phys, ord_sat, enclosing_limit_rows, lctx);
+
+        if (ord_eff_cost < hash_eff_cost) {
+          return LoweredPlan{std::move(ord_phys), std::move(ord_props)};
+        }
+      }
+
+      return LoweredPlan{std::move(hash_phys), std::move(hash_props)};
     }
 
     case LogicalPlanKind::SORT: {

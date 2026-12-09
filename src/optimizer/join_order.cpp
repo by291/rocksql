@@ -1040,7 +1040,13 @@ struct HypergraphDpSolver {
             idx_e.algo = DpJoinAlgo::LEAF;
             idx_e.est = cand_est;
             idx_e.row_width_bytes = leaf.row_width_bytes;
-            idx_e.parallel_eligible = false;  // IndexScan is single-threaded.
+            // Match `PhysicalIndexScan::SupportsParallel()` when
+            // `!preserve_order` (`sat_mask == 0`).
+            idx_e.parallel_eligible =
+                (sat_mask == 0 && path.supports_parallel &&
+                 ctx.config.max_parallel_workers > 1 &&
+                 cand_est.rows >=
+                     static_cast<double>(ctx.config.cost.min_parallel_rows));
             idx_e.props = std::move(cand_props);
             idx_e.satisfied_order_mask = sat_mask;
             if (leaf.rf_eligible && cand_est.cost > 0.0) {
@@ -2349,8 +2355,13 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
     case LogicalPlanKind::PARTITIONED_TOP_N: {
       auto& ptn = static_cast<LogicalPartitionedTopN&>(*node);
       if (!ptn.children.empty() && ptn.children[0] != nullptr) {
+        const OrderSpec child_req =
+            !ptn.partition_by.empty()
+                ? BuildWindowRequiredOrder(ptn.table_index, ptn.partition_by,
+                                           ptn.order_by, required_order)
+                : OrderSpec{};
         ptn.children[0] =
-            OptimizeNode(std::move(ptn.children[0]), OrderSpec{}, ctx);
+            OptimizeNode(std::move(ptn.children[0]), child_req, ctx);
         if (!ptn.schema.empty() && !ptn.bindings.empty()) {
           ColumnSchema rank_sch = ptn.schema.back();
           ColumnBinding rank_b = ptn.bindings.back();

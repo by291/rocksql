@@ -651,6 +651,11 @@ CostEstimate CostModel::EstimatePhysicalNode(
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
       const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
+      // Match `PhysicalSeqScan::SupportsParallel()`: ordered scans execute on
+      // a single worker so parallel speedup must be disabled when
+      // `preserve_order` is set.
+      const uint32_t eff_workers =
+          scan.preserve_order ? 1u : ctx.config.max_parallel_workers;
       const double rows =
           (logical_props != nullptr)
               ? logical_props->estimated_rows
@@ -659,15 +664,13 @@ CostEstimate CostModel::EstimatePhysicalNode(
       if (scan.table != nullptr) {
         const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
         const StorageAccessPath path = BuildSeqScanAccessPath(
-            *scan.table, scan.projected_col_indices, rows, tbl_stats);
-        return EstimateAccessPathCost(path, params,
-                                      ctx.config.max_parallel_workers);
+            *scan.table, scan.projected_col_indices, rows, tbl_stats,
+            /*supports_parallel=*/!scan.preserve_order);
+        return EstimateAccessPathCost(path, params, eff_workers);
       }
-      return CostEstimate{
-          rows,
-          EstimateSeqScanCost(rows, params, 64.0,
-                              ctx.config.max_parallel_workers),
-          0.0};
+      return CostEstimate{rows,
+                          EstimateSeqScanCost(rows, params, 64.0, eff_workers),
+                          0.0};
     }
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
@@ -902,7 +905,9 @@ CostEstimate CostModel::EstimatePhysicalNode(
       }
       const double row_width = EstimatePhysicalOutputWidth(child, ctx);
       return EstimatePartitionedTopNCost(ce, out_rows, ptn.limit_k, row_width,
-                                         ctx.config.work_mem_bytes, params);
+                                         ctx.config.work_mem_bytes, params,
+                                         ptn.input_presorted,
+                                         !ptn.partition_by.empty());
     }
 
     case PhysicalPlanKind::SET_OP: {

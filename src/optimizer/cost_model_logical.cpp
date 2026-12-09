@@ -549,8 +549,18 @@ CostEstimate CostModel::EstimateAccessPathCost(
         row_cost = params.index_covering_row_cost *
                    WidthFactor(path.access_width_bytes, params);
       } else {
-        row_cost = params.random_page_cost *
-                   WidthFactor(path.table_row_width_bytes, params);
+        // Non-covering secondary index scans read BOTH the secondary index
+        // key+PK entry in `cf_index` (`access_width_bytes`) AND perform a
+        // random primary-table point lookup in `cf_data`
+        // (`table_row_width_bytes`). Accounting for both prevents
+        // underestimating wide secondary indexes relative to `SeqScan`.
+        const double cf_index_scan_cost =
+            params.index_covering_row_cost *
+            WidthFactor(path.access_width_bytes, params);
+        const double cf_data_lookup_cost =
+            params.random_page_cost *
+            WidthFactor(path.table_row_width_bytes, params);
+        row_cost = cf_index_scan_cost + cf_data_lookup_cost;
       }
 
       const double scan_cost =
@@ -987,7 +997,9 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           EstimateLogicalOutputWidth(*ptn.children[0], deriver);
       return EstimatePartitionedTopNCost(ce, self_props.estimated_rows,
                                          ptn.limit_k, row_width,
-                                         ctx.config.work_mem_bytes, params);
+                                         ctx.config.work_mem_bytes, params,
+                                         /*input_presorted=*/false,
+                                         !ptn.partition_by.empty());
     }
 
     case LogicalPlanKind::SET_OP: {
@@ -1545,8 +1557,20 @@ CostEstimate CostModel::EstimateTopNHeapCost(
 CostEstimate CostModel::EstimatePartitionedTopNCost(
     const CostEstimate& child_est, double out_rows, int64_t limit_per_partition,
     double row_width_bytes, uint64_t work_mem_bytes,
-    const CostParameters& params) noexcept {
+    const CostParameters& params, bool input_presorted,
+    bool has_partition_keys) noexcept {
   const double clamped_out = std::max(0.0, out_rows);
+  const double child_rows = std::max(0.0, child_est.rows);
+
+  // Streaming pre-sorted mode: O(1)-RAM per-partition comparison with zero
+  // hash-partition map, zero K-heap maintenance, zero spill risk, and zero
+  // pipeline-breaker startup latency.
+  if (input_presorted) {
+    const double cpu = child_rows * params.topn_heap_comparison_cost;
+    return CostEstimate{clamped_out, child_est.cost + cpu,
+                        child_est.startup_cost};
+  }
+
   const double mem_bytes =
       clamped_out * (std::max(0.0, row_width_bytes) + 64.0);
   if (work_mem_bytes > 0 && mem_bytes > static_cast<double>(work_mem_bytes)) {
@@ -1556,10 +1580,15 @@ CostEstimate CostModel::EstimatePartitionedTopNCost(
     return CostEstimate{clamped_out, sort_est.cost, sort_est.cost};
   }
 
+  // Hash-partitioned mode: per-row hash-partition lookup overhead (when
+  // partitioned) plus per-partition K-heap maintenance
+  // `N * (hash_cost + log2(max(2, K)) * cpu_cmp_cost)`.
+  const double hash_cost =
+      has_partition_keys ? params.hash_probe_row_cost : 0.0;
   const double log_k = std::log2(
       std::max(2.0, static_cast<double>(std::max<int64_t>(1, limit_per_partition))));
   const double cpu =
-      std::max(0.0, child_est.rows) * log_k * params.topn_heap_comparison_cost;
+      child_rows * (hash_cost + log_k * params.topn_heap_comparison_cost);
   const double total = child_est.cost + cpu;
   return CostEstimate{clamped_out, total, total};
 }

@@ -101,7 +101,7 @@ TEST(OptimizerContextRewriteLoopTest,
   EXPECT_DOUBLE_EQ(CostModel::EstimateIndexScanCost(25.0, true, 1, def),
                    25.0 * 1.2 + 2.0);
   EXPECT_DOUBLE_EQ(CostModel::EstimateIndexScanCost(25.0, false, 3, def),
-                   25.0 * 4.0 + 6.0);
+                   25.0 * (1.2 + 4.0) + 6.0);
 
   const CostEstimate outer{10.0, 20.0, 2.0};
   EXPECT_DOUBLE_EQ(
@@ -126,7 +126,7 @@ TEST(OptimizerContextRewriteLoopTest,
   custom.index_seek_cost = 7.0;
   EXPECT_DOUBLE_EQ(CostModel::EstimateSeqScanCost(100.0, custom), 500.0);
   EXPECT_DOUBLE_EQ(CostModel::EstimateIndexScanCost(10.0, false, 2, custom),
-                   10.0 * 20.0 + 14.0);
+                   10.0 * (1.2 + 20.0) + 14.0);
 }
 
 TEST(OptimizerContextRewriteLoopTest,

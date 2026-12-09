@@ -630,4 +630,63 @@ class PartitionedTopNSource final : public PhysicalSource {
   bool part_exhausted_ = false;
 };
 
+// O(1)-RAM streaming `PartitionedTopN` operator used when `input_presorted ==
+// true` (child already delivers rows ordered by `(partition_by, order_by)`).
+// Maintains a single active partition key + previous order peer key across
+// chunks, emits rows with `rank <= limit_k` for `ROW_NUMBER`, `RANK`, and
+// `DENSE_RANK` with exact SQL `NULL == NULL` grouping/peer equality, and
+// slices payload columns zero-copy while preserving input row order.
+//
+// Member Destruction Order Invariant:
+//   `part_exec_` and `order_exec_` are declared AFTER `partition_by_` and
+//   `order_by_` so expression state trees destruct before the expressions.
+class StreamingPartitionedTopNOp final : public PhysicalOperator {
+ public:
+  StreamingPartitionedTopNOp(
+      PartitionedTopNFunc func_kind, int64_t limit_k,
+      std::vector<std::unique_ptr<PhysicalExpr>> partition_by,
+      std::vector<PhysicalOrderByItem> order_by,
+      std::vector<LogicalType> child_types,
+      std::vector<LogicalType> output_types,
+      const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  void Close() noexcept override;
+
+ private:
+  PartitionedTopNFunc func_kind_ = PartitionedTopNFunc::ROW_NUMBER;
+  int64_t limit_k_ = 1;
+  std::vector<std::unique_ptr<PhysicalExpr>> partition_by_;
+  std::vector<PhysicalOrderByItem> order_by_;
+  std::vector<LogicalType> child_types_;
+  std::vector<LogicalType> output_types_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  RowLayout part_layout_;
+  RowLayout order_layout_;
+
+  // Persistent stateful expression executors and reusable per-chunk key
+  // vectors (declared AFTER `partition_by_` and `order_by_`).
+  ExpressionExecutor part_exec_;
+  bool part_exec_valid_ = true;
+  ExpressionExecutor order_exec_;
+  bool order_exec_valid_ = true;
+  std::vector<Vector> part_vecs_;
+  std::vector<Vector> order_vecs_;
+
+  // O(1)-RAM streaming state preserved across multi-chunk partitions.
+  bool has_prev_ = false;
+  RowLayout::RowBuffer prev_part_key_;
+  RowLayout::RowBuffer prev_order_key_;
+  int64_t row_in_part_ = 0;
+  int64_t current_rank_ = 0;
+  bool part_exhausted_ = false;
+};
+
 }  // namespace rocksql

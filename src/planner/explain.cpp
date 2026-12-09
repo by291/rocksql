@@ -1432,6 +1432,10 @@ std::string FormatNodeLine(
         clauses.push_back(fmt::format("ORDER BY {}", fmt::join(o_strs, ", ")));
       }
 
+      if (ptn.input_presorted) {
+        clauses.emplace_back("presorted=true");
+      }
+
       if (clauses.empty()) {
         return fmt::format("PartitionedTopN [{}, k={}]", fn_name, ptn.limit_k);
       }

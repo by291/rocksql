@@ -382,15 +382,17 @@ class CostModel {
       bool child_parallel_eligible = false) noexcept;
 
   // Estimates `PartitionedTopN` (`ROW_NUMBER`/`RANK`/`DENSE_RANK` `<= k` per
-  // partition) cost using bounded per-partition heap math, falling back to
-  // external `EstimateSortCost` when `out_rows * (row_width_bytes + 64)`
-  // exceeds `work_mem_bytes`. Single source of truth for both logical and
+  // partition) cost for either O(1)-RAM streaming pre-sorted mode
+  // (`input_presorted == true`) or hash-partitioned bounded K-heap mode (with
+  // external `EstimateSortCost` spill fallback when `out_rows * (row_width + 64)`
+  // exceeds `work_mem_bytes`). Single source of truth for both logical and
   // physical costing.
   [[nodiscard]] static CostEstimate EstimatePartitionedTopNCost(
       const CostEstimate& child_est, double out_rows,
       int64_t limit_per_partition, double row_width_bytes = 64.0,
       uint64_t work_mem_bytes = 0,
-      const CostParameters& params = kDefaultCostParameters) noexcept;
+      const CostParameters& params = kDefaultCostParameters,
+      bool input_presorted = false, bool has_partition_keys = true) noexcept;
 
   // Estimates `RangeJoin` (sorted build + Max-Hi segment tree interval/band
   // join) cost with orientation-agnostic `build_is_outer`, `WidthFactor`-scaled
