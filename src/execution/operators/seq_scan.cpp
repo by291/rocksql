@@ -358,16 +358,58 @@ void ExtractPushedAndResidualPredicates(
   std::vector<const PhysicalExpr*> conjuncts;
   FlattenAndConjuncts(pushed_filter, &conjuncts);
 
+  // Compute suffix `has_trailing_faulting[i]` (`true` iff any later conjunct
+  // `j > i` may raise a runtime error). Under PostgreSQL 3VL `AND` semantics,
+  // `FALSE AND <fault>` short-circuits cleanly while `NULL AND <fault>` MUST
+  // evaluate `<fault>`. Ahead of a trailing faulting conjunct, we may ONLY
+  // push predicates guaranteed never to evaluate to SQL `NULL` (`IS [NOT] NULL`
+  // or comparisons on a statically `NOT NULL` / PK column).
+  const size_t n_conj = conjuncts.size();
+  std::vector<uint8_t> has_trailing_faulting(n_conj, 0u);
+  bool any_fault_after = false;
+  for (size_t i = n_conj; i-- > 0;) {
+    has_trailing_faulting[i] = any_fault_after ? 1u : 0u;
+    if (conjuncts[i] != nullptr && MayPhysicalExprFault(*conjuncts[i])) {
+      any_fault_after = true;
+    }
+  }
+
+  auto is_col_statically_not_null = [&](uint32_t col_idx) noexcept -> bool {
+    if (col_idx >= table.columns.size()) {
+      return false;
+    }
+    if (!table.columns[col_idx].nullable) {
+      return true;
+    }
+    for (uint32_t pk_col : table.pk_col_indices) {
+      if (pk_col == col_idx) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   std::vector<std::unique_ptr<PhysicalExpr>> residual_conjuncts;
   bool seen_potentially_faulting = false;
-  for (const PhysicalExpr* c : conjuncts) {
+  for (size_t i = 0; i < n_conj; ++i) {
+    const PhysicalExpr* c = conjuncts[i];
     if (c == nullptr) {
       continue;
     }
     PushedColumnPredicate pred;
-    if (!seen_potentially_faulting &&
-        TryExtractSingleConjunct(c, table, projected_col_indices, exec_ctx,
-                                 &pred)) {
+    bool can_push = !seen_potentially_faulting &&
+                    TryExtractSingleConjunct(c, table, projected_col_indices,
+                                             exec_ctx, &pred);
+    if (can_push && has_trailing_faulting[i] != 0u) {
+      const bool never_null_bool =
+          (pred.op == ScanPredOp::IS_NULL ||
+           pred.op == ScanPredOp::IS_NOT_NULL ||
+           is_col_statically_not_null(pred.col_idx));
+      if (!never_null_bool) {
+        can_push = false;
+      }
+    }
+    if (can_push) {
       out_pushed->push_back(std::move(pred));
     } else {
       if (MayPhysicalExprFault(*c)) {

@@ -363,6 +363,71 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     lowered_enclosing_pred = std::move(pred_res).value();
   }
 
+  auto has_simple_zonemap_predicate = [](const auto& self,
+                                         const BoundExpr* expr) noexcept
+      -> bool {
+    if (expr == nullptr) {
+      return false;
+    }
+    if (expr->kind == BoundExprKind::BOOL) {
+      const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+      if (b.op == BoolOp::AND) {
+        for (const auto& arg : b.args) {
+          if (self(self, arg.get())) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (b.op == BoolOp::OR && b.args.size() >= 2) {
+        for (const auto& arm : b.args) {
+          if (arm == nullptr || arm->kind != BoundExprKind::BINARY) {
+            return false;
+          }
+          const auto& bin = static_cast<const BoundBinaryExpr&>(*arm);
+          if (bin.op != BinaryOp::EQ || bin.left == nullptr ||
+              bin.right == nullptr) {
+            return false;
+          }
+          const bool l_col = (bin.left->kind == BoundExprKind::COLUMN_REF);
+          const bool r_col = (bin.right->kind == BoundExprKind::COLUMN_REF);
+          const bool l_lit = (bin.left->kind == BoundExprKind::CONSTANT ||
+                              bin.left->kind == BoundExprKind::PARAM);
+          const bool r_lit = (bin.right->kind == BoundExprKind::CONSTANT ||
+                              bin.right->kind == BoundExprKind::PARAM);
+          if (!((l_col && r_lit) || (r_col && l_lit))) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+    if (expr->kind == BoundExprKind::NULL_TEST) {
+      const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
+      return nt.arg != nullptr && nt.arg->kind == BoundExprKind::COLUMN_REF;
+    }
+    if (expr->kind == BoundExprKind::BINARY) {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
+      if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::NEQ &&
+          bin.op != BinaryOp::LT && bin.op != BinaryOp::LTE &&
+          bin.op != BinaryOp::GT && bin.op != BinaryOp::GTE) {
+        return false;
+      }
+      if (bin.left == nullptr || bin.right == nullptr) {
+        return false;
+      }
+      const bool l_col = (bin.left->kind == BoundExprKind::COLUMN_REF);
+      const bool r_col = (bin.right->kind == BoundExprKind::COLUMN_REF);
+      const bool l_lit = (bin.left->kind == BoundExprKind::CONSTANT ||
+                          bin.left->kind == BoundExprKind::PARAM);
+      const bool r_lit = (bin.right->kind == BoundExprKind::CONSTANT ||
+                          bin.right->kind == BoundExprKind::PARAM);
+      return (l_col && r_lit) || (r_col && l_lit);
+    }
+    return false;
+  };
+
   auto build_seq_candidate = [&](StorageFormat format,
                                  std::unique_ptr<PhysicalExpr> filter_expr)
       -> std::tuple<std::unique_ptr<PhysicalPlanNode>, PhysicalProperties, bool,
@@ -383,7 +448,26 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
         satisfies_order) {
       seq_node->preserve_order = true;
     }
-    AnnotateNodeCost(seq_node.get(), lctx, LookupLogicalProps(get, lctx));
+    const LogicalProperties* get_lp = LookupLogicalProps(get, lctx);
+    if (format == StorageFormat::COLUMNAR_PAX && enclosing_filter != nullptr &&
+        filter_pred != nullptr && get.table != nullptr &&
+        get.table->HasReadyColumnarReplica()) {
+      const LogicalProperties* flt_lp =
+          LookupLogicalProps(*enclosing_filter, lctx);
+      const double base_rows =
+          (get_lp != nullptr) ? get_lp->estimated_rows : 0.0;
+      const double rg_target = static_cast<double>(std::max<uint32_t>(
+          1024u, get.table->columnar_replica->row_group_target_rows));
+      if (flt_lp != nullptr && base_rows >= 2.0 * rg_target &&
+          has_simple_zonemap_predicate(has_simple_zonemap_predicate,
+                                       filter_pred)) {
+        const double est_sel = std::clamp(
+            flt_lp->estimated_rows / std::max(1.0, base_rows), 0.0, 1.0);
+        seq_node->estimated_zonemap_skip_ratio =
+            std::clamp((1.0 - est_sel) * 0.35, 0.0, 0.85);
+      }
+    }
+    AnnotateNodeCost(seq_node.get(), lctx, get_lp);
 
     std::unique_ptr<PhysicalPlanNode> node = std::move(seq_node);
     if (enclosing_filter != nullptr) {

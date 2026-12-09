@@ -1307,4 +1307,51 @@ TEST(ColumnarDdlTest,
   // 7. Zero-column EXISTS / cross-join parity with pre-DPhyp column pruning:
   check_col_vs_row_parity(
       "SELECT COUNT(*) FROM dim_grp d WHERE EXISTS (SELECT 1 FROM ap_wide a)");
+
+  // 8. PostgreSQL 3VL short-circuit fault-ordering parity on `ColumnarScan`:
+  //    On row `(a = NULL, b = 0)`, `WHERE a = 1 AND (10 / b > 1)` evaluates
+  //    `NULL AND (10 / 0 > 1)` which MUST raise SQLSTATE `22012` identically
+  //    under both `enable_columnar_scan = on` and `off` (nullable predicate `a =
+  //    1` must NOT be pushed ahead of trailing faulting `10 / b > 1`).
+  //    Meanwhile `WHERE a IS NOT NULL AND (10 / b > 1)` evaluates `FALSE AND
+  //    (10 / 0 > 1)` and cleanly skips `(NULL, 0)` without error!
+  {
+    MustExec(sess.get(),
+             "CREATE TABLE fault_3vl ("
+             "  id INT PRIMARY KEY,"
+             "  a INT,"
+             "  b INT NOT NULL,"
+             "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT"
+             ") WITH (columnar_replica = on, columnar_row_group_rows = 1024)");
+    MustExec(sess.get(),
+             "INSERT INTO fault_3vl "
+             "SELECT g, CASE WHEN g = 1 THEN NULL ELSE g END, "
+             "  CASE WHEN g = 1 THEN 0 ELSE g END, "
+             "  repeat('x', 80), repeat('x', 80), repeat('x', 80), "
+             "  repeat('x', 80), repeat('x', 80), repeat('x', 80) "
+             "FROM generate_series(1, 50) g");
+    MustExec(sess.get(), "ANALYZE fault_3vl");
+    ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+
+    MustExec(sess.get(), "SET enable_columnar_scan = on");
+    const std::string ex_fault = explain_text(
+        "EXPLAIN SELECT id FROM fault_3vl WHERE a = 1 AND (10 / b > 1)");
+    EXPECT_NE(ex_fault.find("ColumnarScan on fault_3vl [columnar_replica]"),
+              std::string::npos)
+        << ex_fault;
+
+    ExpectSqlError(sess.get(),
+                   "SELECT id FROM fault_3vl WHERE a = 1 AND (10 / b > 1)",
+                   SqlState::DIVISION_BY_ZERO);
+
+    MustExec(sess.get(), "SET enable_columnar_scan = off");
+    ExpectSqlError(sess.get(),
+                   "SELECT id FROM fault_3vl WHERE a = 1 AND (10 / b > 1)",
+                   SqlState::DIVISION_BY_ZERO);
+
+    MustExec(sess.get(), "SET enable_columnar_scan = on");
+    check_col_vs_row_parity(
+        "SELECT id FROM fault_3vl WHERE a IS NOT NULL AND (10 / b > 1) "
+        "ORDER BY id");
+  }
 }

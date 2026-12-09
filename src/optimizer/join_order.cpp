@@ -918,11 +918,18 @@ struct HypergraphDpSolver {
                                        : ctx.config.cost.disable_cost;
 
         auto seed_seq_variant = [&](StorageFormat fmt) -> double {
+          PhysicalProperties props =
+              DeriveExistingLeafProperties(leaf.node.get(), fmt);
+          const uint32_t sat_mask = order_cat.ComputeSatisfiedMask(
+              props, /*use_region_ec=*/true, hg, SingleBit(i));
+          const bool supports_parallel =
+              (fmt == StorageFormat::COLUMNAR_PAX || sat_mask == 0);
           const StorageAccessPath path = CostModel::BuildSeqScanAccessPath(
               tbl, get.projected_col_indices, base_rows, tbl_stats,
-              /*supports_parallel=*/true, /*zone_map_skip_ratio=*/0.0, fmt);
+              supports_parallel, /*zone_map_skip_ratio=*/0.0, fmt);
           CostEstimate est = CostModel::EstimateAccessPathCost(
-              path, ctx.config.cost, ctx.config.max_parallel_workers);
+              path, ctx.config.cost,
+              supports_parallel ? ctx.config.max_parallel_workers : 1u);
           est.rows = leaf.est.rows;
           est.cost += filter_cpu + seq_penalty;
 
@@ -934,10 +941,9 @@ struct HypergraphDpSolver {
           seq_e.algo = DpJoinAlgo::LEAF;
           seq_e.est = est;
           seq_e.row_width_bytes = std::max(4.0, leaf.row_width_bytes);
-          seq_e.parallel_eligible = leaf.parallel_eligible;
-          seq_e.props = DeriveExistingLeafProperties(leaf.node.get(), fmt);
-          seq_e.satisfied_order_mask = order_cat.ComputeSatisfiedMask(
-              seq_e.props, /*use_region_ec=*/true, hg, SingleBit(i));
+          seq_e.parallel_eligible = supports_parallel && leaf.parallel_eligible;
+          seq_e.props = std::move(props);
+          seq_e.satisfied_order_mask = sat_mask;
           if (leaf.rf_eligible && est.cost > 0.0) {
             seq_e.rf_traceable_leaves[i] = est.cost;
           }

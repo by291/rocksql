@@ -1413,7 +1413,7 @@ TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
            "SELECT g, g % 10, g * 2, g, "
            "  repeat('a', 80), repeat('b', 80), repeat('c', 80), repeat('d', 80),"
            "  repeat('e', 80), repeat('f', 80), repeat('g', 80), repeat('h', 80) "
-           "FROM generate_series(1, 2000) g")
+           "FROM generate_series(1, 2500) g")
           .ok());
   ASSERT_TRUE(
       s->Execute("INSERT INTO small_dim SELECT g, 'd' || g::TEXT "
@@ -1473,7 +1473,9 @@ TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
     return std::move(phys).value();
   };
 
-  // 2. Wide-table analytical scan selects `COLUMNAR_PAX` `ColumnarScan`.
+  // 2. Wide-table analytical scan selects `COLUMNAR_PAX` `ColumnarScan` (and
+  //    populates conservative `estimated_zonemap_skip_ratio > 0` for filtered
+  //    multi-RowGroup scans).
   {
     auto phys = plan_sql("SELECT grp, SUM(val) FROM wide_fact GROUP BY grp");
     const auto* scan = static_cast<const PhysicalSeqScanNode*>(
@@ -1481,6 +1483,16 @@ TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
     ASSERT_NE(scan, nullptr);
     EXPECT_EQ(scan->scan_format, StorageFormat::COLUMNAR_PAX);
     EXPECT_EQ(scan->projected_col_indices.size(), 2u);
+    EXPECT_DOUBLE_EQ(scan->estimated_zonemap_skip_ratio, 0.0);
+
+    auto flt_phys =
+        plan_sql("SELECT SUM(val) FROM wide_fact WHERE grp = 3");
+    const auto* flt_scan = static_cast<const PhysicalSeqScanNode*>(
+        FindNodeKind(flt_phys.get(), PhysicalPlanKind::SEQ_SCAN));
+    ASSERT_NE(flt_scan, nullptr);
+    EXPECT_EQ(flt_scan->scan_format, StorageFormat::COLUMNAR_PAX);
+    EXPECT_GT(flt_scan->estimated_zonemap_skip_ratio, 0.0);
+    EXPECT_LE(flt_scan->estimated_zonemap_skip_ratio, 0.85);
   }
 
   // 3. Pre-DPhyp column pruning + zero-column pruned cross-join / EXISTS leaf:
