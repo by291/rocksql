@@ -2577,3 +2577,685 @@ TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
 
   std::filesystem::remove_all(tmp);
 }
+
+TEST(TxnMvccTest, RocksEngineBatchHasPutInTimestampRangeParityAcrossCfs) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_rocks_batch_range_probe_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  // Construct keys spanning all 3 UDT column families (`cf_data` 0x01,
+  // `cf_index` 0x02, `cf_meta` 0x03) plus multi-table prefixes in `cf_data`.
+  const std::string d_t1_k1 = MakeRowKey(1, 1);  // Put@2, Del@4
+  const std::string d_t1_k2 = MakeRowKey(1, 2);  // Put@3, Put@7, Del@8
+  const std::string d_t1_k3 = MakeRowKey(1, 3);  // Never written
+  const std::string d_t2_k1 = MakeRowKey(2, 1);  // Put@5, Del@6
+  const std::vector<bool> asc_order{false};
+  const std::string idx_k1 = KeyCodec::EncodeNonUniqueIndexKey(
+      1, 10, std::vector<Value>{Value::MakeInt4(100)}, asc_order,
+      std::vector<Value>{Value::MakeInt4(1)});  // Put@4, Del@7
+  const std::string idx_k2 = KeyCodec::EncodeNonUniqueIndexKey(
+      1, 10, std::vector<Value>{Value::MakeInt4(200)}, asc_order,
+      std::vector<Value>{Value::MakeInt4(2)});  // Never written
+  const std::string meta_k1 = KeyCodec::EncodeMetaTableKey(42);  // Put@6
+
+  {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    wb.PutUdt(d_t1_k1, 2, MakeRowValue(10));
+    wb.PutUdt(d_t1_k2, 3, MakeRowValue(20));
+    wb.DeleteUdt(d_t1_k1, 4);
+    wb.PutUdt(idx_k1, 4, "idx");
+    wb.PutUdt(d_t2_k1, 5, MakeRowValue(50));
+    wb.DeleteUdt(d_t2_k1, 6);
+    wb.PutUdt(meta_k1, 6, "meta");
+    wb.PutUdt(d_t1_k2, 7, MakeRowValue(21));
+    wb.DeleteUdt(idx_k1, 7);
+    wb.DeleteUdt(d_t1_k2, 8);
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+    ASSERT_TRUE(eng->SyncWAL().ok());
+  }
+
+  // Empty input fast path.
+  {
+    std::vector<bool> out;
+    ASSERT_TRUE(eng->BatchHasPutInTimestampRange({}, {}, 10, &out).ok());
+    EXPECT_TRUE(out.empty());
+  }
+
+  std::vector<std::string> owned_keys = {d_t1_k1, d_t1_k2, d_t1_k3, d_t2_k1,
+                                         idx_k1,  idx_k2,  meta_k1};
+  std::sort(owned_keys.begin(), owned_keys.end());
+  std::vector<std::string_view> sorted_keys(owned_keys.begin(),
+                                            owned_keys.end());
+
+  auto verify_parity = [&](const std::vector<uint64_t>& start_ts,
+                           uint64_t end_ts) {
+    std::vector<bool> batch_out;
+    ASSERT_TRUE(
+        eng->BatchHasPutInTimestampRange(sorted_keys, start_ts, end_ts,
+                                         &batch_out)
+            .ok());
+    ASSERT_EQ(batch_out.size(), sorted_keys.size());
+    for (size_t i = 0; i < sorted_keys.size(); ++i) {
+      auto single_res =
+          eng->HasPutInTimestampRange(sorted_keys[i], start_ts[i], end_ts);
+      ASSERT_TRUE(single_res.ok()) << single_res.status().message();
+      EXPECT_EQ(batch_out[i], single_res.value())
+          << "Mismatch at key index " << i << " start_ts=" << start_ts[i]
+          << " end_ts=" << end_ts;
+    }
+  };
+
+  // Mixed per-key start timestamps including `start_ts > end_ts`, exact
+  // boundary hits, and keys whose highest version lies below their start_ts.
+  verify_parity({1, 5, 1, 6, 4, 1, 7}, /*end_ts=*/10);
+  verify_parity({5, 9, 12, 7, 8, 2, 6}, /*end_ts=*/10);
+  verify_parity({11, 11, 11, 11, 11, 11, 11}, /*end_ts=*/10);
+  verify_parity({1, 1, 1, 1, 1, 1, 1}, /*end_ts=*/3);
+
+  // Advance `FullHistoryTsLow()` to 6 and verify clamping parity (both
+  // `eff_start_ts <= end_ts` and `eff_start_ts > end_ts`).
+  ASSERT_TRUE(eng->AdvanceFullHistoryTsLow(6).ok());
+  verify_parity({1, 2, 3, 4, 5, 6, 7}, /*end_ts=*/10);
+  verify_parity({1, 2, 3, 4, 5, 6, 7}, /*end_ts=*/5);
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest, PipelinedThreeStageCommitOverlapsAndCoalescesSyncWal) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_pipelined_sync_wal_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  GroupCommitConfig gc_cfg;
+  gc_cfg.delay_us = 0;
+  gc_cfg.max_batch_size = 64;
+  gc_cfg.max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
+  TxnManager mgr(eng.get(), /*sync_wal=*/true, gc_cfg);
+
+  // Deterministic overlap test:
+  //   1. Batch 1 (`t1`) completes Stage 1 (`WriteBatch(sync=false)`) and enters
+  //      Stage 2 `BeforeWalSyncHook`, pausing right before `SyncWAL()`.
+  //   2. Because Batch 1 already handed off Stage 1 leadership, Batch 2 (`t2`)
+  //      runs Stage 1 (`BeforeWriteBatchHook` + `WriteBatch(sync=false)`)
+  //      CONCURRENTLY while Batch 1 is still paused in Stage 2!
+  //   3. Releasing Batch 1 triggers ONE `SyncWAL()` covering BOTH batches so
+  //      Batch 2 skips `SyncWAL()` (`coalesced_wal_syncs == 1`).
+  std::mutex sync_mu;
+  std::condition_variable sync_cv;
+  bool batch1_in_wal_sync = false;
+  bool batch2_passed_stage1_hook = false;
+  bool release_batch1_wal_sync = false;
+  int wb_hook_calls = 0;
+  int wal_sync_hook_calls = 0;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t) -> Status {
+    std::lock_guard<std::mutex> lock(sync_mu);
+    ++wb_hook_calls;
+    if (wb_hook_calls == 2) {
+      batch2_passed_stage1_hook = true;
+      sync_cv.notify_all();
+    }
+    return Status::Ok();
+  });
+
+  mgr.SetBeforeWalSyncHookForTest([&](uint64_t max_ts) -> Status {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    ++wal_sync_hook_calls;
+    if (max_ts == 1) {
+      batch1_in_wal_sync = true;
+      sync_cv.notify_all();
+      sync_cv.wait(lock, [&]() { return release_batch1_wal_sync; });
+    }
+    return Status::Ok();
+  });
+
+  auto t1 = mgr.Begin();
+  ASSERT_TRUE(
+      t1->BufferPut(MakeRowKey(1, 1), MakeRowValue(101), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
+
+  auto t2 = mgr.Begin();
+  ASSERT_TRUE(
+      t2->BufferPut(MakeRowKey(1, 2), MakeRowValue(202), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
+
+  Status st1 = Status::Ok();
+  Status st2 = Status::Ok();
+  std::thread th1([&]() { st1 = mgr.Commit(t1.get()); });
+
+  {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    ASSERT_TRUE(sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return batch1_in_wal_sync; }));
+  }
+
+  // While Batch 1 is still parked in Stage 2, VisibleTs() MUST remain 0.
+  EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
+
+  // Batch 2 must enter and complete Stage 1 WITHOUT waiting for Batch 1's
+  // Stage 2 `SyncWAL()`.
+  std::thread th2([&]() { st2 = mgr.Commit(t2.get()); });
+  {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    ASSERT_TRUE(sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return batch2_passed_stage1_hook; }));
+  }
+
+  // Give Batch 2 a brief moment to finish `WriteBatch(sync=false)` and update
+  // `written_to_wal_ts_` before releasing Batch 1's `SyncWAL()`. Wait until
+  // `t2` is parked on `wal_sync_mu_` (deterministic via small loop or yield:
+  // since Stage 1's `WriteBatch(sync=false)` is fast, poll `HasPutInTimestampRange`
+  // at ts=2 which is visible in MemTable strictly right before `written_to_wal_ts_`
+  // is stored!).
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto res = eng->GetAtTimestamp(MakeRowKey(1, 2), 2, nullptr);
+    if (res.ok() && res.value()) {
+      break;
+    }
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  {
+    std::lock_guard<std::mutex> lock(sync_mu);
+    release_batch1_wal_sync = true;
+  }
+  sync_cv.notify_all();
+
+  th1.join();
+  th2.join();
+
+  ASSERT_TRUE(st1.ok()) << st1.message();
+  ASSERT_TRUE(st2.ok()) << st2.message();
+  EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
+
+  const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+  EXPECT_EQ(stats.total_batches, 2u);
+  EXPECT_EQ(stats.committed_txns, 2u);
+  EXPECT_EQ(stats.wal_sync_calls, 1u);
+  EXPECT_EQ(stats.coalesced_wal_syncs, 1u);
+  EXPECT_EQ(wal_sync_hook_calls, 1);
+
+  // Clear hooks and run concurrent multi-thread stress pass under `sync_wal=true`.
+  mgr.SetBeforeWriteBatchHookForTest(nullptr);
+  mgr.SetBeforeWalSyncHookForTest(nullptr);
+
+  constexpr int kThreads = 6;
+  constexpr int kTxnsPerThread = 10;
+  std::vector<std::thread> workers;
+  std::atomic<int> failures{0};
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      for (int i = 0; i < kTxnsPerThread; ++i) {
+        auto tx = mgr.Begin();
+        const int32_t pk = 1000 + t * 100 + i;
+        if (!tx->BufferPut(MakeRowKey(1, pk), MakeRowValue(pk),
+                           WriteIntent::INSERT)
+                 .ok() ||
+            !tx->CommitStatement().ok() || !mgr.Commit(tx.get()).ok()) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_EQ(mgr.CurrentTimestamp(),
+            static_cast<uint64_t>(2 + kThreads * kTxnsPerThread));
+
+  const CommitPipelineStats after = mgr.GetCommitPipelineStats();
+  EXPECT_EQ(after.wal_sync_calls + after.coalesced_wal_syncs,
+            after.total_batches);
+
+  auto reader = mgr.Begin();
+  EXPECT_EQ(reader->Get(MakeRowKey(1, 1)).value().value(), MakeRowValue(101));
+  EXPECT_EQ(reader->Get(MakeRowKey(1, 2)).value().value(), MakeRowValue(202));
+  mgr.Abort(reader.get());
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest, Stage1ConflictCheckSeesInFlightStage2MemTableWrites) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_stage1_inflight_conflict_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/true);
+
+  const std::string k_dup = MakeRowKey(1, 1);
+  const std::string k_upd = MakeRowKey(1, 2);
+  const std::string k_ins_del = MakeRowKey(1, 3);
+  const std::string k_ssi_a = MakeRowKey(2, 1);
+  const std::string k_ssi_b = MakeRowKey(2, 2);
+
+  // Seed `k_upd`, `k_ssi_a`, `k_ssi_b` at ts=1.
+  {
+    auto seed = mgr.Begin();
+    ASSERT_TRUE(
+        seed->BufferPut(k_upd, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        seed->BufferPut(k_ssi_a, MakeRowValue(1), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(
+        seed->BufferPut(k_ssi_b, MakeRowValue(1), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(seed->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(seed.get()).ok());
+  }
+  ASSERT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  // Take `t_snap` at ts=1 (before `k_ins_del` exists) and `t_upd_conflict` at ts=1.
+  auto t_snap_ins_del = mgr.Begin();
+  auto t_upd_conflict = mgr.Begin();
+  auto t_dup_conflict = mgr.Begin();
+  ASSERT_EQ(t_snap_ins_del->read_ts(), 1u);
+
+  // Insert `k_ins_del` at ts=2 so it can be deleted in Batch A (ts=3) while
+  // Batch A is held in Stage 2.
+  {
+    auto t_ins = mgr.Begin();
+    ASSERT_TRUE(
+        t_ins->BufferPut(k_ins_del, MakeRowValue(55), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(t_ins->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(t_ins.get()).ok());
+  }
+  ASSERT_EQ(mgr.CurrentTimestamp(), 2u);
+
+  // Batch A (`ts = 3`): inserts `k_dup`, updates `k_upd`, deletes `k_ins_del`.
+  // Hold Batch A inside Stage 2 (`VisibleTs()` stays 2, `AllocatedTs()` == 3).
+  std::mutex sync_mu;
+  std::condition_variable sync_cv;
+  bool batch_a_in_stage2 = false;
+  bool release_batch_a = false;
+  uint64_t hold_target_ts = 3;
+
+  mgr.SetBeforeWalSyncHookForTest([&](uint64_t max_ts) -> Status {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    if (max_ts == hold_target_ts) {
+      batch_a_in_stage2 = true;
+      sync_cv.notify_all();
+      sync_cv.wait(lock, [&]() { return release_batch_a; });
+    }
+    return Status::Ok();
+  });
+
+  auto batch_a = mgr.Begin();
+  ASSERT_TRUE(
+      batch_a->BufferPut(k_dup, MakeRowValue(11), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(
+      batch_a->BufferPut(k_upd, MakeRowValue(22), WriteIntent::UPDATE_OR_DELETE)
+          .ok());
+  ASSERT_TRUE(batch_a->BufferDelete(k_ins_del).ok());
+  ASSERT_TRUE(batch_a->CommitStatement().ok());
+
+  Status st_a = Status::Ok();
+  std::thread th_a([&]() { st_a = mgr.Commit(batch_a.get()); });
+  {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    ASSERT_TRUE(sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return batch_a_in_stage2; }));
+  }
+
+  // `VisibleTs()` is still 2 while Batch A's ts=3 mutations reside in MemTable!
+  EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
+
+  // 1. Concurrent INSERT on `k_dup` MUST see Batch A's in-flight MemTable write
+  //    in Stage 1 and fail immediately with 23505 (WITHOUT waiting for Stage 2).
+  ASSERT_TRUE(
+      t_dup_conflict->BufferPut(k_dup, MakeRowValue(99), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t_dup_conflict->CommitStatement().ok());
+  Status st_dup = mgr.Commit(t_dup_conflict.get());
+  EXPECT_EQ(st_dup.sql_state(), SqlState::UNIQUE_VIOLATION);
+  mgr.Abort(t_dup_conflict.get());
+
+  // 2. Concurrent UPDATE on `k_upd` MUST see Batch A's ts=3 MemTable write and
+  //    fail immediately with 40001.
+  ASSERT_TRUE(t_upd_conflict
+                  ->BufferPut(k_upd, MakeRowValue(88),
+                              WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
+  ASSERT_TRUE(t_upd_conflict->CommitStatement().ok());
+  Status st_upd = mgr.Commit(t_upd_conflict.get());
+  EXPECT_EQ(st_upd.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  mgr.Abort(t_upd_conflict.get());
+
+  // 3. Concurrent UPDATE on `k_ins_del` (absent at read_ts=1, inserted@2,
+  //    deleted@3 in-flight!) MUST probe `[2, base_ts=3]` using
+  //    `in_flight_table_write_ts_` + `BatchHasPutInTimestampRange` and fail
+  //    immediately with 40001!
+  ASSERT_TRUE(t_snap_ins_del
+                  ->BufferPut(k_ins_del, MakeRowValue(77),
+                              WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
+  ASSERT_TRUE(t_snap_ins_del->CommitStatement().ok());
+  Status st_ins_del = mgr.Commit(t_snap_ins_del.get());
+  EXPECT_EQ(st_ins_del.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  mgr.Abort(t_snap_ins_del.get());
+
+  // Release Batch A.
+  {
+    std::lock_guard<std::mutex> lock(sync_mu);
+    release_batch_a = true;
+  }
+  sync_cv.notify_all();
+  th_a.join();
+  ASSERT_TRUE(st_a.ok()) << st_a.message();
+  EXPECT_EQ(mgr.CurrentTimestamp(), 3u);
+
+  // 4. SSI Pipeline Gate: hold `SERIALIZABLE` S1 in Stage 2 (`ts = 4`);
+  //    `SERIALIZABLE` S2 (forming a write-skew cycle with S1) MUST wait for
+  //    S1's Stage 3 `FinalizeCommitBatch()` before validating and fail 40001!
+  {
+    std::lock_guard<std::mutex> lock(sync_mu);
+    batch_a_in_stage2 = false;
+    release_batch_a = false;
+    hold_target_ts = 4;
+  }
+
+  auto s1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+  auto s2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+  EXPECT_EQ(s1->Get(k_ssi_a).value().value(), MakeRowValue(1));
+  EXPECT_EQ(s2->Get(k_ssi_b).value().value(), MakeRowValue(1));
+  ASSERT_TRUE(
+      s1->BufferPut(k_ssi_b, MakeRowValue(10), WriteIntent::UPDATE_OR_DELETE)
+          .ok());
+  ASSERT_TRUE(s1->CommitStatement().ok());
+  ASSERT_TRUE(
+      s2->BufferPut(k_ssi_a, MakeRowValue(20), WriteIntent::UPDATE_OR_DELETE)
+          .ok());
+  ASSERT_TRUE(s2->CommitStatement().ok());
+
+  Status st_s1 = Status::Ok();
+  Status st_s2 = Status::Ok();
+  std::atomic<bool> s2_finished{false};
+
+  std::thread th_s1([&]() { st_s1 = mgr.Commit(s1.get()); });
+  {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    ASSERT_TRUE(sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return batch_a_in_stage2; }));
+  }
+
+  std::thread th_s2([&]() {
+    st_s2 = mgr.Commit(s2.get());
+    s2_finished.store(true, std::memory_order_release);
+  });
+
+  // S2 must remain blocked on `in_flight_ssi_batches_ == 0` until S1 finishes.
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  EXPECT_FALSE(s2_finished.load(std::memory_order_acquire));
+
+  {
+    std::lock_guard<std::mutex> lock(sync_mu);
+    release_batch_a = true;
+  }
+  sync_cv.notify_all();
+
+  th_s1.join();
+  th_s2.join();
+  ASSERT_TRUE(st_s1.ok()) << st_s1.message();
+  EXPECT_EQ(st_s2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  mgr.Abort(s2.get());
+  EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest,
+     Stage2SyncWalFailurePoisonsFailStopFreezesVisibleTsAndWakesBarrier) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_stage2_poison_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/true);
+  auto cat = Catalog::Load(eng.get(), /*sync_wal=*/true).value();
+
+  // Seed one committed row at ts=1 so `VisibleTs()` starts at 1.
+  const std::string k_seed = MakeRowKey(1, 1);
+  {
+    auto seed = mgr.Begin();
+    ASSERT_TRUE(
+        seed->BufferPut(k_seed, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(seed->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(seed.get()).ok());
+  }
+  ASSERT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  // Attach a subscriber to verify ZERO events are published for poisoned
+  // batches.
+  auto sub = mgr.change_stream()->Subscribe();
+
+  std::mutex sync_mu;
+  std::condition_variable sync_cv;
+  bool batch1_in_wal_sync = false;
+  bool batch2_stage1_done = false;
+  bool release_batch1_fail = false;
+  int wb_calls = 0;
+
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t) -> Status {
+    std::lock_guard<std::mutex> lock(sync_mu);
+    ++wb_calls;
+    if (wb_calls == 2) {
+      batch2_stage1_done = true;
+      sync_cv.notify_all();
+    }
+    return Status::Ok();
+  });
+
+  mgr.SetBeforeWalSyncHookForTest([&](uint64_t max_ts) -> Status {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    if (max_ts == 2) {
+      batch1_in_wal_sync = true;
+      sync_cv.notify_all();
+      sync_cv.wait(lock, [&]() { return release_batch1_fail; });
+      return Status::Error(SqlState::INTERNAL_ERROR, "injected SyncWAL EIO");
+    }
+    return Status::Ok();
+  });
+
+  // Batch 1 (`ts=2`, SERIALIZABLE) enters Stage 2 and pauses before failing.
+  auto t1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+  ASSERT_TRUE(
+      t1->BufferPut(MakeRowKey(1, 2), MakeRowValue(20), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
+
+  // Batch 2 (`ts=3`, non-SSI) overlaps in Stage 1 and queues behind Batch 1.
+  auto t2 = mgr.Begin();
+  ASSERT_TRUE(
+      t2->BufferPut(MakeRowKey(1, 3), MakeRowValue(30), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
+
+  // Batch 3 (DDL barrier) queues behind Batch 2 and blocks in barrier drain.
+  auto ddl_txn = mgr.Begin();
+  {
+    CreateTableRequest req;
+    req.table_name = "poison_barrier_tbl";
+    req.columns = {{0, "id", {TypeId::INT4}, false}};
+    req.pk_column_names = {"id"};
+    ASSERT_TRUE(cat->CreateTableInTxn(req, ddl_txn.get()).ok());
+  }
+
+  Status st1 = Status::Ok();
+  Status st2 = Status::Ok();
+  Status st_ddl = Status::Ok();
+
+  std::thread th1([&]() { st1 = mgr.Commit(t1.get()); });
+  {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    ASSERT_TRUE(sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return batch1_in_wal_sync; }));
+  }
+
+  std::thread th2([&]() { st2 = mgr.Commit(t2.get()); });
+  {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    ASSERT_TRUE(sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return batch2_stage1_done; }));
+  }
+  // Wait for `t2` to enter MemTable (finishing Stage 1) before starting DDL
+  // barrier so `ddl_txn` becomes Stage 1 Leader and blocks in barrier drain.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto res = eng->GetAtTimestamp(MakeRowKey(1, 3), 3, nullptr);
+    if (res.ok() && res.value()) {
+      break;
+    }
+    std::this_thread::yield();
+  }
+  std::thread th_ddl([&]() { st_ddl = mgr.Commit(ddl_txn.get(), cat.get()); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+  // Inject the Stage 2 `SyncWAL()` failure on Batch 1.
+  {
+    std::lock_guard<std::mutex> lock(sync_mu);
+    release_batch1_fail = true;
+  }
+  sync_cv.notify_all();
+
+  th1.join();
+  th2.join();
+  th_ddl.join();
+
+  // All three in-flight commits MUST fail cleanly with the latched WAL error.
+  EXPECT_EQ(st1.sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_NE(st1.message().find("injected SyncWAL EIO"), std::string::npos);
+  EXPECT_EQ(st2.sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_NE(st2.message().find("injected SyncWAL EIO"), std::string::npos);
+  EXPECT_EQ(st_ddl.sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_NE(st_ddl.message().find("injected SyncWAL EIO"), std::string::npos);
+
+  // `VisibleTs()` MUST remain strictly frozen at 1 (neither ts=2 nor ts=3
+  // became visible to readers!).
+  EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  // `ChangeStream` MUST NOT have published any poisoned writes.
+  std::vector<ChangeBatch> polled;
+  EXPECT_EQ(mgr.change_stream()->Poll(&sub, /*timeout_ms=*/0, &polled),
+            ChangePollStatus::TIMEOUT);
+  EXPECT_TRUE(polled.empty());
+
+  // Clean up aborted transactions; SSI must have unwound cleanly.
+  mgr.Abort(t1.get());
+  mgr.Abort(t2.get());
+  mgr.Abort(ddl_txn.get());
+  EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
+
+  // Any subsequent `Commit()` MUST fail immediately with the latched error,
+  // while readers pinned at `VisibleTs() == 1` only see `k_seed`.
+  auto t_after = mgr.Begin();
+  EXPECT_EQ(t_after->read_ts(), 1u);
+  EXPECT_EQ(t_after->Get(k_seed).value().value(), MakeRowValue(10));
+  EXPECT_FALSE(t_after->Get(MakeRowKey(1, 2)).value().has_value());
+  EXPECT_FALSE(t_after->Get(MakeRowKey(1, 3)).value().has_value());
+  ASSERT_TRUE(
+      t_after->BufferPut(MakeRowKey(1, 99), MakeRowValue(99), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t_after->CommitStatement().ok());
+  Status st_after = mgr.Commit(t_after.get());
+  EXPECT_EQ(st_after.sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_NE(st_after.message().find("injected SyncWAL EIO"), std::string::npos);
+  mgr.Abort(t_after.get());
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest, ChangeStreamIntegrationWithCommittedTransactions) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_change_stream_integration_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  const std::string k_t1_1 = MakeRowKey(1, 1);
+  const std::string k_t1_2 = MakeRowKey(1, 2);
+  const std::string k_t2_1 = MakeRowKey(2, 1);
+  const std::string v_ins = MakeRowValue(100);
+  const std::string v_upd = MakeRowValue(200);
+
+  // Zero-subscriber fast path before subscribing.
+  ASSERT_NE(mgr.change_stream(), nullptr);
+  EXPECT_FALSE(mgr.change_stream()->HasAnySubscriber());
+  {
+    auto seed = mgr.Begin();
+    ASSERT_TRUE(seed->BufferPut(k_t1_1, v_ins, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(seed->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(seed.get()).ok());
+  }
+  EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  // Subscribe strictly to table 1 (`attached_visible_ts == 1`).
+  auto sub = mgr.change_stream()->Subscribe({1});
+  EXPECT_TRUE(mgr.change_stream()->HasAnySubscriber());
+  EXPECT_EQ(sub.attached_visible_ts(), 1u);
+
+  // Commit 1: PUT on table 1 + PUT on unsubscribed table 2.
+  {
+    auto t = mgr.Begin();
+    ASSERT_TRUE(t->BufferPut(k_t1_2, v_ins, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->BufferPut(k_t2_1, v_ins, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(t.get()).ok());
+  }
+
+  // Conflicted/aborted transaction on table 1 MUST NOT appear on ChangeStream.
+  {
+    auto t_dup = mgr.Begin();
+    ASSERT_TRUE(t_dup->BufferPut(k_t1_1, v_upd, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t_dup->CommitStatement().ok());
+    EXPECT_EQ(mgr.Commit(t_dup.get()).sql_state(), SqlState::UNIQUE_VIOLATION);
+    mgr.Abort(t_dup.get());
+  }
+
+  // Commit 2: UPDATE on `k_t1_1` + DELETE on `k_t1_2`.
+  {
+    auto t = mgr.Begin();
+    ASSERT_TRUE(
+        t->BufferPut(k_t1_1, v_upd, WriteIntent::UPDATE_OR_DELETE).ok());
+    ASSERT_TRUE(t->BufferDelete(k_t1_2).ok());
+    ASSERT_TRUE(t->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(t.get()).ok());
+  }
+
+  std::vector<ChangeBatch> batches;
+  ASSERT_EQ(mgr.change_stream()->Poll(&sub, /*timeout_ms=*/0, &batches),
+            ChangePollStatus::OK);
+  ASSERT_EQ(batches.size(), 2u);
+
+  // Batch 1: only `k_t1_2` PUT (table 2 filtered out).
+  EXPECT_EQ(batches[0].seq_no, 1u);
+  EXPECT_EQ(batches[0].min_commit_ts, 2u);
+  EXPECT_EQ(batches[0].max_commit_ts, 2u);
+  ASSERT_EQ(batches[0].events.size(), 1u);
+  EXPECT_EQ(batches[0].events[0].table_id, 1u);
+  EXPECT_EQ(batches[0].events[0].commit_ts, 2u);
+  EXPECT_EQ(batches[0].events[0].op, ChangeOp::PUT);
+  EXPECT_EQ(batches[0].events[0].logical_pk, k_t1_2.substr(6));
+  EXPECT_EQ(batches[0].events[0].row_payload, v_ins);
+
+  // Batch 2: `k_t1_1` PUT + `k_t1_2` DELETE (empty row_payload).
+  EXPECT_EQ(batches[1].seq_no, 2u);
+  EXPECT_EQ(batches[1].min_commit_ts, 3u);
+  EXPECT_EQ(batches[1].max_commit_ts, 3u);
+  ASSERT_EQ(batches[1].events.size(), 2u);
+  EXPECT_EQ(batches[1].events[0].op, ChangeOp::PUT);
+  EXPECT_EQ(batches[1].events[0].logical_pk, k_t1_1.substr(6));
+  EXPECT_EQ(batches[1].events[0].row_payload, v_upd);
+  EXPECT_EQ(batches[1].events[1].op, ChangeOp::DELETE);
+  EXPECT_EQ(batches[1].events[1].logical_pk, k_t1_2.substr(6));
+  EXPECT_TRUE(batches[1].events[1].row_payload.empty());
+
+  sub.Close();
+  EXPECT_FALSE(mgr.change_stream()->HasAnySubscriber());
+
+  std::filesystem::remove_all(tmp);
+}

@@ -24,6 +24,7 @@
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "txn/change_stream.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -54,6 +55,10 @@ StorageAccess* Database::storage_access() const noexcept {
   return engine_.get();
 }
 
+ChangeStream* Database::change_stream() const noexcept {
+  return (txn_manager_ != nullptr) ? txn_manager_->change_stream() : nullptr;
+}
+
 CooperativeScheduler* Database::scheduler() const noexcept {
   return (resource_scheduler_ != nullptr) ? resource_scheduler_->scheduler()
                                           : nullptr;
@@ -67,6 +72,9 @@ Database::~Database() {
     resource_scheduler_->Stop();
   }
   if (txn_manager_ != nullptr) {
+    if (ChangeStream* cs = txn_manager_->change_stream(); cs != nullptr) {
+      cs->Close();
+    }
     txn_manager_->SetPostCommitMutationCallback(nullptr);
   }
   // Detach telemetry provider and elastic BlockCache hook strictly BEFORE

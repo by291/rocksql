@@ -82,6 +82,9 @@ struct TxnManager::StagedTxnWrites {
   std::unordered_map<uint32_t, uint64_t> table_mutations;
   std::unordered_set<uint32_t> written_table_ids;
   std::vector<std::pair<std::string, bool>> pending_in_batch_updates;
+  std::vector<ChangeEvent> change_events;
+  size_t change_approx_bytes = 0;
+  bool change_events_oversized = false;
 };
 
 TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
@@ -97,6 +100,7 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
       lock_manager_(std::make_shared<LockManager>()),
       ssi_manager_(std::make_shared<SsiManager>()),
       table_write_ts_tracker_(std::make_shared<TableWriteTsTracker>()),
+      change_stream_(std::make_shared<ChangeStream>()),
       memory_pool_(memory_pool),
       spill_engine_(spill_engine) {
   // Clamp batch ceilings so programmatic callers passing 0 never wedge or spin
@@ -141,6 +145,14 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
 
   recovered_ts = std::max(recovered_ts, engine_->FullHistoryTsLow());
   watermark_ = std::make_shared<CommitWatermarkTracker>(recovered_ts);
+  written_to_wal_ts_.store(recovered_ts, std::memory_order_release);
+  synced_ts_ = recovered_ts;
+  next_publish_ts_ = recovered_ts + 1;
+
+  std::shared_ptr<CommitWatermarkTracker> wm = watermark_;
+  change_stream_ = std::make_shared<ChangeStream>(
+      ChangeStreamConfig{},
+      [wm = std::move(wm)]() noexcept -> uint64_t { return wm->VisibleTs(); });
 }
 
 std::unique_ptr<Transaction> TxnManager::Begin(
@@ -448,6 +460,18 @@ Status TxnManager::InvokeBeforeWriteBatchHook(size_t batch_txn_count) const {
   return Status::Ok();
 }
 
+Status TxnManager::InvokeBeforeWalSyncHook(uint64_t max_ts) const {
+  std::function<Status(uint64_t)> hook;
+  {
+    std::lock_guard<std::mutex> lock(test_hook_mu_);
+    hook = before_wal_sync_hook_;
+  }
+  if (hook) {
+    return hook(max_ts);
+  }
+  return Status::Ok();
+}
+
 void TxnManager::UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept {
   uint64_t cur = stat_max_batch_size_.load(std::memory_order_relaxed);
   while (batch_size > cur &&
@@ -485,10 +509,12 @@ Status TxnManager::ExecuteReadOnlyCommitFastPath(Transaction* txn) {
 }
 
 Status TxnManager::StageAndValidateTxnWrites(
-    const Transaction& txn, uint64_t candidate_ts, StorageWriteBatch* batch,
-    const InBatchWriteMap* in_batch_writes, const TxnDdlJournal* ddl_journal,
+    const Transaction& txn, uint64_t candidate_ts, uint64_t base_ts,
+    StorageWriteBatch* batch, const InBatchWriteMap* in_batch_writes,
+    const std::unordered_map<uint32_t, uint64_t>* in_flight_table_write_ts,
+    const TxnDdlJournal* ddl_journal,
     const std::unordered_set<uint32_t>* suppress_auto_analyze_tids,
-    bool track_ssi, StagedTxnWrites* out) const {
+    bool track_ssi, bool capture_changes, StagedTxnWrites* out) const {
   assert(batch != nullptr && out != nullptr);
   *out = StagedTxnWrites{};
 
@@ -496,7 +522,10 @@ Status TxnManager::StageAndValidateTxnWrites(
   constexpr size_t kBulkTxnCacheBypassWrites = 1000;
   constexpr uint64_t kMaxUdtTs = std::numeric_limits<uint64_t>::max();
 
-  const uint64_t visible_ts = watermark_->VisibleTs();
+  const size_t max_change_ring_bytes =
+      (change_stream_ != nullptr) ? change_stream_->config().max_ring_bytes
+                                  : 0u;
+
   const ScanReadOptions validation_read_opts =
       (txn.write_count() >= kBulkTxnCacheBypassWrites)
           ? kOlapScanReadOptions
@@ -519,6 +548,13 @@ Status TxnManager::StageAndValidateTxnWrites(
   std::vector<uint64_t> db_commit_ts;
   std::vector<bool> db_found;
 
+  std::vector<size_t> notfound_indices;
+  std::vector<std::string_view> nf_lookup_keys;
+  std::vector<bool> nf_found;
+  std::vector<std::string_view> range_probe_keys;
+  std::vector<uint64_t> range_probe_start_ts;
+  std::vector<bool> range_has_put;
+
   auto decode_table_row_tid =
       [](std::string_view lk) noexcept -> std::optional<uint32_t> {
     if (lk.size() < 6 || static_cast<uint8_t>(lk[0]) != KeyCodec::kTablePrefix ||
@@ -534,7 +570,8 @@ Status TxnManager::StageAndValidateTxnWrites(
   };
 
   // Validates the accumulated ascending-order chunk with ONE batched native
-  // `DB::MultiGet` call and immediately appends validated writes into `batch`.
+  // `DB::MultiGet` call (plus batched NotFound conflict probes when needed)
+  // and immediately appends validated writes into `batch`.
   auto flush_chunk = [&]() -> Status {
     if (chunk.empty()) {
       return Status::Ok();
@@ -556,6 +593,8 @@ Status TxnManager::StageAndValidateTxnWrites(
       // `ForEachCommittedWrite` yields keys in strictly ascending order, so
       // `db_lookup_keys` is already sorted for `sorted_input = true`. Pass
       // `values_out = nullptr` to skip row-payload copies during validation.
+      // Reading at `kMaxUdtTs` observes prior Stage-1 batches already present
+      // in RocksDB's MemTable.
       if (Status mg_st = engine_->MultiGetAtTimestamp(
               db_lookup_keys, kMaxUdtTs, /*values_out=*/nullptr, &db_commit_ts,
               &db_found, validation_read_opts);
@@ -564,9 +603,10 @@ Status TxnManager::StageAndValidateTxnWrites(
       }
     }
 
+    notfound_indices.clear();
     size_t db_pos = 0;
     for (size_t i = 0; i < chunk.size(); ++i) {
-      ChunkEntry& item = chunk[i];
+      const ChunkEntry& item = chunk[i];
 
       bool latest_exists = false;
       bool latest_is_tombstone = false;
@@ -599,36 +639,74 @@ Status TxnManager::StageAndValidateTxnWrites(
       } else {
         if (latest_exists) {
           // First-Committer-Wins: covers both live newer versions in RocksDB
-          // and same-batch `in_batch_writes` live OR tombstone writes.
+          // (including in-flight Stage 2 MemTable writes) and same-batch
+          // `in_batch_writes` live OR tombstone writes.
           if (latest_ts > item.conflict_ts) {
             return Status::Error(
                 SqlState::SERIALIZATION_FAILURE,
                 "could not serialize access due to concurrent update");
           }
         } else {
-          // DB `MultiGet` returned NotFound: check whether a concurrent
-          // `DELETE` committed strictly after `item.conflict_ts` (either
-          // deleting a row live at `conflict_ts`, or inserting and deleting a
-          // row inside `[conflict_ts + 1, visible_ts]`).
-          auto snap_res = engine_->GetAtTimestamp(
-              item.logical_key, item.conflict_ts, /*value_out=*/nullptr,
-              /*commit_ts_out=*/nullptr, validation_read_opts);
-          if (!snap_res.ok()) {
-            return snap_res.status();
-          }
-          if (snap_res.value()) {
+          // Defer DB NotFound validation so all NotFound keys in this chunk
+          // share batched `MultiGetAtTimestamp(..., conflict_ts)` and
+          // `BatchHasPutInTimestampRange(..., base_ts)` calls.
+          notfound_indices.push_back(i);
+        }
+      }
+    }
+
+    // Batched NotFound validation for UPDATE / DELETE keys absent at kMaxUdtTs:
+    //   1. Detect rows live at `conflict_ts` and subsequently deleted (`40001`)
+    //      via batched `MultiGetAtTimestamp` grouped by distinct `conflict_ts`.
+    //   2. For keys still absent at `conflict_ts`, skip in O(1) whenever
+    //      `max(TableWriteTsTracker::MaxWriteTs(tid),
+    //      in_flight_table_write_ts[tid]) <= conflict_ts`.
+    //   3. Probe remaining keys with ONE `BatchHasPutInTimestampRange` call
+    //      bounded by `end_ts = base_ts` (`watermark_->AllocatedTs()`, NOT
+    //      `VisibleTs()`, so in-flight Stage 2 MemTable writes are checked).
+    if (!notfound_indices.empty()) {
+      const uint64_t first_cts = chunk[notfound_indices[0]].conflict_ts;
+      bool single_conflict_ts = true;
+      for (size_t k = 1; k < notfound_indices.size(); ++k) {
+        if (chunk[notfound_indices[k]].conflict_ts != first_cts) {
+          single_conflict_ts = false;
+          break;
+        }
+      }
+
+      if (single_conflict_ts) {
+        nf_lookup_keys.clear();
+        nf_lookup_keys.reserve(notfound_indices.size());
+        for (size_t idx : notfound_indices) {
+          nf_lookup_keys.emplace_back(chunk[idx].logical_key);
+        }
+        if (Status mg_st = engine_->MultiGetAtTimestamp(
+                nf_lookup_keys, first_cts, /*values_out=*/nullptr,
+                /*commit_ts_out=*/nullptr, &nf_found, validation_read_opts);
+            !mg_st.ok()) {
+          return mg_st;
+        }
+        for (bool found_at_snap : nf_found) {
+          if (found_at_snap) {
             return Status::Error(
                 SqlState::SERIALIZATION_FAILURE,
                 "could not serialize access due to concurrent update");
           }
-
-          if (visible_ts > item.conflict_ts) {
-            auto post_put_res = engine_->HasPutInTimestampRange(
-                item.logical_key, item.conflict_ts + 1, visible_ts);
-            if (!post_put_res.ok()) {
-              return post_put_res.status();
-            }
-            if (post_put_res.value()) {
+        }
+      } else {
+        std::unordered_map<uint64_t, std::vector<std::string_view>> grouped;
+        for (size_t idx : notfound_indices) {
+          grouped[chunk[idx].conflict_ts].emplace_back(chunk[idx].logical_key);
+        }
+        for (const auto& [cts, group_keys] : grouped) {
+          if (Status mg_st = engine_->MultiGetAtTimestamp(
+                  group_keys, cts, /*values_out=*/nullptr,
+                  /*commit_ts_out=*/nullptr, &nf_found, validation_read_opts);
+              !mg_st.ok()) {
+            return mg_st;
+          }
+          for (bool found_at_snap : nf_found) {
+            if (found_at_snap) {
               return Status::Error(
                   SqlState::SERIALIZATION_FAILURE,
                   "could not serialize access due to concurrent update");
@@ -637,7 +715,61 @@ Status TxnManager::StageAndValidateTxnWrites(
         }
       }
 
-      // Stage directly into `batch` in the same single pass.
+      range_probe_keys.clear();
+      range_probe_start_ts.clear();
+      range_probe_keys.reserve(notfound_indices.size());
+      range_probe_start_ts.reserve(notfound_indices.size());
+
+      for (size_t idx : notfound_indices) {
+        const ChunkEntry& item = chunk[idx];
+        if (base_ts <= item.conflict_ts) {
+          continue;
+        }
+
+        // O(1) table-level skip for `0x01` row keys when neither committed
+        // writes nor in-flight Stage 2 writes touched `tid` after
+        // `conflict_ts`.
+        if (const auto tid = decode_table_row_tid(item.logical_key);
+            tid.has_value() && table_write_ts_tracker_ != nullptr) {
+          uint64_t max_known_ts = table_write_ts_tracker_->MaxWriteTs(*tid);
+          if (in_flight_table_write_ts != nullptr) {
+            if (const auto it = in_flight_table_write_ts->find(*tid);
+                it != in_flight_table_write_ts->end()) {
+              max_known_ts = std::max(max_known_ts, it->second);
+            }
+          }
+          if (max_known_ts <= item.conflict_ts) {
+            continue;
+          }
+        }
+
+        range_probe_keys.emplace_back(item.logical_key);
+        range_probe_start_ts.push_back(item.conflict_ts + 1);
+      }
+
+      if (!range_probe_keys.empty()) {
+        if (Status bp_st = engine_->BatchHasPutInTimestampRange(
+                range_probe_keys, range_probe_start_ts, base_ts,
+                &range_has_put);
+            !bp_st.ok()) {
+          return bp_st;
+        }
+        for (bool has_put : range_has_put) {
+          if (has_put) {
+            return Status::Error(
+                SqlState::SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent update");
+          }
+        }
+      }
+    }
+
+    // All entries in `chunk` passed validation: stage directly into `batch`,
+    // collect SSI / mutation tracking metadata, and optionally capture
+    // subscribed `ChangeStream` events.
+    for (size_t i = 0; i < chunk.size(); ++i) {
+      ChunkEntry& item = chunk[i];
+
       if (item.write_entry.is_delete) {
         batch->DeleteUdt(item.logical_key, candidate_ts);
       } else {
@@ -657,6 +789,30 @@ Status TxnManager::StageAndValidateTxnWrites(
         if (suppress_auto_analyze_tids == nullptr ||
             !suppress_auto_analyze_tids->contains(*tid)) {
           ++out->table_mutations[*tid];
+        }
+
+        if (capture_changes && change_stream_ != nullptr &&
+            !out->change_events_oversized &&
+            change_stream_->IsTableSubscribed(*tid)) {
+          ChangeEvent ev;
+          ev.table_id = *tid;
+          ev.commit_ts = candidate_ts;
+          ev.op = item.write_entry.is_delete ? ChangeOp::DELETE : ChangeOp::PUT;
+          ev.logical_pk.assign(item.logical_key.data() + 6,
+                               item.logical_key.size() - 6);
+          if (!item.write_entry.is_delete) {
+            ev.row_payload = item.write_entry.value;
+          }
+
+          const size_t ev_bytes = ChangeStream::EstimateEventBytes(ev);
+          if (out->change_approx_bytes + ev_bytes > max_change_ring_bytes) {
+            out->change_events_oversized = true;
+            out->change_events.clear();
+            out->change_approx_bytes = 0;
+          } else {
+            out->change_approx_bytes += ev_bytes;
+            out->change_events.push_back(std::move(ev));
+          }
         }
       }
 
@@ -739,11 +895,13 @@ Status TxnManager::StageAndValidateTxnWrites(
 }
 
 Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
-  // Phase 1: Optional `delay_us` accumulation window + FIFO queue drain of
-  // non-barrier, non-force_solo DML requests up to `max_batch_size` /
-  // `max_batch_bytes`. Stops strictly before any barrier or `force_solo`
-  // request so transactional DDL and spilled transactions always run as solo
-  // execute solo on their own calling threads.
+  // ===========================================================================
+  // Stage 1: Drain Queue -> Validate -> Encode -> Fast WAL Append (`sync=false`)
+  // ===========================================================================
+  // Optional `delay_us` accumulation window + FIFO queue drain of non-barrier,
+  // non-force_solo DML requests up to `max_batch_size` / `max_batch_bytes`.
+  // Stops strictly before any barrier or `force_solo` request so transactional
+  // DDL and spilled transactions always execute solo on their calling threads.
   std::vector<CommitRequest*> batch;
   batch.push_back(leader_req);
   uint64_t batch_bytes = leader_req->estimated_bytes;
@@ -795,9 +953,65 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     }
   }
 
-  // Phase 2: Sequential single-pass MVCC validation + UDT WriteBatch staging
-  // + same-batch SSI validation across `batch`. Rejected transactions (`23505`
-  // / `40001`) roll back their `WriteBatch` savepoint in O(1), leaving
+  // Determine up front whether any member requires `SsiManager` validation so
+  // we drain in-flight `SERIALIZABLE` Stage 2/3 batches strictly BEFORE
+  // staging or calling `SsiManager::ValidateCommit()`. Non-SSI batches
+  // (`READ COMMITTED` / `REPEATABLE READ`) never wait.
+  bool batch_has_any_ssi_candidate = false;
+  if (ssi_manager_ != nullptr) {
+    for (const CommitRequest* r : batch) {
+      if (r->txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
+          !r->txn->safe_snapshot_exempt_) {
+        batch_has_any_ssi_candidate = true;
+        break;
+      }
+    }
+  }
+
+  // Check fail-stop WAL poisoning, enforce the SSI exclusion gate if needed,
+  // and snapshot conservative `in_flight_table_write_ts_` bounds for Stage 1's
+  // O(1) deleted-key skip in one `publish_mu_` critical section.
+  std::unordered_map<uint32_t, uint64_t> in_flight_table_ts_snapshot;
+  Status pre_stage_poison_err = Status::Ok();
+  bool pre_stage_poisoned = false;
+  {
+    std::unique_lock<std::mutex> p_lock(publish_mu_);
+    if (batch_has_any_ssi_candidate && in_flight_ssi_batches_ > 0 &&
+        !wal_sync_poisoned_) {
+      p_lock.unlock();
+      {
+        ScopedWaitEvent wait_event(leader_req->activity, "WAL",
+                                   "SsiPipelineDrain");
+        ScopedBlockingWait blocking_wait;
+        p_lock.lock();
+        publish_cv_.wait(p_lock, [&]() {
+          return in_flight_ssi_batches_ == 0 || wal_sync_poisoned_;
+        });
+        p_lock.unlock();
+      }
+      p_lock.lock();
+    }
+
+    if (wal_sync_poisoned_) {
+      pre_stage_poisoned = true;
+      pre_stage_poison_err = wal_sync_error_;
+    } else {
+      in_flight_table_ts_snapshot = in_flight_table_write_ts_;
+    }
+  }
+
+  if (pre_stage_poisoned) {
+    ReleaseOrHandoffLeader();
+    for (size_t i = 1; i < batch.size(); ++i) {
+      NotifyFollowerLocked(batch[i], pre_stage_poison_err, /*commit_ts=*/0,
+                           /*bumped_ts=*/false);
+    }
+    return pre_stage_poison_err;
+  }
+
+  // Sequential single-pass MVCC validation + UDT WriteBatch staging +
+  // same-batch SSI validation across `batch`. Rejected transactions (`23505` /
+  // `40001`) roll back their `WriteBatch` savepoint in O(1), leaving
   // `merged_batch`, `in_batch_writes`, and `SsiManager` untouched so innocent
   // siblings still commit together and consume no wasted timestamps.
   struct AcceptedTxn {
@@ -806,7 +1020,6 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     bool track_ssi = false;
     std::unordered_map<uint32_t, std::vector<std::string>>
         written_keys_by_table;
-    std::vector<uint32_t> written_table_ids;
     SsiPreparedCommit ssi_prepared;
   };
 
@@ -819,15 +1032,26 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   InBatchWriteMap in_batch_writes;
   StorageWriteBatch merged_batch = engine_->NewWriteBatch();
 
-  // Only the active Leader ever allocates from `watermark_`, so `base_ts`
-  // remains constant throughout this loop and `AllocateBatch(accepted_count)`
-  // is guaranteed to return `[base_ts + 1, base_ts + accepted_count]`.
+  // Only the active Stage 1 Leader ever allocates from `watermark_`, so
+  // `base_ts` remains constant throughout this loop and
+  // `AllocateBatch(accepted_count)` is guaranteed to return
+  // `[base_ts + 1, base_ts + accepted_count]`.
   const uint64_t base_ts = watermark_->AllocatedTs();
 
-  // Track committed table-row mutations (`KeyCodec::kTablePrefix == 0x01` only,
-  // excluding secondary index `0x02` keys) across all accepted transactions in
-  // this group batch so `AUTO-ANALYZE` counts exact committed row changes.
+  // Single relaxed atomic check: zero `ChangeEvent` allocation when no
+  // `ChangeStream` subscriber is attached.
+  const bool capture_changes =
+      change_stream_ != nullptr && change_stream_->HasAnySubscriber();
+  const size_t max_change_ring_bytes =
+      (change_stream_ != nullptr) ? change_stream_->config().max_ring_bytes
+                                  : 0u;
+  ChangeBatch staged_change_batch;
+  bool batch_change_oversized = false;
+
+  // Deduplicated per-table high-water commit timestamps and row-mutation counts
+  // across all accepted transactions in this group batch.
   std::unordered_map<uint32_t, uint64_t> batch_table_mutations;
+  std::unordered_map<uint32_t, uint64_t> batch_written_table_max_ts;
 
   for (CommitRequest* r : batch) {
     const uint64_t accepted_so_far = accepted_txns.size();
@@ -846,9 +1070,11 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
 
     StagedTxnWrites staged;
     Status stage_st = StageAndValidateTxnWrites(
-        *r->txn, candidate_ts, &merged_batch,
-        track_in_batch ? &in_batch_writes : nullptr, /*ddl_journal=*/nullptr,
-        /*suppress_auto_analyze_tids=*/nullptr, track_ssi, &staged);
+        *r->txn, candidate_ts, base_ts, &merged_batch,
+        track_in_batch ? &in_batch_writes : nullptr,
+        &in_flight_table_ts_snapshot, /*ddl_journal=*/nullptr,
+        /*suppress_auto_analyze_tids=*/nullptr, track_ssi,
+        capture_changes && !batch_change_oversized, &staged);
     if (!stage_st.ok()) {
       r->status = std::move(stage_st);
       continue;
@@ -882,8 +1108,29 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     for (const auto& [tid, cnt] : staged.table_mutations) {
       batch_table_mutations[tid] += cnt;
     }
-    std::vector<uint32_t> txn_written_table_ids(
-        staged.written_table_ids.begin(), staged.written_table_ids.end());
+    for (uint32_t tid : staged.written_table_ids) {
+      auto& max_slot = batch_written_table_max_ts[tid];
+      if (candidate_ts > max_slot) {
+        max_slot = candidate_ts;
+      }
+    }
+
+    if (capture_changes && !batch_change_oversized) {
+      if (staged.change_events_oversized ||
+          staged_change_batch.approx_bytes + staged.change_approx_bytes >
+              max_change_ring_bytes) {
+        batch_change_oversized = true;
+        staged_change_batch.events.clear();
+        staged_change_batch.approx_bytes = 0;
+      } else if (!staged.change_events.empty()) {
+        staged_change_batch.approx_bytes += staged.change_approx_bytes;
+        staged_change_batch.events.reserve(staged_change_batch.events.size() +
+                                           staged.change_events.size());
+        for (ChangeEvent& ev : staged.change_events) {
+          staged_change_batch.events.push_back(std::move(ev));
+        }
+      }
+    }
 
     r->status = Status::Ok();
     r->commit_ts = candidate_ts;
@@ -893,7 +1140,6 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
         .commit_ts = candidate_ts,
         .track_ssi = track_ssi,
         .written_keys_by_table = std::move(staged.written_keys_by_table),
-        .written_table_ids = std::move(txn_written_table_ids),
         .ssi_prepared = std::move(ssi_prepared),
     });
   }
@@ -911,9 +1157,9 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     return leader_req->status;
   }
 
-  // Phase 3: Allocate contiguous timestamps from `CommitWatermarkTracker`,
-  // stamp ONE `meta:last_commit_ts` equal to `max_ts`, and execute ONE durable
-  // RocksDB `WriteBatch`.
+  // Allocate contiguous timestamps from `CommitWatermarkTracker`, stamp ONE
+  // `meta:last_commit_ts = max_ts`, and append the merged batch into RocksDB's
+  // MemTable + WAL WITHOUT waiting for `fsync` (`sync_wal = false`).
   const uint64_t accepted_count = accepted_txns.size();
   std::vector<uint64_t> pending_ssi_ids;
   pending_ssi_ids.reserve(accepted_count);
@@ -922,10 +1168,11 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       pending_ssi_ids.push_back(item.req->txn->txn_id_);
     }
   }
+  const bool batch_has_ssi = !pending_ssi_ids.empty();
 
   auto first_ts_res = watermark_->AllocateBatch(accepted_count);
   if (!first_ts_res.ok()) {
-    if (!pending_ssi_ids.empty() && ssi_manager_) {
+    if (batch_has_ssi && ssi_manager_) {
       ssi_manager_->CancelPendingCommits(pending_ssi_ids);
     }
     for (AcceptedTxn& item : accepted_txns) {
@@ -949,16 +1196,14 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
 
   Status write_status = InvokeBeforeWriteBatchHook(accepted_count);
   if (write_status.ok()) {
-    write_status = engine_->WriteBatch(&merged_batch, sync_wal_);
+    write_status = engine_->WriteBatch(&merged_batch, /*sync_wal=*/false);
   }
 
-  // WriteBatch / hook failure: nothing entered RocksDB MemTable. Immediately
-  // clear pending SSI `committing` state, rewind `watermark_` via
-  // `RollbackOrSettle` (keeping `VisibleTs()` unchanged and reclaiming tail
-  // timestamps), preserve per-txn `23505`/`40001` errors on rejected siblings,
-  // and deliver `write_status` to every accepted member.
+  // Stage 1 pre-MemTable failure (hook or `WriteBatch(sync=false)` error):
+  // zero bytes entered RocksDB MemTable, so unwind cleanly via
+  // `RollbackOrSettle` without poisoning `TxnManager`.
   if (!write_status.ok()) {
-    if (!pending_ssi_ids.empty() && ssi_manager_) {
+    if (batch_has_ssi && ssi_manager_) {
       ssi_manager_->CancelPendingCommits(pending_ssi_ids);
     }
     watermark_->RollbackOrSettle(first_ts, accepted_count);
@@ -978,41 +1223,178 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     return leader_req->status;
   }
 
-  // Phase 4: Strict publication & handoff order after durable `WriteBatch`:
-  //   1. Record per-table `last_write_ts_` strictly BEFORE `watermark_->Complete()`
-  //      so any concurrent reader observing `VisibleTs() >= commit_ts` or running
-  //      `HasTableWritesAfter` immediately sees the committed writes.
-  //   2. `watermark_->Complete()` publishes `visible_ts_ = max_ts`.
-  //   3. `ssi_manager_->FinalizeCommitBatch()` finalizes all accepted
-  //      `SERIALIZABLE` txns in ascending `commit_ts` order under one lock.
-  //   4. `ReleaseOrHandoffLeader()` immediately promotes the next queued
-  //      Leader (allowing the next batch to start draining in parallel).
-  //   5. Notify all Followers so they release locks and unregister in parallel.
-  //   6. Run the Leader's own post-commit cleanup if `leader_req` succeeded.
-  if (table_write_ts_tracker_) {
-    for (const AcceptedTxn& item : accepted_txns) {
-      for (uint32_t tid : item.written_table_ids) {
-        table_write_ts_tracker_->RecordTableWrite(tid, item.commit_ts);
+  // Stage 1 succeeded: publish in-flight SSI and per-table write watermarks
+  // under `publish_mu_`, release `written_to_wal_ts_`, and IMMEDIATELY hand
+  // off Stage 1 leadership so the next queued batch begins draining,
+  // validating, and appending to WAL concurrently with this batch's Stage 2
+  // `SyncWAL()`.
+  {
+    std::lock_guard<std::mutex> p_lock(publish_mu_);
+    if (batch_has_ssi) {
+      ++in_flight_ssi_batches_;
+    }
+    for (const auto& [tid, max_tid_ts] : batch_written_table_max_ts) {
+      auto& slot = in_flight_table_write_ts_[tid];
+      if (max_tid_ts > slot) {
+        slot = max_tid_ts;
       }
     }
   }
-  watermark_->Complete(first_ts, accepted_count);
+  written_to_wal_ts_.store(max_ts, std::memory_order_release);
+  ReleaseOrHandoffLeader();
 
-  if (!pending_ssi_ids.empty() && ssi_manager_) {
-    std::vector<SsiBatchCommitItem> ssi_items;
-    ssi_items.reserve(pending_ssi_ids.size());
-    for (AcceptedTxn& item : accepted_txns) {
-      if (item.track_ssi) {
-        ssi_items.push_back(SsiBatchCommitItem{
-            item.req->txn->txn_id_,
-            item.commit_ts,
-            std::move(item.written_keys_by_table),
-            std::move(item.ssi_prepared),
-            {},
-        });
+  // ===========================================================================
+  // Stage 2: Coalesced `SyncWAL()` (`wal_sync_mu_`)
+  // ===========================================================================
+  Status sync_status = Status::Ok();
+  if (sync_wal_ && !wal_sync_poisoned_fast_.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> sync_lock(wal_sync_mu_);
+    if (!wal_sync_poisoned_fast_.load(std::memory_order_acquire)) {
+      if (synced_ts_ >= max_ts) {
+        stat_coalesced_wal_syncs_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        {
+          ScopedWaitEvent wait_event(leader_req->activity, "WAL", "WalSync");
+          ScopedBlockingWait blocking_wait;
+          sync_status = InvokeBeforeWalSyncHook(max_ts);
+          if (sync_status.ok()) {
+            // Snapshot `written_to_wal_ts_` right before `SyncWAL()` so every
+            // overlapping Stage 1 batch whose `WriteBatch(sync=false)` already
+            // returned is durably covered by this single fsync.
+            const uint64_t target_sync_ts =
+                written_to_wal_ts_.load(std::memory_order_acquire);
+            sync_status = engine_->SyncWAL();
+            if (sync_status.ok()) {
+              synced_ts_ = std::max(synced_ts_, target_sync_ts);
+            }
+          }
+        }
+        stat_wal_sync_calls_.fetch_add(1, std::memory_order_relaxed);
       }
     }
-    ssi_manager_->FinalizeCommitBatch(std::move(ssi_items));
+  }
+
+  // ===========================================================================
+  // Stage 3: Strictly Ordered Publication (`publish_mu_`)
+  // ===========================================================================
+  bool published_ok = false;
+  Status publish_error = Status::Ok();
+  {
+    std::unique_lock<std::mutex> p_lock(publish_mu_);
+    if (next_publish_ts_ != first_ts) {
+      p_lock.unlock();
+      {
+        ScopedWaitEvent wait_event(leader_req->activity, "WAL",
+                                   "CommitPublishOrder");
+        ScopedBlockingWait blocking_wait;
+        p_lock.lock();
+        publish_cv_.wait(p_lock,
+                         [&]() { return next_publish_ts_ == first_ts; });
+        p_lock.unlock();
+      }
+      p_lock.lock();
+    }
+
+    if (!sync_status.ok() || wal_sync_poisoned_) {
+      // Fail-stop WAL durability poisoning: Stage 1 already inserted writes
+      // into RocksDB's MemTable, so we MUST freeze `VisibleTs()` strictly at
+      // its pre-failure value (NEVER calling `watermark_->Complete()` or
+      // `RollbackOrSettle()` or `ChangeStream::Publish()`), while still
+      // advancing `next_publish_ts_` and notifying `publish_cv_` so every
+      // subsequent pipelined batch and waiting Stage 1 barrier wakes cleanly.
+      if (!wal_sync_poisoned_) {
+        wal_sync_poisoned_ = true;
+        wal_sync_error_ = sync_status;
+        wal_sync_poisoned_fast_.store(true, std::memory_order_release);
+      }
+      publish_error = wal_sync_error_;
+
+      if (batch_has_ssi && ssi_manager_) {
+        ssi_manager_->CancelPendingCommits(pending_ssi_ids);
+      }
+      if (batch_has_ssi) {
+        assert(in_flight_ssi_batches_ > 0);
+        --in_flight_ssi_batches_;
+      }
+
+      next_publish_ts_ = max_ts + 1;
+      publish_cv_.notify_all();
+    } else {
+      // 1. Issue ONE deduplicated `RecordTableWrite` per distinct table
+      //    strictly BEFORE `watermark_->Complete()`.
+      if (table_write_ts_tracker_) {
+        for (const auto& [tid, max_tid_ts] : batch_written_table_max_ts) {
+          table_write_ts_tracker_->RecordTableWrite(tid, max_tid_ts);
+        }
+      }
+
+      // 2. Atomically expose `[first_ts, max_ts]` to MVCC readers.
+      watermark_->Complete(first_ts, accepted_count);
+
+      // 3. Finalize accepted `SERIALIZABLE` txns in ascending `commit_ts`
+      //    order and release the SSI pipeline gate.
+      if (batch_has_ssi && ssi_manager_) {
+        std::vector<SsiBatchCommitItem> ssi_items;
+        ssi_items.reserve(pending_ssi_ids.size());
+        for (AcceptedTxn& item : accepted_txns) {
+          if (item.track_ssi) {
+            ssi_items.push_back(SsiBatchCommitItem{
+                item.req->txn->txn_id_,
+                item.commit_ts,
+                std::move(item.written_keys_by_table),
+                std::move(item.ssi_prepared),
+                {},
+            });
+          }
+        }
+        ssi_manager_->FinalizeCommitBatch(std::move(ssi_items));
+      }
+      if (batch_has_ssi) {
+        assert(in_flight_ssi_batches_ > 0);
+        --in_flight_ssi_batches_;
+      }
+
+      // 4. Publish subscribed post-commit `ChangeStream` deltas (strictly
+      //    after `watermark_->Complete()`, leaf lock `ChangeStream::State::mu`).
+      if (change_stream_ != nullptr) {
+        if (batch_change_oversized) {
+          change_stream_->PublishOversized(first_ts, max_ts);
+        } else if (!staged_change_batch.events.empty()) {
+          staged_change_batch.min_commit_ts = first_ts;
+          staged_change_batch.max_commit_ts = max_ts;
+          change_stream_->Publish(std::move(staged_change_batch));
+        }
+      }
+
+      // 5. Prune `in_flight_table_write_ts_` entries now covered by
+      //    `table_write_ts_tracker_` and advance `next_publish_ts_`.
+      for (auto it = in_flight_table_write_ts_.begin();
+           it != in_flight_table_write_ts_.end();) {
+        if (it->second <= max_ts) {
+          it = in_flight_table_write_ts_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+
+      next_publish_ts_ = max_ts + 1;
+      published_ok = true;
+      publish_cv_.notify_all();
+    }
+  }
+
+  if (!published_ok) {
+    stat_failed_batches_.fetch_add(1, std::memory_order_relaxed);
+    for (AcceptedTxn& item : accepted_txns) {
+      item.req->status = publish_error;
+      item.req->commit_ts = 0;
+      item.req->bumped_ts = false;
+    }
+    for (size_t i = 1; i < batch.size(); ++i) {
+      NotifyFollowerLocked(batch[i], batch[i]->status, /*commit_ts=*/0,
+                           /*bumped_ts=*/false);
+    }
+    return leader_req->status;
   }
 
   stat_total_batches_.fetch_add(1, std::memory_order_relaxed);
@@ -1022,15 +1404,13 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   stat_committed_txns_.fetch_add(accepted_count, std::memory_order_relaxed);
   UpdateMaxBatchSizeStat(accepted_count);
 
-  ReleaseOrHandoffLeader();
-
   for (size_t i = 1; i < batch.size(); ++i) {
     NotifyFollowerLocked(batch[i], batch[i]->status, batch[i]->commit_ts,
                          batch[i]->bumped_ts);
   }
 
-  // Publish committed per-table row modification counts strictly AFTER leader
-  // handoff so `Catalog::mutation_mu_` never contends with group commit.
+  // Publish committed per-table row modification counts strictly AFTER Stage 3
+  // publication so `Catalog::mutation_mu_` never contends with commit stages.
   if (!batch_table_mutations.empty()) {
     PostCommitMutationCallback cb;
     {
@@ -1051,7 +1431,37 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
 }
 
 Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
-                                           TxnCommitParticipant* participant) {
+                                           TxnCommitParticipant* participant,
+                                           SessionActivity* activity) {
+  // Drain every in-flight Stage 2/3 DML batch before running a solo DDL
+  // barrier so `VisibleTs() == AllocatedTs()` and `in_flight_ssi_batches_ == 0`.
+  // Observe fail-stop WAL poisoning immediately if an earlier batch failed
+  // `SyncWAL()`.
+  {
+    std::unique_lock<std::mutex> p_lock(publish_mu_);
+    const uint64_t target_ts = watermark_->AllocatedTs();
+    if ((next_publish_ts_ - 1) != target_ts && !wal_sync_poisoned_) {
+      p_lock.unlock();
+      {
+        ScopedWaitEvent wait_event(activity, "WAL", "PipelineBarrierDrain");
+        ScopedBlockingWait blocking_wait;
+        p_lock.lock();
+        publish_cv_.wait(p_lock, [&]() {
+          return (next_publish_ts_ - 1) == target_ts || wal_sync_poisoned_;
+        });
+        p_lock.unlock();
+      }
+      p_lock.lock();
+    }
+
+    if (wal_sync_poisoned_) {
+      const Status err = wal_sync_error_;
+      p_lock.unlock();
+      ReleaseOrHandoffLeader();
+      return err;
+    }
+  }
+
   const uint64_t current_ts = watermark_->AllocatedTs();
   const bool can_bump = (current_ts < std::numeric_limits<uint64_t>::max());
   const uint64_t commit_ts = can_bump ? (current_ts + 1) : current_ts;
@@ -1059,6 +1469,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   const bool track_ssi =
       txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !txn->safe_snapshot_exempt_ && ssi_manager_ != nullptr;
+  const bool capture_changes =
+      change_stream_ != nullptr && change_stream_->HasAnySubscriber();
 
   const TxnDdlJournal& journal = txn->ddl_journal_;
 
@@ -1099,8 +1511,9 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   StorageWriteBatch batch = engine_->NewWriteBatch();
   StagedTxnWrites staged;
   Status stage_st = StageAndValidateTxnWrites(
-      *txn, commit_ts, &batch, /*in_batch_writes=*/nullptr, &journal,
-      &suppress_auto_analyze_tids, track_ssi, &staged);
+      *txn, commit_ts, current_ts, &batch, /*in_batch_writes=*/nullptr,
+      /*in_flight_table_write_ts=*/nullptr, &journal,
+      &suppress_auto_analyze_tids, track_ssi, capture_changes, &staged);
   if (!stage_st.ok()) {
     ReleaseOrHandoffLeader();
     return stage_st;
@@ -1114,7 +1527,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     staged.written_table_ids.insert(tid);
   }
 
-  // Helper executed under `[Active Leader Role]` (and any sorted
+  // Helper executed under `[Stage 1 Leader Role]` (and any sorted
   // `SequenceManager` slot locks held by `participant`) once all `cf_meta` and
   // `cf_sys` mutations have been validated and staged into `batch`.
   bool did_durable_write = false;
@@ -1158,6 +1571,9 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     Status write_status = InvokeBeforeWriteBatchHook(/*batch_txn_count=*/1);
     if (write_status.ok()) {
       write_status = engine_->WriteBatch(&batch, sync_wal_);
+      if (sync_wal_) {
+        stat_wal_sync_calls_.fetch_add(1, std::memory_order_relaxed);
+      }
     }
     if (!write_status.ok()) {
       if (track_ssi) {
@@ -1178,6 +1594,32 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
       ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
                                    std::move(staged.written_keys_by_table),
                                    ssi_prepared, dropped_committed_table_ids);
+    }
+
+    if (change_stream_ != nullptr) {
+      if (staged.change_events_oversized) {
+        change_stream_->PublishOversized(commit_ts, commit_ts);
+      } else if (!staged.change_events.empty()) {
+        ChangeBatch cb;
+        cb.min_commit_ts = commit_ts;
+        cb.max_commit_ts = commit_ts;
+        cb.approx_bytes = staged.change_approx_bytes;
+        cb.events = std::move(staged.change_events);
+        change_stream_->Publish(std::move(cb));
+      }
+    }
+
+    // Keep Stage 2 / Stage 3 watermarks synchronized past the solo durable DDL
+    // commit so subsequent pipelined DML batches publish cleanly.
+    written_to_wal_ts_.store(commit_ts, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+      if (sync_wal_) {
+        synced_ts_ = std::max(synced_ts_, commit_ts);
+      }
+      std::lock_guard<std::mutex> p_lock(publish_mu_);
+      next_publish_ts_ = commit_ts + 1;
+      publish_cv_.notify_all();
     }
 
     did_durable_write = true;
@@ -1252,6 +1694,12 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
   if (!init_status_.ok()) {
     return init_status_;
   }
+  if (wal_sync_poisoned_fast_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> p_lock(publish_mu_);
+    if (wal_sync_poisoned_) {
+      return wal_sync_error_;
+    }
+  }
   if (txn->state_ != Transaction::State::ACTIVE) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TxnManager::Commit called on non-active transaction");
@@ -1297,7 +1745,7 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
     assert(is_leader &&
            "Barrier DDL CommitRequest must always wake as Leader");
     (void)is_leader;
-    return ExecuteBarrierDdlCommit(txn, participant);
+    return ExecuteBarrierDdlCommit(txn, participant, activity);
   }
 
   if (is_leader) {
@@ -1305,8 +1753,8 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
   }
 
   // Woken as Follower (`req.role == DONE`): Leader already validated, persisted
-  // to RocksDB, published `watermark_->Complete()`, and called
-  // `SsiManager::FinalizeCommitBatch()`. Perform post-commit cleanup in
+  // to RocksDB, durably synced WAL, published `watermark_->Complete()`, and
+  // called `SsiManager::FinalizeCommitBatch()`. Perform post-commit cleanup in
   // parallel on this caller's thread.
   if (!req.status.ok()) {
     return req.status;
@@ -1348,14 +1796,24 @@ uint64_t TxnManager::OldestActiveReadTs() const {
 uint64_t TxnManager::TryAdvanceIdleWatermarkForGc(uint64_t expected_ts,
                                                   bool force_bump) {
   if (expected_ts > 0) {
-    // Acquire `commit_queue_mu_` briefly so the idle watermark bump never races
-    // with an active commit Leader allocating from `watermark_`. Lock order:
-    // `commit_queue_mu_` -> `watermark_->mu_` (strict leaf).
+    // Acquire `commit_queue_mu_ -> wal_sync_mu_ -> publish_mu_ ->
+    // watermark_->mu_` (strictly obeying the pipeline lock hierarchy) so the
+    // idle watermark bump never races with an active Stage 1 Leader or
+    // in-flight Stage 2/3 batch and keeps `next_publish_ts_` synchronized.
     std::lock_guard<std::mutex> q_lock(commit_queue_mu_);
     if (!active_leader_ && (force_bump || expected_ts != last_idle_gc_bumped_ts_) &&
         registry_->ActiveTxnCount() == 0) {
-      if (watermark_->TryAdvanceIdleTs(expected_ts)) {
-        last_idle_gc_bumped_ts_ = expected_ts + 1;
+      std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+      std::lock_guard<std::mutex> p_lock(publish_mu_);
+      if (!wal_sync_poisoned_ && (next_publish_ts_ - 1) == expected_ts &&
+          watermark_->TryAdvanceIdleTs(expected_ts)) {
+        const uint64_t new_ts = expected_ts + 1;
+        written_to_wal_ts_.store(new_ts, std::memory_order_release);
+        if (sync_wal_) {
+          synced_ts_ = std::max(synced_ts_, new_ts);
+        }
+        next_publish_ts_ = new_ts + 1;
+        last_idle_gc_bumped_ts_ = new_ts;
       }
     }
   }
@@ -1383,6 +1841,9 @@ CommitPipelineStats TxnManager::GetCommitPipelineStats() const noexcept {
       .barrier_batches = stat_barrier_batches_.load(std::memory_order_acquire),
       .max_batch_size = stat_max_batch_size_.load(std::memory_order_acquire),
       .failed_batches = stat_failed_batches_.load(std::memory_order_acquire),
+      .wal_sync_calls = stat_wal_sync_calls_.load(std::memory_order_acquire),
+      .coalesced_wal_syncs =
+          stat_coalesced_wal_syncs_.load(std::memory_order_acquire),
   };
 }
 
@@ -1390,6 +1851,12 @@ void TxnManager::SetBeforeWriteBatchHookForTest(
     std::function<Status(size_t batch_txn_count)> hook) {
   std::lock_guard<std::mutex> lock(test_hook_mu_);
   before_write_batch_hook_ = std::move(hook);
+}
+
+void TxnManager::SetBeforeWalSyncHookForTest(
+    std::function<Status(uint64_t max_ts)> hook) {
+  std::lock_guard<std::mutex> lock(test_hook_mu_);
+  before_wal_sync_hook_ = std::move(hook);
 }
 
 void TxnManager::SetPostCommitMutationCallback(PostCommitMutationCallback cb) {

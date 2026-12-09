@@ -83,6 +83,15 @@ class TableWriteTsTracker {
     }
   }
 
+  [[nodiscard]] uint64_t MaxWriteTs(uint32_t table_id) const {
+    if (table_id == 0) {
+      return 0;
+    }
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    const auto it = last_write_ts_.find(table_id);
+    return (it != last_write_ts_.end()) ? it->second : 0;
+  }
+
   [[nodiscard]] bool HasWritesAfter(uint32_t table_id,
                                     uint64_t read_ts) const {
     if (table_id == 0) {

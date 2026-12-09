@@ -36,6 +36,7 @@
 namespace rocksql {
 
 class Catalog;
+class ChangeStream;
 class CooperativeScheduler;
 class ResourceScheduler;
 class RocksEngine;
@@ -131,6 +132,7 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] TxnManager* txn_manager() const noexcept {
     return txn_manager_.get();
   }
+  [[nodiscard]] ChangeStream* change_stream() const noexcept;
   [[nodiscard]] SessionRegistry* session_registry() const noexcept {
     return session_registry_.get();
   }

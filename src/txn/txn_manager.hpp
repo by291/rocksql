@@ -50,6 +50,7 @@
 #include "common/config.hpp"
 #include "common/hash_utils.hpp"
 #include "common/status.hpp"
+#include "txn/change_stream.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_commit_participant.hpp"
@@ -60,14 +61,16 @@ class RocksEngine;
 class StorageWriteBatch;
 
 // Lightweight atomic pipeline counters summarizing Group Commit batching
-// efficiency and error counts.
+// efficiency, Stage 2 WAL fsync coalescing, and error counts.
 struct CommitPipelineStats {
-  uint64_t total_batches = 0;       // Total durable WriteBatches submitted (DML + barrier)
-  uint64_t coalesced_batches = 0;   // Batches containing >= 2 committed transactions
-  uint64_t committed_txns = 0;      // Total durable transactions committed via pipeline
-  uint64_t barrier_batches = 0;     // Solo barrier commits (DDL overlay + CommitExternalBatch)
-  uint64_t max_batch_size = 0;      // High-water mark of committed txns in a single batch
-  uint64_t failed_batches = 0;      // WriteBatch I/O failures
+  uint64_t total_batches = 0;        // Total durable WriteBatches submitted (DML + barrier)
+  uint64_t coalesced_batches = 0;    // Batches containing >= 2 committed transactions
+  uint64_t committed_txns = 0;       // Total durable transactions committed via pipeline
+  uint64_t barrier_batches = 0;      // Solo barrier commits (DDL overlay)
+  uint64_t max_batch_size = 0;       // High-water mark of committed txns in a single batch
+  uint64_t failed_batches = 0;       // WriteBatch or SyncWAL I/O failures
+  uint64_t wal_sync_calls = 0;       // Physical `SyncWAL()` / synced writes issued
+  uint64_t coalesced_wal_syncs = 0;  // Stage 2 batches covered by an earlier coalesced `SyncWAL()`
 };
 
 class TxnManager {
@@ -194,6 +197,8 @@ class TxnManager {
   // Deterministic test hooks (no-ops unless installed by unit tests).
   void SetBeforeWriteBatchHookForTest(
       std::function<Status(size_t batch_txn_count)> hook);
+  void SetBeforeWalSyncHookForTest(
+      std::function<Status(uint64_t max_ts)> hook);
   [[nodiscard]] size_t PendingCommitQueueSizeForTest() const;
 
   // Registers an optional post-commit callback receiving per-table committed
@@ -217,6 +222,11 @@ class TxnManager {
     return ssi_manager_.get();
   }
 
+  // Exposes the post-commit async `ChangeStream` for downstream subscribers.
+  [[nodiscard]] ChangeStream* change_stream() const noexcept {
+    return change_stream_.get();
+  }
+
  private:
   struct CommitRequest;
   struct InBatchKeyState;
@@ -231,6 +241,7 @@ class TxnManager {
   void NotifyFollowerLocked(CommitRequest* req, Status status,
                             uint64_t commit_ts, bool bumped_ts);
   [[nodiscard]] Status InvokeBeforeWriteBatchHook(size_t batch_txn_count) const;
+  [[nodiscard]] Status InvokeBeforeWalSyncHook(uint64_t max_ts) const;
   void UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept;
   void CompleteCommittedTransaction(Transaction* txn);
   [[nodiscard]] Status ExecuteReadOnlyCommitFastPath(Transaction* txn);
@@ -243,15 +254,17 @@ class TxnManager {
   // `out->meta_writes` without running `read_ts_` FCW validation so
   // `SnapshotCatalog` semantics remain intact.
   [[nodiscard]] Status StageAndValidateTxnWrites(
-      const Transaction& txn, uint64_t candidate_ts, StorageWriteBatch* batch,
-      const InBatchWriteMap* in_batch_writes,
+      const Transaction& txn, uint64_t candidate_ts, uint64_t base_ts,
+      StorageWriteBatch* batch, const InBatchWriteMap* in_batch_writes,
+      const std::unordered_map<uint32_t, uint64_t>* in_flight_table_write_ts,
       const TxnDdlJournal* ddl_journal,
       const std::unordered_set<uint32_t>* suppress_auto_analyze_tids,
-      bool track_ssi, StagedTxnWrites* out) const;
+      bool track_ssi, bool capture_changes, StagedTxnWrites* out) const;
 
   [[nodiscard]] Status ExecuteDmlGroupBatch(CommitRequest* leader_req);
   [[nodiscard]] Status ExecuteBarrierDdlCommit(
-      Transaction* txn, TxnCommitParticipant* participant);
+      Transaction* txn, TxnCommitParticipant* participant,
+      SessionActivity* activity);
 
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
@@ -284,11 +297,32 @@ class TxnManager {
   std::atomic<uint64_t> stat_barrier_batches_{0};
   std::atomic<uint64_t> stat_max_batch_size_{0};
   std::atomic<uint64_t> stat_failed_batches_{0};
+  std::atomic<uint64_t> stat_wal_sync_calls_{0};
+  std::atomic<uint64_t> stat_coalesced_wal_syncs_{0};
+
+  // Pipelined 3-stage commit coordination state. Strict total lock hierarchy:
+  //   `commit_queue_mu_` -> `[Stage 1 Leader Role]` -> `wal_sync_mu_` ->
+  //   `publish_mu_` -> `SsiManager::graph_mu` / `ChangeStream::mu` /
+  //   `TableWriteTsTracker` / `CommitWatermarkTracker::mu_` (leaves).
+  std::atomic<uint64_t> written_to_wal_ts_{0};
+
+  std::mutex wal_sync_mu_;
+  uint64_t synced_ts_ = 0;
+
+  mutable std::mutex publish_mu_;
+  std::condition_variable publish_cv_;
+  uint64_t next_publish_ts_ = 1;
+  uint64_t in_flight_ssi_batches_ = 0;
+  std::unordered_map<uint32_t, uint64_t> in_flight_table_write_ts_;
+  bool wal_sync_poisoned_ = false;
+  Status wal_sync_error_ = Status::Ok();
+  std::atomic<bool> wal_sync_poisoned_fast_{false};
 
   // Leaf mutex guarding test-hook and post-commit mutation callback
   // installation/copy; never held while invoking either callback.
   mutable std::mutex test_hook_mu_;
   std::function<Status(size_t batch_txn_count)> before_write_batch_hook_;
+  std::function<Status(uint64_t max_ts)> before_wal_sync_hook_;
   PostCommitMutationCallback post_commit_mutation_cb_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
@@ -298,6 +332,7 @@ class TxnManager {
   std::shared_ptr<LockManager> lock_manager_;
   std::shared_ptr<SsiManager> ssi_manager_;
   std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker_;
+  std::shared_ptr<ChangeStream> change_stream_;
   RootMemoryPool* memory_pool_ = nullptr;
   SpillEngine* spill_engine_ = nullptr;
 };
