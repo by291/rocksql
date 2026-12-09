@@ -12,7 +12,7 @@
 // into four domain-focused translation units:
 //   - `pipeline_builder_scans.cpp`: scans, VALUES, TABLE_FUNC, FILTER,
 //     PROJECTION, LIMIT, LOCK_ROWS
-//   - `pipeline_builder_joins.cpp`: HASH_JOIN (+ AQE-1/3), RANGE_JOIN,
+//   - `pipeline_builder_joins.cpp`: HASH_JOIN (+ AQE-1), RANGE_JOIN,
 //     ASOF_JOIN, MERGE_JOIN, NESTED_LOOP_JOIN, DEPENDENT_JOIN, INLJ (+ AQE-2)
 //   - `pipeline_builder_analytics.cpp`: WINDOW, STREAM_AGG, SORTED_DISTINCT,
 //     HASH_AGG, SORT, TOP_N, PARTITIONED_TOP_N, DISTINCT

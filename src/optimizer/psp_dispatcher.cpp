@@ -18,6 +18,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"
+#include "storage/key_codec.hpp"
 
 namespace rocksql {
 
@@ -228,15 +229,41 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
   }
 
   // 2. Collect all equality-bound base columns per `table_index` in this
-  //    conjunction (without type-changing casts on the column) so trailing
-  //    composite index columns `idx.key_columns[pos]` qualify whenever prefix
-  //    columns `0 .. pos - 1` have equality predicates.
+  //    conjunction (without type-changing casts on the column, and only when
+  //    equated to a non-NULL constant, parameter, or a column from a different
+  //    table) so trailing composite index columns `idx.key_columns[pos]`
+  //    qualify whenever prefix columns `0 .. pos - 1` have true index-usable
+  //    equality predicates.
   ankerl::unordered_dense::map<uint64_t,
                                ankerl::unordered_dense::set<uint32_t>>
       eq_cols_by_table;
-  auto record_eq_col = [&](const BoundExpr* side) {
+  auto is_valid_prefix_eq_rhs = [&](const BoundExpr* other,
+                                    uint64_t col_table_index) noexcept -> bool {
+    if (other == nullptr) {
+      return false;
+    }
+    if (UnwrapCastParamExpr(other) != nullptr) {
+      return true;
+    }
+    const BoundExpr* unwrapped = other;
+    while (unwrapped != nullptr && unwrapped->kind == BoundExprKind::CAST) {
+      unwrapped = static_cast<const BoundCastExpr*>(unwrapped)->arg.get();
+    }
+    if (unwrapped != nullptr && unwrapped->kind == BoundExprKind::CONSTANT) {
+      return !static_cast<const BoundConstantExpr*>(unwrapped)->value.IsNull();
+    }
+    if (const BoundColumnRefExpr* other_ref = UnwrapCastColumnRef(other);
+        other_ref != nullptr && other_ref->binding.IsValid()) {
+      return other_ref->binding.table_index != col_table_index;
+    }
+    return false;
+  };
+  auto record_eq_col = [&](const BoundExpr* side, const BoundExpr* other) {
     const BoundColumnRefExpr* ref = UnwrapCastColumnRef(side);
     if (ref == nullptr || !ref->binding.IsValid()) {
+      return;
+    }
+    if (!is_valid_prefix_eq_rhs(other, ref->binding.table_index)) {
       return;
     }
     auto tbl_it = scope.base_tables.find(ref->binding.table_index);
@@ -256,8 +283,8 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
     if (cur->kind == BoundExprKind::BINARY) {
       const auto& bin = static_cast<const BoundBinaryExpr&>(*cur);
       if (bin.op == BinaryOp::EQ) {
-        record_eq_col(bin.left.get());
-        record_eq_col(bin.right.get());
+        record_eq_col(bin.left.get(), bin.right.get());
+        record_eq_col(bin.right.get(), bin.left.get());
       }
     }
   }
@@ -843,6 +870,9 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
             } else {
               double prob_none = 1.0;
               bool any_non_null = false;
+              ankerl::unordered_dense::set<std::string> seen_elems;
+              seen_elems.reserve(elems.size());
+              std::string encoded_elem;
               for (const Value& elem : elems) {
                 if (elem.IsNull()) {
                   continue;
@@ -861,6 +891,16 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
                   continue;
                 }
                 any_non_null = true;
+
+                // Deduplicate canonical non-NULL elements so repeated copies
+                // of a selective value do not artificially inflate union
+                // selectivity into MEDIUM/HIGH.
+                encoded_elem.clear();
+                KeyCodec::EncodeValueAsc(*cast_elem, &encoded_elem);
+                if (!seen_elems.insert(encoded_elem).second) {
+                  continue;
+                }
+
                 const double elem_sel = std::clamp(
                     CostModel::EstimateColumnParamSelectivity(
                         *cs, sp.col_type, BinaryOp::EQ, *cast_elem, table_rows,

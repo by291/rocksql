@@ -918,6 +918,11 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
 
     const Value rare_arr = Value::MakeArray(
         text_arr, {Value::MakeText("RARE_1"), Value::MakeText("RARE_2")});
+    const Value single_rare_arr =
+        Value::MakeArray(text_arr, {Value::MakeText("RARE_1")});
+    std::vector<Value> dup_rare_elems(20, Value::MakeText("RARE_1"));
+    const Value dup_rare_arr =
+        Value::MakeArray(text_arr, std::move(dup_rare_elems));
     const Value mixed_arr = Value::MakeArray(
         text_arr, {Value::MakeText("RARE_1"), Value::MakeText("ACTIVE")});
     const Value empty_arr = Value::MakeArray(text_arr, {});
@@ -925,6 +930,12 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
         Value::MakeArray(text_arr, {Value::Null(LogicalType{TypeId::TEXT})});
 
     EXPECT_EQ(ClassifyPspBucket(prof, {rare_arr}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::LOW));
+    // 20 duplicate copies of the same rare value must deduplicate and stay in
+    // the exact same LOW bucket as a 1-element array.
+    EXPECT_EQ(ClassifyPspBucket(prof, {dup_rare_arr}, view),
+              ClassifyPspBucket(prof, {single_rare_arr}, view));
+    EXPECT_EQ(ClassifyPspBucket(prof, {dup_rare_arr}, view),
               static_cast<uint32_t>(PspSelectivityBucket::LOW));
     EXPECT_EQ(ClassifyPspBucket(prof, {mixed_arr}, view),
               static_cast<uint32_t>(PspSelectivityBucket::HIGH));
@@ -978,6 +989,26 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
         {LogicalType{TypeId::TEXT}});
     ASSERT_NE(b_range_prefix, nullptr);
     EXPECT_FALSE(AnalyzePspSensitivity(*b_range_prefix, view, latest_ts)
+                     .is_sensitive);
+
+    // Same-table column equality (`tenant = region`) and `= NULL` must NOT
+    // count as index-prefix equality bindings.
+    auto b_same_table_col_eq = BindSql(
+        *db,
+        "SELECT id FROM comp_only "
+        "WHERE tenant = region AND region = 'US' AND status = $1",
+        {LogicalType{TypeId::TEXT}});
+    ASSERT_NE(b_same_table_col_eq, nullptr);
+    EXPECT_FALSE(AnalyzePspSensitivity(*b_same_table_col_eq, view, latest_ts)
+                     .is_sensitive);
+
+    auto b_null_eq_prefix = BindSql(
+        *db,
+        "SELECT id FROM comp_only "
+        "WHERE tenant = NULL AND region = 'US' AND status = $1",
+        {LogicalType{TypeId::TEXT}});
+    ASSERT_NE(b_null_eq_prefix, nullptr);
+    EXPECT_FALSE(AnalyzePspSensitivity(*b_null_eq_prefix, view, latest_ts)
                      .is_sensitive);
 
     auto b_full_prefix = BindSql(

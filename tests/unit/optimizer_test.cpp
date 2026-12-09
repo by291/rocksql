@@ -1148,6 +1148,70 @@ TEST(OptimizerTest, BoundSubqueryExprCompilationMemoizationHitsAndMisses) {
     EXPECT_EQ(qr.rows[1][0].GetInt4(), 2);
   }
 
+  // 3. Nested correlated subquery inside a correlated outer subquery:
+  //    compiling the outer correlated subquery clones it into a transient
+  //    `cloned_sub`. The nested subquery inside `cloned_sub` MUST use its own
+  //    scoped memo and NEVER insert transient `cloned_sub` pointers into the
+  //    enclosing query's `memo.cache`!
+  {
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE mq_deep (id INT PRIMARY KEY, k INT, z INT)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO mq_deep VALUES (1, 10, 10), (2, 20, 10)")
+            .ok());
+
+    const std::string nested_sql =
+        "SELECT o.id FROM mq_outer o "
+        "WHERE EXISTS ("
+        "  SELECT 1 FROM mq_inner i WHERE i.k = o.k AND EXISTS ("
+        "    SELECT 1 FROM mq_deep d WHERE d.k = i.k AND d.z > o.v"
+        "  )"
+        ")";
+    auto stmts = Parser::Parse(nested_sql).value();
+    auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    const auto& sel = static_cast<const BoundSelect&>(*bound);
+    const BoundSubqueryExpr* outer_sub =
+        find_subquery_expr(sel.where_expr.get());
+    ASSERT_NE(outer_sub, nullptr);
+    ASSERT_TRUE(outer_sub->is_correlated);
+
+    const uint64_t o_tid =
+        static_cast<const BoundBaseTableRef&>(*sel.from_ref).table_index;
+    const ColumnBinding o_k{o_tid, 1};
+    const ColumnBinding o_v{o_tid, 2};
+
+    planner_detail::SubqueryCompileMemo memo;
+    planner_detail::LowerContext lctx;
+    lctx.opt_ctx.catalog = db->catalog()->View();
+    lctx.opt_ctx.subquery_memo = &memo;
+
+    planner_detail::SlotMap slots_a{{o_k, 1u}, {o_v, 2u}};
+    planner_detail::SlotMap slots_b{{o_k, 4u}, {o_v, 5u}};
+
+    auto p1_res = LowerBoundExprToPhysical(outer_sub, slots_a, lctx);
+    ASSERT_TRUE(p1_res.ok()) << p1_res.status().message();
+    auto p2_res = LowerBoundExprToPhysical(outer_sub, slots_b, lctx);
+    ASSERT_TRUE(p2_res.ok()) << p2_res.status().message();
+    auto p1_hit_res = LowerBoundExprToPhysical(outer_sub, slots_a, lctx);
+    ASSERT_TRUE(p1_hit_res.ok()) << p1_hit_res.status().message();
+
+    // Only the outer immutable `orig_subquery` entries exist in `memo.cache`;
+    // zero transient nested `cloned_sub` pointers leaked!
+    EXPECT_EQ(memo.cache.size(), 2u);
+    EXPECT_EQ(memo.misses, 2u);
+    EXPECT_EQ(memo.hits, 1u);
+    for (const auto& [k, _] : memo.cache) {
+      EXPECT_EQ(k.orig_subquery, outer_sub->subquery.get());
+    }
+
+    // End-to-end SQL execution matches exact semantics (`o.id = 1` where
+    // `o.k = 10, o.v = 5 < d.z = 10`; `o.id = 2` has `o.v = 15 >= d.z = 10`).
+    auto qr = sess->Execute(nested_sql + " ORDER BY o.id").value()[0];
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
+  }
+
   sess.reset();
   db.reset();
   std::filesystem::remove_all(tmp);

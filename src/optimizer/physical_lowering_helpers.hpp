@@ -84,18 +84,29 @@ struct OrderProbeKeyHash {
 using FailedOrderProbeCache =
     ankerl::unordered_dense::set<OrderProbeKey, OrderProbeKeyHash>;
 
+// Resolved outer column binding `(table_index, col_idx) -> physical_slot`
+// stored losslessly (full 64-bit `table_index`) in `SubqueryMemoKey`.
+struct OuterSlotBindingEntry {
+  uint64_t table_index = 0;
+  uint32_t col_idx = 0;
+  uint32_t slot = 0;
+
+  bool operator==(const OuterSlotBindingEntry&) const noexcept = default;
+  auto operator<=>(const OuterSlotBindingEntry&) const noexcept = default;
+};
+
 // Per-compile memoization key for `BoundSubqueryExpr` physical compilation.
 //   - `orig_subquery` points to the immutable original `BoundSelect` inside the
 //     `LogicalPlanNode` (never to a temporary `cloned_sub`).
 //   - `outer_slot_fingerprint` is empty for uncorrelated subqueries
 //     (`!sub.is_correlated`), and holds sorted unique
-//     `((table_index << 32) | col_idx, physical_slot)` pairs for correlated
-//     subqueries so competing optimizer candidates with identical outer-slot
-//     bindings reuse the compiled physical plan in O(1), while differing outer
-//     layouts miss cleanly and compile with exact slot bindings.
+//     `{table_index, col_idx, slot}` entries for correlated subqueries so
+//     competing optimizer candidates with identical outer-slot bindings reuse
+//     the compiled physical plan in O(1), while differing outer layouts miss
+//     cleanly and compile with exact slot bindings.
 struct SubqueryMemoKey {
   const BoundSelect* orig_subquery = nullptr;
-  std::vector<std::pair<uint64_t, uint32_t>> outer_slot_fingerprint;
+  std::vector<OuterSlotBindingEntry> outer_slot_fingerprint;
 
   bool operator==(const SubqueryMemoKey& other) const noexcept = default;
 };
@@ -107,9 +118,10 @@ struct SubqueryMemoKeyHash {
       h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
     };
     mix(key.outer_slot_fingerprint.size());
-    for (const auto& [binding_key, slot] : key.outer_slot_fingerprint) {
-      mix(std::hash<uint64_t>{}(binding_key));
-      mix(std::hash<uint32_t>{}(slot));
+    for (const OuterSlotBindingEntry& entry : key.outer_slot_fingerprint) {
+      mix(std::hash<uint64_t>{}(entry.table_index));
+      mix(std::hash<uint32_t>{}(entry.col_idx));
+      mix(std::hash<uint32_t>{}(entry.slot));
     }
     return h;
   }

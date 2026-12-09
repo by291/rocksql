@@ -2,8 +2,8 @@
 // execution/aqe_safety_gates.cpp — Stage-Boundary AQE Safety & Eligibility Gates
 // =============================================================================
 //
-// Implements the pure/fault-free, MVCC/SSI, parallelism-preservation, and
-// adaptive-join eligibility gates used by `PipelineBuilder`.
+// Implements the pure/fault-free, MVCC/SSI, and adaptive-join eligibility
+// gates used by `PipelineBuilder`.
 // =============================================================================
 
 #include "execution/aqe_safety_gates.hpp"

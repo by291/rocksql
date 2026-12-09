@@ -43,12 +43,15 @@ Result<std::shared_ptr<const PhysicalPlanNode>> CompileSubqueryPhysicalPlan(
   }
 
   // Inherit outer `OptimizerContext` toggles, cost params, and active CTE
-  // scopes while clearing `stats` and `logical_props` (the subquery builds a
-  // brand-new `LogicalPlanNode` tree whose node pointers must not share the
-  // outer tree's property cache).
+  // scopes while clearing `stats`, `logical_props`, and `subquery_memo` (the
+  // subquery builds a brand-new `LogicalPlanNode` tree and may execute over a
+  // transient `cloned_sub`, so nested subqueries must use their own scoped
+  // memo matching `subquery`'s lifetime rather than inserting transient
+  // pointers into the enclosing query's memo).
   OptimizerContext sub_ctx = parent_ctx;
   sub_ctx.stats = nullptr;
   sub_ctx.logical_props = nullptr;
+  sub_ctx.subquery_memo = nullptr;
 
   std::unique_ptr<LogicalPlanNode> opt_logical =
       Planner::OptimizeLogicalPlan(std::move(logical_res).value(), sub_ctx);

@@ -94,14 +94,14 @@ Status StampClonedSubqueryOuterSlots(
 }
 
 // Read-only pre-pass collecting every outer column reference's resolved
-// `((table_index << 32) | col_idx, physical_slot)` binding across `input_slots`
+// `{table_index, col_idx, physical_slot}` binding across `input_slots`
 // (`outer_depth == cur_depth`) and `outer_slot_stack` (`outer_depth ==
 // cur_depth + k + 1`) BEFORE allocating any temporary `cloned_sub`.
 Status CollectSubqueryOuterSlotFingerprint(
     const BoundSelect& sel, uint32_t base_depth,
     const planner_detail::SlotMap& input_slots,
     const std::vector<const planner_detail::SlotMap*>& outer_slot_stack,
-    std::vector<std::pair<uint64_t, uint32_t>>* out_fingerprint) {
+    std::vector<planner_detail::OuterSlotBindingEntry>* out_fingerprint) {
   Status err = Status::Ok();
   VisitBoundSelectAtDepth(
       sel, base_depth,
@@ -150,10 +150,9 @@ Status CollectSubqueryOuterSlotFingerprint(
                       oref.col_name + "'");
               return false;
             }
-            const uint64_t packed_binding =
-                (static_cast<uint64_t>(oref.binding.table_index) << 32) |
-                static_cast<uint64_t>(oref.binding.column_index);
-            out_fingerprint->emplace_back(packed_binding, it->second);
+            out_fingerprint->push_back(planner_detail::OuterSlotBindingEntry{
+                oref.binding.table_index, oref.binding.column_index,
+                it->second});
           } else if (node.kind == BoundExprKind::SUBQUERY) {
             const auto& nested = static_cast<const BoundSubqueryExpr&>(node);
             if (nested.subquery != nullptr) {
@@ -483,7 +482,15 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
         sub_to_compile = cloned_sub.get();
       }
 
-      auto compiled_res = compile_fn(*sub_to_compile, lctx->opt_ctx);
+      // Never leak transient `cloned_sub` addresses into the enclosing query's
+      // `subquery_memo` when compiling a correlated clone (nested subqueries
+      // inside `cloned_sub` receive their own scoped memo inside
+      // `PhysicalOptimizer::Optimize`).
+      OptimizerContext compile_ctx = lctx->opt_ctx;
+      if (cloned_sub != nullptr) {
+        compile_ctx.subquery_memo = nullptr;
+      }
+      auto compiled_res = compile_fn(*sub_to_compile, compile_ctx);
       if (!compiled_res.ok()) {
         return compiled_res.status();
       }
