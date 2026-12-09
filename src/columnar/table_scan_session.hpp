@@ -104,6 +104,13 @@ struct PushedColumnPredicate {
 //   - If `!in_out_sel->empty()`, evaluates only `in_out_sel->indices[0 ..
 //     *in_out_count - 1]`, compacting survivors in place and updating both
 //     `in_out_sel->indices.size()` and `*in_out_count`.
+//   - Important (Compact Late-Materialized Vectors): when `vec` was decoded
+//     compactly via `PaxSegmentReader::DecodeMiniBlockColumn(..., optional_sel,
+//     sel_count)` into slots `[0, sel_count)`, callers MUST pass a fresh local
+//     selection `[0, sel_count)` (with `row_count = sel_count`) rather than the
+//     sparse Mini-Block `SelectionVector`, and then remap surviving local
+//     positions back onto the Mini-Block `SelectionVector`
+//     (`mb_sel[out++] = mb_sel[local_sel.get_index(k)]`).
 void EvalPushedPredicateOnVector(const PushedColumnPredicate& pred,
                                  const Vector& vec, uint32_t row_count,
                                  SelectionVector* in_out_sel,

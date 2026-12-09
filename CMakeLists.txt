@@ -276,7 +276,7 @@ target_link_libraries(rocksql_function
     rocksql_common
 )
 
-# 8. `rocksql_binder`: SQL name/type resolver, bound IR, and built-in function
+# 9. `rocksql_binder`: SQL name/type resolver, bound IR, and built-in function
 #    binders (strictly acyclic over catalog, parser, and function metadata).
 add_library(rocksql_binder STATIC
   src/binder/binder.cpp
@@ -307,10 +307,10 @@ target_link_libraries(rocksql_binder
     rocksql_function
 )
 
-# 9. `rocksql_physical_plan`: Binder-free physical IR (`PhysicalExpr`,
-#    `PhysicalPlanNode`, `plan_types`, `const_eval`, `explain`). Strictly
-#    acyclic over `rocksql_catalog` and `rocksql_function` with zero `binder/`,
-#    `parser/`, or `logical_plan` dependencies.
+# 10. `rocksql_physical_plan`: Binder-free physical IR (`PhysicalExpr`,
+#     `PhysicalPlanNode`, `plan_types`, `const_eval`, `explain`). Strictly
+#     acyclic over `rocksql_catalog` and `rocksql_function` with zero `binder/`,
+#     `parser/`, or `logical_plan` dependencies.
 add_library(rocksql_physical_plan STATIC
   src/planner/const_eval.cpp
   src/planner/explain.cpp
@@ -324,10 +324,11 @@ target_link_libraries(rocksql_physical_plan
     rocksql_function
 )
 
-# 10. `rocksql_execution`: Vectorized expression engine, built-in function
+# 11. `rocksql_execution`: Vectorized expression engine, built-in function
 #     kernels, physical operators, pipeline scheduler, FK enforcer, and stats
-#     analyzer. Links strictly `rocksql_physical_plan` + `rocksql_runtime`
-#     (zero `binder/`, `parser/`, `planner/logical_plan`, or `optimizer/`).
+#     analyzer. Links strictly `rocksql_physical_plan` + `rocksql_runtime` +
+#     `rocksql_columnar` (zero `binder/`, `parser/`, `planner/logical_plan`,
+#     or `optimizer/`).
 add_library(rocksql_execution STATIC
   src/execution/expression_executor.cpp
   src/execution/expr/numeric_ops.cpp
@@ -409,7 +410,7 @@ target_link_libraries(rocksql_execution
     rocksql_columnar
 )
 
-# 11. `rocksql_planner`: Bound AST -> `LogicalPlanNode` lowering (`LogicalPlanner`).
+# 12. `rocksql_planner`: Bound AST -> `LogicalPlanNode` lowering (`LogicalPlanner`).
 add_library(rocksql_planner STATIC
   src/planner/logical_planner.cpp
 )
@@ -420,7 +421,7 @@ target_link_libraries(rocksql_planner
     rocksql_physical_plan
 )
 
-# 12. `rocksql_optimizer`: Logical RBO/CBO, selectivity & cost models, physical
+# 13. `rocksql_optimizer`: Logical RBO/CBO, selectivity & cost models, physical
 #     lowering (`BoundExpr` -> `PhysicalExpr`), and top-level `Planner` facade.
 add_library(rocksql_optimizer STATIC
   src/optimizer/physical_expr_lowering.cpp
@@ -465,7 +466,7 @@ target_link_libraries(rocksql_optimizer
     rocksql_planner
 )
 
-# 13. `rocksql_ddl`: Transactional DDL & ALTER TABLE backfill/validation engine.
+# 14. `rocksql_ddl`: Transactional DDL & ALTER TABLE backfill/validation engine.
 add_library(rocksql_ddl STATIC
   src/ddl/ddl_executor.cpp
   src/ddl/alter_table_executor.cpp
@@ -477,7 +478,7 @@ target_link_libraries(rocksql_ddl
     rocksql_execution
 )
 
-# 14. `rocksql_server`: Embedded `Database`/`Session`, plan cache, MDL, GUC,
+# 15. `rocksql_server`: Embedded `Database`/`Session`, plan cache, MDL, GUC,
 #     resource scheduling, CLI config, and PostgreSQL v3 wire server.
 add_library(rocksql_server STATIC
   src/server/cli_config.cpp

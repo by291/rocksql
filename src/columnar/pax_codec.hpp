@@ -63,7 +63,7 @@ struct PaxRawColumnSlice {
   const PgUuid* uuids = nullptr;
 
   const char* varlen_bytes = nullptr;
-  const uint32_t* varlen_offsets = nullptr;
+  const uint64_t* varlen_offsets = nullptr;
 };
 
 // Output of `EncodePaxMiniBlock`: encoded/compressed bytes ready to write to

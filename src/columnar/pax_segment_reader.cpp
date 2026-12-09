@@ -136,6 +136,12 @@ Result<std::unique_ptr<PaxSegmentReader>> PaxSegmentReader::Open(
                           std::strerror(err));
   }
 
+  if (!S_ISREG(st_buf.st_mode) || st_buf.st_size < 0) {
+    ::close(fd);
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "PAX reader: {} is not a regular file", file_path);
+  }
+
   const uint64_t file_size = static_cast<uint64_t>(st_buf.st_size);
   if (file_size < kPaxHeaderBytes + kPaxTrailerBytes) {
     ::close(fd);
@@ -228,11 +234,22 @@ Result<std::unique_ptr<PaxSegmentReader>> PaxSegmentReader::Open(
   }
   PaxSegmentFooter footer = std::move(footer_res).value();
 
-  // Validate every Mini-Block's file byte span lies strictly within
-  // `[kPaxHeaderBytes, footer_offset]`.
+  // Validate every RowGroup's column uniqueness, Mini-Block row/null counts,
+  // and on-disk byte spans `[kPaxHeaderBytes, footer_offset]`.
   for (const RowGroupMeta& rg : footer.row_groups) {
     const uint32_t expected_mbs = rg.MiniBlockCount();
+    ankerl::unordered_dense::set<uint32_t> seen_col_ids;
+    seen_col_ids.reserve(rg.columns.size());
+
     for (const ColumnChunkMeta& col : rg.columns) {
+      if (!seen_col_ids.insert(col.col_id).second) {
+        ::close(fd);
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "PAX reader: duplicate col_id {} in RowGroup {} of {}", col.col_id,
+            rg.row_group_id, file_path);
+      }
+
       if (col.mini_blocks.size() != expected_mbs) {
         ::close(fd);
         return Status::Errorf(
@@ -240,7 +257,41 @@ Result<std::unique_ptr<PaxSegmentReader>> PaxSegmentReader::Open(
             "PAX reader: column {} mini_block count {} != expected {} in {}",
             col.col_id, col.mini_blocks.size(), expected_mbs, file_path);
       }
-      for (const MiniBlockMeta& mb : col.mini_blocks) {
+
+      for (uint32_t mb_idx = 0; mb_idx < expected_mbs; ++mb_idx) {
+        const MiniBlockMeta& mb = col.mini_blocks[mb_idx];
+        const uint64_t mb_start =
+            static_cast<uint64_t>(mb_idx) * rg.mini_block_rows;
+        const uint32_t expected_mb_rows = static_cast<uint32_t>(
+            std::min<uint64_t>(rg.mini_block_rows, rg.row_count - mb_start));
+
+        if (mb.row_count != expected_mb_rows) {
+          ::close(fd);
+          return Status::Errorf(
+              SqlState::INTERNAL_ERROR,
+              "PAX reader: col {} Mini-Block {} row_count {} != expected {} "
+              "in {}",
+              col.col_id, mb_idx, mb.row_count, expected_mb_rows, file_path);
+        }
+
+        if (mb.null_count > mb.row_count) {
+          ::close(fd);
+          return Status::Errorf(
+              SqlState::INTERNAL_ERROR,
+              "PAX reader: col {} Mini-Block {} null_count {} > row_count {} "
+              "in {}",
+              col.col_id, mb_idx, mb.null_count, mb.row_count, file_path);
+        }
+
+        if (col.col_id == kSystemCommitTsColId && mb.null_count != 0) {
+          ::close(fd);
+          return Status::Errorf(
+              SqlState::INTERNAL_ERROR,
+              "PAX reader: system _commit_ts Mini-Block {} has non-zero "
+              "null_count {} in {}",
+              mb_idx, mb.null_count, file_path);
+        }
+
         if (mb.offset < kPaxHeaderBytes || mb.offset > footer_offset ||
             mb.compressed_size > footer_offset - mb.offset) {
           ::close(fd);
@@ -353,9 +404,21 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
     const SelectionVector* optional_sel, uint32_t sel_count,
     const std::optional<Value>& missing_default,
     uint64_t* bytes_read_out) const {
+  if (fd_ < 0) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PaxSegmentReader::DecodeMiniBlockColumn: segment is "
+                         "closed");
+  }
   if (out_vec == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PaxSegmentReader::DecodeMiniBlockColumn: null vector");
+  }
+  if (out_vec->type() != col_type) {
+    return Status::Errorf(
+        SqlState::DATATYPE_MISMATCH,
+        "PaxSegmentReader::DecodeMiniBlockColumn: output vector type {} != "
+        "requested column type {}",
+        out_vec->type().Name(), col_type.Name());
   }
   if (rg_idx >= footer_.row_groups.size()) {
     return Status::Errorf(
@@ -373,9 +436,32 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
         mb_count);
   }
 
-  const uint32_t mb_start = mb_idx * rg.mini_block_rows;
-  const uint32_t mb_row_count =
-      std::min(rg.mini_block_rows, rg.row_count - mb_start);
+  const uint64_t mb_start = static_cast<uint64_t>(mb_idx) * rg.mini_block_rows;
+  const uint32_t mb_row_count = static_cast<uint32_t>(
+      std::min<uint64_t>(rg.mini_block_rows, rg.row_count - mb_start));
+
+  if (optional_sel != nullptr) {
+    if (!optional_sel->empty()) {
+      if (sel_count > optional_sel->size()) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "PaxSegmentReader: sel_count {} exceeds SelectionVector size {}",
+            sel_count, optional_sel->size());
+      }
+      for (uint32_t k = 0; k < sel_count; ++k) {
+        if (optional_sel->indices[k] >= mb_row_count) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PaxSegmentReader: SelectionVector index out of Mini-Block "
+              "bounds");
+        }
+      }
+    } else if (sel_count > mb_row_count) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PaxSegmentReader: identity sel_count exceeds Mini-Block row_count");
+    }
+  }
 
   // Late Materialization zero-I/O fast path: if all rows in this Mini-Block
   // were already eliminated by prior predicates, read ZERO bytes from disk!
@@ -393,6 +479,13 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
     // Synthesize `missing_default` (or SQL NULL) with zero disk I/O.
     return MaterializeMissingDefault(col_type, missing_default, target_rows,
                                      out_vec);
+  }
+
+  if (col->type_id != col_type.id) {
+    return Status::Errorf(
+        SqlState::DATATYPE_MISMATCH,
+        "PaxSegmentReader: stored column {} TypeId {} != requested {}", col_id,
+        LogicalType{col->type_id}.Name(), col_type.Name());
   }
 
   const MiniBlockMeta& mb = col->mini_blocks[mb_idx];
@@ -430,6 +523,11 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
 Status PaxSegmentReader::DecodeMiniBlockCommitTs(
     uint32_t rg_idx, uint32_t mb_idx, std::vector<uint64_t>* out_ts,
     uint64_t* bytes_read_out) const {
+  if (fd_ < 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PaxSegmentReader::DecodeMiniBlockCommitTs: segment is closed");
+  }
   if (out_ts == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

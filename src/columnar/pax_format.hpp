@@ -124,7 +124,9 @@ struct RowGroupMeta {
     if (row_count == 0 || mini_block_rows == 0) {
       return 0;
     }
-    return (row_count + mini_block_rows - 1u) / mini_block_rows;
+    return static_cast<uint32_t>(
+        (static_cast<uint64_t>(row_count) + mini_block_rows - 1u) /
+        mini_block_rows);
   }
 
   bool operator==(const RowGroupMeta&) const = default;

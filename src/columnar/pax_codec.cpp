@@ -103,9 +103,10 @@ constexpr size_t kMaxMiniBlockUncompressedBytes = 256u * 1024u * 1024u;
 [[nodiscard]] inline std::string_view SliceVarlenAt(
     const PaxRawColumnSlice& slice, uint32_t local_idx) noexcept {
   const uint32_t abs_idx = slice.start_row + local_idx;
-  const uint32_t begin = slice.varlen_offsets[abs_idx];
-  const uint32_t end = slice.varlen_offsets[abs_idx + 1u];
-  return std::string_view(slice.varlen_bytes + begin, end - begin);
+  const uint64_t begin = slice.varlen_offsets[abs_idx];
+  const uint64_t end = slice.varlen_offsets[abs_idx + 1u];
+  return std::string_view(slice.varlen_bytes + begin,
+                          static_cast<size_t>(end - begin));
 }
 
 // Reads an integer-like column element at `local_idx` as a `uint64_t` bit
@@ -417,14 +418,14 @@ void BitPackU64(std::span<const uint64_t> values, uint8_t bit_width,
 // Plain Encoding Helpers (Used Directly and Inside RLE / Dictionary Payloads)
 // -----------------------------------------------------------------------------
 
-void EncodePlainValues(const PaxRawColumnSlice& slice,
-                       std::span<const uint32_t> local_indices,
-                       std::string* out) {
+[[nodiscard]] Status EncodePlainValues(const PaxRawColumnSlice& slice,
+                                       std::span<const uint32_t> local_indices,
+                                       std::string* out) {
   if (!IsVarLenPaxType(slice.type.id)) {
     for (uint32_t idx : local_indices) {
       AppendFixedElement(slice, idx, out);
     }
-    return;
+    return Status::Ok();
   }
 
   const uint32_t n = static_cast<uint32_t>(local_indices.size());
@@ -433,7 +434,13 @@ void EncodePlainValues(const PaxRawColumnSlice& slice,
 
   for (uint32_t i = 0; i < n; ++i) {
     running += SliceVarlenAt(slice, local_indices[i]).size();
-    assert(running <= std::numeric_limits<uint32_t>::max());
+    if (running > kMaxMiniBlockUncompressedBytes ||
+        running > std::numeric_limits<uint32_t>::max()) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "PAX encode: varlen Mini-Block payload {} bytes exceeds ceiling {}",
+          running, kMaxMiniBlockUncompressedBytes);
+    }
     binary_codec::AppendU32Le(out, static_cast<uint32_t>(running));
   }
 
@@ -441,6 +448,8 @@ void EncodePlainValues(const PaxRawColumnSlice& slice,
     const std::string_view sv = SliceVarlenAt(slice, idx);
     out->append(sv.data(), sv.size());
   }
+
+  return Status::Ok();
 }
 
 struct ParsedVarlenPlain {
@@ -753,6 +762,14 @@ void ApplyOuterCompression(const std::string& raw,
   }
 
   if (meta.compression == ColumnarCompression::LZ4) {
+    if (stored_bytes.size() >
+            static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        decompressed_buf->size() >
+            static_cast<size_t>(std::numeric_limits<int>::max())) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PAX decode: LZ4 Mini-Block exceeds maximum int length");
+    }
     const int res = LZ4_decompress_safe(
         stored_bytes.data(), decompressed_buf->data(),
         static_cast<int>(stored_bytes.size()),
@@ -783,6 +800,38 @@ struct RowMapping {
   bool has_nulls = false;
 };
 
+[[nodiscard]] Status ValidateSelectionBounds(
+    uint32_t row_count, const SelectionVector* optional_sel,
+    uint32_t sel_count) {
+  if (optional_sel == nullptr) {
+    return Status::Ok();
+  }
+
+  if (!optional_sel->empty()) {
+    if (sel_count > optional_sel->size()) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "PAX decode: sel_count {} exceeds SelectionVector size {}", sel_count,
+          optional_sel->size());
+    }
+    for (uint32_t k = 0; k < sel_count; ++k) {
+      if (optional_sel->indices[k] >= row_count) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PAX decode: SelectionVector index out of Mini-Block bounds");
+      }
+    }
+    return Status::Ok();
+  }
+
+  if (sel_count > row_count) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PAX decode: identity sel_count exceeds Mini-Block row_count");
+  }
+  return Status::Ok();
+}
+
 [[nodiscard]] Status BuildRowMapping(const MiniBlockMeta& meta,
                                      const uint8_t* raw_data, size_t raw_size,
                                      const SelectionVector* optional_sel,
@@ -794,6 +843,11 @@ struct RowMapping {
   if (null_count > row_count) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PAX decode: Mini-Block null_count > row_count");
+  }
+
+  if (Status st = ValidateSelectionBounds(row_count, optional_sel, sel_count);
+      !st.ok()) {
+    return st;
   }
 
   const uint32_t non_null_count = row_count - null_count;
@@ -1453,7 +1507,9 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
 
   switch (chosen) {
     case PaxEncoding::PLAIN:
-      EncodePlainValues(slice, non_null_rows, &raw);
+      if (Status st = EncodePlainValues(slice, non_null_rows, &raw); !st.ok()) {
+        return st;
+      }
       break;
 
     case PaxEncoding::RLE: {
@@ -1461,14 +1517,20 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
       for (uint32_t len : rle_run_lens) {
         binary_codec::AppendU32Le(&raw, len);
       }
-      EncodePlainValues(slice, rle_val_rows, &raw);
+      if (Status st = EncodePlainValues(slice, rle_val_rows, &raw); !st.ok()) {
+        return st;
+      }
       break;
     }
 
     case PaxEncoding::DICTIONARY: {
       binary_codec::AppendU32Le(
           &raw, static_cast<uint32_t>(dict_cand.dict_local_indices.size()));
-      EncodePlainValues(slice, dict_cand.dict_local_indices, &raw);
+      if (Status st = EncodePlainValues(slice, dict_cand.dict_local_indices,
+                                        &raw);
+          !st.ok()) {
+        return st;
+      }
       raw.push_back(static_cast<char>(dict_cand.code_bit_width));
       BitPackU64(dict_cand.codes, dict_cand.code_bit_width, &raw);
       break;
@@ -1500,9 +1562,11 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
     }
   }
 
-  if (raw.size() > std::numeric_limits<uint32_t>::max()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PAX encode: Mini-Block exceeds 4 GiB limit");
+  if (raw.size() > kMaxMiniBlockUncompressedBytes) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PAX encode: Mini-Block uncompressed payload {} bytes exceeds limit {}",
+        raw.size(), kMaxMiniBlockUncompressedBytes);
   }
 
   // Step 6: Conditional outer compression (< 95% threshold) and XXH3 checksum.
@@ -1536,6 +1600,18 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
   if (out_vec == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DecodePaxMiniBlockToVector: null output vector");
+  }
+  if (out_vec->type() != col_type) {
+    return Status::Errorf(
+        SqlState::DATATYPE_MISMATCH,
+        "DecodePaxMiniBlockToVector: output vector type {} != column type {}",
+        out_vec->type().Name(), col_type.Name());
+  }
+
+  if (Status st =
+          ValidateSelectionBounds(meta.row_count, optional_sel, sel_count);
+      !st.ok()) {
+    return st;
   }
 
   const uint32_t out_n = (optional_sel != nullptr) ? sel_count : meta.row_count;
@@ -1640,7 +1716,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       }
       const uint32_t num_runs = binary_codec::DecodeU32Le(payload);
       const size_t lens_bytes = static_cast<size_t>(num_runs) * 4u;
-      if (num_runs == 0 || avail < 4u + lens_bytes) {
+      if (num_runs == 0 || num_runs > non_null_count ||
+          avail < 4u + lens_bytes) {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "PAX decode: invalid or truncated RLE run lengths");
       }
@@ -2034,10 +2111,6 @@ ZoneMapPruneResult EvaluateZoneMapPruning(
       continue;
     }
 
-    if (!rf.encoded_min_key.has_value() && !rf.encoded_max_key.has_value()) {
-      continue;
-    }
-
     const ColumnZoneMap* zm_ptr = nullptr;
     ColumnZoneMap synth_zm;
 
@@ -2058,8 +2131,14 @@ ZoneMapPruneResult EvaluateZoneMapPruning(
       continue;
     }
 
+    // Inner/semi Runtime Filters only match non-NULL keys, so an all-NULL
+    // RowGroup can always be pruned regardless of min/max key bounds.
     if (!zm_ptr->has_non_null) {
       return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+    }
+
+    if (!rf.encoded_min_key.has_value() && !rf.encoded_max_key.has_value()) {
+      continue;
     }
 
     if (zm_ptr->has_zone_map) {

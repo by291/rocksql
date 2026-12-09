@@ -34,6 +34,11 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// Early RowGroup flush threshold (`128 MiB`) for any single column's buffered
+// variable-length payload so wide rows never produce an individual Mini-Block
+// exceeding the reader's `256 MiB` decompression safety cap.
+constexpr size_t kEarlyFlushVarlenBytes = 128u * 1024u * 1024u;
+
 [[nodiscard]] Status FsyncFd(int fd, std::string_view label) {
   while (::fsync(fd) != 0) {
     if (errno == EINTR) {
@@ -117,7 +122,7 @@ uint64_t PaxSegmentWriter::ColumnBuffer::EstimatedBytes() const noexcept {
   bytes += intervals.size() * sizeof(PgInterval);
   bytes += uuids.size() * sizeof(PgUuid);
   bytes += varlen_bytes.size();
-  bytes += varlen_offsets.size() * sizeof(uint32_t);
+  bytes += varlen_offsets.size() * sizeof(uint64_t);
   bytes += zone_map.min_encoded_key.size() + zone_map.max_encoded_key.size();
   return bytes;
 }
@@ -215,6 +220,10 @@ Status PaxSegmentWriter::Open() {
                           std::strerror(errno));
   }
 
+  // Mark opened immediately after creating the staging file so any error while
+  // writing the header cleanly unlinks `staging_path_` inside `Abort()`.
+  opened_ = true;
+
   // Write 8-byte file header: `"RSPX"` | version (u16 LE) | flags (u16 LE).
   std::string header;
   header.reserve(kPaxHeaderBytes);
@@ -228,7 +237,6 @@ Status PaxSegmentWriter::Open() {
   }
 
   InitColumnBuffers();
-  opened_ = true;
   return Status::Ok();
 }
 
@@ -261,6 +269,15 @@ void PaxSegmentWriter::UpdateZoneMapNonNull(ColumnBuffer* buf,
   }
 
   zm.has_non_null = true;
+}
+
+bool PaxSegmentWriter::ShouldFlushRowGroupEarly() const noexcept {
+  for (const ColumnBuffer& buf : col_buffers_) {
+    if (buf.varlen_bytes.size() >= kEarlyFlushVarlenBytes) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void PaxSegmentWriter::SyncTrackedMemory() noexcept {
@@ -305,6 +322,11 @@ Status PaxSegmentWriter::WriteAll(const void* data, size_t len) {
                             "PAX writer: write failed on {}: {}", staging_path_,
                             std::strerror(errno));
     }
+    if (n == 0) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "PAX writer: short write (0 bytes) on {}",
+                            staging_path_);
+    }
     ptr += n;
     remaining -= static_cast<size_t>(n);
     current_offset_ += static_cast<uint64_t>(n);
@@ -347,7 +369,7 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
     pk_buf.valid.push_back(1);
     pk_buf.varlen_bytes.append(pk_bytes.data(), pk_bytes.size());
     pk_buf.varlen_offsets.push_back(
-        static_cast<uint32_t>(pk_buf.varlen_bytes.size()));
+        static_cast<uint64_t>(pk_buf.varlen_bytes.size()));
     UpdateZoneMapNonNull(&pk_buf, pk_bytes);
   }
 
@@ -402,7 +424,7 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
         case TypeId::ARRAY:
         case TypeId::STRUCT:
           buf.varlen_offsets.push_back(
-              static_cast<uint32_t>(buf.varlen_bytes.size()));
+              static_cast<uint64_t>(buf.varlen_bytes.size()));
           break;
         default:
           return Status::Error(SqlState::INTERNAL_ERROR,
@@ -454,28 +476,28 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
         const std::string& s = v.GetText();
         buf.varlen_bytes.append(s.data(), s.size());
         buf.varlen_offsets.push_back(
-            static_cast<uint32_t>(buf.varlen_bytes.size()));
+            static_cast<uint64_t>(buf.varlen_bytes.size()));
         break;
       }
       case TypeId::BYTEA: {
         const std::string& s = v.GetBytea();
         buf.varlen_bytes.append(s.data(), s.size());
         buf.varlen_offsets.push_back(
-            static_cast<uint32_t>(buf.varlen_bytes.size()));
+            static_cast<uint64_t>(buf.varlen_bytes.size()));
         break;
       }
       case TypeId::JSONB: {
         const std::string& s = v.GetJsonb();
         buf.varlen_bytes.append(s.data(), s.size());
         buf.varlen_offsets.push_back(
-            static_cast<uint32_t>(buf.varlen_bytes.size()));
+            static_cast<uint64_t>(buf.varlen_bytes.size()));
         break;
       }
       case TypeId::ARRAY:
       case TypeId::STRUCT: {
         EncodeCompositeCell(v, &buf.varlen_bytes);
         buf.varlen_offsets.push_back(
-            static_cast<uint32_t>(buf.varlen_bytes.size()));
+            static_cast<uint64_t>(buf.varlen_bytes.size()));
         break;
       }
       default:
@@ -495,7 +517,8 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
   ++buffered_rows_;
   SyncTrackedMemory();
 
-  if (buffered_rows_ >= options_.row_group_target_rows) {
+  if (buffered_rows_ >= options_.row_group_target_rows ||
+      ShouldFlushRowGroupEarly()) {
     return FlushRowGroup();
   }
 
@@ -745,7 +768,8 @@ Status PaxSegmentWriter::AppendBatch(
     row += take;
     SyncTrackedMemory();
 
-    if (buffered_rows_ >= options_.row_group_target_rows) {
+    if (buffered_rows_ >= options_.row_group_target_rows ||
+        ShouldFlushRowGroupEarly()) {
       if (Status st = FlushRowGroup(); !st.ok()) {
         return st;
       }

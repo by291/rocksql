@@ -103,7 +103,7 @@ class PaxSegmentWriter {
     std::vector<PgUuid> uuids;
 
     std::string varlen_bytes;
-    std::vector<uint32_t> varlen_offsets;
+    std::vector<uint64_t> varlen_offsets;
 
     // Incremental RowGroup ZoneMap state.
     ColumnZoneMap zone_map;
@@ -114,6 +114,7 @@ class PaxSegmentWriter {
 
   void InitColumnBuffers();
   void UpdateZoneMapNonNull(ColumnBuffer* buf, std::string_view encoded_key);
+  [[nodiscard]] bool ShouldFlushRowGroupEarly() const noexcept;
   void SyncTrackedMemory() noexcept;
   void ReleaseTrackedMemory() noexcept;
   [[nodiscard]] Status WriteAll(const void* data, size_t len);
