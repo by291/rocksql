@@ -3148,3 +3148,128 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
   }
   std::filesystem::remove_all(tmp);
 }
+
+TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
+  const auto tmp = FreshTestDir("catalog_deferred_drop_columnar_only");
+  uint64_t retired_rid = 0;
+  uint64_t disable_commit_ts = 0;
+  uint64_t dropped_drop_id = 0;
+
+  // 1. Create a table with a READY columnar replica, then disable it via
+  //    `StageTableMutationInTxn` (`replica_only = true`, empty KV ranges,
+  //    non-empty `retired_columnar_replica_ids`). Verify it persists to
+  //    `cf_sys["gc_drop:<id>"]` without reclaiming before `disable_commit_ts`.
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get());
+    auto cat = Catalog::Load(eng.get()).value();
+
+    std::shared_ptr<const TableCatalogEntry> tbl;
+    {
+      auto txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      auto res = cat->CreateTableInTxn(
+          CreateTableRequest{
+              "public",
+              "t_col_drop",
+              {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}},
+              {"id"},
+          },
+          txn.get());
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      tbl = std::move(res).value();
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+    }
+
+    retired_rid = cat->AllocateColumnarReplicaId().value();
+    {
+      auto txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      auto cur = cat->GetTableById(tbl->table_id, {txn.get()}).value();
+      auto upd = std::make_shared<TableCatalogEntry>(*cur);
+      upd->columnar_replica = ColumnarReplicaSpec{
+          .replica_id = retired_rid,
+          .state = ColumnarReplicaState::READY,
+      };
+      TableOverlayMutationFlags flags;
+      flags.replica_only = true;
+      ASSERT_TRUE(cat->StageTableMutationInTxn(txn.get(), upd, flags).ok());
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+    }
+
+    // Disable columnar replica -> columnar-only deferred drop (0 KV ranges).
+    {
+      auto txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      auto cur = cat->GetTableById(tbl->table_id, {txn.get()}).value();
+      auto upd = std::make_shared<TableCatalogEntry>(*cur);
+      upd->columnar_replica.reset();
+      TableOverlayMutationFlags flags;
+      flags.replica_only = true;
+      flags.retired_columnar_replica_ids = {retired_rid};
+      ASSERT_TRUE(cat->StageTableMutationInTxn(txn.get(), upd, flags).ok());
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+      disable_commit_ts = mgr.CurrentTimestamp();
+    }
+
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
+    EXPECT_FALSE(cat->HasReclaimableDeferredDrops(disable_commit_ts - 1));
+    EXPECT_TRUE(cat->HasReclaimableDeferredDrops(disable_commit_ts));
+
+    // Confirm persisted `gc_drop:*` record exists in `cf_sys` and capture its
+    // `drop_id` for crash-order verification after restart.
+    auto sys_it = eng->NewSysPrefixIterator(Catalog::kGcDropKeyPrefix);
+    sys_it->Seek(Catalog::kGcDropKeyPrefix);
+    ASSERT_TRUE(sys_it->Valid());
+    auto decoded = catalog_detail::DeserializeDeferredDropProto(sys_it->Value());
+    ASSERT_TRUE(decoded.ok()) << decoded.status().message();
+    EXPECT_TRUE(decoded.value().data_delete_ranges.empty());
+    EXPECT_EQ(decoded.value().columnar_replica_ids,
+              (std::vector<uint64_t>{retired_rid}));
+    dropped_drop_id = decoded.value().drop_id;
+  }
+
+  // 2. Reopen across simulated restart:
+  //    - Pending columnar-only drop survives restart.
+  //    - `AllocateColumnarReplicaId()` stays strictly above `retired_rid`.
+  //    - `ReclaimDeferredDrops` deletes `cf_sys["gc_drop:<id>"]` BEFORE
+  //      invoking `columnar_drop_cb_`, and does NOT bump `ddl_delete_gen()`.
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get()).value();
+
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
+    EXPECT_EQ(eng->ddl_delete_gen(), 0u);
+
+    const uint64_t next_rid = cat->AllocateColumnarReplicaId().value();
+    EXPECT_GT(next_rid, retired_rid);
+
+    std::vector<uint64_t> callback_rids;
+    bool sys_deleted_before_cb = false;
+    cat->SetColumnarDropCallback([&](uint64_t rid) {
+      callback_rids.push_back(rid);
+      auto check = eng->GetSys(Catalog::GcDropMetaKey(dropped_drop_id));
+      ASSERT_TRUE(check.ok());
+      sys_deleted_before_cb = !check.value().has_value();
+    });
+
+    // Watermark below `disable_commit_ts`: must not reclaim yet.
+    auto early = cat->ReclaimDeferredDrops(disable_commit_ts - 1);
+    ASSERT_TRUE(early.ok());
+    EXPECT_EQ(early.value().reclaimed_entries, 0u);
+    EXPECT_TRUE(callback_rids.empty());
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
+
+    // Watermark at `disable_commit_ts`: reclaims atomically, invokes callback
+    // strictly after `cf_sys` deletion, and leaves `ddl_delete_gen()` at 0.
+    auto reclaimed = cat->ReclaimDeferredDrops(disable_commit_ts);
+    ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
+    EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
+    EXPECT_TRUE(reclaimed.value().ranges.empty());
+    EXPECT_EQ(reclaimed.value().columnar_replica_ids,
+              (std::vector<uint64_t>{retired_rid}));
+    EXPECT_EQ(callback_rids, (std::vector<uint64_t>{retired_rid}));
+    EXPECT_TRUE(sys_deleted_before_cb);
+    EXPECT_EQ(eng->ddl_delete_gen(), 0u);
+    EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}

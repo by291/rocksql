@@ -26,6 +26,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <utility>
@@ -65,25 +67,37 @@ class DeferredDropQueue {
     return next_drop_id_.fetch_add(1, std::memory_order_relaxed);
   }
 
-  // Serializes a `DeferredDropEntry` with `drop_ts` and `ranges` into `batch`
-  // (`cf_sys["gc_drop:<id>"]`) without mutating in-memory `pending_drops_`
-  // until `OnCommitted()` is called after WAL persistence succeeds.
+  // Serializes a `DeferredDropEntry` with `drop_ts`, `ranges`, and optional
+  // `columnar_replica_ids` into `batch` (`cf_sys["gc_drop:<id>"]`) without
+  // mutating in-memory `pending_drops_` until `OnCommitted()` is called after
+  // WAL persistence succeeds.
   [[nodiscard]] Status StageDeferredDrop(
       uint64_t drop_ts,
       std::vector<std::pair<std::string, std::string>> ranges,
-      StorageWriteBatch* batch, DeferredDropEntry* staged_out);
+      StorageWriteBatch* batch, DeferredDropEntry* staged_out,
+      std::vector<uint64_t> columnar_replica_ids = {});
 
   // Publishes a durably committed `DeferredDropEntry` into `pending_drops_`
   // strictly AFTER the commit `WriteBatch` succeeds.
   void OnCommitted(DeferredDropEntry entry);
 
+  // Installs the post-commit callback invoked for each reclaimed
+  // `columnar_replica_id` strictly AFTER the `DeleteSys("gc_drop:<id>")`
+  // `WriteBatch` commits (crash-safe directory reclamation).
+  void SetColumnarDropCallback(std::function<void(uint64_t)> cb);
+
   // Reclaims all queued deferred drops with `drop_ts <= safe_gc_ts`.
   // Snapshots eligible entries under shared `mu_`, releases `mu_` BEFORE
   // issuing one atomic `WriteBatch` (`DeleteRangeUdt` + `DeleteSys`), calls
-  // `engine_->NotifyDataRangeDeleted()`, then erases reclaimed IDs under
-  // unique `mu_`. Returns the reclaimed entry count together with all
-  // committed half-open `[start, end)` key ranges.
+  // `engine_->NotifyDataRangeDeleted()` strictly when KV ranges were deleted,
+  // erases reclaimed IDs under unique `mu_`, and invokes `columnar_drop_cb_`
+  // strictly AFTER the `WriteBatch` commits.
   [[nodiscard]] Result<ReclaimedDropResult> Reclaim(uint64_t safe_gc_ts);
+
+  // Returns the maximum `columnar_replica_id` across all currently queued
+  // deferred drops (`0` if none). Used by `CatalogStore::LoadFromDisk()` to
+  // guarantee monotonic replica ID allocation across restarts.
+  [[nodiscard]] uint64_t MaxColumnarReplicaId() const;
 
   // Returns the number of queued deferred drops in memory.
   [[nodiscard]] size_t PendingCount() const;
@@ -97,6 +111,11 @@ class DeferredDropQueue {
   mutable std::shared_mutex mu_;
   ankerl::unordered_dense::map<uint64_t, DeferredDropEntry> pending_drops_;
   std::atomic<uint64_t> next_drop_id_{1};
+
+  // Leaf mutex guarding callback installation/copy; never held across callback
+  // invocation or nested inside `mu_`.
+  mutable std::mutex callback_mu_;
+  std::function<void(uint64_t)> columnar_drop_cb_;
 };
 
 }  // namespace rocksql

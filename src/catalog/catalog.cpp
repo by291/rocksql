@@ -182,6 +182,10 @@ std::string Catalog::GcDropMetaKey(uint64_t drop_id) {
   return DeferredDropQueue::GcDropKey(drop_id);
 }
 
+void Catalog::SetColumnarDropCallback(std::function<void(uint64_t)> cb) {
+  drop_queue_->SetColumnarDropCallback(std::move(cb));
+}
+
 Result<ReclaimedDropResult> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
   return drop_queue_->Reclaim(safe_gc_ts);
 }

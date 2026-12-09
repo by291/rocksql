@@ -1498,7 +1498,8 @@ Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
 // =============================================================================
 
 Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
-  if (entry.drop_id == 0 || entry.data_delete_ranges.empty()) {
+  if (entry.drop_id == 0 || (entry.data_delete_ranges.empty() &&
+                             entry.columnar_replica_ids.empty())) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog: invalid DeferredDropEntry for Protobuf serialization");
@@ -1517,6 +1518,15 @@ Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
     pb::KeyRangePb* r_pb = doc.add_ranges();
     r_pb->set_start(start);
     r_pb->set_end(end);
+  }
+
+  for (uint64_t rid : entry.columnar_replica_ids) {
+    if (rid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: zero columnar_replica_id in DeferredDropEntry");
+    }
+    doc.add_columnar_replica_ids(rid);
   }
 
   return SerializeProtoStrict(doc, "DeferredDropEntry");
@@ -1541,16 +1551,19 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
         SqlState::INTERNAL_ERROR,
         "Catalog: drop_id mismatch in Protobuf DeferredDropEntry");
   }
-  if (doc.ranges_size() == 0) {
+  if (doc.ranges_size() == 0 && doc.columnar_replica_ids_size() == 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog: empty ranges in Protobuf DeferredDropEntry");
+        "Catalog: empty ranges and columnar_replica_ids in Protobuf "
+        "DeferredDropEntry");
   }
 
   DeferredDropEntry entry;
   entry.drop_id = doc.drop_id();
   entry.drop_ts = doc.drop_ts();
   entry.data_delete_ranges.reserve(static_cast<size_t>(doc.ranges_size()));
+  entry.columnar_replica_ids.reserve(
+      static_cast<size_t>(doc.columnar_replica_ids_size()));
 
   for (const pb::KeyRangePb& r_pb : doc.ranges()) {
     if (r_pb.start().empty() || r_pb.end().empty() ||
@@ -1560,6 +1573,15 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
           "Catalog: invalid [start, end) range in Protobuf DeferredDropEntry");
     }
     entry.data_delete_ranges.emplace_back(r_pb.start(), r_pb.end());
+  }
+
+  for (uint64_t rid : doc.columnar_replica_ids()) {
+    if (rid == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: zero columnar_replica_id in Protobuf DeferredDropEntry");
+    }
+    entry.columnar_replica_ids.push_back(rid);
   }
 
   return entry;

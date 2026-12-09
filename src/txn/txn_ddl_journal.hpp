@@ -53,11 +53,12 @@ namespace rocksql {
 
 class TxnDdlJournal {
  public:
-  // Deferred `cf_data` / `cf_index` key ranges to persist into
-  // `cf_sys["gc_drop:<id>"]` at transaction commit.
+  // Deferred `cf_data` / `cf_index` key ranges and/or retired columnar replica
+  // IDs to persist into `cf_sys["gc_drop:<id>"]` at transaction commit.
   struct DeferredDropOp {
     std::vector<std::pair<std::string, std::string>> ranges;
     uint32_t dropped_committed_table_id = 0;
+    std::vector<uint64_t> columnar_replica_ids;
   };
 
   // Prefix filter marking a table (`is_index == false`) or single secondary
@@ -113,12 +114,24 @@ class TxnDdlJournal {
 
   void RecordDeferredDrop(
       std::vector<std::pair<std::string, std::string>> ranges,
-      uint32_t dropped_committed_table_id = 0) {
-    if (ranges.empty() && dropped_committed_table_id == 0) {
+      uint32_t dropped_committed_table_id = 0,
+      std::vector<uint64_t> columnar_replica_ids = {}) {
+    if (ranges.empty() && dropped_committed_table_id == 0 &&
+        columnar_replica_ids.empty()) {
       return;
     }
-    deferred_drops_.push_back(
-        DeferredDropOp{std::move(ranges), dropped_committed_table_id});
+    deferred_drops_.push_back(DeferredDropOp{
+        std::move(ranges),
+        dropped_committed_table_id,
+        std::move(columnar_replica_ids),
+    });
+  }
+
+  void RecordDeferredColumnarDrop(uint64_t replica_id) {
+    if (replica_id == 0) {
+      return;
+    }
+    RecordDeferredDrop({}, /*dropped_committed_table_id=*/0, {replica_id});
   }
 
   void RecordDroppedTableDataPrefix(uint32_t table_id) {

@@ -211,6 +211,12 @@ struct TableOverlayMutationFlags {
   // untouched so concurrent `REPEATABLE READ` / `SERIALIZABLE` OLTP writers do
   // not abort with `40001` and table statistics remain visible.
   bool replica_only = false;
+
+  // Committed columnar replica IDs retired by this table mutation (e.g.,
+  // disabling a replica or replacing it on full-table rewrite), staged into
+  // `DeferredDropQueue` at commit so their on-disk directories are unlinked
+  // strictly after all older snapshots complete.
+  std::vector<uint64_t> retired_columnar_replica_ids;
 };
 
 // Describes one key column inside an index's ordered key definition.
@@ -982,18 +988,20 @@ struct DeferredDropEntry {
   uint64_t drop_id = 0;
   uint64_t drop_ts = 0;
   std::vector<std::pair<std::string, std::string>> data_delete_ranges;
+  std::vector<uint64_t> columnar_replica_ids;
 
   bool operator==(const DeferredDropEntry&) const = default;
 };
 
 // Result returned by `DeferredDropQueue::Reclaim` and
-// `Catalog::ReclaimDeferredDrops`, capturing both the count of reclaimed
-// deferred-drop records and all half-open `[start, end)` key ranges committed
-// via `DeleteRangeUdt` so background GC can target compaction solely at
-// dropped key ranges.
+// `Catalog::ReclaimDeferredDrops`, capturing the count of reclaimed
+// deferred-drop records, all half-open `[start, end)` key ranges committed
+// via `DeleteRangeUdt`, and all reclaimed columnar replica IDs whose directory
+// cleanup callbacks ran post-commit.
 struct ReclaimedDropResult {
   size_t reclaimed_entries = 0;
   std::vector<std::pair<std::string, std::string>> ranges;
+  std::vector<uint64_t> columnar_replica_ids;
 
   bool operator==(const ReclaimedDropResult&) const = default;
 };

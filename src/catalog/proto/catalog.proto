@@ -395,10 +395,12 @@ message KeyRangePb {
 }
 
 // Deferred physical drop queue entry (`cf_sys` key `gc_drop:<drop_id>`).
-// Background GC calls `DeleteRange` on `ranges` once all active MVCC snapshots
-// have advanced strictly past `drop_ts`.
+// Background GC calls `DeleteRange` on `ranges` and invokes the columnar drop
+// callback for `columnar_replica_ids` once all active MVCC snapshots have
+// advanced strictly past `drop_ts`.
 message DeferredDropEntryPb {
   uint64 drop_id = 1;
   uint64 drop_ts = 2;
   repeated KeyRangePb ranges = 3;
+  repeated uint64 columnar_replica_ids = 4;
 }

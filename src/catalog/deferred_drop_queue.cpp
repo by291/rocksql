@@ -78,16 +78,23 @@ Status DeferredDropQueue::LoadFromDisk() {
     return st;
   }
 
-  const bool has_pending = !loaded.empty();
+  bool has_range_drops = false;
+  for (const auto& [drop_id, entry] : loaded) {
+    (void)drop_id;
+    if (!entry.data_delete_ranges.empty()) {
+      has_range_drops = true;
+      break;
+    }
+  }
   {
     std::unique_lock<std::shared_mutex> lock(mu_);
     pending_drops_ = std::move(loaded);
     next_drop_id_.store(max_drop_id + 1, std::memory_order_release);
   }
 
-  if (has_pending) {
-    // Wake background GC on startup so any drops persisted before a crash
-    // reclaim promptly once `safe_gc_ts >= drop_ts`.
+  if (has_range_drops) {
+    // Wake background GC on startup so any KV range drops persisted before a
+    // crash reclaim promptly once `safe_gc_ts >= drop_ts`.
     engine_->NotifyDataRangeDeleted();
   }
 
@@ -96,7 +103,8 @@ Status DeferredDropQueue::LoadFromDisk() {
 
 Status DeferredDropQueue::StageDeferredDrop(
     uint64_t drop_ts, std::vector<std::pair<std::string, std::string>> ranges,
-    StorageWriteBatch* batch, DeferredDropEntry* staged_out) {
+    StorageWriteBatch* batch, DeferredDropEntry* staged_out,
+    std::vector<uint64_t> columnar_replica_ids) {
   if (batch == nullptr || staged_out == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeferredDropQueue::StageDeferredDrop null argument");
@@ -106,6 +114,7 @@ Status DeferredDropQueue::StageDeferredDrop(
   entry.drop_id = AllocateDropId();
   entry.drop_ts = drop_ts;
   entry.data_delete_ranges = std::move(ranges);
+  entry.columnar_replica_ids = std::move(columnar_replica_ids);
 
   auto encoded = catalog_detail::SerializeDeferredDropProto(entry);
   if (!encoded.ok()) {
@@ -120,6 +129,12 @@ Status DeferredDropQueue::StageDeferredDrop(
 void DeferredDropQueue::OnCommitted(DeferredDropEntry entry) {
   std::unique_lock<std::shared_mutex> lock(mu_);
   pending_drops_.emplace(entry.drop_id, std::move(entry));
+}
+
+void DeferredDropQueue::SetColumnarDropCallback(
+    std::function<void(uint64_t)> cb) {
+  std::lock_guard<std::mutex> lock(callback_mu_);
+  columnar_drop_cb_ = std::move(cb);
 }
 
 Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
@@ -148,16 +163,21 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
 
   // Phase 2: Release `mu_` strictly BEFORE issuing RocksDB `WriteBatch` I/O so
   // concurrent readers and unrelated DDL commits never stall. Putting UDT
-  // `DeleteRangeUdt` and `DeleteSys("gc_drop:<id>")` in ONE atomic batch
-  // guarantees crash atomicity across WAL recovery.
+  // `DeleteRangeUdt` (when present) and `DeleteSys("gc_drop:<id>")` in ONE
+  // atomic batch guarantees crash atomicity across WAL recovery; columnar
+  // directory unlinking runs strictly AFTER the batch commits.
   const uint64_t delete_ts = std::max(safe_gc_ts, engine_->FullHistoryTsLow());
 
   std::vector<std::pair<std::string, std::string>> reclaimed_ranges;
+  std::vector<uint64_t> reclaimed_columnar_ids;
   StorageWriteBatch batch = engine_->NewWriteBatch();
   for (DeferredDropEntry& entry : eligible) {
     for (auto& [start, end] : entry.data_delete_ranges) {
       batch.DeleteRangeUdt(start, end, delete_ts);
       reclaimed_ranges.emplace_back(std::move(start), std::move(end));
+    }
+    for (uint64_t rid : entry.columnar_replica_ids) {
+      reclaimed_columnar_ids.push_back(rid);
     }
     batch.DeleteSys(GcDropKey(entry.drop_id));
   }
@@ -166,9 +186,12 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
     return st;
   }
 
-  // Signal `RocksEngine::ddl_delete_gen_` ONLY once physical `DeleteRange`
-  // tombstones have actually entered `cf_data` / `cf_index`.
-  engine_->NotifyDataRangeDeleted();
+  // Signal `RocksEngine::ddl_delete_gen_` ONLY when physical `DeleteRange`
+  // tombstones actually entered `cf_data` / `cf_index` (skipping columnar-only
+  // drops so background GC does not trigger redundant KV compactions).
+  if (!reclaimed_ranges.empty()) {
+    engine_->NotifyDataRangeDeleted();
+  }
 
   // Phase 3: Remove reclaimed entries from `pending_drops_` after durable write.
   {
@@ -178,10 +201,38 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
     }
   }
 
+  // Phase 4: Invoke the columnar directory drop callback strictly AFTER the
+  // `DeleteSys("gc_drop:<id>")` WriteBatch committed and with zero locks held.
+  if (!reclaimed_columnar_ids.empty()) {
+    std::function<void(uint64_t)> cb;
+    {
+      std::lock_guard<std::mutex> lock(callback_mu_);
+      cb = columnar_drop_cb_;
+    }
+    if (cb) {
+      for (uint64_t rid : reclaimed_columnar_ids) {
+        cb(rid);
+      }
+    }
+  }
+
   ReclaimedDropResult result;
   result.reclaimed_entries = eligible.size();
   result.ranges = std::move(reclaimed_ranges);
+  result.columnar_replica_ids = std::move(reclaimed_columnar_ids);
   return result;
+}
+
+uint64_t DeferredDropQueue::MaxColumnarReplicaId() const {
+  std::shared_lock<std::shared_mutex> lock(mu_);
+  uint64_t max_rid = 0;
+  for (const auto& [drop_id, entry] : pending_drops_) {
+    (void)drop_id;
+    for (uint64_t rid : entry.columnar_replica_ids) {
+      max_rid = std::max(max_rid, rid);
+    }
+  }
+  return max_rid;
 }
 
 size_t DeferredDropQueue::PendingCount() const {

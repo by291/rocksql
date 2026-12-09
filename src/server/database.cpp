@@ -650,12 +650,13 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   }
 
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
-  const uint64_t safe_gc_ts = txn_manager_->OldestActiveReadTs();
+  const uint64_t oldest_active_read_ts = txn_manager_->OldestActiveReadTs();
+  const uint64_t safe_gc_ts = oldest_active_read_ts;
 
   // Reclaim obsolete historical catalog snapshots once all older active
   // readers have completed (lock-free no-op when idle history size == 1).
   if (catalog_ != nullptr) {
-    catalog_->PruneSnapshotHistory(safe_gc_ts);
+    catalog_->PruneSnapshotHistory(oldest_active_read_ts);
   }
   // `acquire` load pairs with `release` increments in
   // `RocksEngine::NotifyDataRangeDeleted()` after DDL / deferred-drop
@@ -671,7 +672,7 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   //      `commit_ts > safe_gc_ts` cannot be reclaimed yet).
   // Explicit `VACUUM` (`trigger != "background"`) always runs unconditionally.
   const bool has_reclaimable_drops =
-      catalog_->HasReclaimableDeferredDrops(safe_gc_ts);
+      catalog_->HasReclaimableDeferredDrops(oldest_active_read_ts);
   const bool safe_ts_advanced = (safe_gc_ts > last_gc_safe_ts_);
   const bool ddl_changed =
       (current_ddl_gen > last_gc_ddl_gen_) || has_reclaimable_drops;
@@ -688,11 +689,13 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
 
   const auto t0 = std::chrono::steady_clock::now();
 
-  // Reclaim eligible persistent deferred drops (`drop_ts <= safe_gc_ts`)
-  // strictly BEFORE advancing the watermark / compacting so newly emitted
-  // `DeleteRange` tombstones are purged in the same sweep (targeted range
-  // compaction in background mode, full compaction in explicit `VACUUM`).
-  auto drop_reclaim_res = catalog_->ReclaimDeferredDrops(safe_gc_ts);
+  // Reclaim eligible persistent deferred drops (`drop_ts <=
+  // oldest_active_read_ts`) strictly BEFORE advancing the watermark /
+  // compacting so newly emitted `DeleteRange` tombstones are purged in the
+  // same sweep and retired columnar replica directories reclaim strictly from
+  // `oldest_active_read_ts`.
+  auto drop_reclaim_res =
+      catalog_->ReclaimDeferredDrops(oldest_active_read_ts);
   if (!drop_reclaim_res.ok()) {
     const double fail_ms =
         std::chrono::duration<double, std::milli>(
@@ -701,7 +704,7 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
     spdlog::warn(
         "deferred_drop_reclaim_failed trigger={} safe_gc_ts={} "
         "elapsed_ms={:.2f} sqlstate={} msg=\"{}\"",
-        trigger, safe_gc_ts, fail_ms,
+        trigger, oldest_active_read_ts, fail_ms,
         SqlStateCode(drop_reclaim_res.status().sql_state()),
         drop_reclaim_res.status().message());
     return drop_reclaim_res.status();
@@ -719,7 +722,7 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // `safe_gc_ts` so tombstones and deferred-drop `DeleteRange`s written at
   // `ts == safe_gc_ts` are eligible for reclamation immediately.
   const uint64_t gc_ts_low = txn_manager_->TryAdvanceIdleWatermarkForGc(
-      safe_gc_ts, /*force_bump=*/reclaimed_drops > 0);
+      safe_gc_ts, /*force_bump=*/!reclaim.ranges.empty());
 
   // Two-mode smart GC:
   //   - `"background"`: advance `full_history_ts_low` ONLY (organic rate-

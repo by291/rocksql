@@ -1392,9 +1392,11 @@ Status CatalogStore::LoadFromDisk() {
     return st;
   }
 
-  // Initialize monotonic columnar replica ID allocator strictly above both
-  // the persisted `cf_sys["next_columnar_replica_id"]` watermark and the max
-  // `replica_id` across all loaded tables.
+  // Initialize monotonic columnar replica ID allocator strictly above the
+  // persisted `cf_sys["next_columnar_replica_id"]` watermark AND the max
+  // `replica_id` across both live tables and pending deferred drops.
+  max_replica_id =
+      std::max(max_replica_id, drop_queue_->MaxColumnarReplicaId());
   uint64_t persisted_next_replica_id = 1;
   auto rep_id_res = engine_->GetSys(kNextColumnarReplicaIdKey);
   if (!rep_id_res.ok()) {
@@ -2255,6 +2257,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
   uint32_t dropped_committed_tid = 0;
   uint32_t committed_sid = 0;
+  std::vector<uint64_t> deferred_columnar_ids;
   if (const auto cit = committed->tables_by_id.find(tid);
       cit != committed->tables_by_id.end() && cit->second != nullptr) {
     dropped_committed_tid = tid;
@@ -2264,6 +2267,11 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
             &deferred_ranges);
         !st.ok()) {
       return st;
+    }
+    if (cit->second->columnar_replica.has_value() &&
+        cit->second->columnar_replica->replica_id != 0) {
+      deferred_columnar_ids.push_back(
+          cit->second->columnar_replica->replica_id);
     }
   }
 
@@ -2289,7 +2297,8 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   }
   if (dropped_committed_tid != 0) {
     txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
-                                          dropped_committed_tid);
+                                          dropped_committed_tid,
+                                          std::move(deferred_columnar_ids));
   }
   return Status::Ok();
 }
@@ -3078,8 +3087,16 @@ Status CatalogStore::StageTableMutationInTxn(
       txn->ddl_journal().RecordDroppedIndexDataPrefix(committed_sid, old_iid);
     }
   }
-  if (!deferred_ranges.empty()) {
-    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges));
+  std::vector<uint64_t> retired_columnar_ids;
+  for (uint64_t rid : flags.retired_columnar_replica_ids) {
+    if (rid != 0) {
+      retired_columnar_ids.push_back(rid);
+    }
+  }
+  if (!deferred_ranges.empty() || !retired_columnar_ids.empty()) {
+    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
+                                          /*dropped_committed_table_id=*/0,
+                                          std::move(retired_columnar_ids));
   }
   if (flags.clear_stats || flags.row_layout_rewritten) {
     txn->ddl_journal().RecordTableWriteEffect(tid, flags.clear_stats,
@@ -5275,19 +5292,27 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     }
   }
 
-  // Merge all deferred physical drop ranges from `ddl_journal`.
+  // Merge all deferred physical drop ranges and retired columnar replica IDs
+  // from `ddl_journal`.
   std::vector<std::pair<std::string, std::string>> merged_drop_ranges;
+  std::vector<uint64_t> merged_columnar_replica_ids;
   for (const TxnDdlJournal::DeferredDropOp& drop :
        ddl_journal.deferred_drops()) {
     for (const auto& r : drop.ranges) {
       merged_drop_ranges.push_back(r);
     }
+    for (uint64_t rid : drop.columnar_replica_ids) {
+      if (rid != 0) {
+        merged_columnar_replica_ids.push_back(rid);
+      }
+    }
   }
+  DeduplicateAndSort(merged_columnar_replica_ids);
 
   const bool has_surviving_ddl_writes =
       !final_meta_ops.empty() || !merged_drop_ranges.empty() ||
-      !table_effects.empty() || !surviving_rowid_hwms.empty() ||
-      !seq_ops.empty();
+      !merged_columnar_replica_ids.empty() || !table_effects.empty() ||
+      !surviving_rowid_hwms.empty() || !seq_ops.empty();
   *has_surviving_ddl_writes_out = has_surviving_ddl_writes;
 
   if (!has_surviving_ddl_writes) {
@@ -5335,13 +5360,14 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     }
   }
 
-  // Stage deferred physical drop record in `cf_sys["gc_drop:<id>"]`.
+  // Stage deferred physical drop record in `cf_sys["gc_drop:<id>"]` whenever
+  // either KV key ranges OR retired columnar replica directories are dropped.
   std::optional<DeferredDropEntry> staged_drop;
-  if (!merged_drop_ranges.empty()) {
+  if (!merged_drop_ranges.empty() || !merged_columnar_replica_ids.empty()) {
     DeferredDropEntry drop_entry;
     if (Status st = drop_queue_->StageDeferredDrop(
             effective_commit_ts, std::move(merged_drop_ranges), batch,
-            &drop_entry);
+            &drop_entry, std::move(merged_columnar_replica_ids));
         !st.ok()) {
       return st;
     }
