@@ -92,6 +92,29 @@ struct SchedulerStatsSnapshot {
   bool auto_analyze_thread_running = false;
 };
 
+// Point-in-time row exposed by `pg_catalog.rocksql_columnar_replicas` for each
+// active per-table native PAX columnar replica.
+struct ColumnarReplicaTelemetryRow {
+  uint32_t table_id = 0;
+  std::string schema_name;
+  std::string table_name;
+  uint64_t replica_id = 0;
+  std::string state;
+  std::string compression;
+  uint32_t row_group_target_rows = 0;
+  uint64_t applied_ts = 0;
+  uint64_t visible_ts = 0;
+  uint64_t lag_ts = 0;
+  uint64_t segment_count = 0;
+  uint64_t row_group_count = 0;
+  uint64_t live_rows = 0;
+  uint64_t deleted_rows = 0;
+  uint64_t delta_rows = 0;
+  uint64_t compressed_bytes = 0;
+  uint64_t uncompressed_bytes = 0;
+  uint64_t compaction_count = 0;
+};
+
 // Non-owning observability provider registered on `Catalog` by `Database`.
 // Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
 // before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or

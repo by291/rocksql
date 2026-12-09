@@ -158,6 +158,7 @@ struct TableScanRequest {
 
   RootMemoryPool* memory_pool = nullptr;
   std::shared_ptr<QueryExecutionBudget> workload_budget;
+  const SessionActivity* activity = nullptr;
   const std::atomic<bool>* cancel_flag = nullptr;
 
   // Bounded catch-up wait for columnar replicas before falling back cleanly

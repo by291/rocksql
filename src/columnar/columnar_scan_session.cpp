@@ -1,0 +1,962 @@
+// =============================================================================
+// columnar/columnar_scan_session.cpp — Vectorized PAX Columnar TableScanSession
+// =============================================================================
+
+#include "columnar/columnar_scan_session.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <limits>
+#include <utility>
+
+#include "catalog/table_row_codec.hpp"
+#include "columnar/columnar_manager.hpp"
+#include "columnar/pax_codec.hpp"
+#include "common/session_activity.hpp"
+#include "storage/key_codec.hpp"
+#include "txn/txn.hpp"
+
+namespace rocksql {
+namespace {
+
+constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
+
+}  // namespace
+
+ColumnarScanSession::ColumnarScanSession(ColumnarManager* manager) noexcept
+    : manager_(manager) {}
+
+ColumnarScanSession::~ColumnarScanSession() noexcept { Close(); }
+
+Status ColumnarScanSession::Open(const TableScanRequest& req) {
+  Close();
+
+  if (req.table == nullptr || req.txn == nullptr) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "ColumnarScanSession::Open: table and txn must be non-null");
+  }
+
+  table_ = req.table;
+  read_ts_ = req.txn->read_ts();
+  max_batch_rows_ =
+      req.max_batch_rows > 0 ? req.max_batch_rows : kStandardVectorSize;
+  workload_budget_ = req.workload_budget;
+  activity_ = req.activity;
+  cancel_flag_ = req.cancel_flag;
+
+  projected_col_indices_ = req.projected_col_indices;
+  pushed_predicates_ = req.pushed_predicates;
+  pushed_rfs_ = req.pushed_rfs;
+
+  const uint32_t read_sid = table_->effective_storage_id();
+  const std::string table_prefix = KeyCodec::EncodeTablePrefix(read_sid);
+  const std::string table_prefix_end = KeyCodec::PrefixUpperBound(table_prefix);
+
+  // ---------------------------------------------------------------------------
+  // 1. Mandatory `SERIALIZABLE` SSI Predicate Lock Registration
+  // ---------------------------------------------------------------------------
+  // Must execute unconditionally BEFORE checking fallback or ZoneMap pruning so
+  // empty/pruned columnar scans still detect concurrent write-skew and phantom
+  // inserts under `SERIALIZABLE`.
+  req.txn->RecordStorageTableMapping(read_sid, table_->table_id);
+  if (Status ssi_st = req.txn->RecordSsiReadRange(table_prefix, table_prefix_end);
+      !ssi_st.ok()) {
+    return ssi_st;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Replica Lookup, Bounded Catch-Up & Zero-Drift Fallback
+  // ---------------------------------------------------------------------------
+  if (manager_ == nullptr || !table_->HasReadyColumnarReplica()) {
+    needs_row_store_fallback_ = true;
+    closed_telemetry_.fell_back_to_row_store = true;
+    opened_ = true;
+    return Status::Ok();
+  }
+
+  const uint64_t expected_replica_id = table_->columnar_replica->replica_id;
+  std::shared_ptr<ColumnarReplica> replica =
+      manager_->GetReplica(table_->table_id);
+  if (replica == nullptr || replica->replica_id() != expected_replica_id ||
+      replica->storage_id() != read_sid || !replica->IsReadyForScan()) {
+    needs_row_store_fallback_ = true;
+    closed_telemetry_.fell_back_to_row_store = true;
+    opened_ = true;
+    return Status::Ok();
+  }
+
+  if (replica->visible_ts() < read_ts_) {
+    auto wait_res = manager_->WaitForVisibleTs(
+        table_->table_id, expected_replica_id, read_ts_, req.catchup_timeout_ms,
+        activity_, cancel_flag_);
+    if (!wait_res.ok()) {
+      return wait_res.status();
+    }
+    if (!wait_res.value()) {
+      needs_row_store_fallback_ = true;
+      closed_telemetry_.fell_back_to_row_store = true;
+      opened_ = true;
+      return Status::Ok();
+    }
+  }
+
+  snapshot_ = replica->PinSnapshot();
+  if (snapshot_ == nullptr || snapshot_->replica_id != expected_replica_id ||
+      snapshot_->storage_id != read_sid || snapshot_->visible_ts < read_ts_ ||
+      !replica->IsReadyForScan()) {
+    snapshot_.reset();
+    needs_row_store_fallback_ = true;
+    closed_telemetry_.fell_back_to_row_store = true;
+    opened_ = true;
+    return Status::Ok();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Halloween-Safe, Spill-Aware Same-Transaction RYOW Overlay
+  // ---------------------------------------------------------------------------
+  if (req.txn->HasCommittedDataWrites()) {
+    auto it = req.txn->NewCommittedDataIterator(table_prefix, table_prefix_end);
+    while (it != nullptr && it->Valid()) {
+      if (!it->status().ok()) {
+        snapshot_.reset();
+        return it->status();
+      }
+      if (ryow_overlay_.size() >= kMaxRyowOverlayEntries) {
+        ryow_overlay_.clear();
+        ryow_live_rows_.clear();
+        snapshot_.reset();
+        needs_row_store_fallback_ = true;
+        closed_telemetry_.fell_back_to_row_store = true;
+        opened_ = true;
+        return Status::Ok();
+      }
+
+      const std::string_view key = it->Key();
+      if (key.size() >= 6) {
+        std::string pk(key.data() + 6, key.size() - 6);
+        const WriteEntry& entry = it->Entry();
+        ryow_overlay_[pk] = RyowEntry{
+            .is_delete = entry.is_delete,
+            .raw_value = entry.is_delete ? std::string{} : entry.value,
+        };
+        if (!entry.is_delete) {
+          ryow_live_rows_.push_back(RyowLiveRow{
+              .logical_pk = std::move(pk),
+              .raw_value = entry.value,
+          });
+        }
+      }
+      it->Next();
+    }
+    if (it != nullptr && !it->status().ok()) {
+      snapshot_.reset();
+      return it->status();
+    }
+  }
+
+  // Snapshot `DeltaStore` strictly at `read_ts_` now that `visible_ts >=
+  // read_ts_` is guaranteed (any newer concurrent appends have `commit_ts >
+  // read_ts_` and are ignored).
+  if (snapshot_->delta_store != nullptr) {
+    delta_snapshot_ = snapshot_->delta_store->BuildSnapshotAt(read_ts_);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Build Column Materialization Plan & Parallel Morsel List
+  // ---------------------------------------------------------------------------
+  BuildColumnPlans();
+
+  for (uint32_t s = 0; s < snapshot_->segments.size(); ++s) {
+    const std::shared_ptr<LiveSegment>& seg = snapshot_->segments[s];
+    if (seg == nullptr || seg->reader == nullptr) {
+      continue;
+    }
+    const uint32_t rg_count = seg->reader->RowGroupCount();
+    for (uint32_t g = 0; g < rg_count; ++g) {
+      morsels_.push_back(Morsel{MorselKind::ROW_GROUP, s, g});
+    }
+  }
+
+  if (!delta_snapshot_.visible_rows.empty()) {
+    morsels_.push_back(Morsel{MorselKind::DELTA_STORE, 0, 0});
+  }
+  if (!ryow_live_rows_.empty()) {
+    morsels_.push_back(Morsel{MorselKind::RYOW_OVERLAY, 0, 0});
+  }
+
+  next_morsel_idx_.store(0, std::memory_order_relaxed);
+  opened_ = true;
+  return Status::Ok();
+}
+
+size_t ColumnarScanSession::RecommendedWorkers(
+    size_t max_workers) const noexcept {
+  if (needs_row_store_fallback_ || morsels_.size() <= 1 || max_workers <= 1) {
+    return 1;
+  }
+  return std::min(morsels_.size(), max_workers);
+}
+
+Status ColumnarScanSession::OpenWorker(size_t worker_id, size_t num_workers) {
+  if (!opened_) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ColumnarScanSession::OpenWorker: session not open");
+  }
+  if (needs_row_store_fallback_) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarScanSession::OpenWorker: caller must fall back to RowStore");
+  }
+
+  std::lock_guard<std::mutex> lock(workers_mu_);
+  const size_t needed = std::max(worker_id + 1, num_workers);
+  if (workers_.size() < needed) {
+    workers_.resize(needed);
+  }
+
+  auto w = std::make_unique<WorkerState>();
+  w->opened = true;
+  if (!output_types_.empty()) {
+    w->mb_chunk.Initialize(output_types_, kMiniBlockRows);
+    w->rf_chunk.Initialize(output_types_, kMiniBlockRows);
+    w->delta_out_chunk.Initialize(output_types_, max_batch_rows_);
+  }
+  if (!delta_needed_types_.empty()) {
+    w->delta_needed_chunk.Initialize(delta_needed_types_, max_batch_rows_);
+  }
+  w->stage1_vecs.reserve(stage1_groups_.size());
+  for (const Stage1ColGroup& grp : stage1_groups_) {
+    w->stage1_vecs.emplace_back(table_->columns[grp.col_idx].type,
+                                kMiniBlockRows);
+  }
+
+  workers_[worker_id] = std::move(w);
+  return Status::Ok();
+}
+
+Status ColumnarScanSession::NextChunk(size_t worker_id, DataChunk* out) {
+  if (out == nullptr) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "ColumnarScanSession::NextChunk: null output chunk");
+  }
+  out->Clear();
+
+  WorkerState* w = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(workers_mu_);
+    if (worker_id < workers_.size() && workers_[worker_id] != nullptr &&
+        workers_[worker_id]->opened) {
+      w = workers_[worker_id].get();
+    }
+  }
+  if (w == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ColumnarScanSession::NextChunk: worker not open");
+  }
+
+  for (;;) {
+    if (Status st = CheckCancelled(); !st.ok()) {
+      return st;
+    }
+
+    // Fast path 1: emit remaining zero-column rows from current Mini-Block.
+    if (w->pending_zero_col_rows > 0) {
+      const uint32_t take = static_cast<uint32_t>(
+          std::min<size_t>(w->pending_zero_col_rows, max_batch_rows_));
+      w->pending_zero_col_rows -= take;
+      out->Initialize({}, take);
+      out->SetCardinality(take);
+      if (workload_budget_ != nullptr) {
+        workload_budget_->OnBatchCheckpoint(take, /*spilled_now=*/false,
+                                            &w->last_clock_ns,
+                                            &w->chunk_counter);
+      }
+      return Status::Ok();
+    }
+
+    // Fast path 2: emit next `<= max_batch_rows_` slice from the already-
+    // decoded surviving Mini-Block chunk.
+    if (w->mb_chunk_ready) {
+      EmitChunkSliceFromMb(w, out);
+      if (workload_budget_ != nullptr) {
+        workload_budget_->OnBatchCheckpoint(out->size(), /*spilled_now=*/false,
+                                            &w->last_clock_ns,
+                                            &w->chunk_counter);
+      }
+      return Status::Ok();
+    }
+
+    // If no morsel is active, claim the next one lock-free.
+    if (!w->has_active_morsel) {
+      const size_t idx =
+          next_morsel_idx_.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= morsels_.size()) {
+        out->Initialize(output_types_, 0);
+        out->SetCardinality(0);
+        return Status::Ok();
+      }
+
+      w->active_morsel = morsels_[idx];
+      w->has_active_morsel = true;
+      w->row_cursor = 0;
+
+      if (w->active_morsel.kind == MorselKind::ROW_GROUP) {
+        const std::shared_ptr<LiveSegment>& seg =
+            snapshot_->segments[w->active_morsel.seg_idx];
+        const PaxSegmentReader& reader = *seg->reader;
+        const uint32_t rg_idx = w->active_morsel.rg_idx;
+
+        ++w->telemetry.row_groups_total;
+
+        // O(1) RowGroup ZoneMap + RuntimeFilter pruning.
+        const ZoneMapPruneResult prune = reader.CanPruneRowGroup(
+            rg_idx, pushed_predicates_, pushed_rfs_, table_.get());
+        if (prune == ZoneMapPruneResult::PRUNED_BY_PREDICATE) {
+          ++w->telemetry.row_groups_pruned_zonemap;
+          w->has_active_morsel = false;
+          continue;
+        }
+        if (prune == ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER) {
+          ++w->telemetry.row_groups_pruned_rf;
+          w->has_active_morsel = false;
+          continue;
+        }
+
+        w->next_mb_idx = 0;
+        w->mb_count = reader.RowGroup(rg_idx).MiniBlockCount();
+      }
+    }
+
+    // Drive the active morsel.
+    if (w->active_morsel.kind == MorselKind::ROW_GROUP) {
+      if (Status st = AdvanceRowGroupMiniBlock(w); !st.ok()) {
+        return st;
+      }
+      continue;
+    }
+
+    if (w->active_morsel.kind == MorselKind::DELTA_STORE ||
+        w->active_morsel.kind == MorselKind::RYOW_OVERLAY) {
+      const bool is_ryow = (w->active_morsel.kind == MorselKind::RYOW_OVERLAY);
+      if (Status st = EmitFromDeltaOrRyowMorsel(w, is_ryow, out); !st.ok()) {
+        return st;
+      }
+      if (out->size() > 0) {
+        if (workload_budget_ != nullptr) {
+          workload_budget_->OnBatchCheckpoint(out->size(),
+                                              /*spilled_now=*/false,
+                                              &w->last_clock_ns,
+                                              &w->chunk_counter);
+        }
+        return Status::Ok();
+      }
+      // Morsel exhausted; loop to claim the next morsel.
+      w->has_active_morsel = false;
+      continue;
+    }
+  }
+}
+
+void ColumnarScanSession::CloseWorker(size_t worker_id) noexcept {
+  std::lock_guard<std::mutex> lock(workers_mu_);
+  if (worker_id < workers_.size() && workers_[worker_id] != nullptr) {
+    MergeTelemetryLocked(workers_[worker_id]->telemetry);
+    workers_[worker_id].reset();
+  }
+}
+
+TableScanTelemetry ColumnarScanSession::Telemetry() const {
+  std::lock_guard<std::mutex> lock(workers_mu_);
+  TableScanTelemetry agg = closed_telemetry_;
+  for (const std::unique_ptr<WorkerState>& w : workers_) {
+    if (w == nullptr) {
+      continue;
+    }
+    agg.rows_scanned += w->telemetry.rows_scanned;
+    agg.rows_filtered_pushed += w->telemetry.rows_filtered_pushed;
+    agg.rows_filtered_rf += w->telemetry.rows_filtered_rf;
+    agg.row_groups_total += w->telemetry.row_groups_total;
+    agg.row_groups_pruned_zonemap += w->telemetry.row_groups_pruned_zonemap;
+    agg.row_groups_pruned_rf += w->telemetry.row_groups_pruned_rf;
+    agg.mini_blocks_total += w->telemetry.mini_blocks_total;
+    agg.mini_blocks_skipped_late_mat +=
+        w->telemetry.mini_blocks_skipped_late_mat;
+    agg.delta_rows_merged += w->telemetry.delta_rows_merged;
+    agg.pax_bytes_read += w->telemetry.pax_bytes_read;
+  }
+  return agg;
+}
+
+void ColumnarScanSession::Close() noexcept {
+  {
+    std::lock_guard<std::mutex> lock(workers_mu_);
+    for (std::unique_ptr<WorkerState>& w : workers_) {
+      if (w != nullptr) {
+        MergeTelemetryLocked(w->telemetry);
+        w.reset();
+      }
+    }
+    workers_.clear();
+  }
+
+  snapshot_.reset();
+  delta_snapshot_ = DeltaSnapshot{};
+  ryow_overlay_.clear();
+  ryow_live_rows_.clear();
+  morsels_.clear();
+  stage1_groups_.clear();
+  composite_rf_indices_.clear();
+  delta_needed_col_indices_.clear();
+  delta_needed_types_.clear();
+  col_idx_to_delta_slot_.clear();
+  output_slot_to_delta_slot_.clear();
+  full_schema_.clear();
+  output_types_.clear();
+  table_.reset();
+  workload_budget_.reset();
+  activity_ = nullptr;
+  cancel_flag_ = nullptr;
+  opened_ = false;
+  needs_row_store_fallback_ = false;
+  any_rf_always_false_ = false;
+}
+
+// =============================================================================
+// Private Helpers
+// =============================================================================
+
+Status ColumnarScanSession::CheckCancelled() const {
+  if (activity_ != nullptr) {
+    if (Status st = activity_->CheckCancelled(); !st.ok()) {
+      return st;
+    }
+  }
+  if (cancel_flag_ != nullptr && cancel_flag_->load(std::memory_order_acquire)) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "canceling statement due to user request");
+  }
+  return Status::Ok();
+}
+
+void ColumnarScanSession::BuildColumnPlans() {
+  full_schema_.clear();
+  full_schema_.reserve(table_->columns.size());
+  for (const ColumnDef& col : table_->columns) {
+    full_schema_.push_back(col.type);
+  }
+
+  output_types_.clear();
+  output_types_.reserve(projected_col_indices_.size());
+  ankerl::unordered_dense::map<uint32_t, uint32_t> col_idx_to_output_slot;
+  col_idx_to_output_slot.reserve(projected_col_indices_.size());
+  for (uint32_t slot = 0; slot < projected_col_indices_.size(); ++slot) {
+    const uint32_t col_idx = projected_col_indices_[slot];
+    output_types_.push_back(table_->columns[col_idx].type);
+    col_idx_to_output_slot.emplace(col_idx, slot);
+  }
+
+  // Group single-column predicates and single-column RFs by `col_idx` so each
+  // filter column is decoded at most once per 4K Mini-Block.
+  stage1_groups_.clear();
+  composite_rf_indices_.clear();
+  any_rf_always_false_ = false;
+
+  ankerl::unordered_dense::map<uint32_t, size_t> col_idx_to_group;
+  auto get_or_add_group = [&](uint32_t col_idx) -> Stage1ColGroup& {
+    auto it = col_idx_to_group.find(col_idx);
+    if (it != col_idx_to_group.end()) {
+      return stage1_groups_[it->second];
+    }
+    const size_t idx = stage1_groups_.size();
+    Stage1ColGroup grp;
+    grp.col_idx = col_idx;
+    grp.col_id = table_->columns[col_idx].col_id;
+    const auto slot_it = col_idx_to_output_slot.find(col_idx);
+    grp.output_slot =
+        (slot_it != col_idx_to_output_slot.end()) ? slot_it->second : kNoSlot;
+    stage1_groups_.push_back(std::move(grp));
+    col_idx_to_group.emplace(col_idx, idx);
+    return stage1_groups_.back();
+  };
+
+  for (uint32_t i = 0; i < pushed_predicates_.size(); ++i) {
+    const PushedColumnPredicate& pred = pushed_predicates_[i];
+    if (pred.col_idx < table_->columns.size()) {
+      get_or_add_group(pred.col_idx).pred_indices.push_back(i);
+    }
+  }
+
+  for (uint32_t i = 0; i < pushed_rfs_.size(); ++i) {
+    const PushedRuntimeFilter& rf = pushed_rfs_[i];
+    if (rf.always_false) {
+      any_rf_always_false_ = true;
+    }
+    if (rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel &&
+        rf.col_idx < table_->columns.size()) {
+      const auto slot_it = col_idx_to_output_slot.find(rf.col_idx);
+      if (slot_it != col_idx_to_output_slot.end()) {
+        get_or_add_group(rf.col_idx).rf_indices.push_back(i);
+        continue;
+      }
+    }
+    composite_rf_indices_.push_back(i);
+  }
+
+  // Build union of columns needed for `DeltaStore` / `RYOW` decoding (all
+  // projected columns + any non-projected filter columns).
+  delta_needed_col_indices_.clear();
+  delta_needed_types_.clear();
+  col_idx_to_delta_slot_.clear();
+
+  auto ensure_delta_col = [&](uint32_t col_idx) -> uint32_t {
+    auto it = col_idx_to_delta_slot_.find(col_idx);
+    if (it != col_idx_to_delta_slot_.end()) {
+      return it->second;
+    }
+    const uint32_t slot =
+        static_cast<uint32_t>(delta_needed_col_indices_.size());
+    delta_needed_col_indices_.push_back(col_idx);
+    delta_needed_types_.push_back(table_->columns[col_idx].type);
+    col_idx_to_delta_slot_.emplace(col_idx, slot);
+    return slot;
+  };
+
+  output_slot_to_delta_slot_.clear();
+  output_slot_to_delta_slot_.reserve(projected_col_indices_.size());
+  for (uint32_t col_idx : projected_col_indices_) {
+    output_slot_to_delta_slot_.push_back(ensure_delta_col(col_idx));
+  }
+  for (const Stage1ColGroup& grp : stage1_groups_) {
+    (void)ensure_delta_col(grp.col_idx);
+  }
+}
+
+Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
+  const std::shared_ptr<LiveSegment>& seg =
+      snapshot_->segments[w->active_morsel.seg_idx];
+  const PaxSegmentReader& reader = *seg->reader;
+  const uint32_t rg_idx = w->active_morsel.rg_idx;
+  const RowGroupMeta& rg = reader.RowGroup(rg_idx);
+
+  const bool need_pk_suppression =
+      !delta_snapshot_.override_pks.empty() || !ryow_overlay_.empty();
+
+  while (w->next_mb_idx < w->mb_count) {
+    if (Status st = CheckCancelled(); !st.ok()) {
+      return st;
+    }
+
+    const uint32_t mb_idx = w->next_mb_idx++;
+    const uint32_t mb_start_in_rg = mb_idx * rg.mini_block_rows;
+    const uint32_t mb_rows =
+        std::min<uint32_t>(rg.mini_block_rows, rg.row_count - mb_start_in_rg);
+    if (mb_rows == 0) {
+      continue;
+    }
+
+    ++w->telemetry.mini_blocks_total;
+
+    // -------------------------------------------------------------------------
+    // Step 1: Build Initial MVCC + DeleteMap Live Selection
+    // -------------------------------------------------------------------------
+    if (Status st = reader.DecodeMiniBlockCommitTs(
+            rg_idx, mb_idx, &w->commit_ts_buf, &w->telemetry.pax_bytes_read);
+        !st.ok()) {
+      return st;
+    }
+
+    uint32_t mb_sel_count = 0;
+    const uint64_t mb_base_row_id = rg.base_row_id + mb_start_in_rg;
+    if (seg->delete_map != nullptr) {
+      seg->delete_map->FilterVisibleMiniBlockRows(
+          mb_base_row_id, mb_rows, w->commit_ts_buf.data(), read_ts_,
+          &w->mb_sel, &mb_sel_count);
+    } else {
+      w->mb_sel.indices.clear();
+      w->mb_sel.indices.reserve(mb_rows);
+      for (uint32_t r = 0; r < mb_rows; ++r) {
+        if (w->commit_ts_buf[r] <= read_ts_) {
+          w->mb_sel.indices.push_back(r);
+        }
+      }
+      mb_sel_count = static_cast<uint32_t>(w->mb_sel.indices.size());
+    }
+
+    if (mb_sel_count == 0) {
+      continue;
+    }
+
+    // Suppress physical `.pax` rows overridden by `DeltaStore` (at `<=
+    // read_ts_`) or uncommitted same-transaction `ryow_overlay_` entries.
+    if (need_pk_suppression) {
+      if (Status st = reader.DecodeMiniBlockPkBytes(
+              rg_idx, mb_idx, &w->pk_vec, &w->mb_sel, mb_sel_count,
+              &w->telemetry.pax_bytes_read);
+          !st.ok()) {
+        return st;
+      }
+
+      UnifiedVectorFormat pk_uf;
+      w->pk_vec.ToUnifiedFormat(mb_sel_count, &pk_uf);
+      const auto* pk_views = pk_uf.GetData<std::string_view>();
+
+      uint32_t out_n = 0;
+      for (uint32_t k = 0; k < mb_sel_count; ++k) {
+        const uint32_t phys = pk_uf.get_index(k);
+        const std::string_view pk = pk_views[phys];
+        if (delta_snapshot_.override_pks.contains(pk) ||
+            ryow_overlay_.contains(pk)) {
+          continue;
+        }
+        w->mb_sel.indices[out_n++] = w->mb_sel.indices[k];
+      }
+      w->mb_sel.indices.resize(out_n);
+      mb_sel_count = out_n;
+      if (mb_sel_count == 0) {
+        continue;
+      }
+    }
+
+    w->telemetry.rows_scanned += mb_sel_count;
+
+    // -------------------------------------------------------------------------
+    // Step 2: Zero-Column Fast Path (`SELECT COUNT(*)` with no filters)
+    // -------------------------------------------------------------------------
+    if (projected_col_indices_.empty() && stage1_groups_.empty() &&
+        composite_rf_indices_.empty()) {
+      w->pending_zero_col_rows = mb_sel_count;
+      return Status::Ok();
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 3: Stage 1 — Compact Predicate & Single-Column RF Late Materialization
+    // -------------------------------------------------------------------------
+    for (size_t g = 0; g < stage1_groups_.size(); ++g) {
+      const Stage1ColGroup& grp = stage1_groups_[g];
+      const ColumnDef& col = table_->columns[grp.col_idx];
+      Vector& filter_vec = w->stage1_vecs[g];
+
+      if (Status st = reader.DecodeMiniBlockColumn(
+              rg_idx, mb_idx, grp.col_id, col.type, &filter_vec, &w->mb_sel,
+              mb_sel_count, col.missing_default_value,
+              &w->telemetry.pax_bytes_read);
+          !st.ok()) {
+        return st;
+      }
+
+      // Compact-vector selection contract: evaluate on fresh local `[0,
+      // mb_sel_count)` indices, then remap surviving local positions back onto
+      // `w->mb_sel`.
+      SelectionVector local_sel;
+      uint32_t local_count = mb_sel_count;
+
+      for (uint32_t pred_idx : grp.pred_indices) {
+        const uint32_t before = local_count;
+        EvalPushedPredicateOnVector(pushed_predicates_[pred_idx], filter_vec,
+                                    mb_sel_count, &local_sel, &local_count);
+        w->telemetry.rows_filtered_pushed += (before - local_count);
+        if (local_count == 0) {
+          break;
+        }
+      }
+
+      if (local_count > 0 && !grp.rf_indices.empty() &&
+          grp.output_slot != kNoSlot) {
+        w->rf_chunk.data(grp.output_slot) = filter_vec;
+        w->rf_chunk.SetCardinality(mb_sel_count);
+        for (uint32_t rf_idx : grp.rf_indices) {
+          const PushedRuntimeFilter& rf = pushed_rfs_[rf_idx];
+          if (rf.always_false) {
+            w->telemetry.rows_filtered_rf += local_count;
+            local_count = 0;
+            break;
+          }
+          if (rf.eval_fn) {
+            const uint32_t before = local_count;
+            rf.eval_fn(w->rf_chunk, &local_sel, &local_count);
+            w->telemetry.rows_filtered_rf += (before - local_count);
+            if (local_count == 0) {
+              break;
+            }
+          }
+        }
+      }
+
+      if (local_count == 0) {
+        ++w->telemetry.mini_blocks_skipped_late_mat;
+        mb_sel_count = 0;
+        break;
+      }
+
+      if (!local_sel.empty()) {
+        for (uint32_t k = 0; k < local_count; ++k) {
+          w->mb_sel.indices[k] = w->mb_sel.indices[local_sel.get_index(k)];
+        }
+        w->mb_sel.indices.resize(local_count);
+        mb_sel_count = local_count;
+      }
+    }
+
+    if (mb_sel_count == 0) {
+      continue;
+    }
+
+    // Zero-column scan with filters (`SELECT COUNT(*) FROM t WHERE a = 5`).
+    if (projected_col_indices_.empty() && composite_rf_indices_.empty()) {
+      w->pending_zero_col_rows = mb_sel_count;
+      return Status::Ok();
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 4: Stage 2 — Late Materialize Remaining Projected Columns
+    // -------------------------------------------------------------------------
+    w->mb_chunk.Reset();
+    for (size_t out_slot = 0; out_slot < projected_col_indices_.size();
+         ++out_slot) {
+      const uint32_t col_idx = projected_col_indices_[out_slot];
+      const ColumnDef& col = table_->columns[col_idx];
+      if (Status st = reader.DecodeMiniBlockColumn(
+              rg_idx, mb_idx, col.col_id, col.type, &w->mb_chunk.data(out_slot),
+              &w->mb_sel, mb_sel_count, col.missing_default_value,
+              &w->telemetry.pax_bytes_read);
+          !st.ok()) {
+        return st;
+      }
+    }
+    w->mb_chunk.SetCardinality(mb_sel_count);
+
+    // Evaluate any composite Runtime Filters over the materialized chunk.
+    if (!composite_rf_indices_.empty()) {
+      SelectionVector comp_sel;
+      uint32_t comp_count = mb_sel_count;
+      for (uint32_t rf_idx : composite_rf_indices_) {
+        const PushedRuntimeFilter& rf = pushed_rfs_[rf_idx];
+        if (rf.always_false) {
+          w->telemetry.rows_filtered_rf += comp_count;
+          comp_count = 0;
+          break;
+        }
+        if (rf.eval_fn) {
+          const uint32_t before = comp_count;
+          rf.eval_fn(w->mb_chunk, &comp_sel, &comp_count);
+          w->telemetry.rows_filtered_rf += (before - comp_count);
+          if (comp_count == 0) {
+            break;
+          }
+        }
+      }
+
+      if (comp_count == 0) {
+        continue;
+      }
+      if (!comp_sel.empty()) {
+        w->mb_chunk.Slice(comp_sel, comp_count);
+      }
+    }
+
+    w->mb_chunk_offset = 0;
+    w->mb_chunk_ready = true;
+    return Status::Ok();
+  }
+
+  // RowGroup fully exhausted.
+  w->has_active_morsel = false;
+  return Status::Ok();
+}
+
+void ColumnarScanSession::EmitChunkSliceFromMb(WorkerState* w, DataChunk* out) {
+  const size_t total = w->mb_chunk.size();
+  const size_t remaining = total - w->mb_chunk_offset;
+  const size_t take = std::min(remaining, max_batch_rows_);
+
+  if (w->mb_chunk_offset == 0 && take == total) {
+    out->Reference(w->mb_chunk);
+    w->mb_chunk_offset = total;
+    w->mb_chunk_ready = false;
+    return;
+  }
+
+  w->slice_sel.indices.resize(take);
+  for (size_t i = 0; i < take; ++i) {
+    w->slice_sel.indices[i] = static_cast<uint32_t>(w->mb_chunk_offset + i);
+  }
+  out->Reference(w->mb_chunk);
+  out->Slice(w->slice_sel, take);
+
+  w->mb_chunk_offset += take;
+  if (w->mb_chunk_offset >= total) {
+    w->mb_chunk_ready = false;
+  }
+}
+
+Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
+                                                      bool is_ryow,
+                                                      DataChunk* out) {
+  if (any_rf_always_false_) {
+    out->Initialize(output_types_, 0);
+    out->SetCardinality(0);
+    return Status::Ok();
+  }
+
+  const size_t total_rows = is_ryow ? ryow_live_rows_.size()
+                                    : delta_snapshot_.visible_rows.size();
+
+  while (w->row_cursor < total_rows) {
+    if (Status st = CheckCancelled(); !st.ok()) {
+      return st;
+    }
+
+    // Zero-column fast path when no columns are projected or filtered.
+    if (delta_needed_col_indices_.empty()) {
+      uint32_t count = 0;
+      while (w->row_cursor < total_rows && count < max_batch_rows_) {
+        const size_t idx = w->row_cursor++;
+        if (!is_ryow &&
+            ryow_overlay_.contains(delta_snapshot_.visible_rows[idx].logical_pk)) {
+          continue;
+        }
+        ++count;
+      }
+      if (count == 0) {
+        continue;
+      }
+      w->telemetry.rows_scanned += count;
+      if (!is_ryow) {
+        w->telemetry.delta_rows_merged += count;
+      }
+      out->Initialize({}, count);
+      out->SetCardinality(count);
+      return Status::Ok();
+    }
+
+    // Decode up to `max_batch_rows_` raw rows using evolution-aware
+    // `DecodeTableRow` against `table_->schema_history`.
+    w->delta_needed_chunk.Reset();
+    uint32_t batch_rows = 0;
+
+    while (w->row_cursor < total_rows && batch_rows < max_batch_rows_) {
+      const size_t idx = w->row_cursor++;
+      std::string_view raw_payload;
+      if (is_ryow) {
+        raw_payload = ryow_live_rows_[idx].raw_value;
+      } else {
+        const DeltaVisibleRow& drow = delta_snapshot_.visible_rows[idx];
+        if (ryow_overlay_.contains(drow.logical_pk)) {
+          continue;
+        }
+        raw_payload = drow.raw_row_payload;
+      }
+
+      auto dec_res = DecodeTableRow(*table_, raw_payload, full_schema_,
+                                    delta_needed_col_indices_);
+      if (!dec_res.ok()) {
+        return dec_res.status();
+      }
+      const std::vector<Value>& vals = dec_res.value();
+      for (size_t c = 0; c < delta_needed_col_indices_.size(); ++c) {
+        w->delta_needed_chunk.data(c).SetValue(batch_rows, vals[c]);
+      }
+      ++batch_rows;
+    }
+
+    if (batch_rows == 0) {
+      continue;
+    }
+
+    w->delta_needed_chunk.SetCardinality(batch_rows);
+    w->telemetry.rows_scanned += batch_rows;
+
+    // Apply pushed column predicates.
+    SelectionVector sel;
+    uint32_t sel_count = batch_rows;
+    for (const PushedColumnPredicate& pred : pushed_predicates_) {
+      const auto slot_it = col_idx_to_delta_slot_.find(pred.col_idx);
+      if (slot_it == col_idx_to_delta_slot_.end()) {
+        continue;
+      }
+      const uint32_t before = sel_count;
+      EvalPushedPredicateOnVector(pred,
+                                  w->delta_needed_chunk.data(slot_it->second),
+                                  batch_rows, &sel, &sel_count);
+      w->telemetry.rows_filtered_pushed += (before - sel_count);
+      if (sel_count == 0) {
+        break;
+      }
+    }
+
+    if (sel_count == 0) {
+      continue;
+    }
+
+    if (projected_col_indices_.empty()) {
+      if (!is_ryow) {
+        w->telemetry.delta_rows_merged += sel_count;
+      }
+      out->Initialize({}, sel_count);
+      out->SetCardinality(sel_count);
+      return Status::Ok();
+    }
+
+    // Assemble projected output schema chunk (zero-copy sharing decoded
+    // vectors) so Runtime Filters evaluate against exact output column slots.
+    w->delta_out_chunk.Reset();
+    for (size_t out_slot = 0; out_slot < output_slot_to_delta_slot_.size();
+         ++out_slot) {
+      w->delta_out_chunk.data(out_slot) =
+          w->delta_needed_chunk.data(output_slot_to_delta_slot_[out_slot]);
+    }
+    w->delta_out_chunk.SetCardinality(batch_rows);
+
+    for (const PushedRuntimeFilter& rf : pushed_rfs_) {
+      if (rf.always_false) {
+        w->telemetry.rows_filtered_rf += sel_count;
+        sel_count = 0;
+        break;
+      }
+      if (rf.eval_fn) {
+        const uint32_t before = sel_count;
+        rf.eval_fn(w->delta_out_chunk, &sel, &sel_count);
+        w->telemetry.rows_filtered_rf += (before - sel_count);
+        if (sel_count == 0) {
+          break;
+        }
+      }
+    }
+
+    if (sel_count == 0) {
+      continue;
+    }
+
+    if (!is_ryow) {
+      w->telemetry.delta_rows_merged += sel_count;
+    }
+
+    out->Reference(w->delta_out_chunk);
+    if (!sel.empty()) {
+      out->Slice(sel, sel_count);
+    }
+    return Status::Ok();
+  }
+
+  out->Initialize(output_types_, 0);
+  out->SetCardinality(0);
+  return Status::Ok();
+}
+
+void ColumnarScanSession::MergeTelemetryLocked(
+    const TableScanTelemetry& src) noexcept {
+  closed_telemetry_.rows_scanned += src.rows_scanned;
+  closed_telemetry_.rows_filtered_pushed += src.rows_filtered_pushed;
+  closed_telemetry_.rows_filtered_rf += src.rows_filtered_rf;
+  closed_telemetry_.row_groups_total += src.row_groups_total;
+  closed_telemetry_.row_groups_pruned_zonemap += src.row_groups_pruned_zonemap;
+  closed_telemetry_.row_groups_pruned_rf += src.row_groups_pruned_rf;
+  closed_telemetry_.mini_blocks_total += src.mini_blocks_total;
+  closed_telemetry_.mini_blocks_skipped_late_mat +=
+      src.mini_blocks_skipped_late_mat;
+  closed_telemetry_.delta_rows_merged += src.delta_rows_merged;
+  closed_telemetry_.pax_bytes_read += src.pax_bytes_read;
+}
+
+}  // namespace rocksql

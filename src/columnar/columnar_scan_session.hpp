@@ -1,0 +1,213 @@
+#pragma once
+
+// =============================================================================
+// columnar/columnar_scan_session.hpp — Vectorized PAX Columnar TableScanSession
+// =============================================================================
+//
+// Implements the format-agnostic `TableScanSession` contract over a live
+// `ColumnarReplica` managed by `ColumnarManager`:
+//   1. Mandatory `SERIALIZABLE` SSI range-lock registration
+//      (`RecordStorageTableMapping` + `RecordSsiReadRange`) strictly BEFORE
+//      fallback or ZoneMap pruning.
+//   2. Bounded catch-up wait (`catchup_timeout_ms`, default `100 ms`) for
+//      `replica->visible_ts() >= read_ts`; signals `NeedsRowStoreFallback()`
+//      cleanly on missing/dropping/resyncing/lagging replicas.
+//   3. Halloween-safe, spill-aware same-transaction RYOW overlay via
+//      `Transaction::HasCommittedDataWrites()` + `NewCommittedDataIterator()`
+//      (capped at `65,536` entries; falls back cleanly to RowStore if exceeded).
+//   4. Lock-free parallel RowGroup morsel dispatch (`next_morsel_idx_`) across
+//      pinned immutable `ReplicaSnapshot` segments + `DeltaStore` morsel +
+//      optional RYOW morsel.
+//   5. RowGroup ZoneMap & RuntimeFilter pruning, 4K Mini-Block Late
+//      Materialization (compact Stage-1 predicate/RF decode skipping wide
+//      payload columns whenever `sel_count == 0`), and zero-column `COUNT(*)`
+//      emission without decoding user columns.
+// =============================================================================
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <ankerl/unordered_dense.h>
+
+#include "columnar/columnar_replica.hpp"
+#include "columnar/delta_store.hpp"
+#include "columnar/table_scan_session.hpp"
+#include "common/hash_utils.hpp"
+#include "common/status.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/vector.hpp"
+
+namespace rocksql {
+
+class ColumnarManager;
+
+class ColumnarScanSession final : public TableScanSession {
+ public:
+  // Maximum uncommitted same-transaction table mutations materialized into
+  // `ryow_overlay_` before transparently falling back to `RowStoreScanSession`.
+  static constexpr size_t kMaxRyowOverlayEntries = 65536;
+
+  explicit ColumnarScanSession(ColumnarManager* manager) noexcept;
+  ~ColumnarScanSession() noexcept override;
+
+  ColumnarScanSession(const ColumnarScanSession&) = delete;
+  ColumnarScanSession& operator=(const ColumnarScanSession&) = delete;
+  ColumnarScanSession(ColumnarScanSession&&) = delete;
+  ColumnarScanSession& operator=(ColumnarScanSession&&) = delete;
+
+  [[nodiscard]] Status Open(const TableScanRequest& req) override;
+
+  [[nodiscard]] bool NeedsRowStoreFallback() const noexcept override {
+    return needs_row_store_fallback_;
+  }
+
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+
+  [[nodiscard]] size_t RecommendedWorkers(
+      size_t max_workers) const noexcept override;
+
+  [[nodiscard]] Status OpenWorker(size_t worker_id,
+                                  size_t num_workers) override;
+
+  [[nodiscard]] Status NextChunk(size_t worker_id, DataChunk* out) override;
+
+  void CloseWorker(size_t worker_id) noexcept override;
+
+  [[nodiscard]] TableScanTelemetry Telemetry() const override;
+
+  void Close() noexcept override;
+
+ private:
+  struct RyowEntry {
+    bool is_delete = false;
+    std::string raw_value;
+  };
+
+  struct RyowLiveRow {
+    std::string logical_pk;
+    std::string raw_value;
+  };
+
+  enum class MorselKind : uint8_t {
+    ROW_GROUP = 0,
+    DELTA_STORE = 1,
+    RYOW_OVERLAY = 2,
+  };
+
+  struct Morsel {
+    MorselKind kind = MorselKind::ROW_GROUP;
+    uint32_t seg_idx = 0;
+    uint32_t rg_idx = 0;
+  };
+
+  // Groups all pushed predicates and single-column Runtime Filters targeting
+  // one physical column so Stage 1 decodes each filter column at most once per
+  // 4K Mini-Block.
+  struct Stage1ColGroup {
+    uint32_t col_idx = 0;
+    uint32_t col_id = 0;
+    uint32_t output_slot = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> pred_indices;
+    std::vector<uint32_t> rf_indices;
+  };
+
+  struct WorkerState {
+    bool opened = false;
+    bool has_active_morsel = false;
+    Morsel active_morsel{};
+
+    // Progress within a `ROW_GROUP` morsel.
+    uint32_t next_mb_idx = 0;
+    uint32_t mb_count = 0;
+
+    // Buffered surviving Mini-Block output awaiting `<= max_batch_rows_`
+    // chunk emission.
+    DataChunk mb_chunk;
+    size_t mb_chunk_offset = 0;
+    bool mb_chunk_ready = false;
+
+    // Pending zero-column (`SELECT COUNT(*)`) surviving rows for the current
+    // Mini-Block.
+    uint32_t pending_zero_col_rows = 0;
+
+    // Progress within `DELTA_STORE` or `RYOW_OVERLAY` morsels.
+    size_t row_cursor = 0;
+
+    // Reusable per-worker scratch buffers (zero steady-state allocations).
+    std::vector<uint64_t> commit_ts_buf;
+    SelectionVector mb_sel;
+    SelectionVector slice_sel;
+    Vector pk_vec{LogicalType{TypeId::BYTEA}, kMiniBlockRows};
+    std::vector<Vector> stage1_vecs;
+    DataChunk rf_chunk;
+    DataChunk delta_needed_chunk;
+    DataChunk delta_out_chunk;
+
+    // Cooperative workload budget checkpoint counters.
+    int64_t last_clock_ns = 0;
+    uint32_t chunk_counter = 0;
+
+    TableScanTelemetry telemetry{};
+  };
+
+  [[nodiscard]] Status CheckCancelled() const;
+  void BuildColumnPlans();
+  [[nodiscard]] Status AdvanceRowGroupMiniBlock(WorkerState* w);
+  [[nodiscard]] Status EmitFromDeltaOrRyowMorsel(WorkerState* w, bool is_ryow,
+                                                 DataChunk* out);
+  void EmitChunkSliceFromMb(WorkerState* w, DataChunk* out);
+  void MergeTelemetryLocked(const TableScanTelemetry& src) noexcept;
+
+  ColumnarManager* manager_ = nullptr;
+  bool opened_ = false;
+  bool needs_row_store_fallback_ = false;
+
+  std::shared_ptr<const TableCatalogEntry> table_;
+  uint64_t read_ts_ = 0;
+  size_t max_batch_rows_ = kStandardVectorSize;
+  std::shared_ptr<QueryExecutionBudget> workload_budget_;
+  const SessionActivity* activity_ = nullptr;
+  const std::atomic<bool>* cancel_flag_ = nullptr;
+
+  std::vector<uint32_t> projected_col_indices_;
+  std::vector<LogicalType> full_schema_;
+  std::vector<LogicalType> output_types_;
+  std::vector<PushedColumnPredicate> pushed_predicates_;
+  std::vector<PushedRuntimeFilter> pushed_rfs_;
+  bool any_rf_always_false_ = false;
+
+  // Stage-1 Mini-Block Late Materialization plan.
+  std::vector<Stage1ColGroup> stage1_groups_;
+  std::vector<uint32_t> composite_rf_indices_;
+
+  // Union of columns needed to decode & filter `DeltaStore` / `RYOW` raw rows.
+  std::vector<uint32_t> delta_needed_col_indices_;
+  std::vector<LogicalType> delta_needed_types_;
+  ankerl::unordered_dense::map<uint32_t, uint32_t> col_idx_to_delta_slot_;
+  std::vector<uint32_t> output_slot_to_delta_slot_;
+
+  // Pinned immutable replica snapshot, MVCC delta snapshot, and RYOW overlay.
+  std::shared_ptr<const ReplicaSnapshot> snapshot_;
+  DeltaSnapshot delta_snapshot_;
+  ankerl::unordered_dense::map<std::string, RyowEntry, TransparentStringHash,
+                               std::equal_to<>>
+      ryow_overlay_;
+  std::vector<RyowLiveRow> ryow_live_rows_;
+
+  // Lock-free parallel morsel dispatch queue.
+  std::vector<Morsel> morsels_;
+  std::atomic<size_t> next_morsel_idx_{0};
+
+  // Per-worker states sized on first `OpenWorker` (guarded by `workers_mu_`
+  // during open/close/telemetry inspection; hot `NextChunk` indexes directly).
+  mutable std::mutex workers_mu_;
+  std::vector<std::unique_ptr<WorkerState>> workers_;
+  TableScanTelemetry closed_telemetry_{};
+};
+
+}  // namespace rocksql

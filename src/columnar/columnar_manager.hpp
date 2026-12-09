@@ -1,0 +1,260 @@
+#pragma once
+
+// =============================================================================
+// columnar/columnar_manager.hpp — Per-Database PAX Columnar Replica Manager
+// =============================================================================
+//
+// Owns and coordinates all live per-table native PAX columnar replicas within
+// a `Database` instance:
+//   - Replica registry (`table_id -> std::shared_ptr<ColumnarReplica>`)
+//   - Cooperative `ReplicaSyncWorker` scheduled on `CooperativeScheduler` at
+//     `WorkloadTier::L1_INTERACTIVE` (zero dedicated thread pool, zero OLTP
+//     commit-path blocking) consuming `TxnManager::change_stream()`
+//   - Bounded `WaitForVisibleTs` catch-up with `ScopedBlockingWait` and
+//     cancellation checks
+//   - Post-commit activation (`OnReplicaCommitted` with Dekker fence,
+//     `ActivatePrebuiltReplica` for online `ALTER TABLE` backfill),
+//     `OnReplicaDisabledOrDropped`, and `ReclaimRetiredReplicaDir`
+//   - Zero-WAL startup recovery (`RecoverOnOpen`) using `manifest.pb` +
+//     RocksDB UDT `ForEachRawDataDeltaInRange` tail replay or full rebuild
+//   - Cooperative `L2_OLAP` background compaction (`CompactEligibleReplicas`)
+//     physically purging deleted rows strictly where `delete_ts <= safe_gc_ts`
+//   - `MinDurableAppliedTs()` for MVCC GC watermark coordination and
+//     `GetTelemetryRows()` for `pg_catalog.rocksql_columnar_replicas`.
+//
+// Layer Boundary Invariant:
+//   Depends strictly on `common/`, `runtime/`, `storage/storage_access.hpp`,
+//   `txn/change_stream.hpp`, and `catalog/` (zero `execution/`, `planner/`,
+//   `optimizer/`, `ddl/`, `server/`, `storage/rocks_engine.hpp`, or
+//   `<rocksdb/...>`).
+// =============================================================================
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <vector>
+
+#include <ankerl/unordered_dense.h>
+
+#include "catalog/catalog_types.hpp"
+#include "columnar/columnar_replica.hpp"
+#include "common/engine_telemetry.hpp"
+#include "common/status.hpp"
+#include "txn/change_stream.hpp"
+
+namespace rocksql {
+
+class Catalog;
+class CooperativeScheduler;
+class RootMemoryPool;
+class SessionActivity;
+class StorageAccess;
+class TxnManager;
+
+// Runtime tuning thresholds for `ColumnarManager`.
+struct ColumnarManagerConfig {
+  // Auto-flush `DeltaStore` to a new immutable `.pax` segment once tracked
+  // heap usage reaches this byte ceiling (default `16 MiB`).
+  uint64_t delta_flush_bytes = 16ULL * 1024ULL * 1024ULL;
+
+  // Trigger background compaction once a replica accumulates at least this
+  // many `.pax` segments (default `8`).
+  uint32_t compaction_min_segments = 8;
+
+  // Trigger background compaction once reclaimable deleted rows
+  // (`delete_ts <= safe_gc_ts`) reach this fraction of total segment rows
+  // (default `20%`).
+  double compaction_delete_ratio_threshold = 0.20;
+};
+
+class ColumnarManager {
+ public:
+  ColumnarManager(StorageAccess* storage, TxnManager* txn_mgr, Catalog* catalog,
+                  RootMemoryPool* memory_pool, CooperativeScheduler* scheduler,
+                  ColumnarManagerConfig config = {});
+
+  ~ColumnarManager() noexcept;
+
+  ColumnarManager(const ColumnarManager&) = delete;
+  ColumnarManager& operator=(const ColumnarManager&) = delete;
+  ColumnarManager(ColumnarManager&&) = delete;
+  ColumnarManager& operator=(ColumnarManager&&) = delete;
+
+  // --- Directory Paths ------------------------------------------------------
+
+  // Returns `<data_dir>/columnar`.
+  [[nodiscard]] std::string ColumnarRootDir() const;
+
+  // Returns `<data_dir>/columnar/r_<replica_id>`.
+  [[nodiscard]] std::string ReplicaDirPath(uint64_t replica_id) const;
+
+  // --- Startup Recovery & Shutdown ------------------------------------------
+
+  // Performs Zero-WAL startup recovery:
+  //   1. Removes stray `.tmp*` files and unowned `r_<id>` directories under
+  //      `<data_dir>/columnar/`.
+  //   2. For every table with `HasReadyColumnarReplica()`: subscribes
+  //      `ChangeStream` strictly BEFORE sampling `recovered_ts`, validates
+  //      `manifest.pb` + `.pax`/`.del` checksums, replays `(applied_ts,
+  //      recovered_ts]` via `ForEachRawDataDeltaInRange` when `applied_ts + 1
+  //      >= FullHistoryTsLow()`, or rebuilds cleanly from live RocksDB
+  //      snapshot at `recovered_ts` otherwise.
+  [[nodiscard]] Status RecoverOnOpen();
+
+  // Halts new cooperative sync/compaction scheduling, waits for any in-flight
+  // background tasks, unsubscribes all live replicas, and releases pinned
+  // segment/delta handles cleanly. Idempotent.
+  void Stop() noexcept;
+
+  // --- Replica Registry & Lifecycle Hooks -----------------------------------
+
+  // Returns the currently active `ColumnarReplica` for `table_id`, or nullptr.
+  [[nodiscard]] std::shared_ptr<ColumnarReplica> GetReplica(
+      uint32_t table_id) const;
+
+  // Returns the number of currently registered live replicas.
+  [[nodiscard]] size_t ActiveReplicaCount() const noexcept {
+    return active_replica_count_.load(std::memory_order_acquire);
+  }
+
+  // Invoked strictly AFTER `ReleaseOrHandoffLeader()` when a table with a
+  // `READY` columnar replica commits (`CREATE TABLE ... WITH (...)`,
+  // `TRUNCATE`, or full-table rewrite). Subscribes `ChangeStream` first,
+  // snapshots RocksDB `cf_data` at `sub.attached_visible_ts()` (Dekker fence),
+  // writes `.pax` + atomic `manifest.pb`, and activates the replica.
+  [[nodiscard]] Status OnReplicaCommitted(
+      const std::shared_ptr<const TableCatalogEntry>& table);
+
+  // Activates a replica whose initial `.pax` segments and `manifest.pb`
+  // (`applied_ts = backfill_read_ts`) were already written by online non-
+  // blocking `ALTER TABLE SET (columnar_replica = on)` backfill, draining
+  // `(backfill_read_ts, commit_ts]` from `pre_backfill_sub` (falling back to
+  // `ForEachRawDataDeltaInRange` if `pre_backfill_sub` hit `RESYNC_REQUIRED`).
+  [[nodiscard]] Status ActivatePrebuiltReplica(
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      ChangeStream::Subscription pre_backfill_sub, uint64_t backfill_read_ts,
+      uint64_t commit_ts);
+
+  // Detaches and unsubscribes a disabled or dropped replica without unlinking
+  // its on-disk directory (which is deferred to `ReclaimRetiredReplicaDir`
+  // via `DeferredDropQueue` once `oldest_active_read_ts >= drop_ts`).
+  void OnReplicaDisabledOrDropped(uint32_t table_id, uint64_t old_replica_id);
+
+  // Physically removes `<data_dir>/columnar/r_<replica_id>/` once
+  // `DeferredDropQueue::Reclaim` confirms all older snapshots have finished.
+  void ReclaimRetiredReplicaDir(uint64_t replica_id) noexcept;
+
+  // --- Cooperative Async Sync, Catch-Up & Flush -----------------------------
+
+  // Coalesced, non-blocking wake-up scheduling a cooperative `L1_INTERACTIVE`
+  // `ReplicaSyncWorker` pass on `CooperativeScheduler`. Zero-overhead no-op
+  // when no replicas are active or manager is stopping.
+  void WakeSync() noexcept;
+
+  // Synchronously polls `ChangeStream` and updates every active replica.
+  [[nodiscard]] Status SyncAllNow();
+
+  // Synchronously polls `ChangeStream` and updates one table's replica.
+  [[nodiscard]] Status SyncTableNow(uint32_t table_id);
+
+  // Wakes `ReplicaSyncWorker` and waits up to `timeout_ms` (under
+  // `ScopedBlockingWait` + cancellation checks) for `table_id`'s replica
+  // (`expected_replica_id`) to reach `visible_ts() >= target_ts`. Returns
+  // `true` if caught up, `false` if missing/dropping/resyncing/timed-out, or
+  // error `Status` on query cancellation.
+  [[nodiscard]] Result<bool> WaitForVisibleTs(
+      uint32_t table_id, uint64_t expected_replica_id, uint64_t target_ts,
+      uint64_t timeout_ms, const SessionActivity* activity = nullptr,
+      const std::atomic<bool>* cancel_flag = nullptr);
+
+  // Syncs and durably flushes `DeltaStore` + dirty `.del` maps + `manifest.pb`
+  // for every active replica (used by `VACUUM`, shutdown, and tests).
+  [[nodiscard]] Status FlushAllReplicas();
+
+  // Syncs and durably flushes one table's replica.
+  [[nodiscard]] Status FlushReplica(uint32_t table_id);
+
+  // --- Background Compactor -------------------------------------------------
+
+  // Returns true iff at least one active replica meets compaction thresholds
+  // at `safe_gc_ts`.
+  [[nodiscard]] bool HasCompactionEligibleReplicas(uint64_t safe_gc_ts) const;
+
+  // Compacts all eligible replicas (merging segments and physically purging
+  // rows strictly where `delete_ts <= safe_gc_ts`). When `schedule_async` is
+  // true and a `CooperativeScheduler` is attached, schedules one coalesced
+  // `L2_OLAP` background task instead of blocking the caller.
+  [[nodiscard]] Status CompactEligibleReplicas(uint64_t safe_gc_ts,
+                                               bool schedule_async = false);
+
+  // Compacts one specific table's replica (`force = true` bypasses segment
+  // count and delete-ratio thresholds).
+  [[nodiscard]] Status CompactReplica(uint32_t table_id, uint64_t safe_gc_ts,
+                                      bool force = false);
+
+  // --- Watermark & Telemetry ------------------------------------------------
+
+  // Returns the minimum durable `applied_ts` across all active `READY`
+  // replicas, or `UINT64_MAX` when no active replicas exist.
+  [[nodiscard]] uint64_t MinDurableAppliedTs() const noexcept;
+
+  // Returns deterministic `table_id`-sorted rows backing
+  // `pg_catalog.rocksql_columnar_replicas`.
+  [[nodiscard]] std::vector<ColumnarReplicaTelemetryRow> GetTelemetryRows()
+      const;
+
+ private:
+  struct OpenedReplicaState {
+    ColumnarManifest manifest;
+    std::vector<std::shared_ptr<LiveSegment>> segments;
+  };
+
+  [[nodiscard]] std::vector<std::shared_ptr<ColumnarReplica>>
+  SnapshotAllReplicas() const;
+  [[nodiscard]] Status SyncOneReplica(
+      const std::shared_ptr<ColumnarReplica>& replica);
+  void RunCooperativeSyncPass();
+  void RunCooperativeCompactionPass(uint64_t safe_gc_ts);
+  void RegisterReplica(std::shared_ptr<ColumnarReplica> replica);
+  [[nodiscard]] Result<OpenedReplicaState> TryLoadAndValidateReplicaDir(
+      const std::string& replica_dir,
+      const std::shared_ptr<const TableCatalogEntry>& table) const;
+  [[nodiscard]] Status ReplayDeltaTailIntoReplica(
+      const std::shared_ptr<ColumnarReplica>& replica,
+      const std::shared_ptr<const TableCatalogEntry>& table, uint64_t min_ts,
+      uint64_t max_ts) const;
+  void EnterBackgroundTask() noexcept;
+  void ExitBackgroundTask() noexcept;
+
+  StorageAccess* storage_ = nullptr;
+  TxnManager* txn_mgr_ = nullptr;
+  Catalog* catalog_ = nullptr;
+  RootMemoryPool* memory_pool_ = nullptr;
+  CooperativeScheduler* scheduler_ = nullptr;
+  ColumnarManagerConfig config_{};
+
+  uint64_t sync_fair_key_ = 0;
+  uint64_t compaction_fair_key_ = 0;
+
+  mutable std::shared_mutex registry_mu_;
+  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<ColumnarReplica>>
+      replicas_by_table_;
+  std::atomic<size_t> active_replica_count_{0};
+
+  std::atomic<bool> stopped_{false};
+  std::atomic<bool> sync_scheduled_{false};
+  std::atomic<bool> sync_wake_requested_{false};
+  std::atomic<bool> compaction_scheduled_{false};
+
+  // Tracks active cooperative tasks submitted to `scheduler_` so `Stop()` can
+  // wait deterministically even if invoked before `scheduler_->Stop()`.
+  mutable std::mutex task_mu_;
+  std::condition_variable task_cv_;
+  uint32_t in_flight_tasks_ = 0;
+};
+
+}  // namespace rocksql

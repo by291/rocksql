@@ -239,7 +239,10 @@ target_link_libraries(rocksql_runtime
 #    (strictly acyclic over `rocksql_catalog` and `rocksql_runtime`).
 add_library(rocksql_columnar STATIC
   "${COLUMNAR_PROTO_PB_CC}"
+  src/columnar/columnar_manager.cpp
   src/columnar/columnar_manifest.cpp
+  src/columnar/columnar_replica.cpp
+  src/columnar/columnar_scan_session.cpp
   src/columnar/delta_store.cpp
   src/columnar/pax_codec.cpp
   src/columnar/pax_segment_reader.cpp

@@ -1,0 +1,1122 @@
+// =============================================================================
+// columnar/columnar_manager.cpp — Per-Database PAX Columnar Replica Manager
+// =============================================================================
+
+#include "columnar/columnar_manager.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <filesystem>
+#include <limits>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+
+#include "catalog/catalog.hpp"
+#include "common/blocking_wait_scope.hpp"
+#include "common/cooperative_scheduler.hpp"
+#include "common/memory_pool.hpp"
+#include "common/session_activity.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/storage_access.hpp"
+#include "txn/txn_manager.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+[[nodiscard]] bool IsTempArtifactName(std::string_view name) noexcept {
+  return name.find(".tmp") != std::string_view::npos;
+}
+
+[[nodiscard]] std::optional<uint64_t> ParseReplicaDirId(
+    std::string_view dirname) noexcept {
+  if (dirname.size() <= 2 || dirname[0] != 'r' || dirname[1] != '_') {
+    return std::nullopt;
+  }
+  uint64_t id = 0;
+  const char* begin = dirname.data() + 2;
+  const char* end = dirname.data() + dirname.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, id);
+  if (ec != std::errc{} || ptr != end || id == 0) {
+    return std::nullopt;
+  }
+  return id;
+}
+
+void CleanupTempFilesInDir(const fs::path& dir) noexcept {
+  std::error_code ec;
+  if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
+    return;
+  }
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const std::string name = entry.path().filename().string();
+    if (entry.is_regular_file(ec) && IsTempArtifactName(name)) {
+      fs::remove(entry.path(), ec);
+    }
+  }
+}
+
+void RemoveDirectoryContents(const fs::path& dir) noexcept {
+  std::error_code ec;
+  if (!fs::exists(dir, ec)) {
+    return;
+  }
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    fs::remove_all(entry.path(), ec);
+  }
+}
+
+}  // namespace
+
+// =============================================================================
+// Construction, Teardown & Directory Layout
+// =============================================================================
+
+ColumnarManager::ColumnarManager(StorageAccess* storage, TxnManager* txn_mgr,
+                                 Catalog* catalog, RootMemoryPool* memory_pool,
+                                 CooperativeScheduler* scheduler,
+                                 ColumnarManagerConfig config)
+    : storage_(storage),
+      txn_mgr_(txn_mgr),
+      catalog_(catalog),
+      memory_pool_(memory_pool),
+      scheduler_(scheduler),
+      config_(config) {
+  if (scheduler_ != nullptr) {
+    sync_fair_key_ = scheduler_->NextFairKey();
+    compaction_fair_key_ = scheduler_->NextFairKey();
+  }
+}
+
+ColumnarManager::~ColumnarManager() noexcept { Stop(); }
+
+std::string ColumnarManager::ColumnarRootDir() const {
+  if (storage_ == nullptr || storage_->data_dir().empty()) {
+    return {};
+  }
+  return (fs::path(storage_->data_dir()) / "columnar").string();
+}
+
+std::string ColumnarManager::ReplicaDirPath(uint64_t replica_id) const {
+  const std::string root = ColumnarRootDir();
+  if (root.empty()) {
+    return {};
+  }
+  return (fs::path(root) / ("r_" + std::to_string(replica_id))).string();
+}
+
+void ColumnarManager::Stop() noexcept {
+  stopped_.store(true, std::memory_order_release);
+  sync_wake_requested_.store(false, std::memory_order_release);
+
+  // Mark all active replicas dropping first so any concurrent
+  // `WaitForVisibleTs` callers wake up immediately.
+  std::vector<std::shared_ptr<ColumnarReplica>> old_replicas;
+  {
+    std::unique_lock<std::shared_mutex> lock(registry_mu_);
+    old_replicas.reserve(replicas_by_table_.size());
+    for (auto& [_, rep] : replicas_by_table_) {
+      if (rep != nullptr) {
+        rep->MarkDropping();
+        old_replicas.push_back(std::move(rep));
+      }
+    }
+    replicas_by_table_.clear();
+    active_replica_count_.store(0, std::memory_order_release);
+  }
+
+  // Wait for any in-flight cooperative sync/compaction task submitted to
+  // `scheduler_` to exit before closing subscriptions and releasing state.
+  {
+    std::unique_lock<std::mutex> lock(task_mu_);
+    task_cv_.wait(lock, [this]() { return in_flight_tasks_ == 0; });
+  }
+
+  for (const std::shared_ptr<ColumnarReplica>& rep : old_replicas) {
+    rep->StopAndDetach();
+  }
+}
+
+// =============================================================================
+// Zero-WAL Startup Recovery
+// =============================================================================
+
+Status ColumnarManager::RecoverOnOpen() {
+  if (storage_ == nullptr || txn_mgr_ == nullptr || catalog_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ColumnarManager::RecoverOnOpen: missing dependency");
+  }
+
+  const std::vector<std::shared_ptr<const TableCatalogEntry>> tables =
+      catalog_->ListTables();
+
+  std::unordered_set<uint64_t> owned_replica_ids;
+  std::vector<std::shared_ptr<const TableCatalogEntry>> ready_tables;
+  for (const auto& table : tables) {
+    if (table != nullptr && table->HasReadyColumnarReplica()) {
+      owned_replica_ids.insert(table->columnar_replica->replica_id);
+      ready_tables.push_back(table);
+    }
+  }
+
+  // Step 1: Clean up stray `.tmp*` files and unowned `r_<id>` directories in
+  // `<data_dir>/columnar/` (left behind by interrupted backfills or drops).
+  const std::string root_str = ColumnarRootDir();
+  if (!root_str.empty()) {
+    const fs::path root_path(root_str);
+    std::error_code ec;
+    if (fs::exists(root_path, ec) && fs::is_directory(root_path, ec)) {
+      for (const auto& entry : fs::directory_iterator(root_path, ec)) {
+        if (ec) {
+          break;
+        }
+        const std::string name = entry.path().filename().string();
+        if (entry.is_regular_file(ec)) {
+          if (IsTempArtifactName(name)) {
+            fs::remove(entry.path(), ec);
+          }
+          continue;
+        }
+        if (entry.is_directory(ec)) {
+          const std::optional<uint64_t> dir_rid = ParseReplicaDirId(name);
+          if (!dir_rid.has_value() || !owned_replica_ids.contains(*dir_rid)) {
+            fs::remove_all(entry.path(), ec);
+          } else {
+            CleanupTempFilesInDir(entry.path());
+          }
+        }
+      }
+    }
+  }
+
+  ChangeStream* change_stream = txn_mgr_->change_stream();
+  const uint64_t full_history_ts_low = storage_->FullHistoryTsLow();
+
+  // Step 2: Recover every table with a `READY` columnar replica.
+  for (const auto& table : ready_tables) {
+    const ColumnarReplicaSpec& spec = *table->columnar_replica;
+    const std::string replica_dir = ReplicaDirPath(spec.replica_id);
+    const uint32_t sid = table->effective_storage_id();
+
+    // Dekker fence: subscribe `ChangeStream` strictly BEFORE sampling
+    // `recovered_ts = txn_mgr_->CurrentTimestamp()` so every post-recovery
+    // commit is captured cleanly in the live subscription.
+    ChangeStream::Subscription sub;
+    if (change_stream != nullptr) {
+      sub = change_stream->Subscribe({table->table_id});
+    }
+    const uint64_t recovered_ts = txn_mgr_->CurrentTimestamp();
+
+    auto loaded_res = TryLoadAndValidateReplicaDir(replica_dir, table);
+    bool valid_manifest = loaded_res.ok();
+    if (valid_manifest) {
+      const ColumnarManifest& m = loaded_res.value().manifest;
+      if (m.storage_id != sid || m.applied_ts > recovered_ts) {
+        valid_manifest = false;
+      }
+    }
+
+    if (valid_manifest &&
+        loaded_res.value().manifest.applied_ts == recovered_ts) {
+      // Branch 1: Manifest is completely up to date — zero replay needed!
+      OpenedReplicaState state = std::move(loaded_res).value();
+      auto replica = std::make_shared<ColumnarReplica>(
+          spec.replica_id, table->table_id, sid, table->schema_name,
+          table->table_name, replica_dir, spec, std::move(state.segments),
+          std::make_shared<DeltaStore>(memory_pool_), state.manifest.applied_ts,
+          recovered_ts, state.manifest.next_segment_id,
+          state.manifest.generation, std::move(sub), memory_pool_);
+      RegisterReplica(std::move(replica));
+      continue;
+    }
+
+    if (valid_manifest &&
+        loaded_res.value().manifest.applied_ts < recovered_ts &&
+        loaded_res.value().manifest.applied_ts + 1 >= full_history_ts_low) {
+      // Branch 2: Zero-WAL incremental tail replay `(applied_ts, recovered_ts]`
+      // directly from RocksDB UDT `cf_data` via `ForEachRawDataDeltaInRange`.
+      OpenedReplicaState state = std::move(loaded_res).value();
+      const uint64_t old_applied_ts = state.manifest.applied_ts;
+
+      auto replica = std::make_shared<ColumnarReplica>(
+          spec.replica_id, table->table_id, sid, table->schema_name,
+          table->table_name, replica_dir, spec, std::move(state.segments),
+          std::make_shared<DeltaStore>(memory_pool_), old_applied_ts,
+          old_applied_ts, state.manifest.next_segment_id,
+          state.manifest.generation, std::move(sub), memory_pool_);
+
+      Status tail_st = ReplayDeltaTailIntoReplica(
+          replica, table, old_applied_ts + 1, recovered_ts);
+      if (tail_st.ok()) {
+        replica->AdvanceVisibleTs(recovered_ts);
+        tail_st = replica->FlushDelta(table);
+      }
+
+      if (tail_st.ok()) {
+        RegisterReplica(std::move(replica));
+        spdlog::info(
+            "columnar_recovery_tail_replay table_id={} replica_id={} "
+            "from_ts={} to_ts={}",
+            table->table_id, spec.replica_id, old_applied_ts, recovered_ts);
+        continue;
+      }
+
+      // If incremental replay encountered any error, fall through to a clean
+      // full snapshot rebuild rather than leaving a partial replica.
+      spdlog::warn(
+          "columnar_recovery_tail_replay_failed table_id={} replica_id={} "
+          "reason=\"{}\" falling_back_to_rebuild=true",
+          table->table_id, spec.replica_id, tail_st.message());
+      // Re-subscribe cleanly since `sub` was moved into `replica`.
+      replica->StopAndDetach();
+      if (change_stream != nullptr) {
+        sub = change_stream->Subscribe({table->table_id});
+      }
+    }
+
+    // Branch 3: Missing/corrupt manifest, segment checksum failure, storage_id
+    // mismatch, or RocksDB GC advanced past `applied_ts + 1` -> rebuild clean
+    // `.pax` segments from live RocksDB snapshot at `recovered_ts`.
+    const uint64_t rebuild_ts = txn_mgr_->CurrentTimestamp();
+    RemoveDirectoryContents(replica_dir);
+    uint64_t next_seg_id = 1;
+    auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
+        table, storage_, replica_dir, spec.replica_id, rebuild_ts, &next_seg_id,
+        /*generation=*/1, memory_pool_, &stopped_);
+    if (!segs_res.ok()) {
+      return segs_res.status();
+    }
+
+    auto replica = std::make_shared<ColumnarReplica>(
+        spec.replica_id, table->table_id, sid, table->schema_name,
+        table->table_name, replica_dir, spec, std::move(segs_res).value(),
+        std::make_shared<DeltaStore>(memory_pool_), rebuild_ts, rebuild_ts,
+        next_seg_id, /*generation=*/1, std::move(sub), memory_pool_);
+    RegisterReplica(std::move(replica));
+    spdlog::info(
+        "columnar_recovery_full_rebuild table_id={} replica_id={} "
+        "recovered_ts={}",
+        table->table_id, spec.replica_id, rebuild_ts);
+  }
+
+  if (ActiveReplicaCount() > 0) {
+    WakeSync();
+  }
+
+  return Status::Ok();
+}
+
+// =============================================================================
+// Replica Registry & DDL Lifecycle Hooks
+// =============================================================================
+
+std::shared_ptr<ColumnarReplica> ColumnarManager::GetReplica(
+    uint32_t table_id) const {
+  std::shared_lock<std::shared_mutex> lock(registry_mu_);
+  const auto it = replicas_by_table_.find(table_id);
+  return (it != replicas_by_table_.end()) ? it->second : nullptr;
+}
+
+Status ColumnarManager::OnReplicaCommitted(
+    const std::shared_ptr<const TableCatalogEntry>& table) {
+  if (table == nullptr || !table->HasReadyColumnarReplica()) {
+    return Status::Ok();
+  }
+  if (storage_ == nullptr || txn_mgr_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarManager::OnReplicaCommitted: missing storage or txn_mgr");
+  }
+  if (stopped_.load(std::memory_order_acquire)) {
+    return Status::Ok();
+  }
+
+  const ColumnarReplicaSpec& spec = *table->columnar_replica;
+  const std::string replica_dir = ReplicaDirPath(spec.replica_id);
+  const uint32_t sid = table->effective_storage_id();
+
+  // Dekker fence: subscribe to `ChangeStream` strictly BEFORE snapshotting
+  // RocksDB `cf_data` at `build_ts = sub.attached_visible_ts()`.
+  ChangeStream* cs = txn_mgr_->change_stream();
+  ChangeStream::Subscription sub;
+  uint64_t build_ts = txn_mgr_->CurrentTimestamp();
+  if (cs != nullptr) {
+    sub = cs->Subscribe({table->table_id});
+    build_ts = sub.attached_visible_ts();
+  }
+
+  uint64_t next_seg_id = 1;
+  auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
+      table, storage_, replica_dir, spec.replica_id, build_ts, &next_seg_id,
+      /*generation=*/1, memory_pool_, &stopped_);
+  if (!segs_res.ok()) {
+    std::error_code ec;
+    fs::remove_all(replica_dir, ec);
+    return segs_res.status();
+  }
+
+  auto replica = std::make_shared<ColumnarReplica>(
+      spec.replica_id, table->table_id, sid, table->schema_name,
+      table->table_name, replica_dir, spec, std::move(segs_res).value(),
+      std::make_shared<DeltaStore>(memory_pool_), build_ts, build_ts, next_seg_id,
+      /*generation=*/1, std::move(sub), memory_pool_);
+
+  RegisterReplica(std::move(replica));
+  WakeSync();
+  return Status::Ok();
+}
+
+Status ColumnarManager::ActivatePrebuiltReplica(
+    const std::shared_ptr<const TableCatalogEntry>& table,
+    ChangeStream::Subscription pre_backfill_sub, uint64_t backfill_read_ts,
+    uint64_t commit_ts) {
+  if (table == nullptr || !table->HasReadyColumnarReplica()) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "ColumnarManager::ActivatePrebuiltReplica: table lacks READY replica");
+  }
+  if (storage_ == nullptr || txn_mgr_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarManager::ActivatePrebuiltReplica: missing dependency");
+  }
+
+  const ColumnarReplicaSpec& spec = *table->columnar_replica;
+  const std::string replica_dir = ReplicaDirPath(spec.replica_id);
+  const uint32_t sid = table->effective_storage_id();
+
+  auto loaded_res = TryLoadAndValidateReplicaDir(replica_dir, table);
+  if (!loaded_res.ok()) {
+    return loaded_res.status();
+  }
+  OpenedReplicaState state = std::move(loaded_res).value();
+
+  // Drain `(backfill_read_ts, commit_ts]` from `pre_backfill_sub` before
+  // moving the subscription into the live replica. If `pre_backfill_sub` hit
+  // `RESYNC_REQUIRED` during a heavy burst, preserve the pre-written `.pax`
+  // backfill by replaying `(backfill_read_ts, resync_ts]` via
+  // `ForEachRawDataDeltaInRange`!
+  auto replica = std::make_shared<ColumnarReplica>(
+      spec.replica_id, table->table_id, sid, table->schema_name,
+      table->table_name, replica_dir, spec, std::move(state.segments),
+      std::make_shared<DeltaStore>(memory_pool_), state.manifest.applied_ts,
+      backfill_read_ts, state.manifest.next_segment_id,
+      state.manifest.generation, ChangeStream::Subscription{}, memory_pool_);
+
+  ChangeStream* cs = txn_mgr_->change_stream();
+  if (cs != nullptr && pre_backfill_sub.is_open()) {
+    std::vector<ChangeBatch> batches;
+    uint64_t resync_ts = 0;
+
+    for (;;) {
+      const ChangePollStatus poll_st =
+          cs->Poll(&pre_backfill_sub, /*timeout_ms=*/0, &batches, &resync_ts);
+      if (poll_st == ChangePollStatus::CLOSED ||
+          poll_st == ChangePollStatus::TIMEOUT) {
+        break;
+      }
+
+      if (poll_st == ChangePollStatus::RESYNC_REQUIRED) {
+        const uint64_t ceiling_ts = cs->ResetCursorToLatest(&pre_backfill_sub);
+        if (backfill_read_ts + 1 >= storage_->FullHistoryTsLow()) {
+          if (Status tail_st = ReplayDeltaTailIntoReplica(
+                  replica, table, backfill_read_ts + 1, ceiling_ts);
+              !tail_st.ok()) {
+            return tail_st;
+          }
+          replica->AdvanceVisibleTs(ceiling_ts);
+        } else {
+          if (Status rebuild_st = replica->RebuildFromStorage(
+                  table, storage_, ceiling_ts, &stopped_);
+              !rebuild_st.ok()) {
+            return rebuild_st;
+          }
+        }
+        break;
+      }
+
+      // `ChangePollStatus::OK`
+      uint64_t max_seen = replica->visible_ts();
+      for (const ChangeBatch& batch : batches) {
+        for (const ChangeEvent& ev : batch.events) {
+          if (ev.table_id != table->table_id ||
+              ev.commit_ts <= backfill_read_ts) {
+            continue;
+          }
+          if (Status ev_st = replica->ApplySingleEvent(ev); !ev_st.ok()) {
+            return ev_st;
+          }
+          if (ev.commit_ts > max_seen) {
+            max_seen = ev.commit_ts;
+          }
+        }
+        if (batch.max_commit_ts > max_seen) {
+          max_seen = batch.max_commit_ts;
+        }
+      }
+      replica->AdvanceVisibleTs(max_seen);
+    }
+  }
+
+  // Advance `visible_ts` up to `commit_ts` if no newer unpolled table writes
+  // exist beyond `replica->visible_ts()`.
+  const uint64_t cur_vis = replica->visible_ts();
+  if (commit_ts > cur_vis &&
+      !txn_mgr_->HasTableWritesAfter(table->table_id, cur_vis)) {
+    replica->AdvanceVisibleTs(commit_ts);
+  }
+
+  // Re-attach `pre_backfill_sub` by constructing the live replica with the
+  // drained segments + delta store and registering it atomically.
+  const std::shared_ptr<const ReplicaSnapshot> drained = replica->PinSnapshot();
+  auto live_replica = std::make_shared<ColumnarReplica>(
+      spec.replica_id, table->table_id, sid, table->schema_name,
+      table->table_name, replica_dir, spec, drained->segments,
+      drained->delta_store, drained->applied_ts, drained->visible_ts,
+      state.manifest.next_segment_id, drained->generation,
+      std::move(pre_backfill_sub), memory_pool_);
+
+  RegisterReplica(std::move(live_replica));
+  WakeSync();
+  return Status::Ok();
+}
+
+void ColumnarManager::OnReplicaDisabledOrDropped(uint32_t table_id,
+                                                 uint64_t old_replica_id) {
+  std::shared_ptr<ColumnarReplica> removed;
+  {
+    std::unique_lock<std::shared_mutex> lock(registry_mu_);
+    const auto it = replicas_by_table_.find(table_id);
+    if (it != replicas_by_table_.end() && it->second != nullptr &&
+        (old_replica_id == 0 || it->second->replica_id() == old_replica_id)) {
+      removed = std::move(it->second);
+      replicas_by_table_.erase(it);
+      active_replica_count_.store(replicas_by_table_.size(),
+                                  std::memory_order_release);
+    }
+  }
+
+  if (removed != nullptr) {
+    removed->StopAndDetach();
+  }
+}
+
+void ColumnarManager::ReclaimRetiredReplicaDir(uint64_t replica_id) noexcept {
+  if (replica_id == 0) {
+    return;
+  }
+  const std::string dir = ReplicaDirPath(replica_id);
+  if (dir.empty()) {
+    return;
+  }
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  if (ec) {
+    spdlog::warn("columnar_reclaim_dir_failed replica_id={} dir=\"{}\" err=\"{}\"",
+                 replica_id, dir, ec.message());
+  }
+}
+
+// =============================================================================
+// Cooperative Sync, Catch-Up & Flush
+// =============================================================================
+
+void ColumnarManager::WakeSync() noexcept {
+  if (stopped_.load(std::memory_order_acquire) ||
+      active_replica_count_.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+
+  sync_wake_requested_.store(true, std::memory_order_release);
+
+  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
+    return;
+  }
+
+  if (!sync_scheduled_.exchange(true, std::memory_order_acq_rel)) {
+    EnterBackgroundTask();
+    const auto st = scheduler_->TrySubmit(
+        WorkloadTier::L1_INTERACTIVE,
+        [this]() { RunCooperativeSyncPass(); }, sync_fair_key_,
+        /*bypass_queue_cap=*/true);
+    if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+      sync_scheduled_.store(false, std::memory_order_release);
+      ExitBackgroundTask();
+    }
+  }
+}
+
+Status ColumnarManager::SyncAllNow() {
+  const std::vector<std::shared_ptr<ColumnarReplica>> replicas =
+      SnapshotAllReplicas();
+  Status first_err = Status::Ok();
+
+  for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
+    if (stopped_.load(std::memory_order_acquire)) {
+      break;
+    }
+    if (scheduler_ != nullptr &&
+        scheduler_->ShouldYieldFast(WorkloadTier::L1_INTERACTIVE)) {
+      scheduler_->YieldIfHigherPriorityWaiting(WorkloadTier::L1_INTERACTIVE,
+                                               nullptr, &stopped_);
+    }
+
+    if (Status st = SyncOneReplica(rep); !st.ok() && first_err.ok()) {
+      first_err = st;
+    }
+  }
+
+  return first_err;
+}
+
+Status ColumnarManager::SyncTableNow(uint32_t table_id) {
+  const std::shared_ptr<ColumnarReplica> rep = GetReplica(table_id);
+  if (rep == nullptr) {
+    return Status::Ok();
+  }
+  return SyncOneReplica(rep);
+}
+
+Result<bool> ColumnarManager::WaitForVisibleTs(
+    uint32_t table_id, uint64_t expected_replica_id, uint64_t target_ts,
+    uint64_t timeout_ms, const SessionActivity* activity,
+    const std::atomic<bool>* cancel_flag) {
+  const std::shared_ptr<ColumnarReplica> rep = GetReplica(table_id);
+  if (rep == nullptr ||
+      (expected_replica_id != 0 && rep->replica_id() != expected_replica_id) ||
+      !rep->IsReadyForScan()) {
+    return false;
+  }
+
+  if (rep->visible_ts() >= target_ts) {
+    return true;
+  }
+
+  if (timeout_ms == 0) {
+    // Attempt one fast non-blocking sync inline when zero timeout requested.
+    if (Status st = SyncOneReplica(rep); !st.ok()) {
+      return false;
+    }
+    return rep->IsReadyForScan() && rep->visible_ts() >= target_ts;
+  }
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+  for (;;) {
+    if (activity != nullptr) {
+      if (Status st = activity->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (cancel_flag != nullptr &&
+        cancel_flag->load(std::memory_order_acquire)) {
+      return Status::Error(SqlState::QUERY_CANCELED,
+                           "canceling statement due to user request");
+    }
+
+    if (!rep->IsReadyForScan()) {
+      return false;
+    }
+    if (rep->visible_ts() >= target_ts) {
+      return true;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const uint64_t rem_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count());
+
+    if (scheduler_ != nullptr && !scheduler_->IsStopping()) {
+      WakeSync();
+      // Wait in bounded 5ms slices so if a concurrent commit crossed
+      // `watermark_->Complete()` just before `ChangeStream::Publish()`, a
+      // follow-up `WakeSync()` picks it up promptly.
+      const uint64_t slice_ms = std::max<uint64_t>(1, std::min<uint64_t>(rem_ms, 5));
+      auto wait_res =
+          rep->WaitForVisibleTs(target_ts, slice_ms, activity, cancel_flag);
+      if (!wait_res.ok()) {
+        return wait_res.status();
+      }
+      if (wait_res.value()) {
+        return true;
+      }
+    } else {
+      if (Status st = SyncOneReplica(rep); !st.ok()) {
+        return false;
+      }
+      if (rep->IsReadyForScan() && rep->visible_ts() >= target_ts) {
+        return true;
+      }
+      const uint64_t slice_ms = std::min<uint64_t>(rem_ms, 2);
+      if (slice_ms == 0) {
+        return false;
+      }
+      ScopedBlockingWait blocking_guard;
+      std::this_thread::sleep_for(std::chrono::milliseconds(slice_ms));
+    }
+  }
+}
+
+Status ColumnarManager::FlushAllReplicas() {
+  const std::vector<std::shared_ptr<ColumnarReplica>> replicas =
+      SnapshotAllReplicas();
+  Status first_err = Status::Ok();
+
+  for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
+    if (rep == nullptr) {
+      continue;
+    }
+    (void)SyncOneReplica(rep);
+
+    std::shared_ptr<const TableCatalogEntry> table;
+    if (catalog_ != nullptr) {
+      auto tbl_res = catalog_->GetTableById(rep->table_id());
+      if (tbl_res.ok()) {
+        table = tbl_res.value();
+      }
+    }
+    if (table == nullptr) {
+      continue;
+    }
+    if (Status st = rep->FlushDelta(table); !st.ok() && first_err.ok()) {
+      first_err = st;
+    }
+  }
+
+  return first_err;
+}
+
+Status ColumnarManager::FlushReplica(uint32_t table_id) {
+  const std::shared_ptr<ColumnarReplica> rep = GetReplica(table_id);
+  if (rep == nullptr) {
+    return Status::Ok();
+  }
+  if (Status sync_st = SyncOneReplica(rep); !sync_st.ok()) {
+    return sync_st;
+  }
+
+  std::shared_ptr<const TableCatalogEntry> table;
+  if (catalog_ != nullptr) {
+    auto tbl_res = catalog_->GetTableById(table_id);
+    if (tbl_res.ok()) {
+      table = tbl_res.value();
+    }
+  }
+  if (table == nullptr) {
+    return Status::Ok();
+  }
+  return rep->FlushDelta(table);
+}
+
+// =============================================================================
+// Background Compactor
+// =============================================================================
+
+bool ColumnarManager::HasCompactionEligibleReplicas(uint64_t safe_gc_ts) const {
+  const std::vector<std::shared_ptr<ColumnarReplica>> replicas =
+      SnapshotAllReplicas();
+  for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
+    if (rep != nullptr &&
+        rep->IsCompactionEligible(safe_gc_ts, config_.compaction_min_segments,
+                                  config_.compaction_delete_ratio_threshold)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Status ColumnarManager::CompactEligibleReplicas(uint64_t safe_gc_ts,
+                                                bool schedule_async) {
+  if (stopped_.load(std::memory_order_acquire) ||
+      active_replica_count_.load(std::memory_order_acquire) == 0) {
+    return Status::Ok();
+  }
+
+  if (schedule_async && scheduler_ != nullptr && !scheduler_->IsStopping()) {
+    if (!HasCompactionEligibleReplicas(safe_gc_ts)) {
+      return Status::Ok();
+    }
+    if (!compaction_scheduled_.exchange(true, std::memory_order_acq_rel)) {
+      EnterBackgroundTask();
+      const auto st = scheduler_->TrySubmit(
+          WorkloadTier::L2_OLAP,
+          [this, safe_gc_ts]() { RunCooperativeCompactionPass(safe_gc_ts); },
+          compaction_fair_key_, /*bypass_queue_cap=*/true);
+      if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+        compaction_scheduled_.store(false, std::memory_order_release);
+        ExitBackgroundTask();
+      }
+    }
+    return Status::Ok();
+  }
+
+  const std::vector<std::shared_ptr<ColumnarReplica>> replicas =
+      SnapshotAllReplicas();
+  Status first_err = Status::Ok();
+
+  for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
+    if (stopped_.load(std::memory_order_acquire)) {
+      break;
+    }
+    if (rep == nullptr ||
+        !rep->IsCompactionEligible(safe_gc_ts, config_.compaction_min_segments,
+                                   config_.compaction_delete_ratio_threshold)) {
+      continue;
+    }
+
+    std::shared_ptr<const TableCatalogEntry> table;
+    if (catalog_ != nullptr) {
+      auto tbl_res = catalog_->GetTableById(rep->table_id());
+      if (tbl_res.ok()) {
+        table = tbl_res.value();
+      }
+    }
+    if (table == nullptr || !table->HasReadyColumnarReplica() ||
+        table->columnar_replica->replica_id != rep->replica_id()) {
+      continue;
+    }
+
+    if (Status st = rep->Compact(
+            table, safe_gc_ts, config_.compaction_min_segments,
+            config_.compaction_delete_ratio_threshold, /*force=*/false,
+            scheduler_, &stopped_);
+        !st.ok() && first_err.ok()) {
+      first_err = st;
+    }
+  }
+
+  return first_err;
+}
+
+Status ColumnarManager::CompactReplica(uint32_t table_id, uint64_t safe_gc_ts,
+                                       bool force) {
+  const std::shared_ptr<ColumnarReplica> rep = GetReplica(table_id);
+  if (rep == nullptr) {
+    return Status::Ok();
+  }
+
+  std::shared_ptr<const TableCatalogEntry> table;
+  if (catalog_ != nullptr) {
+    auto tbl_res = catalog_->GetTableById(table_id);
+    if (tbl_res.ok()) {
+      table = tbl_res.value();
+    }
+  }
+  if (table == nullptr) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "ColumnarManager::CompactReplica: table not found");
+  }
+
+  return rep->Compact(table, safe_gc_ts, config_.compaction_min_segments,
+                      config_.compaction_delete_ratio_threshold, force,
+                      scheduler_, &stopped_);
+}
+
+// =============================================================================
+// Watermarks & Telemetry
+// =============================================================================
+
+uint64_t ColumnarManager::MinDurableAppliedTs() const noexcept {
+  const std::vector<std::shared_ptr<ColumnarReplica>> replicas =
+      SnapshotAllReplicas();
+  uint64_t min_ts = std::numeric_limits<uint64_t>::max();
+  for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
+    if (rep != nullptr && rep->state() == ColumnarReplicaState::READY) {
+      min_ts = std::min(min_ts, rep->applied_ts());
+    }
+  }
+  return min_ts;
+}
+
+std::vector<ColumnarReplicaTelemetryRow> ColumnarManager::GetTelemetryRows()
+    const {
+  const std::vector<std::shared_ptr<ColumnarReplica>> replicas =
+      SnapshotAllReplicas();
+  const uint64_t current_ts =
+      (txn_mgr_ != nullptr) ? txn_mgr_->CurrentTimestamp() : 0u;
+
+  std::vector<ColumnarReplicaTelemetryRow> rows;
+  rows.reserve(replicas.size());
+
+  for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
+    if (rep == nullptr) {
+      continue;
+    }
+    std::shared_ptr<const TableCatalogEntry> latest_table;
+    if (catalog_ != nullptr) {
+      auto tbl_res = catalog_->GetTableById(rep->table_id());
+      if (tbl_res.ok()) {
+        latest_table = tbl_res.value();
+      }
+    }
+    rows.push_back(rep->BuildTelemetryRow(current_ts, latest_table));
+  }
+
+  std::sort(rows.begin(), rows.end(),
+            [](const ColumnarReplicaTelemetryRow& a,
+               const ColumnarReplicaTelemetryRow& b) {
+              return a.table_id < b.table_id;
+            });
+
+  return rows;
+}
+
+// =============================================================================
+// Private Helpers
+// =============================================================================
+
+std::vector<std::shared_ptr<ColumnarReplica>>
+ColumnarManager::SnapshotAllReplicas() const {
+  std::shared_lock<std::shared_mutex> lock(registry_mu_);
+  std::vector<std::shared_ptr<ColumnarReplica>> out;
+  out.reserve(replicas_by_table_.size());
+  for (const auto& [_, rep] : replicas_by_table_) {
+    if (rep != nullptr) {
+      out.push_back(rep);
+    }
+  }
+  return out;
+}
+
+Status ColumnarManager::SyncOneReplica(
+    const std::shared_ptr<ColumnarReplica>& replica) {
+  if (replica == nullptr || txn_mgr_ == nullptr) {
+    return Status::Ok();
+  }
+
+  std::shared_ptr<const TableCatalogEntry> table;
+  if (catalog_ != nullptr) {
+    auto tbl_res = catalog_->GetTableById(replica->table_id());
+    if (tbl_res.ok()) {
+      table = tbl_res.value();
+    }
+  }
+
+  TxnManager* raw_txn_mgr = txn_mgr_;
+  const uint32_t tid = replica->table_id();
+
+  return replica->SyncFromChangeStream(
+      txn_mgr_->change_stream(), storage_, table,
+      [raw_txn_mgr]() -> uint64_t { return raw_txn_mgr->CurrentTimestamp(); },
+      [raw_txn_mgr, tid](uint64_t after_ts) -> bool {
+        return raw_txn_mgr->HasTableWritesAfter(tid, after_ts);
+      },
+      config_.delta_flush_bytes, &stopped_);
+}
+
+void ColumnarManager::RunCooperativeSyncPass() {
+  struct TaskGuard {
+    ColumnarManager* self;
+    ~TaskGuard() { self->ExitBackgroundTask(); }
+  } guard{this};
+
+  while (!stopped_.load(std::memory_order_acquire) &&
+         sync_wake_requested_.exchange(false, std::memory_order_acq_rel)) {
+    if (Status st = SyncAllNow(); !st.ok()) {
+      if (st.sql_state() != SqlState::QUERY_CANCELED) {
+        spdlog::warn("columnar_sync_pass_error sqlstate={} msg=\"{}\"",
+                     SqlStateCode(st.sql_state()), st.message());
+      }
+      break;
+    }
+  }
+
+  sync_scheduled_.store(false, std::memory_order_release);
+
+  // Close the check-then-clear race window if another `WakeSync()` arrived
+  // between the loop exit and clearing `sync_scheduled_`.
+  if (!stopped_.load(std::memory_order_acquire) &&
+      sync_wake_requested_.load(std::memory_order_acquire)) {
+    WakeSync();
+  }
+}
+
+void ColumnarManager::RunCooperativeCompactionPass(uint64_t safe_gc_ts) {
+  struct TaskGuard {
+    ColumnarManager* self;
+    ~TaskGuard() {
+      self->compaction_scheduled_.store(false, std::memory_order_release);
+      self->ExitBackgroundTask();
+    }
+  } guard{this};
+
+  if (stopped_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  if (Status st = CompactEligibleReplicas(safe_gc_ts, /*schedule_async=*/false);
+      !st.ok() && st.sql_state() != SqlState::QUERY_CANCELED) {
+    spdlog::warn("columnar_compaction_error safe_gc_ts={} msg=\"{}\"",
+                 safe_gc_ts, st.message());
+  }
+}
+
+void ColumnarManager::RegisterReplica(std::shared_ptr<ColumnarReplica> replica) {
+  std::shared_ptr<ColumnarReplica> previous;
+  {
+    std::unique_lock<std::shared_mutex> lock(registry_mu_);
+    const uint32_t tid = replica->table_id();
+    auto it = replicas_by_table_.find(tid);
+    if (it != replicas_by_table_.end()) {
+      previous = std::move(it->second);
+      it->second = std::move(replica);
+    } else {
+      replicas_by_table_.emplace(tid, std::move(replica));
+    }
+    active_replica_count_.store(replicas_by_table_.size(),
+                                std::memory_order_release);
+  }
+
+  if (previous != nullptr) {
+    previous->StopAndDetach();
+  }
+}
+
+Result<ColumnarManager::OpenedReplicaState>
+ColumnarManager::TryLoadAndValidateReplicaDir(
+    const std::string& replica_dir,
+    const std::shared_ptr<const TableCatalogEntry>& table) const {
+  ColumnarManifest manifest;
+  if (Status st = ColumnarManifest::Load(replica_dir, &manifest); !st.ok()) {
+    return st;
+  }
+
+  const ColumnarReplicaSpec& spec = *table->columnar_replica;
+  if (manifest.replica_id != spec.replica_id ||
+      manifest.table_id != table->table_id) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarManifest identity mismatch: expected (rid={}, tid={}), got "
+        "(rid={}, tid={})",
+        spec.replica_id, table->table_id, manifest.replica_id,
+        manifest.table_id);
+  }
+
+  std::unordered_set<std::string> referenced_files;
+  referenced_files.insert(kColumnarManifestFilename);
+
+  std::vector<std::shared_ptr<LiveSegment>> segments;
+  segments.reserve(manifest.segments.size());
+
+  for (const ManifestSegmentEntry& entry : manifest.segments) {
+    referenced_files.insert(entry.pax_filename);
+    const std::string pax_path =
+        (fs::path(replica_dir) / entry.pax_filename).string();
+    auto reader_res = PaxSegmentReader::Open(pax_path, memory_pool_);
+    if (!reader_res.ok()) {
+      return reader_res.status();
+    }
+
+    std::shared_ptr<SegmentDeleteMap> del_map;
+    std::string del_path;
+    if (!entry.del_filename.empty()) {
+      referenced_files.insert(entry.del_filename);
+      del_path = (fs::path(replica_dir) / entry.del_filename).string();
+      auto del_res = SegmentDeleteMap::Load(del_path, memory_pool_);
+      if (!del_res.ok()) {
+        return del_res.status();
+      }
+      del_map = std::move(del_res).value();
+    } else {
+      del_map = std::make_shared<SegmentDeleteMap>(memory_pool_);
+    }
+
+    auto live = std::make_shared<LiveSegment>();
+    live->segment_id = entry.segment_id;
+    live->pax_filename = entry.pax_filename;
+    live->del_filename = entry.del_filename;
+    live->pax_path = pax_path;
+    live->del_path = del_path;
+    live->reader = std::move(reader_res).value();
+    live->delete_map = std::move(del_map);
+    live->row_count = live->reader->Footer().total_rows;
+    live->file_size_bytes = live->reader->FileSizeBytes();
+    live->uncompressed_bytes =
+        ComputeSegmentUncompressedBytes(live->reader->Footer());
+    live->min_commit_ts = live->reader->Footer().min_commit_ts;
+    live->max_commit_ts = live->reader->Footer().max_commit_ts;
+    segments.push_back(std::move(live));
+  }
+
+  // Delete any unreferenced orphan `.pax`/`.del` files inside `replica_dir`
+  // left behind by a crash between writing a segment and renaming `manifest.pb`.
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator(replica_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const std::string name = entry.path().filename().string();
+    if (entry.is_regular_file(ec) && !referenced_files.contains(name)) {
+      fs::remove(entry.path(), ec);
+    }
+  }
+
+  return OpenedReplicaState{
+      .manifest = std::move(manifest),
+      .segments = std::move(segments),
+  };
+}
+
+Status ColumnarManager::ReplayDeltaTailIntoReplica(
+    const std::shared_ptr<ColumnarReplica>& replica,
+    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t min_ts,
+    uint64_t max_ts) const {
+  if (min_ts > max_ts) {
+    return Status::Ok();
+  }
+
+  const uint32_t sid = table->effective_storage_id();
+  const std::string prefix = KeyCodec::EncodeTablePrefix(sid);
+  const std::string prefix_end = KeyCodec::PrefixUpperBound(prefix);
+
+  return storage_->ForEachRawDataDeltaInRange(
+      prefix, prefix_end, min_ts, max_ts,
+      [&](std::string_view logical_key, uint64_t commit_ts, bool is_delete,
+          std::string_view value) -> Status {
+        if (logical_key.size() < 6) {
+          return Status::Ok();
+        }
+        ChangeEvent ev;
+        ev.table_id = table->table_id;
+        ev.commit_ts = commit_ts;
+        ev.op = is_delete ? ChangeOp::DELETE : ChangeOp::PUT;
+        ev.logical_pk.assign(logical_key.data() + 6, logical_key.size() - 6);
+        if (!is_delete) {
+          ev.row_payload.assign(value.data(), value.size());
+        }
+        return replica->ApplySingleEvent(ev);
+      });
+}
+
+void ColumnarManager::EnterBackgroundTask() noexcept {
+  std::lock_guard<std::mutex> lock(task_mu_);
+  ++in_flight_tasks_;
+}
+
+void ColumnarManager::ExitBackgroundTask() noexcept {
+  std::lock_guard<std::mutex> lock(task_mu_);
+  if (in_flight_tasks_ > 0) {
+    --in_flight_tasks_;
+  }
+  if (in_flight_tasks_ == 0) {
+    task_cv_.notify_all();
+  }
+}
+
+}  // namespace rocksql
