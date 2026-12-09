@@ -1,0 +1,1288 @@
+// =============================================================================
+// tests/unit/columnar_pax_test.cpp — Native PAX Codec, ZoneMap, Late
+//                                    Materialization, Evolution & Integrity Tests
+// =============================================================================
+
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "catalog/catalog_types.hpp"
+#include "columnar/pax_codec.hpp"
+#include "columnar/pax_format.hpp"
+#include "columnar/pax_segment_reader.hpp"
+#include "columnar/pax_segment_writer.hpp"
+#include "columnar/table_scan_session.hpp"
+#include "common/memory_pool.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/vector.hpp"
+#include "storage/key_codec.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+class TempDirGuard {
+ public:
+  explicit TempDirGuard(const std::string& prefix) {
+    static std::atomic<uint64_t> counter{0};
+    path_ = fs::temp_directory_path() /
+            (prefix + "_" + std::to_string(++counter) + "_" +
+             std::to_string(static_cast<uint64_t>(::getpid())));
+    fs::create_directories(path_);
+  }
+
+  ~TempDirGuard() {
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+  }
+
+  [[nodiscard]] std::string File(const std::string& name) const {
+    return (path_ / name).string();
+  }
+
+ private:
+  fs::path path_;
+};
+
+// Helper creating a `PushedColumnPredicate` and populating its MemComparable
+// encodings with strict type/scale validation.
+PushedColumnPredicate MakePred(uint32_t col_idx, uint32_t col_id,
+                               const LogicalType& col_type, ScanPredOp op,
+                               Value lo = Value::Null(),
+                               Value hi = Value::Null(),
+                               std::vector<Value> in_vals = {}) {
+  PushedColumnPredicate pred;
+  pred.col_idx = col_idx;
+  pred.col_id = col_id;
+  pred.op = op;
+  pred.literal = std::move(lo);
+  pred.literal_hi = std::move(hi);
+  pred.in_values = std::move(in_vals);
+  const Status st = PopulatePushedPredicateEncodings(col_type, &pred);
+  EXPECT_TRUE(st.ok()) << st.message();
+  return pred;
+}
+
+// Helper building a 16-column table covering all 15 PostgreSQL types plus a
+// hidden `_rowid` column (`has_hidden_rowid == true`).
+std::shared_ptr<TableCatalogEntry> MakeAllTypesKeylessTable() {
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 42;
+  tbl->storage_id = 42;
+  tbl->schema_name = "public";
+  tbl->table_name = "all_types_pax";
+  tbl->schema_version = 1;
+  tbl->has_hidden_rowid = true;
+
+  const LogicalType arr_i4 = LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType struct_t = LogicalType::Struct(
+      {StructField{"a", LogicalType{TypeId::INT4}},
+       StructField{"b", LogicalType{TypeId::TEXT}}},
+      "pair_t", 0);
+
+  tbl->columns = {
+      ColumnDef{0, "c_bool", LogicalType{TypeId::BOOLEAN}, true},
+      ColumnDef{1, "c_i4", LogicalType{TypeId::INT4}, true},
+      ColumnDef{2, "c_i8", LogicalType{TypeId::INT8}, true},
+      ColumnDef{3, "c_f8", LogicalType{TypeId::FLOAT8}, true},
+      ColumnDef{4, "c_num", LogicalType::Numeric(18, 4), true},
+      ColumnDef{5, "c_text", LogicalType{TypeId::TEXT}, true},
+      ColumnDef{6, "c_bytea", LogicalType{TypeId::BYTEA}, true},
+      ColumnDef{7, "c_date", LogicalType{TypeId::DATE}, true},
+      ColumnDef{8, "c_ts", LogicalType{TypeId::TIMESTAMP}, true},
+      ColumnDef{9, "c_tstz", LogicalType{TypeId::TIMESTAMPTZ}, true},
+      ColumnDef{10, "c_iv", LogicalType{TypeId::INTERVAL}, true},
+      ColumnDef{11, "c_uuid", LogicalType{TypeId::UUID}, true},
+      ColumnDef{12, "c_jsonb", LogicalType{TypeId::JSONB}, true},
+      ColumnDef{13, "c_arr", arr_i4, true},
+      ColumnDef{14, "c_struct", struct_t, true},
+      ColumnDef{15, "_rowid", LogicalType{TypeId::INT8}, false},
+  };
+  tbl->next_col_id = 16;
+  tbl->pk_col_indices = {15};
+  return tbl;
+}
+
+Value MakeJsonbValue(std::string_view json_text) {
+  auto res = Value::ParseFromText(TypeId::JSONB, json_text);
+  EXPECT_TRUE(res.ok()) << res.status().message();
+  return std::move(res).value();
+}
+
+// =============================================================================
+// 1. All 15 PostgreSQL Types + NULLs + Special FLOAT8 + Keyless `_rowid`
+// =============================================================================
+
+TEST(ColumnarPaxTest, All15PgTypesRoundTripAppendRowAndBatch) {
+  TempDirGuard tmp("pax_all_types");
+  RootMemoryPool pool;
+  auto table = MakeAllTypesKeylessTable();
+  const LogicalType arr_i4 = table->columns[13].type;
+  const LogicalType struct_t = table->columns[14].type;
+
+  constexpr uint32_t kTotalRows = 300;
+  std::vector<std::string> expected_pks;
+  std::vector<uint64_t> expected_ts;
+  std::vector<std::vector<Value>> expected_rows;
+  expected_pks.reserve(kTotalRows);
+  expected_ts.reserve(kTotalRows);
+  expected_rows.reserve(kTotalRows);
+
+  for (uint32_t i = 0; i < kTotalRows; ++i) {
+    const int64_t rowid = static_cast<int64_t>(1000 + i);
+    std::string pk;
+    KeyCodec::EncodeValueAsc(Value::MakeInt8(rowid), &pk);
+    expected_pks.push_back(pk);
+    expected_ts.push_back(50000ULL + i * 3ULL);
+
+    std::vector<Value> row;
+    row.reserve(table->columns.size());
+
+    // Inject NULLs systematically on every nullable column while preserving
+    // special FLOAT8 values (`-0.0`, `+0.0`, `NaN`, `-Inf`, `+Inf`).
+    const bool is_null_row = (i % 7 == 0);
+
+    row.push_back(is_null_row ? Value::Null(TypeId::BOOLEAN)
+                              : Value::MakeBool((i % 2) == 0));
+    row.push_back((i % 5 == 0) ? Value::Null(TypeId::INT4)
+                               : Value::MakeInt4(static_cast<int32_t>(i) - 100));
+    row.push_back(
+        is_null_row
+            ? Value::Null(TypeId::INT8)
+            : Value::MakeInt8(static_cast<int64_t>(i) * 1'000'000'000LL -
+                              50'000'000'000LL));
+
+    // Special IEEE-754 FLOAT8 bit patterns.
+    if (i == 1) {
+      row.push_back(Value::MakeFloat8(-0.0));
+    } else if (i == 2) {
+      row.push_back(Value::MakeFloat8(+0.0));
+    } else if (i == 3) {
+      row.push_back(Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN()));
+    } else if (i == 4) {
+      row.push_back(Value::MakeFloat8(-std::numeric_limits<double>::infinity()));
+    } else if (i == 5) {
+      row.push_back(Value::MakeFloat8(+std::numeric_limits<double>::infinity()));
+    } else if (i % 11 == 0) {
+      row.push_back(Value::Null(TypeId::FLOAT8));
+    } else {
+      row.push_back(Value::MakeFloat8(static_cast<double>(i) * 0.25 - 12.5));
+    }
+
+    row.push_back(
+        is_null_row
+            ? Value::Null(LogicalType::Numeric(18, 4))
+            : Value::MakeNumeric(static_cast<Int128>(i) * 12345 - 500000, 18, 4));
+
+    row.push_back((i % 9 == 0)
+                      ? Value::Null(TypeId::TEXT)
+                      : Value::MakeText("row_text_" + std::to_string(i % 17)));
+
+    std::string raw_bin("bin\0payload_", 12);
+    raw_bin.push_back(static_cast<char>(i & 0xFF));
+    row.push_back(is_null_row ? Value::Null(TypeId::BYTEA)
+                              : Value::MakeBytea(std::move(raw_bin)));
+
+    row.push_back(is_null_row ? Value::Null(TypeId::DATE)
+                              : Value::MakeDate(static_cast<int32_t>(i) - 50));
+    row.push_back(
+        is_null_row
+            ? Value::Null(TypeId::TIMESTAMP)
+            : Value::MakeTimestamp(static_cast<int64_t>(i) * 1'000'000LL));
+    row.push_back(
+        is_null_row
+            ? Value::Null(TypeId::TIMESTAMPTZ)
+            : Value::MakeTimestampTz(static_cast<int64_t>(i) * 2'000'000LL));
+
+    PgInterval iv{static_cast<int32_t>(i % 12), static_cast<int32_t>(i % 28),
+                  static_cast<int64_t>(i) * 1000LL};
+    row.push_back(is_null_row ? Value::Null(TypeId::INTERVAL)
+                              : Value::MakeInterval(iv));
+
+    PgUuid uuid{};
+    for (size_t b = 0; b < 16; ++b) {
+      uuid.bytes[b] = static_cast<uint8_t>((i + b * 13u) & 0xFFu);
+    }
+    row.push_back(is_null_row ? Value::Null(TypeId::UUID)
+                              : Value::MakeUuid(uuid));
+
+    row.push_back(is_null_row
+                      ? Value::Null(TypeId::JSONB)
+                      : MakeJsonbValue("{\"k\":" + std::to_string(i) +
+                                       ",\"tag\":\"v" + std::to_string(i % 5) +
+                                       "\"}"));
+
+    if (is_null_row) {
+      row.push_back(Value::Null(arr_i4));
+    } else if (i % 13 == 0) {
+      row.push_back(Value::MakeArray(arr_i4, {}));
+    } else {
+      row.push_back(Value::MakeArray(
+          arr_i4, {Value::MakeInt4(static_cast<int32_t>(i)),
+                   Value::Null(TypeId::INT4),
+                   Value::MakeInt4(static_cast<int32_t>(i * 2))}));
+    }
+
+    if (is_null_row) {
+      row.push_back(Value::Null(struct_t));
+    } else {
+      row.push_back(Value::MakeStruct(
+          struct_t, {Value::MakeInt4(static_cast<int32_t>(i)),
+                     (i % 3 == 0) ? Value::Null(TypeId::TEXT)
+                                  : Value::MakeText("s_" + std::to_string(i))}));
+    }
+
+    // Hidden `_rowid` (`NOT NULL`).
+    row.push_back(Value::MakeInt8(rowid));
+    expected_rows.push_back(std::move(row));
+  }
+
+  // Write first 150 rows via `AppendRow` and remaining 150 rows via
+  // `AppendBatch` across multiple RowGroups (120 rows/RG) & Mini-Blocks (64).
+  PaxWriterOptions opts;
+  opts.row_group_target_rows = 120;
+  opts.mini_block_rows = 64;
+  opts.compression = ColumnarCompression::ZSTD;
+
+  const std::string seg_path = tmp.File("seg_all_types.pax");
+  {
+    PaxSegmentWriter writer(table, /*segment_id=*/7, seg_path, opts, &pool);
+    ASSERT_TRUE(writer.Open().ok());
+
+    for (uint32_t i = 0; i < 150; ++i) {
+      ASSERT_TRUE(
+          writer.AppendRow(expected_pks[i], expected_ts[i], expected_rows[i])
+              .ok());
+    }
+
+    // Build DataChunk for rows [150, 300).
+    std::vector<LogicalType> col_types;
+    col_types.reserve(table->columns.size());
+    for (const ColumnDef& col : table->columns) {
+      col_types.push_back(col.type);
+    }
+
+    DataChunk batch;
+    batch.Initialize(col_types, 150);
+    std::vector<std::string_view> batch_pks;
+    std::vector<uint64_t> batch_ts;
+    for (uint32_t i = 0; i < 150; ++i) {
+      const uint32_t r = 150 + i;
+      batch_pks.push_back(expected_pks[r]);
+      batch_ts.push_back(expected_ts[r]);
+      for (size_t c = 0; c < table->columns.size(); ++c) {
+        batch.data(c).SetValue(i, expected_rows[r][c]);
+      }
+    }
+    batch.SetCardinality(150);
+
+    ASSERT_TRUE(writer.AppendBatch(batch, batch_pks, batch_ts).ok());
+
+    auto meta_res = writer.Finish();
+    ASSERT_TRUE(meta_res.ok()) << meta_res.status().message();
+    EXPECT_EQ(meta_res.value().total_rows, kTotalRows);
+    EXPECT_EQ(meta_res.value().row_group_count, 3u);  // 120 + 120 + 60
+    EXPECT_EQ(meta_res.value().min_commit_ts, expected_ts.front());
+    EXPECT_EQ(meta_res.value().max_commit_ts, expected_ts.back());
+  }
+
+  // Writer released 100% of tracked `COLUMNAR_CACHE` memory.
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+
+  // Open segment and verify every row, every column, `_pk_bytes`, `_commit_ts`,
+  // and bit-exact `-0.0` vs `+0.0` / `NaN` / `-Inf` / `+Inf`.
+  {
+    auto reader_res = PaxSegmentReader::Open(seg_path, &pool);
+    ASSERT_TRUE(reader_res.ok()) << reader_res.status().message();
+    auto reader = std::move(reader_res).value();
+    EXPECT_GT(pool.ColumnarCacheBytes(), 0u);
+    EXPECT_EQ(reader->RowGroupCount(), 3u);
+
+    uint32_t global_row = 0;
+    for (uint32_t rg_idx = 0; rg_idx < reader->RowGroupCount(); ++rg_idx) {
+      const RowGroupMeta& rg = reader->RowGroup(rg_idx);
+      const uint32_t mb_count = rg.MiniBlockCount();
+      for (uint32_t mb_idx = 0; mb_idx < mb_count; ++mb_idx) {
+        std::vector<uint64_t> decoded_ts;
+        ASSERT_TRUE(
+            reader->DecodeMiniBlockCommitTs(rg_idx, mb_idx, &decoded_ts).ok());
+
+        Vector decoded_pk(LogicalType{TypeId::BYTEA}, decoded_ts.size());
+        ASSERT_TRUE(
+            reader->DecodeMiniBlockPkBytes(rg_idx, mb_idx, &decoded_pk).ok());
+
+        std::vector<Vector> decoded_cols;
+        decoded_cols.reserve(table->columns.size());
+        for (const ColumnDef& col : table->columns) {
+          Vector vec(col.type, decoded_ts.size());
+          ASSERT_TRUE(
+              reader
+                  ->DecodeMiniBlockColumn(rg_idx, mb_idx, col.col_id, col.type,
+                                          &vec)
+                  .ok());
+          decoded_cols.push_back(std::move(vec));
+        }
+
+        for (size_t r = 0; r < decoded_ts.size(); ++r) {
+          EXPECT_EQ(decoded_ts[r], expected_ts[global_row]);
+          EXPECT_EQ(decoded_pk.GetBytea(r), expected_pks[global_row]);
+
+          for (size_t c = 0; c < table->columns.size(); ++c) {
+            const Value got = decoded_cols[c].GetValue(r);
+            const Value& exp = expected_rows[global_row][c];
+            ASSERT_EQ(got.IsNull(), exp.IsNull())
+                << "row=" << global_row << " col=" << table->columns[c].name;
+            if (exp.IsNull()) {
+              continue;
+            }
+
+            if (exp.Type().id == TypeId::FLOAT8) {
+              const double gd = got.GetFloat8();
+              const double ed = exp.GetFloat8();
+              if (std::isnan(ed)) {
+                EXPECT_TRUE(std::isnan(gd)) << "row=" << global_row;
+              } else {
+                // Bit-exact equality verifies `-0.0` vs `+0.0` preservation!
+                EXPECT_EQ(std::bit_cast<uint64_t>(gd),
+                          std::bit_cast<uint64_t>(ed))
+                    << "row=" << global_row;
+              }
+            } else {
+              EXPECT_EQ(got, exp)
+                  << "row=" << global_row << " col=" << table->columns[c].name;
+            }
+          }
+
+          ++global_row;
+        }
+      }
+    }
+
+    EXPECT_EQ(global_row, kTotalRows);
+    reader->Close();
+  }
+
+  // Reader released 100% of tracked `COLUMNAR_CACHE` memory.
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+}
+
+// =============================================================================
+// 2. All 5 Adaptive Encodings × All 3 Compression Modes + FLOAT8 Bit-Exactness
+// =============================================================================
+
+TEST(ColumnarPaxTest, AdaptiveSelectionTriggersAll5EncodingsNaturally) {
+  TempDirGuard tmp("pax_adaptive");
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 10;
+  tbl->storage_id = 10;
+  tbl->schema_name = "public";
+  tbl->table_name = "adaptive_tbl";
+  tbl->columns = {
+      ColumnDef{0, "rle_col", LogicalType{TypeId::INT4}, true},
+      ColumnDef{1, "dict_col", LogicalType{TypeId::TEXT}, true},
+      ColumnDef{2, "delta_col", LogicalType{TypeId::INT8}, true},
+      ColumnDef{3, "for_col", LogicalType{TypeId::INT8}, true},
+      ColumnDef{4, "plain_col", LogicalType{TypeId::TEXT}, true},
+      ColumnDef{5, "f8_signed_zero_rle", LogicalType{TypeId::FLOAT8}, false},
+      ColumnDef{6, "f8_signed_zero_dict", LogicalType{TypeId::FLOAT8}, false},
+  };
+  tbl->pk_col_indices = {2};
+
+  constexpr uint32_t kRows = 256;
+  const std::string seg_path = tmp.File("adaptive.pax");
+
+  PaxWriterOptions opts;
+  opts.row_group_target_rows = kRows;
+  opts.mini_block_rows = kRows;
+  opts.compression = ColumnarCompression::ZSTD;
+
+  std::vector<std::vector<Value>> rows;
+  rows.reserve(kRows);
+  {
+    PaxSegmentWriter writer(tbl, 1, seg_path, opts);
+    ASSERT_TRUE(writer.Open().ok());
+
+    for (uint32_t i = 0; i < kRows; ++i) {
+      std::string pk;
+      KeyCodec::EncodeValueAsc(Value::MakeInt8(static_cast<int64_t>(i)), &pk);
+
+      // col 0: long runs (4 runs over 256 rows -> RLE).
+      Value v_rle = Value::MakeInt4(static_cast<int32_t>(i / 64));
+
+      // col 1: 4 distinct strings interleaved (256 runs, 4 distinct -> DICT).
+      static const char* kDictVals[4] = {"alpha_category", "beta_category",
+                                         "gamma_category", "delta_category"};
+      Value v_dict = Value::MakeText(kDictVals[i % 4]);
+
+      // col 2: strictly increasing timestamps with small deltas (256 distinct
+      // -> DELTA_BITPACK).
+      Value v_delta = Value::MakeInt8(1'000'000'000LL + static_cast<int64_t>(i) * 7LL);
+
+      // col 3: unsorted narrow-range integers (all 256 distinct, non-monotonic,
+      // range 255 -> 8-bit FOR_BITPACK).
+      const int64_t permuted = static_cast<int64_t>((i * 73u + 19u) % kRows);
+      Value v_for = Value::MakeInt8(500'000'000LL + permuted);
+
+      // col 4: all unique strings (256 runs, 256 distinct -> PLAIN).
+      Value v_plain =
+          Value::MakeText("unique_payload_value_" + std::to_string(i));
+
+      // col 5: FLOAT8 runs of `-0.0` then `+0.0` (must trigger RLE and preserve
+      // sign bit!).
+      Value v_f8_rle = Value::MakeFloat8((i < 128) ? -0.0 : +0.0);
+
+      // col 6: interleaved `-0.0` and `+0.0` (must trigger DICTIONARY and
+      // preserve sign bit!).
+      Value v_f8_dict = Value::MakeFloat8((i % 2 == 0) ? -0.0 : +0.0);
+
+      std::vector<Value> r = {v_rle, v_dict, v_delta, v_for,
+                              v_plain, v_f8_rle, v_f8_dict};
+      ASSERT_TRUE(writer.AppendRow(pk, 100ULL + i, r).ok());
+      rows.push_back(std::move(r));
+    }
+
+    ASSERT_TRUE(writer.Finish().ok());
+  }
+
+  auto reader_res = PaxSegmentReader::Open(seg_path);
+  ASSERT_TRUE(reader_res.ok());
+  auto reader = std::move(reader_res).value();
+
+  EXPECT_EQ(reader->FindColumn(0, 0)->mini_blocks[0].encoding, PaxEncoding::RLE);
+  EXPECT_EQ(reader->FindColumn(0, 1)->mini_blocks[0].encoding,
+            PaxEncoding::DICTIONARY);
+  EXPECT_EQ(reader->FindColumn(0, 2)->mini_blocks[0].encoding,
+            PaxEncoding::DELTA_BITPACK);
+  EXPECT_EQ(reader->FindColumn(0, 3)->mini_blocks[0].encoding,
+            PaxEncoding::FOR_BITPACK);
+  EXPECT_EQ(reader->FindColumn(0, 4)->mini_blocks[0].encoding,
+            PaxEncoding::PLAIN);
+  EXPECT_EQ(reader->FindColumn(0, 5)->mini_blocks[0].encoding, PaxEncoding::RLE);
+  EXPECT_EQ(reader->FindColumn(0, 6)->mini_blocks[0].encoding,
+            PaxEncoding::DICTIONARY);
+
+  // Verify bit-exact `-0.0` vs `+0.0` round-trip under both RLE and DICTIONARY.
+  Vector f8_rle(LogicalType{TypeId::FLOAT8}, kRows);
+  Vector f8_dict(LogicalType{TypeId::FLOAT8}, kRows);
+  ASSERT_TRUE(
+      reader->DecodeMiniBlockColumn(0, 0, 5, LogicalType{TypeId::FLOAT8}, &f8_rle)
+          .ok());
+  ASSERT_TRUE(reader
+                  ->DecodeMiniBlockColumn(0, 0, 6, LogicalType{TypeId::FLOAT8},
+                                          &f8_dict)
+                  .ok());
+
+  for (uint32_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(std::bit_cast<uint64_t>(f8_rle.GetFloat8(i)),
+              std::bit_cast<uint64_t>(rows[i][5].GetFloat8()))
+        << "RLE FLOAT8 bit mismatch at row " << i;
+    EXPECT_EQ(std::bit_cast<uint64_t>(f8_dict.GetFloat8(i)),
+              std::bit_cast<uint64_t>(rows[i][6].GetFloat8()))
+        << "DICTIONARY FLOAT8 bit mismatch at row " << i;
+  }
+}
+
+TEST(ColumnarPaxTest, MatrixAll5EncodingsByAll3Compressions) {
+  TempDirGuard tmp("pax_matrix");
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 11;
+  tbl->storage_id = 11;
+  tbl->schema_name = "public";
+  tbl->table_name = "matrix_tbl";
+  tbl->columns = {
+      ColumnDef{0, "k", LogicalType{TypeId::INT8}, false},
+      ColumnDef{1, "v_int", LogicalType{TypeId::INT4}, true},
+      ColumnDef{2, "v_text", LogicalType{TypeId::TEXT}, true},
+  };
+  tbl->pk_col_indices = {0};
+
+  const PaxEncoding encodings[] = {
+      PaxEncoding::PLAIN,       PaxEncoding::RLE,
+      PaxEncoding::DICTIONARY,  PaxEncoding::FOR_BITPACK,
+      PaxEncoding::DELTA_BITPACK,
+  };
+  const ColumnarCompression compressions[] = {
+      ColumnarCompression::ZSTD,
+      ColumnarCompression::LZ4,
+      ColumnarCompression::NONE,
+  };
+
+  constexpr uint32_t kRows = 128;
+  int case_idx = 0;
+  for (PaxEncoding enc : encodings) {
+    for (ColumnarCompression comp : compressions) {
+      PaxWriterOptions opts;
+      opts.row_group_target_rows = kRows;
+      opts.mini_block_rows = kRows;
+      opts.compression = comp;
+      opts.forced_encoding = enc;
+
+      const std::string path =
+          tmp.File("matrix_" + std::to_string(++case_idx) + ".pax");
+      std::vector<std::vector<Value>> expected;
+      expected.reserve(kRows);
+
+      {
+        PaxSegmentWriter writer(tbl, static_cast<uint64_t>(case_idx), path,
+                                opts);
+        ASSERT_TRUE(writer.Open().ok());
+        for (uint32_t i = 0; i < kRows; ++i) {
+          std::string pk;
+          KeyCodec::EncodeValueAsc(Value::MakeInt8(static_cast<int64_t>(i)),
+                                   &pk);
+          // Monotonic non-decreasing values with periodic NULLs so all 5
+          // encodings (including DELTA_BITPACK) are structurally valid on
+          // `v_int` and `k`.
+          Value v_k = Value::MakeInt8(10000LL + static_cast<int64_t>(i) * 2LL);
+          Value v_i = (i % 10 == 0)
+                          ? Value::Null(TypeId::INT4)
+                          : Value::MakeInt4(static_cast<int32_t>(i / 2));
+          Value v_t =
+              (i % 8 == 0)
+                  ? Value::Null(TypeId::TEXT)
+                  : Value::MakeText("payload_repeated_" + std::to_string(i / 4) +
+                                    "________________________");
+          std::vector<Value> row = {v_k, v_i, v_t};
+          ASSERT_TRUE(writer.AppendRow(pk, 10ULL + i, row).ok());
+          expected.push_back(std::move(row));
+        }
+        ASSERT_TRUE(writer.Finish().ok());
+      }
+
+      auto reader_res = PaxSegmentReader::Open(path);
+      ASSERT_TRUE(reader_res.ok());
+      auto reader = std::move(reader_res).value();
+
+      // Confirm requested encoding was used on `v_int` and requested
+      // compression was honored (or cleanly fell back to NONE when >= 95%).
+      const MiniBlockMeta& int_mb = reader->FindColumn(0, 1)->mini_blocks[0];
+      EXPECT_EQ(int_mb.encoding, enc);
+      if (comp == ColumnarCompression::NONE) {
+        EXPECT_EQ(int_mb.compression, ColumnarCompression::NONE);
+      } else {
+        // On compressible `v_text` with PLAIN, ZSTD/LZ4 should compress well.
+        const MiniBlockMeta& txt_mb = reader->FindColumn(0, 2)->mini_blocks[0];
+        if (enc == PaxEncoding::PLAIN) {
+          EXPECT_EQ(txt_mb.compression, comp);
+          EXPECT_LT(txt_mb.compressed_size * 100u,
+                    txt_mb.uncompressed_size * 95u);
+        }
+      }
+
+      for (size_t c = 0; c < tbl->columns.size(); ++c) {
+        Vector vec(tbl->columns[c].type, kRows);
+        ASSERT_TRUE(reader
+                        ->DecodeMiniBlockColumn(0, 0, tbl->columns[c].col_id,
+                                                tbl->columns[c].type, &vec)
+                        .ok());
+        for (uint32_t r = 0; r < kRows; ++r) {
+          EXPECT_EQ(vec.GetValue(r), expected[r][c]);
+        }
+      }
+    }
+  }
+}
+
+// =============================================================================
+// 3. Exact ZoneMap Pruning Across All 10 ScanPredOps, RuntimeFilters & Edge Cases
+// =============================================================================
+
+TEST(ColumnarPaxTest, ZoneMapPruningAllOpsNullsWideValuesAndRuntimeFilters) {
+  TempDirGuard tmp("pax_zonemap");
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 20;
+  tbl->storage_id = 20;
+  tbl->schema_name = "public";
+  tbl->table_name = "zm_tbl";
+  tbl->columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{1, "val", LogicalType{TypeId::INT4}, true},
+      ColumnDef{2, "const_col", LogicalType{TypeId::INT4}, true},
+      ColumnDef{3, "all_null", LogicalType{TypeId::INT4}, true},
+      ColumnDef{4, "wide_text", LogicalType{TypeId::TEXT}, true},
+  };
+  tbl->pk_col_indices = {0};
+
+  // RowGroup 0: id in [10, 19], val in [100, 109] (with 1 NULL at row 0),
+  //             const_col == 77 (all non-NULL), all_null == NULL,
+  //             wide_text has a 200-byte string (> 128B cap -> has_zone_map=false).
+  // RowGroup 1: id in [20, 29], val in [200, 209] (0 NULLs),
+  //             const_col == 88 (with NULLs), all_null == NULL,
+  //             wide_text has short strings (<= 128B -> has_zone_map=true).
+  const std::string path = tmp.File("zm.pax");
+  PaxWriterOptions opts;
+  opts.row_group_target_rows = 10;
+  opts.mini_block_rows = 10;
+
+  {
+    PaxSegmentWriter writer(tbl, 1, path, opts);
+    ASSERT_TRUE(writer.Open().ok());
+
+    for (int32_t i = 0; i < 10; ++i) {
+      std::string pk;
+      KeyCodec::EncodeValueAsc(Value::MakeInt4(10 + i), &pk);
+      std::vector<Value> row = {
+          Value::MakeInt4(10 + i),
+          (i == 0) ? Value::Null(TypeId::INT4) : Value::MakeInt4(100 + i),
+          Value::MakeInt4(77),
+          Value::Null(TypeId::INT4),
+          Value::MakeText(i == 5 ? std::string(200, 'x') : "short"),
+      };
+      ASSERT_TRUE(writer.AppendRow(pk, 1, row).ok());
+    }
+
+    for (int32_t i = 0; i < 10; ++i) {
+      std::string pk;
+      KeyCodec::EncodeValueAsc(Value::MakeInt4(20 + i), &pk);
+      std::vector<Value> row = {
+          Value::MakeInt4(20 + i),
+          Value::MakeInt4(200 + i),
+          (i % 2 == 0) ? Value::Null(TypeId::INT4) : Value::MakeInt4(88),
+          Value::Null(TypeId::INT4),
+          Value::MakeText("short_" + std::to_string(i)),
+      };
+      ASSERT_TRUE(writer.AppendRow(pk, 2, row).ok());
+    }
+
+    ASSERT_TRUE(writer.Finish().ok());
+  }
+
+  auto reader = PaxSegmentReader::Open(path).value();
+  ASSERT_EQ(reader->RowGroupCount(), 2u);
+
+  const LogicalType i4{TypeId::INT4};
+  const LogicalType txt{TypeId::TEXT};
+
+  // Verify metadata invariants for all-NULL and >128B wide column.
+  const ColumnZoneMap& rg0_all_null = reader->FindColumn(0, 3)->zone_map;
+  EXPECT_FALSE(rg0_all_null.has_zone_map);
+  EXPECT_FALSE(rg0_all_null.has_non_null);
+  EXPECT_EQ(rg0_all_null.null_count, 10u);
+  EXPECT_EQ(reader->FindColumn(0, 3)->mini_blocks[0].compressed_size, 0u);
+
+  const ColumnZoneMap& rg0_wide = reader->FindColumn(0, 4)->zone_map;
+  EXPECT_FALSE(rg0_wide.has_zone_map);
+  EXPECT_TRUE(rg0_wide.has_non_null);
+  EXPECT_TRUE(rg0_wide.min_encoded_key.empty());
+
+  const ColumnZoneMap& rg1_wide = reader->FindColumn(1, 4)->zone_map;
+  EXPECT_TRUE(rg1_wide.has_zone_map);
+  EXPECT_TRUE(rg1_wide.has_non_null);
+
+  // EQ
+  {
+    auto p = MakePred(1, 1, i4, ScanPredOp::EQ, Value::MakeInt4(105));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p, 1}), ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+  }
+
+  // NE: prunes ONLY when min == max == lo (even if nulls exist, since NULL != x
+  // is falsy), and MUST NOT prune when min != max!
+  {
+    auto p77 = MakePred(2, 2, i4, ScanPredOp::NE, Value::MakeInt4(77));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p77, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p77, 1}), ZoneMapPruneResult::KEEP);
+
+    auto p88 = MakePred(2, 2, i4, ScanPredOp::NE, Value::MakeInt4(88));
+    // RG1 has NULLs and 88s; every row fails `const_col != 88` -> prunes!
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p88, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+    auto p_range = MakePred(0, 0, i4, ScanPredOp::NE, Value::MakeInt4(10));
+    // RG0 has id in [10, 19]: min == 10 != max == 19 -> MUST NOT prune!
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_range, 1}),
+              ZoneMapPruneResult::KEEP);
+  }
+
+  // LT / LE / GT / GE
+  {
+    auto p_lt = MakePred(0, 0, i4, ScanPredOp::LT, Value::MakeInt4(20));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_lt, 1}), ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_lt, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+    auto p_le = MakePred(0, 0, i4, ScanPredOp::LE, Value::MakeInt4(19));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_le, 1}), ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_le, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+    auto p_gt = MakePred(0, 0, i4, ScanPredOp::GT, Value::MakeInt4(19));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_gt, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_gt, 1}), ZoneMapPruneResult::KEEP);
+
+    auto p_ge = MakePred(0, 0, i4, ScanPredOp::GE, Value::MakeInt4(20));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_ge, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_ge, 1}), ZoneMapPruneResult::KEEP);
+  }
+
+  // BETWEEN (normal & inverted)
+  {
+    auto p_btw = MakePred(1, 1, i4, ScanPredOp::BETWEEN, Value::MakeInt4(150),
+                          Value::MakeInt4(199));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_btw, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_btw, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+    auto p_hit = MakePred(1, 1, i4, ScanPredOp::BETWEEN, Value::MakeInt4(109),
+                          Value::MakeInt4(150));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_hit, 1}),
+              ZoneMapPruneResult::KEEP);
+
+    auto p_inv = MakePred(1, 1, i4, ScanPredOp::BETWEEN, Value::MakeInt4(205),
+                          Value::MakeInt4(201));
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_inv, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+  }
+
+  // IN_LIST
+  {
+    auto p_in =
+        MakePred(0, 0, i4, ScanPredOp::IN_LIST, Value::Null(), Value::Null(),
+                 {Value::MakeInt4(5), Value::Null(TypeId::INT4),
+                  Value::MakeInt4(25)});
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_in, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_in, 1}), ZoneMapPruneResult::KEEP);
+  }
+
+  // IS_NULL & IS_NOT_NULL
+  {
+    // `val`: RG0 has 1 NULL, RG1 has 0 NULLs.
+    auto p_is_null = MakePred(1, 1, i4, ScanPredOp::IS_NULL);
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_is_null, 1}),
+              ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_is_null, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+    // `all_null`: IS_NULL MUST NEVER prune an all-NULL RowGroup!
+    auto p_all_null_is_null = MakePred(3, 3, i4, ScanPredOp::IS_NULL);
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_all_null_is_null, 1}),
+              ZoneMapPruneResult::KEEP);
+
+    // `all_null`: IS_NOT_NULL and EQ MUST prune an all-NULL RowGroup!
+    auto p_all_null_not_null = MakePred(3, 3, i4, ScanPredOp::IS_NOT_NULL);
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_all_null_not_null, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+    auto p_all_null_eq = MakePred(3, 3, i4, ScanPredOp::EQ, Value::MakeInt4(1));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_all_null_eq, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+  }
+
+  // Wide column (`> 128 B` -> `has_zone_map == false`): NEVER falsely prunes!
+  {
+    auto p_wide =
+        MakePred(4, 4, txt, ScanPredOp::EQ, Value::MakeText("zzzz_not_there"));
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {&p_wide, 1}),
+              ZoneMapPruneResult::KEEP);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {&p_wide, 1}),
+              ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+  }
+
+  // PushedRuntimeFilter pruning (`always_false`, min/max bounds, all-NULL).
+  {
+    PushedRuntimeFilter rf_false;
+    rf_false.always_false = true;
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {}, {&rf_false, 1}),
+              ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER);
+
+    PushedRuntimeFilter rf_range;
+    rf_range.col_idx = 0;
+    rf_range.col_id = 0;
+    std::string min_k;
+    std::string max_k;
+    KeyCodec::EncodeValueAsc(Value::MakeInt4(21), &min_k);
+    KeyCodec::EncodeValueAsc(Value::MakeInt4(25), &max_k);
+    rf_range.encoded_min_key = min_k;
+    rf_range.encoded_max_key = max_k;
+
+    EXPECT_EQ(reader->CanPruneRowGroup(0, {}, {&rf_range, 1}),
+              ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER);
+    EXPECT_EQ(reader->CanPruneRowGroup(1, {}, {&rf_range, 1}),
+              ZoneMapPruneResult::KEEP);
+  }
+
+  // Strict NUMERIC scale mismatch check & NULL non-encoding guard.
+  {
+    PushedColumnPredicate bad;
+    bad.col_idx = 0;
+    bad.col_id = 0;
+    bad.op = ScanPredOp::EQ;
+    bad.literal = Value::MakeNumeric(1234, 10, 3);
+    const Status st =
+        PopulatePushedPredicateEncodings(LogicalType::Numeric(10, 2), &bad);
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::DATATYPE_MISMATCH);
+
+    PushedColumnPredicate null_pred;
+    null_pred.col_idx = 0;
+    null_pred.col_id = 0;
+    null_pred.op = ScanPredOp::EQ;
+    null_pred.literal = Value::Null(TypeId::INT4);
+    ASSERT_TRUE(
+        PopulatePushedPredicateEncodings(LogicalType{TypeId::INT4}, &null_pred)
+            .ok());
+    EXPECT_TRUE(null_pred.encoded_lo.empty());
+  }
+}
+
+// =============================================================================
+// 4. Mini-Block Late Materialization & `EvalPushedPredicateOnVector`
+// =============================================================================
+
+TEST(ColumnarPaxTest, MiniBlockLateMaterializationSkipsWidePayloadBytes) {
+  TempDirGuard tmp("pax_late_mat");
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 30;
+  tbl->storage_id = 30;
+  tbl->schema_name = "public";
+  tbl->table_name = "wide_tbl";
+  tbl->columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{1, "filter_col", LogicalType{TypeId::INT4}, true},
+      ColumnDef{2, "wide_payload", LogicalType{TypeId::TEXT}, true},
+  };
+  tbl->pk_col_indices = {0};
+
+  // 1 RowGroup of 192 rows split into 3 Mini-Blocks of 64 rows:
+  //   MB 0 (rows   0..63): filter_col in [0, 63]
+  //   MB 1 (rows  64..127): filter_col == 999 only at rows 70 and 120!
+  //   MB 2 (rows 128..191): filter_col in [0, 63]
+  const std::string path = tmp.File("late_mat.pax");
+  PaxWriterOptions opts;
+  opts.row_group_target_rows = 192;
+  opts.mini_block_rows = 64;
+  opts.compression = ColumnarCompression::LZ4;
+
+  {
+    PaxSegmentWriter writer(tbl, 1, path, opts);
+    ASSERT_TRUE(writer.Open().ok());
+    for (int32_t i = 0; i < 192; ++i) {
+      std::string pk;
+      KeyCodec::EncodeValueAsc(Value::MakeInt4(i), &pk);
+      const int32_t fval = (i == 70 || i == 120) ? 999 : (i % 64);
+      std::string wide(2048, static_cast<char>('A' + (i % 26)));
+      wide += "_row_" + std::to_string(i);
+      std::vector<Value> row = {Value::MakeInt4(i), Value::MakeInt4(fval),
+                                Value::MakeText(std::move(wide))};
+      ASSERT_TRUE(writer.AppendRow(pk, 1, row).ok());
+    }
+    ASSERT_TRUE(writer.Finish().ok());
+  }
+
+  auto reader = PaxSegmentReader::Open(path).value();
+  ASSERT_EQ(reader->RowGroupCount(), 1u);
+  ASSERT_EQ(reader->RowGroup(0).MiniBlockCount(), 3u);
+
+  const PushedColumnPredicate pred = MakePred(
+      1, 1, LogicalType{TypeId::INT4}, ScanPredOp::EQ, Value::MakeInt4(999));
+
+  uint64_t payload_bytes_read_mb0 = 0;
+  uint64_t payload_bytes_read_mb1 = 0;
+  uint64_t payload_bytes_read_mb2 = 0;
+  std::vector<std::string> surviving_payloads;
+
+  for (uint32_t mb = 0; mb < 3; ++mb) {
+    Vector filter_vec(LogicalType{TypeId::INT4}, 64);
+    ASSERT_TRUE(reader
+                    ->DecodeMiniBlockColumn(0, mb, 1, LogicalType{TypeId::INT4},
+                                            &filter_vec)
+                    .ok());
+
+    SelectionVector sel;
+    uint32_t sel_count = 64;
+    EvalPushedPredicateOnVector(pred, filter_vec, 64, &sel, &sel_count);
+
+    Vector payload_vec(LogicalType{TypeId::TEXT}, sel_count);
+    uint64_t* counter = (mb == 0) ? &payload_bytes_read_mb0
+                                  : ((mb == 1) ? &payload_bytes_read_mb1
+                                               : &payload_bytes_read_mb2);
+
+    ASSERT_TRUE(reader
+                    ->DecodeMiniBlockColumn(0, mb, 2, LogicalType{TypeId::TEXT},
+                                            &payload_vec, &sel, sel_count,
+                                            std::nullopt, counter)
+                    .ok());
+
+    for (uint32_t k = 0; k < sel_count; ++k) {
+      surviving_payloads.emplace_back(payload_vec.GetText(k));
+    }
+  }
+
+  // MB 0 and MB 2 had zero matching rows -> ZERO bytes read from `wide_payload`!
+  EXPECT_EQ(payload_bytes_read_mb0, 0u);
+  EXPECT_GT(payload_bytes_read_mb1, 0u);
+  EXPECT_EQ(payload_bytes_read_mb2, 0u);
+
+  ASSERT_EQ(surviving_payloads.size(), 2u);
+  EXPECT_TRUE(surviving_payloads[0].ends_with("_row_70"));
+  EXPECT_TRUE(surviving_payloads[1].ends_with("_row_120"));
+}
+
+// =============================================================================
+// 5. O(1) `ADD COLUMN` (`missing_default_value` + NULL) & `DROP COLUMN` Reads
+// =============================================================================
+
+TEST(ColumnarPaxTest, SchemaEvolutionAddAndDropColumnReadsAndZoneMap) {
+  TempDirGuard tmp("pax_evolution");
+  auto v1_tbl = std::make_shared<TableCatalogEntry>();
+  v1_tbl->table_id = 40;
+  v1_tbl->storage_id = 40;
+  v1_tbl->schema_name = "public";
+  v1_tbl->table_name = "evo_tbl";
+  v1_tbl->schema_version = 1;
+  v1_tbl->columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{1, "dropped_col", LogicalType{TypeId::TEXT}, true},
+      ColumnDef{2, "kept_col", LogicalType{TypeId::INT8}, true},
+  };
+  v1_tbl->pk_col_indices = {0};
+
+  const std::string path = tmp.File("evo_v1.pax");
+  {
+    PaxSegmentWriter writer(v1_tbl, 1, path);
+    ASSERT_TRUE(writer.Open().ok());
+    for (int32_t i = 0; i < 32; ++i) {
+      std::string pk;
+      KeyCodec::EncodeValueAsc(Value::MakeInt4(i), &pk);
+      std::vector<Value> row = {Value::MakeInt4(i),
+                                Value::MakeText("drop_me_" + std::to_string(i)),
+                                Value::MakeInt8(i * 100LL)};
+      ASSERT_TRUE(writer.AppendRow(pk, 10, row).ok());
+    }
+    ASSERT_TRUE(writer.Finish().ok());
+  }
+
+  // Simulate O(1) DDL: DROP `col_id=1`, ADD `col_id=3` (`DEFAULT 42`),
+  // ADD `col_id=4` (`NULL` default).
+  auto v2_tbl = std::make_shared<TableCatalogEntry>(*v1_tbl);
+  v2_tbl->schema_version = 2;
+  v2_tbl->columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{2, "kept_col", LogicalType{TypeId::INT8}, true},
+      ColumnDef{3, "added_with_default", LogicalType{TypeId::INT4}, false,
+                std::nullopt, IdentityKind::NONE, 0, 0, {}, Value::MakeInt4(42)},
+      ColumnDef{4, "added_null", LogicalType{TypeId::TEXT}, true},
+  };
+
+  auto reader = PaxSegmentReader::Open(path).value();
+  uint64_t added_bytes_read = 0;
+
+  Vector kept_vec(LogicalType{TypeId::INT8}, 32);
+  ASSERT_TRUE(reader
+                  ->DecodeMiniBlockColumn(0, 0, 2, LogicalType{TypeId::INT8},
+                                          &kept_vec)
+                  .ok());
+  for (uint32_t i = 0; i < 32; ++i) {
+    EXPECT_EQ(kept_vec.GetInt8(i), static_cast<int64_t>(i) * 100LL);
+  }
+
+  // Absent `col_id=3`: synthesizes frozen `missing_default_value = 42` with
+  // zero disk I/O.
+  Vector added_def_vec(LogicalType{TypeId::INT4}, 32);
+  ASSERT_TRUE(reader
+                  ->DecodeMiniBlockColumn(
+                      0, 0, 3, LogicalType{TypeId::INT4}, &added_def_vec,
+                      nullptr, 0, v2_tbl->columns[2].missing_default_value,
+                      &added_bytes_read)
+                  .ok());
+  EXPECT_EQ(added_bytes_read, 0u);
+  for (uint32_t i = 0; i < 32; ++i) {
+    EXPECT_FALSE(added_def_vec.IsNull(i));
+    EXPECT_EQ(added_def_vec.GetInt4(i), 42);
+  }
+
+  // Absent `col_id=4`: synthesizes SQL NULL with zero disk I/O.
+  Vector added_null_vec(LogicalType{TypeId::TEXT}, 32);
+  ASSERT_TRUE(reader
+                  ->DecodeMiniBlockColumn(
+                      0, 0, 4, LogicalType{TypeId::TEXT}, &added_null_vec,
+                      nullptr, 0, v2_tbl->columns[3].missing_default_value,
+                      &added_bytes_read)
+                  .ok());
+  EXPECT_EQ(added_bytes_read, 0u);
+  for (uint32_t i = 0; i < 32; ++i) {
+    EXPECT_TRUE(added_null_vec.IsNull(i));
+  }
+
+  // ZoneMap pruning on absent `col_id=3`:
+  //   - `added_with_default = 42` MUST NOT prune!
+  //   - `added_with_default = 99` safely prunes when `v2_tbl` is supplied, and
+  //     conservatively keeps when `table == nullptr`!
+  const PushedColumnPredicate p42 = MakePred(
+      2, 3, LogicalType{TypeId::INT4}, ScanPredOp::EQ, Value::MakeInt4(42));
+  const PushedColumnPredicate p99 = MakePred(
+      2, 3, LogicalType{TypeId::INT4}, ScanPredOp::EQ, Value::MakeInt4(99));
+
+  EXPECT_EQ(reader->CanPruneRowGroup(0, {&p42, 1}, {}, v2_tbl.get()),
+            ZoneMapPruneResult::KEEP);
+  EXPECT_EQ(reader->CanPruneRowGroup(0, {&p99, 1}, {}, v2_tbl.get()),
+            ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+  EXPECT_EQ(reader->CanPruneRowGroup(0, {&p99, 1}, {}, nullptr),
+            ZoneMapPruneResult::KEEP);
+}
+
+// =============================================================================
+// 6. Corruption Detection & `RootMemoryPool` `COLUMNAR_CACHE` Leak Checks
+// =============================================================================
+
+TEST(ColumnarPaxTest, CorruptMiniBlockFooterAndTruncatedFileReturnCleanError) {
+  TempDirGuard tmp("pax_corrupt");
+  RootMemoryPool pool;
+
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 50;
+  tbl->storage_id = 50;
+  tbl->schema_name = "public";
+  tbl->table_name = "corrupt_tbl";
+  tbl->columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{1, "msg", LogicalType{TypeId::TEXT}, true},
+  };
+  tbl->pk_col_indices = {0};
+
+  const std::string good_path = tmp.File("good.pax");
+  PaxSegmentMeta seg_meta;
+  {
+    PaxSegmentWriter writer(tbl, 1, good_path, {}, &pool);
+    ASSERT_TRUE(writer.Open().ok());
+    for (int32_t i = 0; i < 64; ++i) {
+      std::string pk;
+      KeyCodec::EncodeValueAsc(Value::MakeInt4(i), &pk);
+      std::vector<Value> row = {
+          Value::MakeInt4(i), Value::MakeText("msg_body_" + std::to_string(i))};
+      ASSERT_TRUE(writer.AppendRow(pk, 1, row).ok());
+    }
+    EXPECT_GT(pool.ColumnarCacheBytes(), 0u);
+    auto meta_res = writer.Finish();
+    ASSERT_TRUE(meta_res.ok());
+    seg_meta = std::move(meta_res).value();
+  }
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+
+  // Read full valid bytes so we can create targeted corruptions.
+  std::string orig_bytes;
+  {
+    std::ifstream ifs(good_path, std::ios::binary);
+    orig_bytes.assign(std::istreambuf_iterator<char>(ifs),
+                      std::istreambuf_iterator<char>());
+  }
+  ASSERT_EQ(orig_bytes.size(), seg_meta.file_size_bytes);
+
+  // 6a. Flip 1 bit inside `msg` Mini-Block payload -> Open succeeds, decode
+  //     fails cleanly with XXH3 checksum mismatch and 0 leaked cache bytes.
+  {
+    const MiniBlockMeta& msg_mb =
+        seg_meta.footer.row_groups[0].FindColumn(1)->mini_blocks[0];
+    ASSERT_GT(msg_mb.compressed_size, 0u);
+
+    std::string bad_mb = orig_bytes;
+    bad_mb[msg_mb.offset] ^= 0x55;
+    const std::string bad_mb_path = tmp.File("bad_mb.pax");
+    std::ofstream(bad_mb_path, std::ios::binary).write(bad_mb.data(),
+                                                       bad_mb.size());
+
+    auto reader_res = PaxSegmentReader::Open(bad_mb_path, &pool);
+    ASSERT_TRUE(reader_res.ok());
+    Vector out(LogicalType{TypeId::TEXT}, 64);
+    const Status st = reader_res.value()->DecodeMiniBlockColumn(
+        0, 0, 1, LogicalType{TypeId::TEXT}, &out);
+    EXPECT_FALSE(st.ok());
+    EXPECT_NE(st.message().find("checksum"), std::string::npos);
+  }
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+
+  // 6b. Flip 1 bit inside serialized Protobuf footer -> Open fails cleanly.
+  {
+    std::string bad_footer = orig_bytes;
+    bad_footer[bad_footer.size() - kPaxTrailerBytes - 1] ^= 0xFF;
+    const std::string bad_footer_path = tmp.File("bad_footer.pax");
+    std::ofstream(bad_footer_path, std::ios::binary)
+        .write(bad_footer.data(), bad_footer.size());
+
+    auto reader_res = PaxSegmentReader::Open(bad_footer_path, &pool);
+    EXPECT_FALSE(reader_res.ok());
+    EXPECT_NE(reader_res.status().message().find("checksum"), std::string::npos);
+  }
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+
+  // 6c. Corrupt header magic -> Open fails cleanly.
+  {
+    std::string bad_magic = orig_bytes;
+    bad_magic[0] = 'X';
+    const std::string bad_magic_path = tmp.File("bad_magic.pax");
+    std::ofstream(bad_magic_path, std::ios::binary)
+        .write(bad_magic.data(), bad_magic.size());
+
+    auto reader_res = PaxSegmentReader::Open(bad_magic_path, &pool);
+    EXPECT_FALSE(reader_res.ok());
+  }
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+
+  // 6d. Truncated `.pax` file -> Open fails cleanly.
+  {
+    const std::string trunc_path = tmp.File("truncated.pax");
+    std::ofstream(trunc_path, std::ios::binary)
+        .write(orig_bytes.data(), static_cast<std::streamsize>(orig_bytes.size() / 2));
+
+    auto reader_res = PaxSegmentReader::Open(trunc_path, &pool);
+    EXPECT_FALSE(reader_res.ok());
+  }
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+
+  // 6e. Aborted `PaxSegmentWriter` cleans up `.tmp` and returns cache bytes to 0.
+  {
+    const std::string abort_path = tmp.File("aborted.pax");
+    {
+      PaxSegmentWriter writer(tbl, 99, abort_path, {}, &pool);
+      ASSERT_TRUE(writer.Open().ok());
+      std::string pk;
+      KeyCodec::EncodeValueAsc(Value::MakeInt4(1), &pk);
+      std::vector<Value> row = {Value::MakeInt4(1), Value::MakeText("abc")};
+      ASSERT_TRUE(writer.AppendRow(pk, 1, row).ok());
+      EXPECT_GT(pool.ColumnarCacheBytes(), 0u);
+      writer.Abort();
+    }
+    EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+    EXPECT_FALSE(fs::exists(abort_path));
+    EXPECT_FALSE(fs::exists(abort_path + ".tmp"));
+  }
+}
+
+// =============================================================================
+// 7. `EvalPushedPredicateOnVector` Across All Ops, FLOAT8 NaN/-0.0, JSONB &
+//    Chained Selection Narrowing
+// =============================================================================
+
+TEST(ColumnarPaxTest, EvalPushedPredicateOnVectorAllOpsAndSpecialTypes) {
+  // 7a. INT4 with NULLs across EQ, NE, LT, LE, GT, GE, IS_NULL, IS_NOT_NULL,
+  //     BETWEEN, IN_LIST, and chained selections.
+  const LogicalType i4{TypeId::INT4};
+  Vector v_int(i4, 6);
+  v_int.SetInt4(0, 10);
+  v_int.SetNull(1);
+  v_int.SetInt4(2, 20);
+  v_int.SetInt4(3, 30);
+  v_int.SetNull(4);
+  v_int.SetInt4(5, 40);
+
+  auto run_eval = [&](const Vector& vec, uint32_t n,
+                      const PushedColumnPredicate& pred) {
+    SelectionVector sel;
+    uint32_t cnt = n;
+    EvalPushedPredicateOnVector(pred, vec, n, &sel, &cnt);
+    std::vector<uint32_t> out;
+    out.reserve(cnt);
+    for (uint32_t i = 0; i < cnt; ++i) {
+      out.push_back(sel.get_index(i));
+    }
+    return out;
+  };
+
+  EXPECT_EQ(run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::IS_NULL)),
+            (std::vector<uint32_t>{1, 4}));
+  EXPECT_EQ(run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::IS_NOT_NULL)),
+            (std::vector<uint32_t>{0, 2, 3, 5}));
+  EXPECT_EQ(
+      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::EQ, Value::MakeInt4(20))),
+      (std::vector<uint32_t>{2}));
+  EXPECT_EQ(
+      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::NE, Value::MakeInt4(20))),
+      (std::vector<uint32_t>{0, 3, 5}));
+  EXPECT_EQ(
+      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::LT, Value::MakeInt4(30))),
+      (std::vector<uint32_t>{0, 2}));
+  EXPECT_EQ(
+      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::LE, Value::MakeInt4(30))),
+      (std::vector<uint32_t>{0, 2, 3}));
+  EXPECT_EQ(
+      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::GT, Value::MakeInt4(20))),
+      (std::vector<uint32_t>{3, 5}));
+  EXPECT_EQ(
+      run_eval(v_int, 6, MakePred(0, 0, i4, ScanPredOp::GE, Value::MakeInt4(20))),
+      (std::vector<uint32_t>{2, 3, 5}));
+  EXPECT_EQ(run_eval(v_int, 6,
+                     MakePred(0, 0, i4, ScanPredOp::BETWEEN, Value::MakeInt4(15),
+                              Value::MakeInt4(35))),
+            (std::vector<uint32_t>{2, 3}));
+  EXPECT_EQ(run_eval(v_int, 6,
+                     MakePred(0, 0, i4, ScanPredOp::IN_LIST, Value::Null(),
+                              Value::Null(),
+                              {Value::MakeInt4(10), Value::Null(TypeId::INT4),
+                               Value::MakeInt4(40)})),
+            (std::vector<uint32_t>{0, 5}));
+
+  // Chained selection narrowing: GE 20 -> {2, 3, 5}, then LE 30 -> {2, 3}.
+  {
+    SelectionVector sel;
+    uint32_t cnt = 6;
+    EvalPushedPredicateOnVector(
+        MakePred(0, 0, i4, ScanPredOp::GE, Value::MakeInt4(20)), v_int, 6, &sel,
+        &cnt);
+    ASSERT_EQ(cnt, 3u);
+    EvalPushedPredicateOnVector(
+        MakePred(0, 0, i4, ScanPredOp::LE, Value::MakeInt4(30)), v_int, 6, &sel,
+        &cnt);
+    ASSERT_EQ(cnt, 2u);
+    EXPECT_EQ(sel.get_index(0), 2u);
+    EXPECT_EQ(sel.get_index(1), 3u);
+  }
+
+  // 7b. FLOAT8 PostgreSQL total order: `-0.0 == +0.0`, `NaN == NaN`,
+  //     `NaN > +Inf`.
+  const LogicalType f8{TypeId::FLOAT8};
+  Vector v_f8(f8, 4);
+  v_f8.SetFloat8(0, -0.0);
+  v_f8.SetFloat8(1, +0.0);
+  v_f8.SetFloat8(2, +std::numeric_limits<double>::infinity());
+  v_f8.SetFloat8(3, std::numeric_limits<double>::quiet_NaN());
+
+  EXPECT_EQ(
+      run_eval(v_f8, 4,
+               MakePred(0, 0, f8, ScanPredOp::EQ, Value::MakeFloat8(+0.0))),
+      (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(run_eval(v_f8, 4,
+                     MakePred(0, 0, f8, ScanPredOp::GT,
+                              Value::MakeFloat8(
+                                  std::numeric_limits<double>::infinity()))),
+            (std::vector<uint32_t>{3}));
+  EXPECT_EQ(run_eval(v_f8, 4,
+                     MakePred(0, 0, f8, ScanPredOp::EQ,
+                              Value::MakeFloat8(
+                                  std::numeric_limits<double>::quiet_NaN()))),
+            (std::vector<uint32_t>{3}));
+
+  // 7c. JSONB canonical comparison (`1 == 1.0`, numeric ordering).
+  const LogicalType jb{TypeId::JSONB};
+  Vector v_jb(jb, 3);
+  v_jb.SetValue(0, MakeJsonbValue("1"));
+  v_jb.SetValue(1, MakeJsonbValue("1.0"));
+  v_jb.SetValue(2, MakeJsonbValue("2"));
+  EXPECT_EQ(
+      run_eval(v_jb, 3,
+               MakePred(0, 0, jb, ScanPredOp::EQ, MakeJsonbValue("1.00"))),
+      (std::vector<uint32_t>{0, 1}));
+}
+
+}  // namespace
+}  // namespace rocksql
