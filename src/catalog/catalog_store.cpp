@@ -584,6 +584,12 @@ void StampTablePendingCommitTs(TableCatalogEntry* table,
       fk.pending_commit_ts_stamp = false;
     }
   }
+  for (StorageGenerationEntry& gen : table->storage_history) {
+    if (gen.pending_commit_ts_stamp) {
+      gen.replaced_commit_ts = effective_commit_ts;
+      gen.pending_commit_ts_stamp = false;
+    }
+  }
 }
 
 [[nodiscard]] Status ApplyDecodedMetaEntry(

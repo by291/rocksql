@@ -745,20 +745,20 @@ Status TxnManager::StageAndValidateTxnWrites(
   std::vector<bool> range_has_put;
 
   auto decode_table_row_tid =
-      [](std::string_view lk) noexcept -> std::optional<uint32_t> {
+      [&](std::string_view lk) noexcept -> std::optional<uint32_t> {
     if (lk.size() < 6 || static_cast<uint8_t>(lk[0]) != KeyCodec::kTablePrefix ||
         lk[5] != '\0') {
       return std::nullopt;
     }
-    const uint32_t tid =
+    const uint32_t raw_id =
         (static_cast<uint32_t>(static_cast<uint8_t>(lk[1])) << 24) |
         (static_cast<uint32_t>(static_cast<uint8_t>(lk[2])) << 16) |
         (static_cast<uint32_t>(static_cast<uint8_t>(lk[3])) << 8) |
         static_cast<uint32_t>(static_cast<uint8_t>(lk[4]));
-    if (tid == 0) {
+    if (raw_id == 0) {
       return std::nullopt;
     }
-    return tid;
+    return txn.ResolveLogicalTableId(raw_id);
   };
 
   // Validates the accumulated ascending-order chunk with ONE batched native
@@ -971,7 +971,8 @@ Status TxnManager::StageAndValidateTxnWrites(
       }
 
       if (track_ssi) {
-        const uint32_t table_id = SsiManager::DecodeKeyTableId(item.logical_key);
+        const uint32_t raw_id = SsiManager::DecodeKeyTableId(item.logical_key);
+        const uint32_t table_id = txn.ResolveLogicalTableId(raw_id);
         if (!out->escalated_write_tables.contains(table_id)) {
           auto& keys = out->written_keys_by_table[table_id];
           if (keys.size() + 1 >= ssi_write_escalation_limit) {
@@ -979,6 +980,17 @@ Status TxnManager::StageAndValidateTxnWrites(
             // multi-million-row SERIALIZABLE transactions.
             out->written_keys_by_table.erase(table_id);
             out->escalated_write_tables.insert(table_id);
+          } else if (raw_id != 0 && table_id != raw_id &&
+                     item.logical_key.size() >= 5) {
+            // Normalize physical `storage_id` prefix bytes `[1..4]` to logical
+            // `table_id` so committed write keys match SIRead predicates
+            // captured against pre-`TRUNCATE` storage generations.
+            std::string norm_key = item.logical_key;
+            norm_key[1] = static_cast<char>((table_id >> 24) & 0xFFu);
+            norm_key[2] = static_cast<char>((table_id >> 16) & 0xFFu);
+            norm_key[3] = static_cast<char>((table_id >> 8) & 0xFFu);
+            norm_key[4] = static_cast<char>(table_id & 0xFFu);
+            keys.push_back(std::move(norm_key));
           } else {
             keys.push_back(item.logical_key);
           }
@@ -2301,6 +2313,63 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     staged.written_table_ids.insert(tid);
   }
 
+  // Treat every truncated table as a whole-table write in `SsiManager`
+  // (alongside dropped committed tables) so `SERIALIZABLE` transactions reading
+  // pre-truncate rows from `old_storage_id` detect `rw`-antidependencies
+  // reliably, and prepend `ChangeOp::TRUNCATE` events ahead of any post-
+  // truncate row writes from the same transaction.
+  std::unordered_set<uint32_t> ssi_whole_table_write_ids =
+      dropped_committed_table_ids;
+  if (!journal.truncated_table_ids().empty()) {
+    const size_t max_change_ring_bytes =
+        (change_stream_ != nullptr) ? change_stream_->config().max_ring_bytes
+                                    : 0u;
+    std::vector<ChangeEvent> truncate_events;
+    std::unordered_set<uint32_t> seen_truncated;
+    for (uint32_t tid : journal.truncated_table_ids()) {
+      if (tid == 0 || !seen_truncated.insert(tid).second) {
+        continue;
+      }
+      staged.written_table_ids.insert(tid);
+      ssi_whole_table_write_ids.insert(tid);
+
+      if (dropped_committed_table_ids.contains(tid)) {
+        continue;
+      }
+      if (capture_changes && change_stream_ != nullptr &&
+          change_stream_->IsTableSubscribed(tid)) {
+        if (!staged.change_events_oversized) {
+          ChangeEvent ev;
+          ev.table_id = tid;
+          ev.commit_ts = commit_ts;
+          ev.op = ChangeOp::TRUNCATE;
+          const size_t ev_bytes = ChangeStream::EstimateEventBytes(ev);
+          if (staged.change_approx_bytes + ev_bytes > max_change_ring_bytes) {
+            staged.change_events_oversized = true;
+            staged.change_events.clear();
+            staged.change_events.shrink_to_fit();
+            staged.change_approx_bytes = 0;
+            truncate_events.clear();
+          } else {
+            staged.change_approx_bytes += ev_bytes;
+            truncate_events.push_back(std::move(ev));
+          }
+        }
+      } else {
+        staged.has_uncaptured_table_writes = true;
+      }
+    }
+
+    if (!truncate_events.empty() && !staged.change_events_oversized) {
+      truncate_events.reserve(truncate_events.size() +
+                              staged.change_events.size());
+      for (ChangeEvent& ev : staged.change_events) {
+        truncate_events.push_back(std::move(ev));
+      }
+      staged.change_events = std::move(truncate_events);
+    }
+  }
+
   // Helper executed under `[Stage 1 Leader Role]` (and any sorted
   // `SequenceManager` slot locks held by `participant`) once all `cf_meta` and
   // `cf_sys` mutations have been validated and staged into `batch`.
@@ -2325,7 +2394,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     if (track_ssi) {
       if (Status ssi_st = ssi_manager_->ValidateCommit(
               txn->txn_id_, commit_ts, staged.written_keys_by_table,
-              &ssi_prepared, dropped_committed_table_ids,
+              &ssi_prepared, ssi_whole_table_write_ids,
               staged.escalated_write_tables);
           !ssi_st.ok()) {
         return ssi_st;
@@ -2444,7 +2513,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     if (track_ssi) {
       ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
                                    std::move(staged.written_keys_by_table),
-                                   ssi_prepared, dropped_committed_table_ids,
+                                   ssi_prepared, ssi_whole_table_write_ids,
                                    staged.escalated_write_tables);
     }
 

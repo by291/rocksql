@@ -430,6 +430,10 @@ class TxnWriteBuffer {
     return config_;
   }
 
+  [[nodiscard]] SpillEngine* spill_engine() const noexcept {
+    return spill_engine_;
+  }
+
   // Returns true iff the four spill stores have been lazily configured on
   // first spill (false for all read-only and non-spilling OLTP transactions).
   [[nodiscard]] bool spill_stores_configured() const noexcept {

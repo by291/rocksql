@@ -93,8 +93,8 @@ class TxnDdlJournal {
   // counters are recorded.
   [[nodiscard]] bool Empty() const noexcept {
     return deferred_drops_.empty() && dropped_data_prefixes_.empty() &&
-           table_write_effects_.empty() && staged_seq_runtimes_.empty() &&
-           staged_rowid_next_.empty();
+           table_write_effects_.empty() && truncated_table_ids_.empty() &&
+           staged_seq_runtimes_.empty() && staged_rowid_next_.empty();
   }
 
   // --- Recording Mutators --------------------------------------------------
@@ -161,6 +161,24 @@ class TxnDdlJournal {
     }
     table_write_effects_.push_back(
         TableWriteEffect{table_id, clear_stats, mark_rewritten});
+  }
+
+  // Records logical `table_id` as truncated within this transaction (coalesced
+  // above the active savepoint watermark so `ROLLBACK TO SAVEPOINT` unwinds it
+  // cleanly). Used at commit time to treat `TRUNCATE` as a whole-table write
+  // in `SsiManager` and emit `ChangeOp::TRUNCATE` onto `ChangeStream`.
+  void RecordTruncatedTable(uint32_t table_id) {
+    if (table_id == 0) {
+      return;
+    }
+    const size_t floor =
+        savepoints_.empty() ? 0 : savepoints_.back().truncated_tables_len;
+    for (size_t i = truncated_table_ids_.size(); i > floor; --i) {
+      if (truncated_table_ids_[i - 1] == table_id) {
+        return;
+      }
+    }
+    truncated_table_ids_.push_back(table_id);
   }
 
   // Records or updates staged sequence runtime state for `seq_id`, coalescing
@@ -301,6 +319,11 @@ class TxnDdlJournal {
     return table_write_effects_;
   }
 
+  [[nodiscard]] const std::vector<uint32_t>& truncated_table_ids()
+      const noexcept {
+    return truncated_table_ids_;
+  }
+
   [[nodiscard]] const std::vector<StagedSeqRuntime>& staged_seq_runtimes()
       const noexcept {
     return staged_seq_runtimes_;
@@ -318,6 +341,7 @@ class TxnDdlJournal {
         deferred_drops_.size(),
         dropped_data_prefixes_.size(),
         table_write_effects_.size(),
+        truncated_table_ids_.size(),
         staged_seq_runtimes_.size(),
     });
   }
@@ -330,6 +354,7 @@ class TxnDdlJournal {
     deferred_drops_.resize(wm.deferred_drops_len);
     dropped_data_prefixes_.resize(wm.dropped_prefixes_len);
     table_write_effects_.resize(wm.table_effects_len);
+    truncated_table_ids_.resize(wm.truncated_tables_len);
     staged_seq_runtimes_.resize(wm.seq_runtimes_len);
     // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
     // inner savepoints created after it.
@@ -347,6 +372,7 @@ class TxnDdlJournal {
     deferred_drops_.clear();
     dropped_data_prefixes_.clear();
     table_write_effects_.clear();
+    truncated_table_ids_.clear();
     staged_seq_runtimes_.clear();
     staged_rowid_next_.clear();
     savepoints_.clear();
@@ -357,12 +383,14 @@ class TxnDdlJournal {
     size_t deferred_drops_len = 0;
     size_t dropped_prefixes_len = 0;
     size_t table_effects_len = 0;
+    size_t truncated_tables_len = 0;
     size_t seq_runtimes_len = 0;
   };
 
   std::vector<DeferredDropOp> deferred_drops_;
   std::vector<DroppedDataPrefix> dropped_data_prefixes_;
   std::vector<TableWriteEffect> table_write_effects_;
+  std::vector<uint32_t> truncated_table_ids_;
   std::vector<StagedSeqRuntime> staged_seq_runtimes_;
   std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;
   std::vector<Watermark> savepoints_;

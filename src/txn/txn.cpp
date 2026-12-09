@@ -72,6 +72,38 @@ Transaction::~Transaction() {
 
 StorageAccess* Transaction::storage_access() const noexcept { return engine_; }
 
+void Transaction::RecordStorageTableMapping(uint32_t storage_id,
+                                            uint32_t table_id) const {
+  if (storage_id == table_id || storage_id == 0 || table_id == 0) {
+    return;
+  }
+
+  // Fast shared-lock check so repeated rows/batches on an already-mapped
+  // truncated table never contend on an exclusive lock across parallel workers.
+  if (has_storage_table_mappings_.load(std::memory_order_acquire)) {
+    std::shared_lock<std::shared_mutex> rlock(storage_table_map_mu_);
+    if (const auto it = storage_to_table_id_.find(storage_id);
+        it != storage_to_table_id_.end() && it->second == table_id) {
+      return;
+    }
+  }
+
+  std::unique_lock<std::shared_mutex> wlock(storage_table_map_mu_);
+  storage_to_table_id_[storage_id] = table_id;
+  has_storage_table_mappings_.store(true, std::memory_order_release);
+}
+
+uint32_t Transaction::ResolveLogicalTableId(uint32_t raw_id) const noexcept {
+  if (raw_id == 0 ||
+      !has_storage_table_mappings_.load(std::memory_order_acquire)) {
+    return raw_id;
+  }
+
+  std::shared_lock<std::shared_mutex> rlock(storage_table_map_mu_);
+  const auto it = storage_to_table_id_.find(raw_id);
+  return (it != storage_to_table_id_.end()) ? it->second : raw_id;
+}
+
 Status Transaction::BufferPut(std::string logical_key,
                               std::string encoded_value, WriteIntent intent) {
   // Defense-in-depth: Session enforces SQLSTATE 25006 before planning/executing
@@ -332,7 +364,11 @@ Result<std::optional<std::string>> Transaction::Get(
   // Pattern B conflicts raise SQLSTATE 40001 immediately.
   if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !safe_snapshot_exempt_ && ssi_manager_) {
-    if (Status st = ssi_manager_->OnReadPoint(txn_id_, logical_key); !st.ok()) {
+    const uint32_t logical_tid =
+        ResolveLogicalTableId(SsiManager::DecodeKeyTableId(logical_key));
+    if (Status st =
+            ssi_manager_->OnReadPoint(txn_id_, logical_key, logical_tid);
+        !st.ok()) {
       return st;
     }
   }
@@ -395,8 +431,20 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
   //    (committed-statement tier only, preserving pre-statement snapshot
   //    isolation identically to `Transaction::Get`).
   if (track_ssi) {
-    if (Status st = ssi_manager_->OnReadPoints(txn_id_, logical_keys);
-        !st.ok()) {
+    if (has_storage_table_mappings_.load(std::memory_order_acquire)) {
+      std::vector<uint32_t> logical_tids;
+      logical_tids.reserve(logical_keys.size());
+      for (std::string_view lk : logical_keys) {
+        logical_tids.push_back(
+            ResolveLogicalTableId(SsiManager::DecodeKeyTableId(lk)));
+      }
+      if (Status st = ssi_manager_->OnReadPoints(txn_id_, logical_keys,
+                                                 logical_tids);
+          !st.ok()) {
+        return st;
+      }
+    } else if (Status st = ssi_manager_->OnReadPoints(txn_id_, logical_keys);
+               !st.ok()) {
       return st;
     }
   }
@@ -480,7 +528,9 @@ Status Transaction::RecordSsiReadRange(std::string_view start_key,
   if (engine_ != nullptr &&
       isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !safe_snapshot_exempt_ && ssi_manager_) {
-    return ssi_manager_->OnReadRange(txn_id_, start_key, end_key);
+    const uint32_t logical_tid =
+        ResolveLogicalTableId(SsiManager::DecodeKeyTableId(start_key));
+    return ssi_manager_->OnReadRange(txn_id_, start_key, end_key, logical_tid);
   }
   return Status::Ok();
 }
@@ -521,7 +571,11 @@ Result<std::optional<std::string>> Transaction::GetIncludingStatement(
 
   if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !safe_snapshot_exempt_ && ssi_manager_) {
-    if (Status st = ssi_manager_->OnReadPoint(txn_id_, logical_key); !st.ok()) {
+    const uint32_t logical_tid =
+        ResolveLogicalTableId(SsiManager::DecodeKeyTableId(logical_key));
+    if (Status st =
+            ssi_manager_->OnReadPoint(txn_id_, logical_key, logical_tid);
+        !st.ok()) {
       return st;
     }
   }
@@ -563,7 +617,10 @@ Status Transaction::ForEachPrefixIncludingLatest(
   const std::string upper_bound = KeyCodec::PrefixUpperBound(prefix);
   if (isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !safe_snapshot_exempt_ && ssi_manager_) {
-    if (Status st = ssi_manager_->OnReadRange(txn_id_, prefix, upper_bound);
+    const uint32_t logical_tid =
+        ResolveLogicalTableId(SsiManager::DecodeKeyTableId(prefix));
+    if (Status st = ssi_manager_->OnReadRange(txn_id_, prefix, upper_bound,
+                                              logical_tid);
         !st.ok()) {
       return st;
     }

@@ -2007,3 +2007,61 @@ TEST(CatalogTest, TableStorageFormatProtobufRoundTripAndValidation) {
   EXPECT_FALSE(bad_dec.ok());
   EXPECT_EQ(bad_dec.status().sql_state(), SqlState::INTERNAL_ERROR);
 }
+
+TEST(CatalogTest, StorageIdAndStorageHistoryMvccResolutionAndProtobufRoundTrip) {
+  TableCatalogEntry tbl;
+  tbl.table_id = 10;
+  tbl.schema_name = "public";
+  tbl.table_name = "t_gen";
+  tbl.schema_version = 1;
+  tbl.next_col_id = 1;
+  tbl.columns = {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}};
+  tbl.pk_col_indices = {0};
+
+  // Legacy/initial state (`storage_id == 0`, empty `storage_history`): both
+  // active and snapshot-versioned helpers fall back to `table_id`.
+  EXPECT_EQ(tbl.effective_storage_id(), 10u);
+  EXPECT_EQ(tbl.effective_storage_id_for_read_ts(0), 10u);
+  EXPECT_EQ(tbl.effective_storage_id_for_read_ts(100), 10u);
+
+  // Simulate two committed TRUNCATEs (at ts=50 and ts=80) plus one uncommitted
+  // same-txn TRUNCATE (`pending_commit_ts_stamp = true`):
+  //   - `read_ts < 50`  -> generation 10
+  //   - `50 <= read_ts < 80` -> generation 21
+  //   - `read_ts >= 80` -> active generation 33 (skipping pending entry 25)
+  tbl.storage_id = 33;
+  tbl.storage_history = {
+      StorageGenerationEntry{10, 50, /*pending_commit_ts_stamp=*/false},
+      StorageGenerationEntry{21, 80, /*pending_commit_ts_stamp=*/false},
+      StorageGenerationEntry{25, 0, /*pending_commit_ts_stamp=*/true},
+  };
+
+  EXPECT_EQ(tbl.effective_storage_id(), 33u);
+  EXPECT_EQ(tbl.effective_storage_id_for_read_ts(0), 10u);
+  EXPECT_EQ(tbl.effective_storage_id_for_read_ts(49), 10u);
+  EXPECT_EQ(tbl.effective_storage_id_for_read_ts(50), 21u);
+  EXPECT_EQ(tbl.effective_storage_id_for_read_ts(79), 21u);
+  EXPECT_EQ(tbl.effective_storage_id_for_read_ts(80), 33u);
+  EXPECT_EQ(tbl.effective_storage_id_for_read_ts(500), 33u);
+
+  // Round-trip through Protobuf tags 19 & 20 and verify `operator==`.
+  auto enc = catalog_detail::SerializeTableProto(tbl);
+  ASSERT_TRUE(enc.ok()) << enc.status().message();
+  auto dec = catalog_detail::DeserializeTableProto(enc.value(), 10);
+  ASSERT_TRUE(dec.ok()) << dec.status().message();
+  EXPECT_EQ(dec.value(), tbl);
+  EXPECT_EQ(dec.value().storage_id, 33u);
+  ASSERT_EQ(dec.value().storage_history.size(), 3u);
+  EXPECT_EQ(dec.value().storage_history[0].storage_id, 10u);
+  EXPECT_EQ(dec.value().storage_history[0].replaced_commit_ts, 50u);
+  EXPECT_FALSE(dec.value().storage_history[0].pending_commit_ts_stamp);
+  EXPECT_TRUE(dec.value().storage_history[2].pending_commit_ts_stamp);
+
+  // Mutating `storage_id` or `storage_history` must be detected by `operator==`.
+  TableCatalogEntry diff = tbl;
+  diff.storage_id = 34;
+  EXPECT_FALSE(diff == tbl);
+  diff.storage_id = 33;
+  diff.storage_history[0].replaced_commit_ts = 51;
+  EXPECT_FALSE(diff == tbl);
+}

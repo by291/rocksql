@@ -1819,4 +1819,118 @@ TEST(SsiManagerTest, PreEscalatedWriteTablesEnforceWriteSkewWithZeroKeys) {
   EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 0u);
 }
 
+TEST(SsiManagerTest, LogicalTableIdMappingDetectsSkewAcrossStorageGenerations) {
+  SsiManager ssi;
+
+  constexpr uint32_t kLogicalT = 10;
+  constexpr uint32_t kOldStorageT = 10;
+  constexpr uint32_t kNewStorageT = 99;
+  constexpr uint32_t kLogicalU = 20;
+
+  // Scenario 1: Point read on old storage generation vs point write on new
+  // storage generation (normalized to `kLogicalT`) detects write skew (`40001`).
+  {
+    const std::string t_old_k1 = MakeRowKey(kOldStorageT, 1);
+    const std::string t_norm_k1 = MakeRowKey(kLogicalT, 1);
+    const std::string u_k1 = MakeRowKey(kLogicalU, 1);
+
+    ssi.RegisterTxn(1, 101, /*read_ts=*/10, false, false);
+    ssi.RegisterTxn(2, 102, /*read_ts=*/11, false, false);
+
+    // T2 reads U, writes T (post-truncate key normalized to logical `kLogicalT`),
+    // and commits at ts=12.
+    ASSERT_TRUE(ssi.OnReadPoint(2, u_k1).ok());
+    SsiPreparedCommit prep2;
+    ASSERT_TRUE(
+        ssi.ValidateCommit(2, 12, MakeWriteSet(kLogicalT, {t_norm_k1}), &prep2)
+            .ok());
+    ssi.FinalizeCommit(2, 12, MakeWriteSet(kLogicalT, {t_norm_k1}), prep2);
+
+    // T1 (older snapshot) reads T from `kOldStorageT` with explicit
+    // `logical_table_id = kLogicalT`, then writes U -> write skew (`40001`)!
+    ASSERT_TRUE(ssi.OnReadPoint(1, t_old_k1, kLogicalT).ok());
+    SsiPreparedCommit prep1;
+    EXPECT_EQ(ssi.ValidateCommit(1, 13, MakeWriteSet(kLogicalU, {u_k1}), &prep1)
+                  .sql_state(),
+              SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(1);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // Scenario 2: Batch `OnReadPoints` and `OnReadRange` with physical
+  // `kNewStorageT` keys mapped to `kLogicalT` detect whole-table `TRUNCATE`
+  // writes and cross-generation row writes cleanly.
+  {
+    const std::string t_new_k1 = MakeRowKey(kNewStorageT, 1);
+    const std::string t_new_k2 = MakeRowKey(kNewStorageT, 2);
+    const std::string u_k1 = MakeRowKey(kLogicalU, 1);
+
+    ssi.RegisterTxn(10, 201, /*read_ts=*/20, false, false);
+    ssi.RegisterTxn(11, 202, /*read_ts=*/20, false, false);
+
+    // T11 reads U and truncates T (whole-table write via `dropped_table_ids`),
+    // committing at ts=21.
+    ASSERT_TRUE(ssi.OnReadPoint(11, u_k1).ok());
+    SsiPreparedCommit prep11;
+    ASSERT_TRUE(
+        ssi.ValidateCommit(11, 21, {}, &prep11, /*dropped_table_ids=*/{kLogicalT})
+            .ok());
+    ssi.FinalizeCommit(11, 21, {}, prep11, /*dropped_table_ids=*/{kLogicalT});
+
+    // T10 batch-reads T under `kNewStorageT` mapped to `kLogicalT` and writes U
+    // -> must conflict with T11's whole-table TRUNCATE write (`40001`)!
+    const std::array<std::string_view, 2> keys = {t_new_k1, t_new_k2};
+    const std::array<uint32_t, 2> ltids = {kLogicalT, kLogicalT};
+    ASSERT_TRUE(ssi.OnReadPoints(10, keys, ltids).ok());
+
+    SsiPreparedCommit prep10;
+    EXPECT_EQ(
+        ssi.ValidateCommit(10, 22, MakeWriteSet(kLogicalU, {u_k1}), &prep10)
+            .sql_state(),
+        SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(10);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+
+  // Scenario 3: Full-table prefix `OnReadRange` on `kNewStorageT` mapped to
+  // `kLogicalT` escalates to a table lock on `kLogicalT`.
+  {
+    const std::string pfx = KeyCodec::EncodeTablePrefix(kNewStorageT);
+    const std::string end = KeyCodec::PrefixUpperBound(pfx);
+    const std::string t_norm_k99 = MakeRowKey(kLogicalT, 99);
+    const std::string u_k1 = MakeRowKey(kLogicalU, 1);
+
+    ssi.RegisterTxn(20, 301, /*read_ts=*/30, false, false);
+    ssi.RegisterTxn(21, 302, /*read_ts=*/30, false, false);
+
+    ASSERT_TRUE(ssi.OnReadRange(20, pfx, end, kLogicalT).ok());
+    ASSERT_TRUE(ssi.OnReadPoint(21, u_k1).ok());
+
+    // Snapshot must report the SIRead lock under logical `kLogicalT` as
+    // relation-level (`is_tuple_granularity == false`).
+    const auto snap = ssi.Snapshot();
+    bool saw_relation_lock = false;
+    for (const SsiLockSnapshotEntry& e : snap) {
+      if (e.txn_id == 20 && e.table_id == kLogicalT && !e.is_tuple_granularity) {
+        saw_relation_lock = true;
+      }
+    }
+    EXPECT_TRUE(saw_relation_lock);
+
+    SsiPreparedCommit prep21;
+    ASSERT_TRUE(
+        ssi.ValidateCommit(21, 31, MakeWriteSet(kLogicalT, {t_norm_k99}), &prep21)
+            .ok());
+    ssi.FinalizeCommit(21, 31, MakeWriteSet(kLogicalT, {t_norm_k99}), prep21);
+
+    SsiPreparedCommit prep20;
+    EXPECT_EQ(
+        ssi.ValidateCommit(20, 32, MakeWriteSet(kLogicalU, {u_k1}), &prep20)
+            .sql_state(),
+        SqlState::SERIALIZATION_FAILURE);
+    ssi.OnAbort(20);
+    EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  }
+}
+
 }  // namespace

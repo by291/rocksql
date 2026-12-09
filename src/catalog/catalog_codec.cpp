@@ -531,6 +531,16 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
   // catalog records that omit tag 18.
   doc.set_storage_format(static_cast<uint32_t>(entry.storage_format));
 
+  // Persist current physical `storage_id` (`0` = identity `table_id`) and any
+  // MVCC `storage_history` entries created by O(1) `TRUNCATE TABLE`.
+  doc.set_storage_id(entry.storage_id);
+  for (const StorageGenerationEntry& gen : entry.storage_history) {
+    pb::StorageGenerationEntryPb* g_pb = doc.add_storage_history();
+    g_pb->set_storage_id(gen.storage_id);
+    g_pb->set_replaced_commit_ts(gen.replaced_commit_ts);
+    g_pb->set_pending_commit_ts_stamp(gen.pending_commit_ts_stamp);
+  }
+
   return SerializeProtoStrict(doc, "TableCatalogEntry");
 }
 
@@ -588,6 +598,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
   entry.pk_constraint_name = doc.pk_constraint_name();
   entry.has_hidden_rowid = doc.has_hidden_rowid();
   entry.storage_format = static_cast<StorageFormat>(doc.storage_format());
+  entry.storage_id = doc.storage_id();
 
   entry.columns.reserve(static_cast<size_t>(doc.columns_size()));
   std::unordered_set<uint32_t> seen_col_ids;
@@ -912,6 +923,24 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
             [](const SchemaVersionEntry& a, const SchemaVersionEntry& b) {
               return a.schema_version < b.schema_version;
             });
+
+  // Validate and load physical storage generation history recorded by O(1)
+  // `TRUNCATE TABLE` swaps so older MVCC snapshots resolve their pre-truncate
+  // `storage_id`.
+  entry.storage_history.reserve(
+      static_cast<size_t>(doc.storage_history_size()));
+  for (const pb::StorageGenerationEntryPb& g_pb : doc.storage_history()) {
+    if (g_pb.storage_id() == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: storage_history entry has zero storage_id");
+    }
+    StorageGenerationEntry gen;
+    gen.storage_id = g_pb.storage_id();
+    gen.replaced_commit_ts = g_pb.replaced_commit_ts();
+    gen.pending_commit_ts_stamp = g_pb.pending_commit_ts_stamp();
+    entry.storage_history.push_back(gen);
+  }
 
   // Pre-build the zero-allocation `evolution_layouts` cache deterministically
   // so every `TableCatalogEntry` loaded from disk or RYOW snapshots is ready

@@ -24,6 +24,41 @@ Status SerializationFailureError() {
                        kSerializationFailureMsg);
 }
 
+// Rewrites the 4-byte big-endian table/storage prefix at bytes `[1..4]` of a
+// `0x01`/`0x02` `KeyCodec` key to `logical_table_id` so SIRead predicates
+// recorded on a pre-`TRUNCATE` `storage_id` match committed writes on a newer
+// post-`TRUNCATE` `storage_id` for the same logical table.
+std::string NormalizeKeyPrefixTableId(std::string_view key,
+                                      uint32_t logical_table_id) {
+  std::string out(key);
+  if (out.size() >= 5) {
+    const uint8_t prefix = static_cast<uint8_t>(out[0]);
+    if (prefix == KeyCodec::kTablePrefix || prefix == KeyCodec::kIndexPrefix) {
+      out[1] = static_cast<char>((logical_table_id >> 24) & 0xFFu);
+      out[2] = static_cast<char>((logical_table_id >> 16) & 0xFFu);
+      out[3] = static_cast<char>((logical_table_id >> 8) & 0xFFu);
+      out[4] = static_cast<char>(logical_table_id & 0xFFu);
+    }
+  }
+  return out;
+}
+
+std::string NormalizeRangeEndTableId(std::string_view end_key, uint32_t raw_id,
+                                     uint32_t logical_table_id) {
+  if (end_key.size() < 5) {
+    return std::string(end_key);
+  }
+  const uint32_t end_raw_id = SsiManager::DecodeKeyTableId(end_key);
+  if (end_raw_id == raw_id) {
+    return NormalizeKeyPrefixTableId(end_key, logical_table_id);
+  }
+  if (end_raw_id == raw_id + 1u &&
+      logical_table_id < std::numeric_limits<uint32_t>::max()) {
+    return NormalizeKeyPrefixTableId(end_key, logical_table_id + 1u);
+  }
+  return std::string(end_key);
+}
+
 // Tests whether an escalated or exact `TableWriteSet` overlaps a non-empty
 // `TablePredLocks` entry (`table_lock`, exact `point_keys`, or half-open
 // `ranges`).
@@ -594,7 +629,17 @@ Status SsiManager::RecordReadMatchesAndCheckPatternB(
   return Status::Ok();
 }
 
-Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key) {
+Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key,
+                               uint32_t logical_table_id) {
+  const uint32_t raw_id = DecodeKeyTableId(logical_key);
+  const uint32_t table_id = (logical_table_id != 0) ? logical_table_id : raw_id;
+  std::string normalized_key_buf;
+  std::string_view eff_key = logical_key;
+  if (raw_id != 0 && table_id != raw_id) {
+    normalized_key_buf = NormalizeKeyPrefixTableId(logical_key, table_id);
+    eff_key = normalized_key_buf;
+  }
+
   std::vector<uint64_t> matched_writers;
   {
     std::shared_lock<std::shared_mutex> g_read(state_->graph_mu);
@@ -609,7 +654,6 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key) {
     }
 
     const uint64_t reader_read_ts = reader.read_ts;
-    const uint32_t table_id = DecodeKeyTableId(logical_key);
     TableSsiShard& shard = state_->table_shards[TableShardIndex(table_id)];
 
     std::lock_guard<std::mutex> shard_lock(shard.mu);
@@ -622,7 +666,7 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key) {
 
     TablePredLocks& tl = r_it->second;
     if (!tl.table_lock) {
-      tl.point_keys.emplace(logical_key);
+      tl.point_keys.emplace(eff_key);
       if (tl.point_keys.size() + tl.ranges.size() >=
           max_pred_locks_per_table_) {
         tl.table_lock = true;
@@ -667,7 +711,7 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key) {
 
       if (const auto km_it = shard.writers_by_key_by_table.find(table_id);
           km_it != shard.writers_by_key_by_table.end()) {
-        if (const auto kv_it = km_it->second.find(logical_key);
+        if (const auto kv_it = km_it->second.find(eff_key);
             kv_it != km_it->second.end()) {
           for (const CommittedKeyWriter& cw : kv_it->second) {
             if (cw.txn_id != txn_id && cw.commit_ts > reader_read_ts) {
@@ -686,25 +730,39 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key) {
 }
 
 Status SsiManager::OnReadPoints(
-    uint64_t txn_id, std::span<const std::string_view> logical_keys) {
+    uint64_t txn_id, std::span<const std::string_view> logical_keys,
+    std::span<const uint32_t> logical_table_ids) {
   if (logical_keys.empty()) {
     return Status::Ok();
   }
   if (logical_keys.size() == 1) {
-    return OnReadPoint(txn_id, logical_keys[0]);
+    const uint32_t ltid =
+        logical_table_ids.empty() ? 0u : logical_table_ids[0];
+    return OnReadPoint(txn_id, logical_keys[0], ltid);
   }
 
-  // Group incoming keys by `table_id` outside all locks and collect their
-  // shard indices so we lock distinct `TableSsiShard`s in sorted deduplicated
-  // ascending order (preventing self-deadlock when two tables hash to the same
-  // shard `t1 & 63 == t2 & 63`).
+  // Group incoming keys by logical `table_id` outside all locks and collect
+  // their shard indices so we lock distinct `TableSsiShard`s in sorted
+  // deduplicated ascending order (preventing self-deadlock when two tables
+  // hash to the same shard `t1 & 63 == t2 & 63`).
+  std::deque<std::string> normalized_key_storage;
   ankerl::unordered_dense::map<uint32_t, std::vector<std::string_view>>
       keys_by_table;
   std::vector<size_t> shard_indices;
   shard_indices.reserve(logical_keys.size());
-  for (std::string_view k : logical_keys) {
-    const uint32_t tid = DecodeKeyTableId(k);
-    keys_by_table[tid].push_back(k);
+  for (size_t i = 0; i < logical_keys.size(); ++i) {
+    const std::string_view k = logical_keys[i];
+    const uint32_t raw_id = DecodeKeyTableId(k);
+    const uint32_t tid =
+        (i < logical_table_ids.size() && logical_table_ids[i] != 0)
+            ? logical_table_ids[i]
+            : raw_id;
+    std::string_view eff_k = k;
+    if (raw_id != 0 && tid != raw_id) {
+      normalized_key_storage.push_back(NormalizeKeyPrefixTableId(k, tid));
+      eff_k = normalized_key_storage.back();
+    }
+    keys_by_table[tid].push_back(eff_k);
     shard_indices.push_back(TableShardIndex(tid));
   }
 
@@ -802,9 +860,25 @@ Status SsiManager::OnReadPoints(
 }
 
 Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
-                               std::string_view end_key) {
+                               std::string_view end_key,
+                               uint32_t logical_table_id) {
   if (!end_key.empty() && start_key >= end_key) {
     return Status::Ok();
+  }
+
+  const uint32_t raw_id = DecodeKeyTableId(start_key);
+  const uint32_t table_id = (logical_table_id != 0) ? logical_table_id : raw_id;
+  std::string norm_start_buf;
+  std::string norm_end_buf;
+  std::string_view eff_start = start_key;
+  std::string_view eff_end = end_key;
+  if (raw_id != 0 && table_id != raw_id) {
+    norm_start_buf = NormalizeKeyPrefixTableId(start_key, table_id);
+    eff_start = norm_start_buf;
+    if (!end_key.empty()) {
+      norm_end_buf = NormalizeRangeEndTableId(end_key, raw_id, table_id);
+      eff_end = norm_end_buf;
+    }
   }
 
   std::vector<uint64_t> matched_writers;
@@ -821,7 +895,6 @@ Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
     }
 
     const uint64_t reader_read_ts = reader.read_ts;
-    const uint32_t table_id = DecodeKeyTableId(start_key);
     TableSsiShard& shard = state_->table_shards[TableShardIndex(table_id)];
 
     std::lock_guard<std::mutex> shard_lock(shard.mu);
@@ -834,21 +907,21 @@ Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
 
     TablePredLocks& tl = r_it->second;
     if (!tl.table_lock) {
-      if (IsFullTablePrefixRange(table_id, start_key, end_key)) {
+      if (IsFullTablePrefixRange(table_id, eff_start, eff_end)) {
         tl.table_lock = true;
         tl.point_keys.clear();
         tl.ranges.clear();
       } else {
         bool duplicate = false;
         for (const KeyRange& existing : tl.ranges) {
-          if (existing.start == start_key && existing.end == end_key) {
+          if (existing.start == eff_start && existing.end == eff_end) {
             duplicate = true;
             break;
           }
         }
         if (!duplicate) {
           tl.ranges.push_back(
-              KeyRange{std::string(start_key), std::string(end_key)});
+              KeyRange{std::string(eff_start), std::string(eff_end)});
           if (tl.point_keys.size() + tl.ranges.size() >=
               max_pred_locks_per_table_) {
             tl.table_lock = true;
@@ -879,7 +952,7 @@ Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
         bool matched = tl.table_lock || tw.writes.table_write_lock;
         if (!matched) {
           for (const std::string& wk : tw.writes.keys) {
-            if (wk >= start_key && (end_key.empty() || wk < end_key)) {
+            if (wk >= eff_start && (eff_end.empty() || wk < eff_end)) {
               matched = true;
               break;
             }

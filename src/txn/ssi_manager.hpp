@@ -153,20 +153,30 @@ class SsiManager {
   // Records a single point SIRead lock on `logical_key` under
   // `shared_lock(graph_mu)` + single `TableSsiShard::mu`, promoting to
   // `unique_lock(graph_mu)` only when a concurrent committed write matches.
+  // When `logical_table_id != 0`, keys SSI tracking by `logical_table_id`
+  // (normalizing bytes `[1..4]` when physical `storage_id != logical_table_id`);
+  // `0` falls back to `DecodeKeyTableId(logical_key)`.
   [[nodiscard]] Status OnReadPoint(uint64_t txn_id,
-                                   std::string_view logical_key);
+                                   std::string_view logical_key,
+                                   uint32_t logical_table_id = 0);
 
   // Batch variant of `OnReadPoint` for `Transaction::MultiGet`: groups keys by
-  // `table_id`, locks distinct `TableSsiShard`s in sorted deduplicated
-  // ascending order in one `shared_lock(graph_mu)` round-trip.
+  // logical `table_id`, locks distinct `TableSsiShard`s in sorted deduplicated
+  // ascending order in one `shared_lock(graph_mu)` round-trip. When
+  // `logical_table_ids` is non-empty, element `i` overrides `DecodeKeyTableId`
+  // for `logical_keys[i]` whenever non-zero.
   [[nodiscard]] Status OnReadPoints(
-      uint64_t txn_id, std::span<const std::string_view> logical_keys);
+      uint64_t txn_id, std::span<const std::string_view> logical_keys,
+      std::span<const uint32_t> logical_table_ids = {});
 
   // Records a half-open byte-range `[start_key, end_key)` SIRead lock (or O(1)
   // table lock for full-table scans) under `shared_lock(graph_mu)` + single
-  // `TableSsiShard::mu`.
+  // `TableSsiShard::mu`. When `logical_table_id != 0`, keys SSI tracking by
+  // `logical_table_id` (normalizing range endpoints when physical `storage_id
+  // != logical_table_id`); `0` falls back to `DecodeKeyTableId(start_key)`.
   [[nodiscard]] Status OnReadRange(uint64_t txn_id, std::string_view start_key,
-                                   std::string_view end_key);
+                                   std::string_view end_key,
+                                   uint32_t logical_table_id = 0);
 
   // Validates and transitions a `SERIALIZABLE` transaction committing with zero
   // buffered writes (`write_buffer_.Empty()`).

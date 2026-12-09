@@ -28,6 +28,7 @@
 //     RocksDB unconditionally (Read-Your-Own-Writes).
 // =============================================================================
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -235,6 +236,24 @@ class Transaction {
   [[nodiscard]] const TxnBufferConfig& spill_config() const noexcept {
     return write_buffer_.config();
   }
+
+  [[nodiscard]] SpillEngine* spill_engine() const noexcept {
+    return write_buffer_.spill_engine();
+  }
+
+  // --- Physical `storage_id` -> Logical `table_id` Mapping -----------------
+  //
+  // Tables that have undergone O(1) `TRUNCATE TABLE` store their physical KV
+  // keys under a monotonic `storage_id != table_id`. Callers accessing a
+  // physical prefix register `(storage_id -> table_id)` once so `SsiManager`,
+  // `TableWriteTsTracker`, `AUTO-ANALYZE`, and `ChangeStream` always key by
+  // logical `table_id`. Zero-overhead no-op when `storage_id == table_id` and
+  // thread-safe for parallel workers sharing one `Transaction*`.
+  void RecordStorageTableMapping(uint32_t storage_id,
+                                 uint32_t table_id) const;
+
+  [[nodiscard]] uint32_t ResolveLogicalTableId(
+      uint32_t raw_id) const noexcept;
 
   [[nodiscard]] size_t write_buffer_estimated_bytes() const noexcept {
     return write_buffer_.EstimatedWriteBytes();
@@ -449,6 +468,15 @@ class Transaction {
 
   TxnWriteBuffer write_buffer_;
   TxnDdlJournal ddl_journal_;
+
+  // Thread-safe physical `storage_id` -> logical `table_id` map populated
+  // lazily only when this transaction touches a truncated table
+  // (`storage_id != table_id`). Fast-path readers inspect
+  // `has_storage_table_mappings_` with a single acquire load.
+  mutable std::atomic<bool> has_storage_table_mappings_{false};
+  mutable std::shared_mutex storage_table_map_mu_;
+  mutable ankerl::unordered_dense::map<uint32_t, uint32_t>
+      storage_to_table_id_;
 };
 
 }  // namespace rocksql

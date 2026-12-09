@@ -199,6 +199,16 @@ message SchemaVersionEntryPb {
   repeated uint32 physical_col_ids = 2;
 }
 
+// Historical physical storage generation superseded by an O(1) `TRUNCATE TABLE`
+// `storage_id` swap. Active MVCC snapshots with `read_ts < replaced_commit_ts`
+// route reads to `storage_id` while `DeferredDropQueue` retains the old prefix
+// until all older snapshots complete.
+message StorageGenerationEntryPb {
+  uint32 storage_id = 1;
+  uint64 replaced_commit_ts = 2;
+  bool pending_commit_ts_stamp = 3;
+}
+
 // Complete persistent definition of a table (`cf_meta` key `0x03 0x01 <tid>`).
 message TableCatalogEntryPb {
   uint32 table_id = 1;
@@ -219,6 +229,8 @@ message TableCatalogEntryPb {
   bool pending_min_compatible_read_ts_stamp = 16;
   repeated SchemaVersionEntryPb schema_history = 17;
   uint32 storage_format = 18;
+  uint32 storage_id = 19;
+  repeated StorageGenerationEntryPb storage_history = 20;
 }
 
 // =============================================================================

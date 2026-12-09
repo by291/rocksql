@@ -397,6 +397,18 @@ struct SchemaVersionEntry {
   bool operator==(const SchemaVersionEntry&) const = default;
 };
 
+// Persisted physical storage generation superseded by an O(1) `TRUNCATE TABLE`
+// `storage_id` swap. Older MVCC snapshots with `read_ts < replaced_commit_ts`
+// continue reading `storage_id` while `DeferredDropQueue` defers physical
+// reclamation until all older snapshots complete.
+struct StorageGenerationEntry {
+  uint32_t storage_id = 0;            // Physical prefix active before `replaced_commit_ts`
+  uint64_t replaced_commit_ts = 0;    // Commit timestamp of the replacing TRUNCATE
+  bool pending_commit_ts_stamp = false;  // Stamped to `effective_commit_ts` at COMMIT
+
+  bool operator==(const StorageGenerationEntry&) const = default;
+};
+
 // Immutable catalog snapshot for one table, shared via `std::shared_ptr<const>`
 // so concurrent readers (`Binder`, `Planner`, `SeqScan`) can hold references
 // safely across statements without copying column or index metadata.
@@ -451,10 +463,45 @@ struct TableCatalogEntry {
   // projected-column scan costing and `[columnar]` EXPLAIN annotation.
   StorageFormat storage_format = StorageFormat::ROW_ROCKSDB;
 
+  // Current active physical storage prefix (`relfilenode`) for `cf_data`
+  // (`0x01`) and `cf_index` (`0x02`) KV keys. Zero denotes the legacy/initial
+  // identity mapping (`effective_storage_id() == table_id`). Replaced atomically
+  // by O(1) `TRUNCATE TABLE` while logical `table_id` remains immutable.
+  uint32_t storage_id = 0;
+
+  // Ordered generation log of committed physical `storage_id`s replaced by
+  // prior `TRUNCATE TABLE` commits (oldest to newest). Allows older MVCC
+  // snapshots (`read_ts < replaced_commit_ts`) to continue scanning their
+  // pre-truncate storage generation while `DeferredDropQueue` protects it from
+  // GC. Entries with `replaced_commit_ts <= FullHistoryTsLow()` are pruned on
+  // subsequent truncates.
+  std::vector<StorageGenerationEntry> storage_history = {};
+
   // Derived, non-persisted zero-allocation lookup table built deterministically
   // from `(columns, schema_history)` by `RefreshEvolutionLayouts()`. Sorted
   // ascending by `RowVersionLayout::schema_version`.
   std::vector<RowVersionLayout> evolution_layouts = {};
+
+  // Current active physical storage prefix used by writes, DDL, and snapshots
+  // at or after the most recent committed `TRUNCATE`.
+  [[nodiscard]] uint32_t effective_storage_id() const noexcept {
+    return storage_id != 0 ? storage_id : table_id;
+  }
+
+  // MVCC-accurate physical storage prefix for any reader snapshot `read_ts`.
+  // Zero-cost fast path when `storage_history.empty()` (never truncated).
+  // Uncommitted same-transaction entries (`pending_commit_ts_stamp == true`)
+  // are skipped so the truncating transaction immediately observes its new
+  // empty `storage_id` (RYOW).
+  [[nodiscard]] uint32_t effective_storage_id_for_read_ts(
+      uint64_t read_ts) const noexcept {
+    for (const StorageGenerationEntry& gen : storage_history) {
+      if (!gen.pending_commit_ts_stamp && gen.replaced_commit_ts > read_ts) {
+        return gen.storage_id;
+      }
+    }
+    return effective_storage_id();
+  }
 
   // Compares all canonical persistent fields (deliberately excluding derived
   // `evolution_layouts` cache).
@@ -472,7 +519,8 @@ struct TableCatalogEntry {
            foreign_keys == o.foreign_keys &&
            extended_stats == o.extended_stats &&
            schema_history == o.schema_history &&
-           storage_format == o.storage_format;
+           storage_format == o.storage_format && storage_id == o.storage_id &&
+           storage_history == o.storage_history;
   }
 
   // Deterministically rebuilds `evolution_layouts` from `(columns,
