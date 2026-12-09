@@ -1,0 +1,971 @@
+// =============================================================================
+// columnar/pax_segment_writer.cpp — Immutable Native PAX Segment Writer
+// =============================================================================
+//
+// Buffers rows into RowGroups, tracks exact per-column ZoneMaps and
+// `COLUMNAR_CACHE` memory usage, encodes 4K Mini-Blocks via `pax_codec`,
+// writes the trailing Protobuf footer + `XXH3-64` trailer, and atomically
+// renames `.tmp -> .pax` with `fsync`.
+// =============================================================================
+
+#include "columnar/pax_segment_writer.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <bit>
+#include <cassert>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <utility>
+
+#include "columnar/pax_codec.hpp"
+#include "common/binary_codec.hpp"
+#include "common/composite_codec.hpp"
+#include "common/hash_utils.hpp"
+#include "storage/key_codec.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+[[nodiscard]] Status FsyncFd(int fd, std::string_view label) {
+  while (::fsync(fd) != 0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "PAX writer: fsync failed for {}: {}", label,
+                          std::strerror(errno));
+  }
+  return Status::Ok();
+}
+
+[[nodiscard]] Status FsyncParentDir(const std::string& file_path) {
+  const fs::path parent = fs::path(file_path).parent_path();
+  const std::string dir_str = parent.empty() ? "." : parent.string();
+
+  const int dir_fd = ::open(dir_str.c_str(), O_RDONLY);
+  if (dir_fd < 0) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "PAX writer: open parent dir {} failed: {}", dir_str,
+                          std::strerror(errno));
+  }
+
+  Status st = Status::Ok();
+  while (::fsync(dir_fd) != 0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    // Some virtual filesystems reject fsync on directory FDs with EINVAL.
+    if (errno == EINVAL) {
+      break;
+    }
+    st = Status::Errorf(SqlState::INTERNAL_ERROR,
+                        "PAX writer: fsync parent dir {} failed: {}", dir_str,
+                        std::strerror(errno));
+    break;
+  }
+
+  ::close(dir_fd);
+  return st;
+}
+
+[[nodiscard]] constexpr bool IsVarLenColumn(TypeId id) noexcept {
+  return id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB ||
+         id == TypeId::ARRAY || id == TypeId::STRUCT;
+}
+
+}  // namespace
+
+// =============================================================================
+// ColumnBuffer Helpers
+// =============================================================================
+
+void PaxSegmentWriter::ColumnBuffer::ResetForRowGroup() {
+  has_any_null = false;
+  valid.clear();
+  bools.clear();
+  i32s.clear();
+  i64s.clear();
+  u64s.clear();
+  i128s.clear();
+  intervals.clear();
+  uuids.clear();
+  varlen_bytes.clear();
+  varlen_offsets.clear();
+  if (is_system_pk || IsVarLenColumn(type.id)) {
+    varlen_offsets.push_back(0);
+  }
+
+  zone_map = ColumnZoneMap{};
+  zone_map.has_zone_map = true;
+}
+
+uint64_t PaxSegmentWriter::ColumnBuffer::EstimatedBytes() const noexcept {
+  uint64_t bytes = valid.size() * sizeof(uint8_t);
+  bytes += bools.size() * sizeof(uint8_t);
+  bytes += i32s.size() * sizeof(int32_t);
+  bytes += i64s.size() * sizeof(int64_t);
+  bytes += u64s.size() * sizeof(uint64_t);
+  bytes += i128s.size() * sizeof(Int128);
+  bytes += intervals.size() * sizeof(PgInterval);
+  bytes += uuids.size() * sizeof(PgUuid);
+  bytes += varlen_bytes.size();
+  bytes += varlen_offsets.size() * sizeof(uint32_t);
+  bytes += zone_map.min_encoded_key.size() + zone_map.max_encoded_key.size();
+  return bytes;
+}
+
+// =============================================================================
+// PaxSegmentWriter Lifecycle
+// =============================================================================
+
+PaxSegmentWriter::PaxSegmentWriter(
+    std::shared_ptr<const TableCatalogEntry> table, uint64_t segment_id,
+    std::string output_path, PaxWriterOptions options,
+    RootMemoryPool* memory_pool)
+    : table_(std::move(table)),
+      segment_id_(segment_id),
+      output_path_(std::move(output_path)),
+      options_(std::move(options)),
+      memory_pool_(memory_pool) {
+  if (options_.row_group_target_rows == 0) {
+    options_.row_group_target_rows = kDefaultRowGroupRows;
+  }
+  if (options_.mini_block_rows == 0) {
+    options_.mini_block_rows = kMiniBlockRows;
+  }
+  staging_path_ =
+      options_.atomic_rename ? (output_path_ + ".tmp") : output_path_;
+}
+
+PaxSegmentWriter::~PaxSegmentWriter() noexcept {
+  if (!finished_) {
+    Abort();
+  } else {
+    ReleaseTrackedMemory();
+  }
+}
+
+void PaxSegmentWriter::InitColumnBuffers() {
+  col_buffers_.clear();
+  col_buffers_.reserve(2u + table_->columns.size());
+
+  // System column 0: raw MemComparable logical PK bytes (`kSystemPkColId`).
+  {
+    ColumnBuffer pk_buf;
+    pk_buf.col_id = kSystemPkColId;
+    pk_buf.type = LogicalType{TypeId::BYTEA};
+    pk_buf.is_system_pk = true;
+    pk_buf.ResetForRowGroup();
+    col_buffers_.push_back(std::move(pk_buf));
+  }
+
+  // System column 1: MVCC `_commit_ts` (`kSystemCommitTsColId`).
+  {
+    ColumnBuffer ts_buf;
+    ts_buf.col_id = kSystemCommitTsColId;
+    ts_buf.type = LogicalType{TypeId::INT8};
+    ts_buf.is_system_commit_ts = true;
+    ts_buf.ResetForRowGroup();
+    col_buffers_.push_back(std::move(ts_buf));
+  }
+
+  // User columns + hidden `_rowid` (every entry in `table_->columns`).
+  for (const ColumnDef& col : table_->columns) {
+    ColumnBuffer buf;
+    buf.col_id = col.col_id;
+    buf.type = col.type;
+    buf.ResetForRowGroup();
+    col_buffers_.push_back(std::move(buf));
+  }
+}
+
+Status PaxSegmentWriter::Open() {
+  if (opened_) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PaxSegmentWriter::Open called twice");
+  }
+  if (table_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PaxSegmentWriter::Open: null table catalog entry");
+  }
+
+  const fs::path parent = fs::path(staging_path_).parent_path();
+  if (!parent.empty()) {
+    std::error_code ec;
+    fs::create_directories(parent, ec);
+    if (ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "PAX writer: failed to create directory {}: {}",
+                            parent.string(), ec.message());
+    }
+  }
+
+  fd_ = ::open(staging_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd_ < 0) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "PAX writer: failed to open {}: {}", staging_path_,
+                          std::strerror(errno));
+  }
+
+  // Write 8-byte file header: `"RSPX"` | version (u16 LE) | flags (u16 LE).
+  std::string header;
+  header.reserve(kPaxHeaderBytes);
+  header.append(kPaxMagic.data(), kPaxMagic.size());
+  binary_codec::AppendU16Le(&header, kPaxFormatVersion);
+  binary_codec::AppendU16Le(&header, 0);
+
+  if (Status st = WriteAll(header.data(), header.size()); !st.ok()) {
+    Abort();
+    return st;
+  }
+
+  InitColumnBuffers();
+  opened_ = true;
+  return Status::Ok();
+}
+
+void PaxSegmentWriter::UpdateZoneMapNonNull(ColumnBuffer* buf,
+                                            std::string_view encoded_key) {
+  ColumnZoneMap& zm = buf->zone_map;
+
+  if (encoded_key.size() > kMaxZoneMapKeyBytes) {
+    // Exceeded 128-byte cap: disable ZoneMap bounds for this RowGroup while
+    // keeping `has_non_null = true` and exact `null_count`.
+    zm.has_zone_map = false;
+    zm.min_encoded_key.clear();
+    zm.max_encoded_key.clear();
+    zm.has_non_null = true;
+    return;
+  }
+
+  if (zm.has_zone_map) {
+    if (!zm.has_non_null) {
+      zm.min_encoded_key.assign(encoded_key.data(), encoded_key.size());
+      zm.max_encoded_key.assign(encoded_key.data(), encoded_key.size());
+    } else {
+      if (encoded_key < zm.min_encoded_key) {
+        zm.min_encoded_key.assign(encoded_key.data(), encoded_key.size());
+      }
+      if (encoded_key > zm.max_encoded_key) {
+        zm.max_encoded_key.assign(encoded_key.data(), encoded_key.size());
+      }
+    }
+  }
+
+  zm.has_non_null = true;
+}
+
+void PaxSegmentWriter::SyncTrackedMemory() noexcept {
+  if (memory_pool_ == nullptr) {
+    return;
+  }
+
+  uint64_t target = 0;
+  for (const ColumnBuffer& buf : col_buffers_) {
+    target += buf.EstimatedBytes();
+  }
+
+  if (target > tracked_bytes_) {
+    memory_pool_->ForceReserve(target - tracked_bytes_,
+                               MemoryPoolKind::COLUMNAR_CACHE);
+    tracked_bytes_ = target;
+  } else if (target < tracked_bytes_) {
+    memory_pool_->Release(tracked_bytes_ - target,
+                          MemoryPoolKind::COLUMNAR_CACHE);
+    tracked_bytes_ = target;
+  }
+}
+
+void PaxSegmentWriter::ReleaseTrackedMemory() noexcept {
+  if (memory_pool_ != nullptr && tracked_bytes_ > 0) {
+    memory_pool_->Release(tracked_bytes_, MemoryPoolKind::COLUMNAR_CACHE);
+    tracked_bytes_ = 0;
+  }
+}
+
+Status PaxSegmentWriter::WriteAll(const void* data, size_t len) {
+  const auto* ptr = static_cast<const uint8_t*>(data);
+  size_t remaining = len;
+
+  while (remaining > 0) {
+    const ssize_t n = ::write(fd_, ptr, remaining);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "PAX writer: write failed on {}: {}", staging_path_,
+                            std::strerror(errno));
+    }
+    ptr += n;
+    remaining -= static_cast<size_t>(n);
+    current_offset_ += static_cast<uint64_t>(n);
+  }
+
+  return Status::Ok();
+}
+
+// =============================================================================
+// Row Ingestion (`AppendRow` & Vectorized `AppendBatch`)
+// =============================================================================
+
+Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
+                                   uint64_t commit_ts,
+                                   std::span<const Value> values) {
+  if (!opened_ || finished_) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PaxSegmentWriter::AppendRow: writer is not open");
+  }
+  if (values.size() != table_->columns.size()) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PaxSegmentWriter::AppendRow: expected {} columns, got {}",
+        table_->columns.size(), values.size());
+  }
+
+  // Update segment-wide commit timestamp range.
+  if (!has_commit_ts_) {
+    min_commit_ts_ = commit_ts;
+    max_commit_ts_ = commit_ts;
+    has_commit_ts_ = true;
+  } else {
+    min_commit_ts_ = std::min(min_commit_ts_, commit_ts);
+    max_commit_ts_ = std::max(max_commit_ts_, commit_ts);
+  }
+
+  // System column 0: `_pk_bytes`.
+  {
+    ColumnBuffer& pk_buf = col_buffers_[0];
+    pk_buf.valid.push_back(1);
+    pk_buf.varlen_bytes.append(pk_bytes.data(), pk_bytes.size());
+    pk_buf.varlen_offsets.push_back(
+        static_cast<uint32_t>(pk_buf.varlen_bytes.size()));
+    UpdateZoneMapNonNull(&pk_buf, pk_bytes);
+  }
+
+  // System column 1: `_commit_ts`.
+  {
+    ColumnBuffer& ts_buf = col_buffers_[1];
+    ts_buf.valid.push_back(1);
+    ts_buf.u64s.push_back(commit_ts);
+    key_scratch_.clear();
+    binary_codec::AppendU64Be(&key_scratch_, commit_ts);
+    UpdateZoneMapNonNull(&ts_buf, key_scratch_);
+  }
+
+  // User columns + hidden `_rowid`.
+  for (size_t c = 0; c < values.size(); ++c) {
+    ColumnBuffer& buf = col_buffers_[2u + c];
+    const Value& v = values[c];
+
+    if (v.IsNull()) {
+      buf.has_any_null = true;
+      buf.valid.push_back(0);
+      buf.zone_map.null_count++;
+
+      switch (buf.type.id) {
+        case TypeId::BOOLEAN:
+          buf.bools.push_back(0);
+          break;
+        case TypeId::INT4:
+        case TypeId::DATE:
+          buf.i32s.push_back(0);
+          break;
+        case TypeId::INT8:
+        case TypeId::TIMESTAMP:
+        case TypeId::TIMESTAMPTZ:
+          buf.i64s.push_back(0);
+          break;
+        case TypeId::FLOAT8:
+          buf.u64s.push_back(0);
+          break;
+        case TypeId::NUMERIC:
+          buf.i128s.push_back(0);
+          break;
+        case TypeId::INTERVAL:
+          buf.intervals.push_back(PgInterval{});
+          break;
+        case TypeId::UUID:
+          buf.uuids.push_back(PgUuid{});
+          break;
+        case TypeId::TEXT:
+        case TypeId::BYTEA:
+        case TypeId::JSONB:
+        case TypeId::ARRAY:
+        case TypeId::STRUCT:
+          buf.varlen_offsets.push_back(
+              static_cast<uint32_t>(buf.varlen_bytes.size()));
+          break;
+        default:
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "PaxSegmentWriter: unsupported column type");
+      }
+      continue;
+    }
+
+    if (v.Type() != buf.type) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "PaxSegmentWriter: column '{}' expects {}, got {}",
+          table_->columns[c].name, buf.type.Name(), v.Type().Name());
+    }
+
+    buf.valid.push_back(1);
+    switch (buf.type.id) {
+      case TypeId::BOOLEAN:
+        buf.bools.push_back(v.GetBool() ? 1u : 0u);
+        break;
+      case TypeId::INT4:
+        buf.i32s.push_back(v.GetInt4());
+        break;
+      case TypeId::DATE:
+        buf.i32s.push_back(v.GetDate());
+        break;
+      case TypeId::INT8:
+        buf.i64s.push_back(v.GetInt8());
+        break;
+      case TypeId::TIMESTAMP:
+        buf.i64s.push_back(v.GetTimestamp());
+        break;
+      case TypeId::TIMESTAMPTZ:
+        buf.i64s.push_back(v.GetTimestampTz());
+        break;
+      case TypeId::FLOAT8:
+        buf.u64s.push_back(std::bit_cast<uint64_t>(v.GetFloat8()));
+        break;
+      case TypeId::NUMERIC:
+        buf.i128s.push_back(v.GetNumeric());
+        break;
+      case TypeId::INTERVAL:
+        buf.intervals.push_back(v.GetInterval());
+        break;
+      case TypeId::UUID:
+        buf.uuids.push_back(v.GetUuid());
+        break;
+      case TypeId::TEXT: {
+        const std::string& s = v.GetText();
+        buf.varlen_bytes.append(s.data(), s.size());
+        buf.varlen_offsets.push_back(
+            static_cast<uint32_t>(buf.varlen_bytes.size()));
+        break;
+      }
+      case TypeId::BYTEA: {
+        const std::string& s = v.GetBytea();
+        buf.varlen_bytes.append(s.data(), s.size());
+        buf.varlen_offsets.push_back(
+            static_cast<uint32_t>(buf.varlen_bytes.size()));
+        break;
+      }
+      case TypeId::JSONB: {
+        const std::string& s = v.GetJsonb();
+        buf.varlen_bytes.append(s.data(), s.size());
+        buf.varlen_offsets.push_back(
+            static_cast<uint32_t>(buf.varlen_bytes.size()));
+        break;
+      }
+      case TypeId::ARRAY:
+      case TypeId::STRUCT: {
+        EncodeCompositeCell(v, &buf.varlen_bytes);
+        buf.varlen_offsets.push_back(
+            static_cast<uint32_t>(buf.varlen_bytes.size()));
+        break;
+      }
+      default:
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "PaxSegmentWriter: unsupported column type");
+    }
+
+    if (buf.zone_map.has_zone_map) {
+      key_scratch_.clear();
+      KeyCodec::EncodeValueAsc(v, &key_scratch_);
+      UpdateZoneMapNonNull(&buf, key_scratch_);
+    } else {
+      buf.zone_map.has_non_null = true;
+    }
+  }
+
+  ++buffered_rows_;
+  SyncTrackedMemory();
+
+  if (buffered_rows_ >= options_.row_group_target_rows) {
+    return FlushRowGroup();
+  }
+
+  return Status::Ok();
+}
+
+Status PaxSegmentWriter::AppendBatch(
+    const DataChunk& chunk, std::span<const std::string_view> pk_bytes,
+    std::span<const uint64_t> commit_ts) {
+  if (!opened_ || finished_) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PaxSegmentWriter::AppendBatch: writer is not open");
+  }
+  if (chunk.column_count() != table_->columns.size()) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PaxSegmentWriter::AppendBatch: expected {} columns, got {}",
+        table_->columns.size(), chunk.column_count());
+  }
+  if (pk_bytes.size() != chunk.size() || commit_ts.size() != chunk.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PaxSegmentWriter::AppendBatch: pk_bytes/commit_ts size mismatch");
+  }
+
+  const size_t n = chunk.size();
+  if (n == 0) {
+    return Status::Ok();
+  }
+
+  // Validate column types once per batch and extract unified read views.
+  const size_t ncols = table_->columns.size();
+  std::vector<UnifiedVectorFormat> ufs(ncols);
+  for (size_t c = 0; c < ncols; ++c) {
+    if (chunk.data(c).type() != table_->columns[c].type) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "PaxSegmentWriter::AppendBatch: column '{}' expects {}, got {}",
+          table_->columns[c].name, table_->columns[c].type.Name(),
+          chunk.data(c).type().Name());
+    }
+    chunk.data(c).ToUnifiedFormat(n, &ufs[c]);
+  }
+
+  KeyCodec::KeyBuilder kb(&key_scratch_);
+  size_t row = 0;
+  while (row < n) {
+    const size_t room = options_.row_group_target_rows - buffered_rows_;
+    const size_t take = std::min(room, n - row);
+
+    // Append system columns `_pk_bytes` and `_commit_ts`.
+    ColumnBuffer& pk_buf = col_buffers_[0];
+    ColumnBuffer& ts_buf = col_buffers_[1];
+    for (size_t i = 0; i < take; ++i) {
+      const size_t r = row + i;
+      const uint64_t ts = commit_ts[r];
+      if (!has_commit_ts_) {
+        min_commit_ts_ = ts;
+        max_commit_ts_ = ts;
+        has_commit_ts_ = true;
+      } else {
+        min_commit_ts_ = std::min(min_commit_ts_, ts);
+        max_commit_ts_ = std::max(max_commit_ts_, ts);
+      }
+
+      pk_buf.valid.push_back(1);
+      pk_buf.varlen_bytes.append(pk_bytes[r].data(), pk_bytes[r].size());
+      pk_buf.varlen_offsets.push_back(
+          static_cast<uint32_t>(pk_buf.varlen_bytes.size()));
+      UpdateZoneMapNonNull(&pk_buf, pk_bytes[r]);
+
+      ts_buf.valid.push_back(1);
+      ts_buf.u64s.push_back(ts);
+      key_scratch_.clear();
+      binary_codec::AppendU64Be(&key_scratch_, ts);
+      UpdateZoneMapNonNull(&ts_buf, key_scratch_);
+    }
+
+    // Append each column vector directly using `UnifiedVectorFormat`.
+    for (size_t c = 0; c < ncols; ++c) {
+      ColumnBuffer& buf = col_buffers_[2u + c];
+      const UnifiedVectorFormat& uf = ufs[c];
+      const Vector& vec = chunk.data(c);
+
+      for (size_t i = 0; i < take; ++i) {
+        const size_t r = row + i;
+        const uint32_t phys = uf.get_index(r);
+        if (!uf.IsValid(phys)) {
+          buf.has_any_null = true;
+          buf.valid.push_back(0);
+          buf.zone_map.null_count++;
+
+          switch (buf.type.id) {
+            case TypeId::BOOLEAN:
+              buf.bools.push_back(0);
+              break;
+            case TypeId::INT4:
+            case TypeId::DATE:
+              buf.i32s.push_back(0);
+              break;
+            case TypeId::INT8:
+            case TypeId::TIMESTAMP:
+            case TypeId::TIMESTAMPTZ:
+              buf.i64s.push_back(0);
+              break;
+            case TypeId::FLOAT8:
+              buf.u64s.push_back(0);
+              break;
+            case TypeId::NUMERIC:
+              buf.i128s.push_back(0);
+              break;
+            case TypeId::INTERVAL:
+              buf.intervals.push_back(PgInterval{});
+              break;
+            case TypeId::UUID:
+              buf.uuids.push_back(PgUuid{});
+              break;
+            case TypeId::TEXT:
+            case TypeId::BYTEA:
+            case TypeId::JSONB:
+            case TypeId::ARRAY:
+            case TypeId::STRUCT:
+              buf.varlen_offsets.push_back(
+                  static_cast<uint32_t>(buf.varlen_bytes.size()));
+              break;
+            default:
+              return Status::Error(SqlState::INTERNAL_ERROR,
+                                   "PaxSegmentWriter: unsupported column type");
+          }
+          continue;
+        }
+
+        buf.valid.push_back(1);
+        const bool need_zm = buf.zone_map.has_zone_map;
+        if (need_zm) {
+          kb.Reset();
+        }
+
+        switch (buf.type.id) {
+          case TypeId::BOOLEAN: {
+            const bool v = uf.GetData<uint8_t>()[phys] != 0;
+            buf.bools.push_back(v ? 1u : 0u);
+            if (need_zm) kb.AppendBool(v);
+            break;
+          }
+          case TypeId::INT4: {
+            const int32_t v = uf.GetData<int32_t>()[phys];
+            buf.i32s.push_back(v);
+            if (need_zm) kb.AppendInt4(v);
+            break;
+          }
+          case TypeId::DATE: {
+            const int32_t v = uf.GetData<int32_t>()[phys];
+            buf.i32s.push_back(v);
+            if (need_zm) kb.AppendDate(v);
+            break;
+          }
+          case TypeId::INT8: {
+            const int64_t v = uf.GetData<int64_t>()[phys];
+            buf.i64s.push_back(v);
+            if (need_zm) kb.AppendInt8(v);
+            break;
+          }
+          case TypeId::TIMESTAMP: {
+            const int64_t v = uf.GetData<int64_t>()[phys];
+            buf.i64s.push_back(v);
+            if (need_zm) kb.AppendTimestamp(v);
+            break;
+          }
+          case TypeId::TIMESTAMPTZ: {
+            const int64_t v = uf.GetData<int64_t>()[phys];
+            buf.i64s.push_back(v);
+            if (need_zm) kb.AppendTimestampTz(v);
+            break;
+          }
+          case TypeId::FLOAT8: {
+            const double v = uf.GetData<double>()[phys];
+            buf.u64s.push_back(std::bit_cast<uint64_t>(v));
+            if (need_zm) kb.AppendFloat8(v);
+            break;
+          }
+          case TypeId::NUMERIC: {
+            const Int128 v = uf.GetData<Int128>()[phys];
+            buf.i128s.push_back(v);
+            if (need_zm) kb.AppendNumeric(v);
+            break;
+          }
+          case TypeId::INTERVAL: {
+            const PgInterval v = uf.GetData<PgInterval>()[phys];
+            buf.intervals.push_back(v);
+            if (need_zm) kb.AppendInterval(v);
+            break;
+          }
+          case TypeId::UUID: {
+            const PgUuid v = uf.GetData<PgUuid>()[phys];
+            buf.uuids.push_back(v);
+            if (need_zm) kb.AppendUuid(v);
+            break;
+          }
+          case TypeId::TEXT: {
+            const std::string_view sv = uf.GetData<std::string_view>()[phys];
+            buf.varlen_bytes.append(sv.data(), sv.size());
+            buf.varlen_offsets.push_back(
+                static_cast<uint32_t>(buf.varlen_bytes.size()));
+            if (need_zm) kb.AppendText(sv);
+            break;
+          }
+          case TypeId::BYTEA: {
+            const std::string_view sv = uf.GetData<std::string_view>()[phys];
+            buf.varlen_bytes.append(sv.data(), sv.size());
+            buf.varlen_offsets.push_back(
+                static_cast<uint32_t>(buf.varlen_bytes.size()));
+            if (need_zm) kb.AppendBytea(sv);
+            break;
+          }
+          case TypeId::JSONB: {
+            const std::string_view sv = uf.GetData<std::string_view>()[phys];
+            buf.varlen_bytes.append(sv.data(), sv.size());
+            buf.varlen_offsets.push_back(
+                static_cast<uint32_t>(buf.varlen_bytes.size()));
+            if (need_zm) kb.AppendJsonb(sv);
+            break;
+          }
+          case TypeId::ARRAY:
+          case TypeId::STRUCT: {
+            const Value val = vec.GetValue(r);
+            EncodeCompositeCell(val, &buf.varlen_bytes);
+            buf.varlen_offsets.push_back(
+                static_cast<uint32_t>(buf.varlen_bytes.size()));
+            if (need_zm) kb.AppendValue(val);
+            break;
+          }
+          default:
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "PaxSegmentWriter: unsupported column type");
+        }
+
+        if (need_zm) {
+          UpdateZoneMapNonNull(&buf, key_scratch_);
+        } else {
+          buf.zone_map.has_non_null = true;
+        }
+      }
+    }
+
+    buffered_rows_ += static_cast<uint32_t>(take);
+    row += take;
+    SyncTrackedMemory();
+
+    if (buffered_rows_ >= options_.row_group_target_rows) {
+      if (Status st = FlushRowGroup(); !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  return Status::Ok();
+}
+
+// =============================================================================
+// RowGroup Flush & Segment Finalization
+// =============================================================================
+
+Status PaxSegmentWriter::FlushRowGroup() {
+  if (buffered_rows_ == 0) {
+    return Status::Ok();
+  }
+
+  RowGroupMeta rg;
+  rg.row_group_id = static_cast<uint32_t>(row_groups_.size());
+  rg.row_count = buffered_rows_;
+  rg.base_row_id = total_rows_flushed_;
+  rg.mini_block_rows = options_.mini_block_rows;
+  rg.columns.reserve(col_buffers_.size());
+
+  const uint32_t num_mbs = rg.MiniBlockCount();
+
+  for (ColumnBuffer& buf : col_buffers_) {
+    ColumnChunkMeta col_meta;
+    col_meta.col_id = buf.col_id;
+    col_meta.type_id = buf.type.id;
+
+    // Finalize ZoneMap: if the RowGroup had zero non-NULL values, clear
+    // `has_zone_map` so readers never inspect empty bounds.
+    if (!buf.zone_map.has_non_null) {
+      buf.zone_map.has_zone_map = false;
+      buf.zone_map.min_encoded_key.clear();
+      buf.zone_map.max_encoded_key.clear();
+    }
+    col_meta.zone_map = std::move(buf.zone_map);
+    col_meta.mini_blocks.reserve(num_mbs);
+
+    for (uint32_t mb_idx = 0; mb_idx < num_mbs; ++mb_idx) {
+      const uint32_t start = mb_idx * options_.mini_block_rows;
+      const uint32_t count =
+          std::min(options_.mini_block_rows, buffered_rows_ - start);
+
+      PaxRawColumnSlice slice;
+      slice.type = buf.type;
+      slice.is_unsigned_u64 = buf.is_system_commit_ts;
+      slice.start_row = start;
+      slice.row_count = count;
+      slice.valid = buf.has_any_null ? buf.valid.data() : nullptr;
+
+      slice.bools = buf.bools.empty() ? nullptr : buf.bools.data();
+      slice.i32s = buf.i32s.empty() ? nullptr : buf.i32s.data();
+      slice.i64s = buf.i64s.empty() ? nullptr : buf.i64s.data();
+      slice.u64s = buf.u64s.empty() ? nullptr : buf.u64s.data();
+      slice.i128s = buf.i128s.empty() ? nullptr : buf.i128s.data();
+      slice.intervals = buf.intervals.empty() ? nullptr : buf.intervals.data();
+      slice.uuids = buf.uuids.empty() ? nullptr : buf.uuids.data();
+      slice.varlen_bytes = buf.varlen_bytes.data();
+      slice.varlen_offsets =
+          buf.varlen_offsets.empty() ? nullptr : buf.varlen_offsets.data();
+
+      auto encoded_res =
+          EncodePaxMiniBlock(slice, options_.compression, options_.zstd_level,
+                             options_.forced_encoding);
+      if (!encoded_res.ok()) {
+        return encoded_res.status();
+      }
+      EncodedMiniBlock encoded = std::move(encoded_res).value();
+
+      encoded.meta.offset = current_offset_;
+      if (!encoded.payload.empty()) {
+        if (Status st = WriteAll(encoded.payload.data(), encoded.payload.size());
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      col_meta.mini_blocks.push_back(encoded.meta);
+    }
+
+    rg.columns.push_back(std::move(col_meta));
+    buf.ResetForRowGroup();
+  }
+
+  total_rows_flushed_ += buffered_rows_;
+  buffered_rows_ = 0;
+  row_groups_.push_back(std::move(rg));
+
+  SyncTrackedMemory();
+  return Status::Ok();
+}
+
+Result<PaxSegmentMeta> PaxSegmentWriter::Finish() {
+  if (!opened_ || finished_) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PaxSegmentWriter::Finish: writer is not open");
+  }
+
+  if (Status st = FlushRowGroup(); !st.ok()) {
+    Abort();
+    return st;
+  }
+
+  PaxSegmentFooter footer;
+  footer.format_version = kPaxFormatVersion;
+  footer.segment_id = segment_id_;
+  footer.table_id = table_->table_id;
+  footer.storage_id = table_->effective_storage_id();
+  footer.schema_version = table_->schema_version;
+  footer.total_rows = total_rows_flushed_;
+  footer.min_commit_ts = has_commit_ts_ ? min_commit_ts_ : 0;
+  footer.max_commit_ts = has_commit_ts_ ? max_commit_ts_ : 0;
+  footer.row_groups = std::move(row_groups_);
+
+  auto footer_bytes_res = EncodePaxFooter(footer);
+  if (!footer_bytes_res.ok()) {
+    Abort();
+    return footer_bytes_res.status();
+  }
+  const std::string footer_bytes = std::move(footer_bytes_res).value();
+
+  if (footer_bytes.size() > std::numeric_limits<uint32_t>::max()) {
+    Abort();
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PAX writer: serialized footer exceeds 4 GiB");
+  }
+
+  const uint64_t footer_xxh3 = HashBytes64(footer_bytes);
+
+  if (!footer_bytes.empty()) {
+    if (Status st = WriteAll(footer_bytes.data(), footer_bytes.size());
+        !st.ok()) {
+      Abort();
+      return st;
+    }
+  }
+
+  // Write 16-byte trailer: `[footer_len: u32 LE | footer_xxh3: u64 LE | "RSPX"]`.
+  std::string trailer;
+  trailer.reserve(kPaxTrailerBytes);
+  binary_codec::AppendU32Le(&trailer, static_cast<uint32_t>(footer_bytes.size()));
+  binary_codec::AppendU64Le(&trailer, footer_xxh3);
+  trailer.append(kPaxMagic.data(), kPaxMagic.size());
+
+  if (Status st = WriteAll(trailer.data(), trailer.size()); !st.ok()) {
+    Abort();
+    return st;
+  }
+
+  if (options_.fsync_on_finish) {
+    if (Status st = FsyncFd(fd_, staging_path_); !st.ok()) {
+      Abort();
+      return st;
+    }
+  }
+
+  if (::close(fd_) != 0) {
+    fd_ = -1;
+    Abort();
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "PAX writer: close failed on {}: {}", staging_path_,
+                          std::strerror(errno));
+  }
+  fd_ = -1;
+
+  if (options_.atomic_rename) {
+    if (::rename(staging_path_.c_str(), output_path_.c_str()) != 0) {
+      const int err = errno;
+      std::error_code ec;
+      fs::remove(staging_path_, ec);
+      ReleaseTrackedMemory();
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "PAX writer: atomic rename {} -> {} failed: {}",
+                            staging_path_, output_path_, std::strerror(err));
+    }
+
+    if (options_.fsync_on_finish) {
+      if (Status st = FsyncParentDir(output_path_); !st.ok()) {
+        ReleaseTrackedMemory();
+        return st;
+      }
+    }
+  }
+
+  finished_ = true;
+  col_buffers_.clear();
+  ReleaseTrackedMemory();
+
+  PaxSegmentMeta meta;
+  meta.segment_id = segment_id_;
+  meta.file_path = output_path_;
+  meta.file_size_bytes = current_offset_;
+  meta.total_rows = footer.total_rows;
+  meta.min_commit_ts = footer.min_commit_ts;
+  meta.max_commit_ts = footer.max_commit_ts;
+  meta.row_group_count = static_cast<uint32_t>(footer.row_groups.size());
+  meta.footer = std::move(footer);
+  return meta;
+}
+
+void PaxSegmentWriter::Abort() noexcept {
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+
+  if (opened_ && !finished_) {
+    std::error_code ec;
+    fs::remove(staging_path_, ec);
+  }
+
+  finished_ = true;
+  col_buffers_.clear();
+  row_groups_.clear();
+  buffered_rows_ = 0;
+  ReleaseTrackedMemory();
+}
+
+}  // namespace rocksql

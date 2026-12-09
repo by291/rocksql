@@ -1,0 +1,139 @@
+#pragma once
+
+// =============================================================================
+// columnar/pax_codec.hpp — PAX Adaptive Mini-Block Codec, Footer Serialization
+//                          & Exact RowGroup ZoneMap Pruning
+// =============================================================================
+//
+// Exposes the pure C++ encoding, decoding, compression, checksum, ZoneMap
+// pruning, and Protobuf footer serialization primitives for `.pax` segments
+// without leaking Protobuf, LZ4, or Zstd headers into callers.
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "catalog/catalog_types.hpp"
+#include "columnar/pax_format.hpp"
+#include "columnar/table_scan_session.hpp"
+#include "common/status.hpp"
+#include "common/type.hpp"
+#include "runtime/vector.hpp"
+
+namespace rocksql {
+
+// Read-only view of one column slice `[start_row, start_row + row_count)`
+// inside a `PaxSegmentWriter` RowGroup buffer passed to `EncodePaxMiniBlock`.
+//
+// Physical pointer bindings by `type.id`:
+//   - `BOOLEAN`:                    `bools`
+//   - `INT4`, `DATE`:               `i32s`
+//   - `INT8`, `TIMESTAMP`,
+//     `TIMESTAMPTZ`:                `i64s` (or `u64s` when `is_unsigned_u64`)
+//   - `FLOAT8`:                     `u64s` (`std::bit_cast<uint64_t>(double)`)
+//   - `NUMERIC`:                    `i128s`
+//   - `INTERVAL`:                   `intervals`
+//   - `UUID`:                       `uuids`
+//   - `TEXT`, `BYTEA`, `JSONB`,
+//     `ARRAY`, `STRUCT`:            `varlen_bytes` + `varlen_offsets`
+//                                   (`varlen_offsets` has `total_rows + 1`
+//                                   entries; row `r` spans
+//                                   `[varlen_offsets[r], varlen_offsets[r+1])`)
+struct PaxRawColumnSlice {
+  LogicalType type{TypeId::INVALID};
+  bool is_unsigned_u64 = false;
+  uint32_t start_row = 0;
+  uint32_t row_count = 0;
+
+  // Optional per-row validity flags (`1` = valid, `0` = NULL) indexed by
+  // RowGroup row index. `nullptr` means all rows in the slice are non-NULL.
+  const uint8_t* valid = nullptr;
+
+  const uint8_t* bools = nullptr;
+  const int32_t* i32s = nullptr;
+  const int64_t* i64s = nullptr;
+  const uint64_t* u64s = nullptr;
+  const Int128* i128s = nullptr;
+  const PgInterval* intervals = nullptr;
+  const PgUuid* uuids = nullptr;
+
+  const char* varlen_bytes = nullptr;
+  const uint32_t* varlen_offsets = nullptr;
+};
+
+// Output of `EncodePaxMiniBlock`: encoded/compressed bytes ready to write to
+// disk together with populated metadata (excluding `offset`, which the caller
+// assigns from the current file position).
+struct EncodedMiniBlock {
+  std::string payload;
+  MiniBlockMeta meta;
+};
+
+// Encodes and optionally compresses one Mini-Block slice (`1..row_count` rows),
+// selecting adaptively among `RLE`, `DICTIONARY`, `DELTA_BITPACK`,
+// `FOR_BITPACK`, and `PLAIN`, applying outer compression (`ZSTD`/`LZ4`) strictly
+// when compressed size `< 95%` of encoded size, and stamping `XXH3-64` checksum.
+[[nodiscard]] Result<EncodedMiniBlock> EncodePaxMiniBlock(
+    const PaxRawColumnSlice& slice, ColumnarCompression compression,
+    int zstd_level = 3,
+    std::optional<PaxEncoding> forced_encoding = std::nullopt);
+
+// Verifies `XXH3-64` checksum, decompresses (if compressed), and decodes one
+// Mini-Block directly into `out_vec`.
+//
+// Selection Behavior:
+//   - If `optional_sel == nullptr`: decodes all `meta.row_count` rows into
+//     `out_vec[0 .. meta.row_count - 1]`.
+//   - If `optional_sel != nullptr`: decodes ONLY the `sel_count` selected
+//     Mini-Block rows (`optional_sel->get_index(k)` for `k in [0, sel_count)`)
+//     compactly into `out_vec[0 .. sel_count - 1]`, skipping string/composite
+//     materialization for all unselected rows.
+[[nodiscard]] Status DecodePaxMiniBlockToVector(
+    const MiniBlockMeta& meta, const LogicalType& col_type,
+    std::string_view stored_bytes, Vector* out_vec,
+    const SelectionVector* optional_sel = nullptr, uint32_t sel_count = 0);
+
+// Verifies `XXH3-64` checksum, decompresses, and decodes a `_commit_ts`
+// (`kSystemCommitTsColId`) Mini-Block directly into `*out_ts` (`meta.row_count`
+// elements).
+[[nodiscard]] Status DecodePaxMiniBlockCommitTs(
+    const MiniBlockMeta& meta, std::string_view stored_bytes,
+    std::vector<uint64_t>* out_ts);
+
+// Serializes `PaxSegmentFooter` into compact Protobuf bytes.
+[[nodiscard]] Result<std::string> EncodePaxFooter(
+    const PaxSegmentFooter& footer);
+
+// Deserializes and structurally validates Protobuf bytes into
+// `PaxSegmentFooter`.
+[[nodiscard]] Result<PaxSegmentFooter> DecodePaxFooter(
+    std::string_view footer_bytes);
+
+// Evaluates all pushed single-column predicates and pushed Runtime Filters
+// against a RowGroup's per-column ZoneMaps, returning whether the entire
+// RowGroup can be skipped in O(1).
+//
+// Exact Semantics:
+//   - `IS_NULL`: prunes ONLY when `null_count == 0`.
+//   - `NE`: prunes ONLY when `has_zone_map && has_non_null &&
+//     min_encoded_key == max_encoded_key && min_encoded_key == encoded_lo`,
+//     or when `!has_non_null` / literal is SQL NULL.
+//   - `IS_NOT_NULL`, `EQ`, `LT`, `LE`, `GT`, `GE`, `BETWEEN`, `IN_LIST`:
+//     prune immediately when `!has_non_null` (all-NULL) or when
+//     `has_zone_map == true` and the predicate range is disjoint from
+//     `[min_encoded_key, max_encoded_key]`.
+//   - Absent `col_id` (older `.pax` segment written prior to O(1) `ADD COLUMN`):
+//     never falsely prunes; when `table != nullptr`, safely evaluates against
+//     the column's frozen `missing_default_value` (or SQL NULL if unset).
+[[nodiscard]] ZoneMapPruneResult EvaluateZoneMapPruning(
+    const RowGroupMeta& rg,
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs = {},
+    const TableCatalogEntry* table = nullptr);
+
+}  // namespace rocksql
