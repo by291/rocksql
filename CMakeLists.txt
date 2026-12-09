@@ -369,6 +369,7 @@ add_library(rocksql_execution STATIC
   src/execution/runtime_filter.cpp
   src/execution/tuple_utils.cpp
   src/execution/operators/seq_scan.cpp
+  src/execution/row_store_scan_session.cpp
   src/execution/operators/virtual_scan.cpp
   src/execution/operators/filter.cpp
   src/execution/operators/projection.cpp

@@ -420,4 +420,61 @@ void EvalPushedPredicateOnVector(const PushedColumnPredicate& pred,
   }
 }
 
+bool EvalPushedPredicateOnRow(const PushedColumnPredicate& pred,
+                              const Vector& vec, uint32_t row_idx) {
+  UnifiedVectorFormat uf;
+  vec.ToUnifiedFormat(row_idx + 1, &uf);
+  const uint32_t phys = uf.get_index(row_idx);
+
+  switch (pred.op) {
+    case ScanPredOp::IS_NULL:
+      return !uf.IsValid(phys);
+
+    case ScanPredOp::IS_NOT_NULL:
+      return uf.IsValid(phys);
+
+    case ScanPredOp::EQ:
+    case ScanPredOp::NE:
+    case ScanPredOp::LT:
+    case ScanPredOp::LE:
+    case ScanPredOp::GT:
+    case ScanPredOp::GE: {
+      if (pred.literal.IsNull() || !uf.IsValid(phys)) {
+        return false;
+      }
+      const int cmp =
+          CompareVectorCellToLiteral(uf, vec, row_idx, phys, pred.literal);
+      return EvalCmpOp(pred.op, cmp);
+    }
+
+    case ScanPredOp::BETWEEN: {
+      if (pred.literal.IsNull() || pred.literal_hi.IsNull() ||
+          !uf.IsValid(phys)) {
+        return false;
+      }
+      if (CompareVectorCellToLiteral(uf, vec, row_idx, phys, pred.literal) <
+          0) {
+        return false;
+      }
+      return CompareVectorCellToLiteral(uf, vec, row_idx, phys,
+                                        pred.literal_hi) <= 0;
+    }
+
+    case ScanPredOp::IN_LIST: {
+      if (!uf.IsValid(phys)) {
+        return false;
+      }
+      for (const Value& cand : pred.in_values) {
+        if (!cand.IsNull() &&
+            CompareVectorCellToLiteral(uf, vec, row_idx, phys, cand) == 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  return false;
+}
+
 }  // namespace rocksql

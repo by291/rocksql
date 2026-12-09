@@ -1,25 +1,24 @@
 // =============================================================================
-// execution/operators/seq_scan.cpp — MVCC Vectorized Sequential Table Scan
+// execution/operators/seq_scan.cpp — Format-Agnostic TableScanSession Coordinator
 // =============================================================================
 //
 // Implements:
-//   1. Shared scan Runtime Filter helpers (`scan_detail::ResolveActiveRuntimeFilters`
-//      and `scan_detail::ApplyRuntimeFiltersToChunk`) reused across `SeqScan`,
+//   1. Shared scan Runtime Filter helpers (`scan_detail::ResolveActiveRuntimeFilters`,
+//      `scan_detail::RunRuntimeFilterCascadeMask`, and
+//      `scan_detail::ApplyRuntimeFiltersToChunk`) reused across `SeqScan`,
 //      `IndexScan`, and `MultiIndexScan`.
-//   2. Unified `detail::SeqScanBatchKernel` driving BOTH sequential
-//      `PhysicalSeqScan` and parallel `SeqScanWorkerSource` (Mode A lock-free
-//      range morsels + Mode B mutex-guarded raw value arena):
-//        - PK-Prefix Min/Max Runtime Filter Range Narrowing
-//          (`ComputeNarrowedTableRange`), with instant 0-seek short-circuit on
-//          disjoint multi-RF bounds (`min > max`) and SST split-key clipping.
-//        - Two-Stage Late Materialization (`ComputeLateMatPlan` +
-//          `ExecuteTwoStageBatch` / `FinishSingleStageChunk`): decodes only
-//          RF/filter columns in Stage 1 and deferred wide payload columns in
-//          Stage 2 exclusively for surviving rows.
-//        - Clean Disjoint Telemetry: accounts `scan_ms` vs `filter_eval_ms`
-//          independently when a pure `PhysicalFilter` is fused, flushing via
-//          one `AddStatsBatch()` + `AddProfileStats()` + `AddRfFilteredRows()`
-//          on `Close()`.
+//   2. Format-agnostic `PhysicalSeqScan`, `SeqScanGlobalState`, and
+//      `SeqScanWorkerSource` coordinating `ColumnarScanSession` (`COLUMNAR_PAX`
+//      with transparent RowStore fallback) and `RowStoreScanSession`
+//      (`ROW_ROCKSDB`) exclusively through `TableScanSession`:
+//        - Extracts single-column `PushedColumnPredicate`s (`EQ`/`NE`/`LT`/
+//          `LE`/`GT`/`GE`/`BETWEEN`/`IN_LIST`/`IS_NULL`/`IS_NOT_NULL`) with
+//          strict type/scale validation while preserving complex conjuncts in
+//          `residual_filter_`.
+//        - Wraps resolved `ActiveRuntimeFilter`s into thread-safe
+//          `PushedRuntimeFilter`s with pre-encoded MemComparable Min/Max bounds.
+//        - Publishes disjoint scan-vs-fused-filter stats, RocksDB perf stats,
+//          and native PAX columnar counters into `PipelineTelemetryTable`.
 // =============================================================================
 
 #include "execution/operators/scan_operators.hpp"
@@ -29,24 +28,20 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "planner/physical_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
-#include "execution/expression_executor.hpp"
+#include "columnar/columnar_scan_session.hpp"
 #include "execution/pipeline.hpp"
-#include "execution/tuple_utils.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "storage/key_codec.hpp"
-#include "storage/storage_access.hpp"
 #include "txn/txn.hpp"
-#include "txn/txn_iterator.hpp"
 
 namespace rocksql {
 namespace {
@@ -83,480 +78,581 @@ size_t RunRuntimeFilterCascade(std::span<const ActiveRuntimeFilter> active_rfs,
   return cur_count;
 }
 
-// Partitions `projected_col_indices` into:
-//   - `early_targets`: columns referenced by `active_rfs` or `pushed_filter`
-//     (decoded in Stage 1 before predicate evaluation).
-//   - `late_targets`: remaining projected columns (decoded in Stage 2 ONLY for
-//     rows that survive both Runtime Filters and `pushed_filter`).
-//
-// Sets `*use_two_stage = (!active_rfs.empty() || pushed_filter != nullptr) &&
-// !late_targets->empty()`. When `active_rfs` + `pushed_filter` cover 100% of
-// projected columns (`late_targets->empty()`), Path B runs single-stage decode
-// and STILL evaluates `pushed_filter`.
-void ComputeLateMatPlan(std::span<const uint32_t> projected_col_indices,
-                        std::span<const ActiveRuntimeFilter> active_rfs,
-                        const PhysicalExpr* pushed_filter,
-                        std::vector<ProjectedColumnTarget>* early_targets,
-                        std::vector<ProjectedColumnTarget>* late_targets,
-                        bool* use_two_stage) {
-  early_targets->clear();
-  late_targets->clear();
-  *use_two_stage = false;
-
-  const size_t n_proj = projected_col_indices.size();
-  if (n_proj == 0 || (active_rfs.empty() && pushed_filter == nullptr)) {
+// Recursively flattens top-level `AND` connectives into individual conjuncts.
+void FlattenAndConjuncts(const PhysicalExpr* expr,
+                         std::vector<const PhysicalExpr*>* out) {
+  if (expr == nullptr) {
     return;
   }
-
-  std::vector<uint8_t> is_early(n_proj, 0u);
-  for (const ActiveRuntimeFilter& rf : active_rfs) {
-    if (rf.IsComposite()) {
-      for (uint32_t pcol : rf.probe_col_indices) {
-        if (pcol < n_proj) {
-          is_early[pcol] = 1u;
-        }
+  if (expr->kind == PhysicalExprKind::BOOL) {
+    const auto& b = static_cast<const PhysicalBoolExpr&>(*expr);
+    if (b.op == BoolOp::AND) {
+      for (const auto& arg : b.args) {
+        FlattenAndConjuncts(arg.get(), out);
       }
-    } else if (rf.probe_col_idx < n_proj) {
-      is_early[rf.probe_col_idx] = 1u;
+      return;
     }
   }
-
-  if (pushed_filter != nullptr) {
-    VisitPhysicalExpr(*pushed_filter, [&](const PhysicalExpr& e) {
-      if (e.kind == PhysicalExprKind::COLUMN_REF) {
-        const auto& col = static_cast<const PhysicalColumnRefExpr&>(e);
-        if (col.col_idx < n_proj) {
-          is_early[col.col_idx] = 1u;
-        }
-      }
-    });
-  }
-
-  early_targets->reserve(n_proj);
-  late_targets->reserve(n_proj);
-  for (size_t out_c = 0; out_c < n_proj; ++out_c) {
-    ProjectedColumnTarget tgt{projected_col_indices[out_c],
-                              static_cast<uint32_t>(out_c)};
-    if (is_early[out_c] != 0u) {
-      early_targets->push_back(tgt);
-    } else {
-      late_targets->push_back(tgt);
-    }
-  }
-
-  *use_two_stage = !late_targets->empty();
+  out->push_back(expr);
 }
 
-// Computes a narrowed half-open table key range `[out_start, out_end)` by
-// intersecting Min/Max bounds from every active Runtime Filter targeting the
-// leading Primary Key column `table.pk_col_indices[0]`.
-//
-// Invariants:
-//   - Skips hidden `_rowid` tables (no SQL predicate references `_rowid`).
-//   - Relies on `RuntimeFilterState::SupportsMinMax(type)` matching
-//     `KeyCodec::EncodeValueAsc` byte order across all 12 supported types.
-//   - Uses `PrefixUpperBound(table_prefix + EncodeValueAsc(tight_max))` for
-//     `out_end` so composite PK suffixes `(tight_max, pk1, ...)` are preserved.
-//   - Sets `*out_empty = true` when multi-RF intersection proves `min > max`.
-void ComputeNarrowedTableRange(const TableCatalogEntry& table,
-                               uint32_t storage_id,
-                               std::span<const ActiveRuntimeFilter> active_rfs,
-                               std::string* out_start, std::string* out_end,
-                               bool* out_empty) {
-  const std::string table_prefix = KeyCodec::EncodeTablePrefix(storage_id);
-  *out_start = table_prefix;
-  *out_end = KeyCodec::PrefixUpperBound(table_prefix);
-  *out_empty = false;
+// Resolves a literal constant or bound `$N` parameter into a non-NULL `Value`.
+[[nodiscard]] bool TryExtractNonNullConstValue(const PhysicalExpr* expr,
+                                               const ExecContext* exec_ctx,
+                                               Value* out) {
+  if (expr == nullptr) {
+    return false;
+  }
+  if (expr->kind == PhysicalExprKind::CONSTANT) {
+    const auto& c = static_cast<const PhysicalConstantExpr&>(*expr);
+    if (c.value.IsNull()) {
+      return false;
+    }
+    *out = c.value;
+    return true;
+  }
+  if (expr->kind == PhysicalExprKind::PARAM) {
+    const auto& p = static_cast<const PhysicalParamExpr&>(*expr);
+    if (exec_ctx == nullptr || exec_ctx->config.params == nullptr ||
+        p.param_idx == 0 || p.param_idx > exec_ctx->config.params->size()) {
+      return false;
+    }
+    const Value& v = (*exec_ctx->config.params)[p.param_idx - 1];
+    if (v.IsNull()) {
+      return false;
+    }
+    *out = v;
+    return true;
+  }
+  return false;
+}
 
-  if (table.has_hidden_rowid || table.pk_col_indices.empty() ||
-      active_rfs.empty()) {
+[[nodiscard]] std::optional<ScanPredOp> BinaryOpToScanPredOp(
+    BinaryOp op, bool flipped) noexcept {
+  switch (op) {
+    case BinaryOp::EQ:
+      return ScanPredOp::EQ;
+    case BinaryOp::NEQ:
+      return ScanPredOp::NE;
+    case BinaryOp::LT:
+      return flipped ? ScanPredOp::GT : ScanPredOp::LT;
+    case BinaryOp::LTE:
+      return flipped ? ScanPredOp::GE : ScanPredOp::LE;
+    case BinaryOp::GT:
+      return flipped ? ScanPredOp::LT : ScanPredOp::GT;
+    case BinaryOp::GTE:
+      return flipped ? ScanPredOp::LE : ScanPredOp::GE;
+    default:
+      return std::nullopt;
+  }
+}
+
+// Attempts to match a single `col <op> const` or `const <op> col` comparison
+// into a validated `PushedColumnPredicate`.
+[[nodiscard]] bool TryMatchBinaryComparison(
+    const PhysicalBinaryExpr& bin, const TableCatalogEntry& table,
+    std::span<const uint32_t> projected_col_indices,
+    const ExecContext* exec_ctx, PushedColumnPredicate* out_pred) {
+  const PhysicalColumnRefExpr* col_ref = nullptr;
+  Value lit;
+  bool flipped = false;
+
+  if (bin.left != nullptr && bin.right != nullptr) {
+    if (bin.left->kind == PhysicalExprKind::COLUMN_REF &&
+        TryExtractNonNullConstValue(bin.right.get(), exec_ctx, &lit)) {
+      col_ref = static_cast<const PhysicalColumnRefExpr*>(bin.left.get());
+      flipped = false;
+    } else if (bin.right->kind == PhysicalExprKind::COLUMN_REF &&
+               TryExtractNonNullConstValue(bin.left.get(), exec_ctx, &lit)) {
+      col_ref = static_cast<const PhysicalColumnRefExpr*>(bin.right.get());
+      flipped = true;
+    }
+  }
+  if (col_ref == nullptr || col_ref->col_idx >= projected_col_indices.size()) {
+    return false;
+  }
+
+  const auto scan_op = BinaryOpToScanPredOp(bin.op, flipped);
+  if (!scan_op.has_value()) {
+    return false;
+  }
+
+  const uint32_t table_col_idx = projected_col_indices[col_ref->col_idx];
+  if (table_col_idx >= table.columns.size()) {
+    return false;
+  }
+
+  const ColumnDef& col_def = table.columns[table_col_idx];
+  // Strict type & scale check (including exact `NUMERIC(precision, scale)`).
+  if (lit.Type() != col_def.type) {
+    return false;
+  }
+
+  PushedColumnPredicate pred;
+  pred.col_idx = table_col_idx;
+  pred.col_id = col_def.col_id;
+  pred.op = *scan_op;
+  pred.literal = std::move(lit);
+
+  if (!PopulatePushedPredicateEncodings(col_def.type, &pred).ok()) {
+    return false;
+  }
+
+  *out_pred = std::move(pred);
+  return true;
+}
+
+// Attempts to match a single conjunct into a `PushedColumnPredicate`:
+//   - `col <op> const` / `const <op> col` (`=`, `!=`, `<`, `<=`, `>`, `>=`)
+//   - `col IS NULL` / `col IS NOT NULL`
+//   - `col IN (c1, c2, ...)` (lowered as `OR` of `col = c_i` arms)
+[[nodiscard]] bool TryExtractSingleConjunct(
+    const PhysicalExpr* conjunct, const TableCatalogEntry& table,
+    std::span<const uint32_t> projected_col_indices,
+    const ExecContext* exec_ctx, PushedColumnPredicate* out_pred) {
+  if (conjunct == nullptr) {
+    return false;
+  }
+
+  if (conjunct->kind == PhysicalExprKind::NULL_TEST) {
+    const auto& nt = static_cast<const PhysicalNullTestExpr&>(*conjunct);
+    if (nt.arg == nullptr || nt.arg->kind != PhysicalExprKind::COLUMN_REF) {
+      return false;
+    }
+    const auto& col_ref = static_cast<const PhysicalColumnRefExpr&>(*nt.arg);
+    if (col_ref.col_idx >= projected_col_indices.size()) {
+      return false;
+    }
+    const uint32_t table_col_idx = projected_col_indices[col_ref.col_idx];
+    if (table_col_idx >= table.columns.size()) {
+      return false;
+    }
+
+    const ColumnDef& col_def = table.columns[table_col_idx];
+    PushedColumnPredicate pred;
+    pred.col_idx = table_col_idx;
+    pred.col_id = col_def.col_id;
+    pred.op = (nt.op == NullTestOp::IS_NULL) ? ScanPredOp::IS_NULL
+                                             : ScanPredOp::IS_NOT_NULL;
+    if (!PopulatePushedPredicateEncodings(col_def.type, &pred).ok()) {
+      return false;
+    }
+    *out_pred = std::move(pred);
+    return true;
+  }
+
+  if (conjunct->kind == PhysicalExprKind::BINARY) {
+    return TryMatchBinaryComparison(
+        static_cast<const PhysicalBinaryExpr&>(*conjunct), table,
+        projected_col_indices, exec_ctx, out_pred);
+  }
+
+  if (conjunct->kind == PhysicalExprKind::BOOL) {
+    const auto& b = static_cast<const PhysicalBoolExpr&>(*conjunct);
+    if (b.op != BoolOp::OR || b.args.size() < 2) {
+      return false;
+    }
+
+    std::optional<uint32_t> shared_table_col;
+    std::vector<Value> in_vals;
+    in_vals.reserve(b.args.size());
+
+    for (const auto& arm : b.args) {
+      if (arm == nullptr || arm->kind != PhysicalExprKind::BINARY) {
+        return false;
+      }
+      PushedColumnPredicate arm_pred;
+      if (!TryMatchBinaryComparison(
+              static_cast<const PhysicalBinaryExpr&>(*arm), table,
+              projected_col_indices, exec_ctx, &arm_pred) ||
+          arm_pred.op != ScanPredOp::EQ) {
+        return false;
+      }
+      if (!shared_table_col.has_value()) {
+        shared_table_col = arm_pred.col_idx;
+      } else if (*shared_table_col != arm_pred.col_idx) {
+        return false;
+      }
+      in_vals.push_back(std::move(arm_pred.literal));
+    }
+
+    if (!shared_table_col.has_value() ||
+        *shared_table_col >= table.columns.size()) {
+      return false;
+    }
+
+    const ColumnDef& col_def = table.columns[*shared_table_col];
+    PushedColumnPredicate pred;
+    pred.col_idx = *shared_table_col;
+    pred.col_id = col_def.col_id;
+    pred.op = ScanPredOp::IN_LIST;
+    pred.in_values = std::move(in_vals);
+    if (!PopulatePushedPredicateEncodings(col_def.type, &pred).ok()) {
+      return false;
+    }
+    *out_pred = std::move(pred);
+    return true;
+  }
+
+  return false;
+}
+
+// Returns true if evaluating `expr` could raise a SQL runtime error (such as
+// division/modulo by zero, arithmetic overflow, invalid cast/regex, or a
+// scalar/subquery error). Used to preserve strict left-to-right `AND`
+// short-circuit fault semantics: no later conjunct may be pushed ahead of an
+// earlier potentially-faulting residual conjunct.
+[[nodiscard]] bool MayPhysicalExprFault(const PhysicalExpr& expr) {
+  bool may_fault = false;
+  VisitPhysicalExpr(expr, [&](const PhysicalExpr& e) {
+    if (may_fault) {
+      return;
+    }
+    switch (e.kind) {
+      case PhysicalExprKind::UNARY:
+      case PhysicalExprKind::CAST:
+      case PhysicalExprKind::SCALAR_FUNC:
+      case PhysicalExprKind::SUBQUERY:
+        may_fault = true;
+        return;
+      case PhysicalExprKind::BINARY: {
+        const auto& b = static_cast<const PhysicalBinaryExpr&>(e);
+        switch (b.op) {
+          case BinaryOp::EQ:
+          case BinaryOp::NEQ:
+          case BinaryOp::LT:
+          case BinaryOp::LTE:
+          case BinaryOp::GT:
+          case BinaryOp::GTE:
+          case BinaryOp::IS_DISTINCT_FROM:
+          case BinaryOp::IS_NOT_DISTINCT_FROM:
+            return;
+          default:
+            may_fault = true;
+            return;
+        }
+      }
+      default:
+        return;
+    }
+  });
+  return may_fault;
+}
+
+// Decomposes `pushed_filter` into pushable single-column `PushedColumnPredicate`s
+// (combining matching `GE`/`LE` pairs on the same column into `BETWEEN`) and an
+// optional `residual_filter` retaining any complex non-pushable conjuncts.
+void ExtractPushedAndResidualPredicates(
+    const PhysicalExpr* pushed_filter, const TableCatalogEntry& table,
+    std::span<const uint32_t> projected_col_indices,
+    const ExecContext* exec_ctx,
+    std::vector<PushedColumnPredicate>* out_pushed,
+    std::unique_ptr<PhysicalExpr>* out_residual) {
+  out_pushed->clear();
+  out_residual->reset();
+
+  if (pushed_filter == nullptr) {
     return;
   }
 
-  const uint32_t leading_pk_col = table.pk_col_indices[0];
-  if (leading_pk_col >= table.columns.size()) {
-    return;
-  }
+  std::vector<const PhysicalExpr*> conjuncts;
+  FlattenAndConjuncts(pushed_filter, &conjuncts);
 
-  const LogicalType leading_pk_type = table.columns[leading_pk_col].type;
-  if (!RuntimeFilterState::SupportsMinMax(leading_pk_type)) {
-    return;
-  }
-
-  std::optional<Value> tight_min;
-  std::optional<Value> tight_max;
-
-  for (const ActiveRuntimeFilter& rf : active_rfs) {
-    if (rf.IsComposite() || rf.table_col_idx != leading_pk_col ||
-        rf.state == nullptr || !rf.state->min_max_valid ||
-        rf.state->key_type != leading_pk_type) {
+  std::vector<std::unique_ptr<PhysicalExpr>> residual_conjuncts;
+  bool seen_potentially_faulting = false;
+  for (const PhysicalExpr* c : conjuncts) {
+    if (c == nullptr) {
       continue;
     }
-
-    if (!tight_min.has_value() ||
-        CompareNonNullPgValues(rf.state->min_val, *tight_min) > 0) {
-      tight_min = rf.state->min_val;
-    }
-    if (!tight_max.has_value() ||
-        CompareNonNullPgValues(rf.state->max_val, *tight_max) < 0) {
-      tight_max = rf.state->max_val;
-    }
-  }
-
-  if (!tight_min.has_value() || !tight_max.has_value()) {
-    return;
-  }
-
-  if (CompareNonNullPgValues(*tight_min, *tight_max) > 0) {
-    *out_empty = true;
-    return;
-  }
-
-  std::string lo = table_prefix;
-  KeyCodec::EncodeValueAsc(*tight_min, &lo);
-  if (lo > *out_start) {
-    *out_start = std::move(lo);
-  }
-
-  std::string hi_prefix = table_prefix;
-  KeyCodec::EncodeValueAsc(*tight_max, &hi_prefix);
-  std::string hi = KeyCodec::PrefixUpperBound(hi_prefix);
-  if (hi < *out_end) {
-    *out_end = std::move(hi);
-  }
-
-  if (*out_start >= *out_end) {
-    *out_empty = true;
-  }
-}
-
-// Computes an adaptive soft byte limit for `RawRowArena` batching based on
-// live remaining pool headroom: when remaining headroom is tight (`<= 4 MiB`),
-// stops multi-row batches around `max(32 KiB, avail / 8)` so concurrent scan
-// workers stay below the cap; when headroom is ample (`> 4 MiB`), preserves
-// full `normal_limit` batches and relies on `RawRowArena::Clear()` shrinking
-// back to `<= 256 KiB` after each batch.
-[[nodiscard]] size_t ComputeSeqScanSoftArenaLimit(
-    const OperatorMemoryPool* pool, size_t normal_limit) noexcept {
-  if (pool == nullptr || pool->Root() == nullptr ||
-      pool->Root()->MaxQueryMemoryBytes() == 0u) {
-    return normal_limit;
-  }
-  const RootMemoryPool* root = pool->Root();
-  const uint64_t tier_cap =
-      (pool->MemClass() == MemoryClass::STANDARD && root->OlapCapBytes() > 0u)
-          ? root->OlapCapBytes()
-          : root->MaxQueryMemoryBytes();
-  const uint64_t used = root->TotalTrackedBytes();
-  const uint64_t avail = (tier_cap > used) ? (tier_cap - used) : 0u;
-  constexpr uint64_t kTightHeadroomThreshold = 4ULL * 1024ULL * 1024ULL;
-  if (avail <= kTightHeadroomThreshold) {
-    const uint64_t tight_cap = std::max<uint64_t>(32ULL * 1024ULL, avail / 8ULL);
-    return std::min<size_t>(normal_limit, static_cast<size_t>(tight_cap));
-  }
-  return normal_limit;
-}
-
-// Evaluates Path A (two-stage late materialization) over a non-empty raw arena:
-//   1. Stage 1: when `!early_already_decoded` (parallel Mode B), decode
-//      `early_targets` from `raw_arena` (validating row headers even when
-//      `early_targets.empty()`). Sequential Path A and parallel Mode A decode
-//      `early_targets` inline directly from `iter->Value()` BEFORE `Next()`
-//      (`early_already_decoded == true`).
-//   2. Run `active_rfs` (if any) and unconditionally compact `early_targets`
-//      + record `surviving_raw_idx` BEFORE `pushed_filter`.
-//   3. Run `pushed_filter` (if non-null), timing strictly into `*filter_ms_out`,
-//      compacting `early_targets` and composing `surviving_raw_idx`.
-//   4. Stage 2: decode `late_targets` from `raw_arena` ONLY for surviving rows.
-// Returns `true` iff `chunk` holds >= 1 surviving row (`false` if batch was
-// completely pruned and caller should pull the next batch).
-[[nodiscard]] Result<bool> ExecuteTwoStageBatch(
-    const PhysicalSeqScan::RawRowArena& raw_arena, bool early_already_decoded,
-    const TableCatalogEntry& table,
-    std::span<const LogicalType> full_schema_types,
-    std::span<const ProjectedColumnTarget> early_targets,
-    std::span<const ProjectedColumnTarget> late_targets,
-    std::span<const ActiveRuntimeFilter> active_rfs,
-    ExpressionExecutor* filter_exec, SelectionVector* filter_sel,
-    DataChunk* chunk, std::string* rf_jsonb_scratch, uint64_t* rf_filtered_out,
-    uint64_t* scan_rows_out, uint64_t* filter_rows_out, double* filter_ms_out,
-    bool time_filter) {
-  const size_t row_count = raw_arena.size();
-
-  if (!early_already_decoded) {
-    for (size_t r = 0; r < row_count; ++r) {
-      if (Status st = DecodeLiveRowColumnsToChunk(
-              raw_arena.Row(r), table, full_schema_types, early_targets, chunk,
-              r);
-          !st.ok()) {
-        return st;
-      }
-    }
-  }
-  chunk->SetCardinality(row_count);
-
-  std::array<uint32_t, kStandardVectorSize> raw_idx_a;
-  std::array<uint32_t, kStandardVectorSize> raw_idx_b;
-  size_t cur_count = row_count;
-
-  if (!active_rfs.empty()) {
-    SelectionVector sel_a;
-    SelectionVector sel_b;
-    const SelectionVector* cur_sel = nullptr;
-    cur_count = RunRuntimeFilterCascade(active_rfs, *chunk, row_count, &sel_a,
-                                        &sel_b, &cur_sel, rf_jsonb_scratch);
-
-    *rf_filtered_out += static_cast<uint64_t>(row_count - cur_count);
-    *scan_rows_out += static_cast<uint64_t>(cur_count);
-    if (cur_count == 0) {
-      return false;
-    }
-
-    if (cur_count < row_count && cur_sel != nullptr) {
-      for (const ProjectedColumnTarget& t : early_targets) {
-        chunk->data(t.out_col_idx).Slice(*cur_sel, cur_count);
-      }
-      chunk->SetCardinality(cur_count);
-      for (size_t i = 0; i < cur_count; ++i) {
-        raw_idx_a[i] = cur_sel->indices[i];
-      }
+    PushedColumnPredicate pred;
+    if (!seen_potentially_faulting &&
+        TryExtractSingleConjunct(c, table, projected_col_indices, exec_ctx,
+                                 &pred)) {
+      out_pushed->push_back(std::move(pred));
     } else {
-      for (size_t i = 0; i < cur_count; ++i) {
-        raw_idx_a[i] = static_cast<uint32_t>(i);
+      if (MayPhysicalExprFault(*c)) {
+        seen_potentially_faulting = true;
       }
-    }
-  } else {
-    *scan_rows_out += static_cast<uint64_t>(row_count);
-    for (size_t i = 0; i < row_count; ++i) {
-      raw_idx_a[i] = static_cast<uint32_t>(i);
+      residual_conjuncts.push_back(c->Clone());
     }
   }
 
-  const uint32_t* final_raw_idx = raw_idx_a.data();
-  size_t final_count = cur_count;
+  // Merge matching `(GE(col, lo), LE(col, hi))` pairs on the same column into
+  // `ScanPredOp::BETWEEN` so `col BETWEEN c1 AND c2` executes as a single
+  // pushed range predicate.
+  std::vector<uint8_t> consumed(out_pushed->size(), 0u);
+  std::vector<PushedColumnPredicate> merged;
+  merged.reserve(out_pushed->size());
 
-  if (filter_exec != nullptr && filter_exec->expression_count() == 1 &&
-      filter_sel != nullptr) {
-    Result<size_t> sel_res = 0u;
-    if (time_filter) {
-      const auto t0 = std::chrono::steady_clock::now();
-      sel_res = filter_exec->Select(*chunk, filter_sel);
-      const auto t1 = std::chrono::steady_clock::now();
-      *filter_ms_out +=
-          std::chrono::duration<double, std::milli>(t1 - t0).count();
-    } else {
-      sel_res = filter_exec->Select(*chunk, filter_sel);
+  for (size_t i = 0; i < out_pushed->size(); ++i) {
+    if (consumed[i] != 0u) {
+      continue;
     }
-
-    if (!sel_res.ok()) {
-      return sel_res.status();
-    }
-
-    final_count = sel_res.value();
-    *filter_rows_out += static_cast<uint64_t>(final_count);
-    if (final_count == 0) {
-      return false;
-    }
-
-    if (final_count < cur_count) {
-      for (const ProjectedColumnTarget& t : early_targets) {
-        chunk->data(t.out_col_idx).Slice(*filter_sel, final_count);
+    if ((*out_pushed)[i].op == ScanPredOp::GE) {
+      size_t le_idx = out_pushed->size();
+      for (size_t j = 0; j < out_pushed->size(); ++j) {
+        if (j != i && consumed[j] == 0u &&
+            (*out_pushed)[j].op == ScanPredOp::LE &&
+            (*out_pushed)[j].col_idx == (*out_pushed)[i].col_idx) {
+          le_idx = j;
+          break;
+        }
       }
-      chunk->SetCardinality(final_count);
-      for (size_t i = 0; i < final_count; ++i) {
-        raw_idx_b[i] = raw_idx_a[filter_sel->indices[i]];
-      }
-      final_raw_idx = raw_idx_b.data();
-    }
-  }
-
-  // Stage 2: decode deferred late payload columns ONLY for surviving rows.
-  for (size_t i = 0; i < final_count; ++i) {
-    if (Status st = DecodeLiveRowColumnsToChunk(
-            raw_arena.Row(final_raw_idx[i]), table, full_schema_types,
-            late_targets, chunk, i);
-        !st.ok()) {
-      return st;
-    }
-  }
-
-  return true;
-}
-
-// Evaluates Path B (single-stage decode already completed into `chunk`) by
-// running any active Runtime Filters and ALWAYS evaluating `pushed_filter`
-// when non-null.
-[[nodiscard]] Result<bool> FinishSingleStageChunk(
-    size_t row_count, std::span<const ActiveRuntimeFilter> active_rfs,
-    ExpressionExecutor* filter_exec, SelectionVector* filter_sel,
-    DataChunk* chunk, std::string* rf_jsonb_scratch, uint64_t* rf_filtered_out,
-    uint64_t* scan_rows_out, uint64_t* filter_rows_out, double* filter_ms_out,
-    bool time_filter) {
-  chunk->SetCardinality(row_count);
-  size_t cur_count = row_count;
-
-  if (!active_rfs.empty()) {
-    uint64_t filtered_now = 0;
-    const bool keep = scan_detail::ApplyRuntimeFiltersToChunk(
-        active_rfs, chunk, rf_jsonb_scratch, &filtered_now);
-    *rf_filtered_out += filtered_now;
-    cur_count = keep ? chunk->size() : 0;
-    *scan_rows_out += static_cast<uint64_t>(cur_count);
-    if (!keep) {
-      return false;
-    }
-  } else {
-    *scan_rows_out += static_cast<uint64_t>(row_count);
-  }
-
-  if (filter_exec != nullptr && filter_exec->expression_count() == 1 &&
-      filter_sel != nullptr) {
-    Result<size_t> sel_res = 0u;
-    if (time_filter) {
-      const auto t0 = std::chrono::steady_clock::now();
-      sel_res = filter_exec->Select(*chunk, filter_sel);
-      const auto t1 = std::chrono::steady_clock::now();
-      *filter_ms_out +=
-          std::chrono::duration<double, std::milli>(t1 - t0).count();
-    } else {
-      sel_res = filter_exec->Select(*chunk, filter_sel);
-    }
-
-    if (!sel_res.ok()) {
-      return sel_res.status();
-    }
-
-    const size_t final_count = sel_res.value();
-    *filter_rows_out += static_cast<uint64_t>(final_count);
-    if (final_count == 0) {
-      return false;
-    }
-    if (final_count < cur_count) {
-      chunk->Slice(*filter_sel, final_count);
-    }
-  }
-
-  return true;
-}
-
-// Probes the MVCC+RYOW-visible minimum and maximum logical keys inside
-// `[narrowed_start, narrowed_end)` via two O(log N) seeks using
-// `kOlapScanReadOptions` (zero block-cache pollution). Returns `false` when no
-// visible row exists in the range.
-[[nodiscard]] Result<bool> ProbeRangeFirstLastKeys(
-    const Transaction* txn, const std::string& narrowed_start,
-    const std::string& narrowed_end, const SessionActivity* activity,
-    std::string* out_first, std::string* out_last) {
-  auto fwd = txn->ScanRangeNoSsi(narrowed_start, narrowed_end,
-                                 ScanDirection::FORWARD, kOlapScanReadOptions,
-                                 activity);
-  if (!fwd) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PhysicalSeqScan: failed to open forward key-bound probe iterator");
-  }
-  if (!fwd->status().ok()) {
-    return fwd->status();
-  }
-  if (!fwd->Valid()) {
-    return false;
-  }
-  *out_first = std::string(fwd->LogicalKey());
-  fwd.reset();
-
-  auto bwd = txn->ScanRangeNoSsi(narrowed_start, narrowed_end,
-                                 ScanDirection::BACKWARD, kOlapScanReadOptions,
-                                 activity);
-  if (!bwd) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "PhysicalSeqScan: failed to open backward key-bound probe iterator");
-  }
-  if (!bwd->status().ok()) {
-    return bwd->status();
-  }
-  if (!bwd->Valid()) {
-    return false;
-  }
-  *out_last = std::string(bwd->LogicalKey());
-  bwd.reset();
-
-  return (*out_first <= *out_last);
-}
-
-// Computes sorted, prefix-free interior split keys strictly inside
-// `(first_key, last_key)` by seeding with any SST `seed_splits` inside that
-// span and breadth-first bisecting via `KeyCodec::ComputeMidpointKey` until
-// reaching `target_morsels` sub-intervals (or exhausting splittable gaps).
-// Callers keep the outer scan bounds `[narrowed_start, ..., narrowed_end)` so
-// the final row and uncommitted RYOW rows outside `[first_key, last_key]` are
-// never dropped.
-[[nodiscard]] std::vector<std::string> BuildBalancedInteriorSplitKeys(
-    std::string_view first_key, std::string_view last_key,
-    std::span<const std::string> seed_splits, size_t target_morsels,
-    uint32_t max_depth = 8) {
-  if (first_key >= last_key || target_morsels <= 1) {
-    return {};
-  }
-
-  std::deque<KeyRange> intervals;
-  std::string cur_lo(first_key);
-  for (const std::string& sk : seed_splits) {
-    if (sk > cur_lo && sk < last_key) {
-      intervals.push_back(KeyRange{std::move(cur_lo), sk});
-      cur_lo = sk;
-    }
-  }
-  intervals.push_back(KeyRange{std::move(cur_lo), std::string(last_key)});
-
-  for (uint32_t depth = 0;
-       depth < max_depth && intervals.size() < target_morsels; ++depth) {
-    const size_t round_count = intervals.size();
-    bool any_split = false;
-
-    for (size_t i = 0; i < round_count; ++i) {
-      KeyRange cur = std::move(intervals.front());
-      intervals.pop_front();
-
-      if (intervals.size() + 1 < target_morsels) {
-        auto mid = KeyCodec::ComputeMidpointKey(cur.start_key, cur.end_key);
-        if (mid.has_value()) {
-          intervals.push_back(KeyRange{std::move(cur.start_key), *mid});
-          intervals.push_back(
-              KeyRange{std::move(*mid), std::move(cur.end_key)});
-          any_split = true;
+      if (le_idx < out_pushed->size()) {
+        const uint32_t col_idx = (*out_pushed)[i].col_idx;
+        const ColumnDef& col_def = table.columns[col_idx];
+        PushedColumnPredicate between_pred;
+        between_pred.col_idx = col_idx;
+        between_pred.col_id = col_def.col_id;
+        between_pred.op = ScanPredOp::BETWEEN;
+        between_pred.literal = (*out_pushed)[i].literal;
+        between_pred.literal_hi = (*out_pushed)[le_idx].literal;
+        if (PopulatePushedPredicateEncodings(col_def.type, &between_pred)
+                .ok()) {
+          consumed[i] = 1u;
+          consumed[le_idx] = 1u;
+          merged.push_back(std::move(between_pred));
           continue;
         }
       }
-
-      intervals.push_back(std::move(cur));
     }
+    consumed[i] = 1u;
+    merged.push_back(std::move((*out_pushed)[i]));
+  }
+  *out_pushed = std::move(merged);
 
-    if (!any_split) {
-      break;
-    }
+  if (residual_conjuncts.size() == 1) {
+    *out_residual = std::move(residual_conjuncts[0]);
+  } else if (residual_conjuncts.size() > 1) {
+    *out_residual = std::make_unique<PhysicalBoolExpr>(
+        BoolOp::AND, std::move(residual_conjuncts));
   }
-
-  std::vector<std::string> interior;
-  if (intervals.size() <= 1) {
-    return interior;
-  }
-  interior.reserve(intervals.size() - 1);
-  for (size_t i = 0; i + 1 < intervals.size(); ++i) {
-    interior.push_back(intervals[i].end_key);
-  }
-  std::sort(interior.begin(), interior.end());
-  interior.erase(std::unique(interior.begin(), interior.end()), interior.end());
-  return interior;
 }
 
-// Descriptor returned by a serial or parallel Mode A/B batch fetcher into
-// `SeqScanBatchKernel::RunBatch`.
-struct FetchedRowBatch {
-  size_t row_count = 0;
-  bool early_already_decoded = false;
-  bool exhausted = false;
+// Wraps resolved `ActiveRuntimeFilter`s into format-agnostic, thread-safe
+// `PushedRuntimeFilter`s (pre-encoding Min/Max bounds via
+// `KeyCodec::EncodeValueAsc` for ZoneMap pruning and leading-PK range
+// narrowing) and collects referenced output slots for RowStore Stage-1 decode.
+void BuildPushedRuntimeFilters(
+    const TableCatalogEntry& table,
+    std::span<const ActiveRuntimeFilter> active_rfs,
+    std::vector<PushedRuntimeFilter>* out_pushed_rfs,
+    std::vector<uint32_t>* out_early_slots) {
+  out_pushed_rfs->clear();
+  out_early_slots->clear();
+  out_pushed_rfs->reserve(active_rfs.size());
+
+  for (const ActiveRuntimeFilter& rf : active_rfs) {
+    PushedRuntimeFilter prf;
+    prf.always_false = (rf.state != nullptr && rf.state->IsAlwaysFalse());
+
+    if (rf.IsComposite()) {
+      prf.col_idx = PushedRuntimeFilter::kCompositeColSentinel;
+      prf.col_id = PushedRuntimeFilter::kCompositeColSentinel;
+      for (uint32_t pcol : rf.probe_col_indices) {
+        out_early_slots->push_back(pcol);
+      }
+
+      std::shared_ptr<const RuntimeFilterState> state = rf.state;
+      std::vector<uint32_t> probe_cols = rf.probe_col_indices;
+      prf.eval_fn = [state = std::move(state),
+                     probe_cols = std::move(probe_cols)](
+                        const DataChunk& chunk, SelectionVector* in_out_sel,
+                        uint32_t* in_out_count) {
+        if (state == nullptr || in_out_sel == nullptr ||
+            in_out_count == nullptr || *in_out_count == 0) {
+          return;
+        }
+        const SelectionVector* cur_sel =
+            in_out_sel->empty() ? nullptr : in_out_sel;
+        SelectionVector next_sel;
+        std::string jsonb_scratch;
+        const size_t surviving = state->FilterChunkComposite(
+            chunk, probe_cols, cur_sel, *in_out_count, &next_sel,
+            &jsonb_scratch);
+        *in_out_sel = std::move(next_sel);
+        *in_out_count = static_cast<uint32_t>(surviving);
+      };
+    } else {
+      out_early_slots->push_back(rf.probe_col_idx);
+      if (rf.table_col_idx < table.columns.size()) {
+        const ColumnDef& col_def = table.columns[rf.table_col_idx];
+        prf.col_idx = rf.table_col_idx;
+        prf.col_id = col_def.col_id;
+
+        if (rf.state != nullptr && rf.state->min_max_valid &&
+            rf.state->key_type == col_def.type && !rf.state->min_val.IsNull() &&
+            !rf.state->max_val.IsNull()) {
+          std::string enc_min;
+          KeyCodec::EncodeValueAsc(rf.state->min_val, &enc_min);
+          std::string enc_max;
+          KeyCodec::EncodeValueAsc(rf.state->max_val, &enc_max);
+          prf.encoded_min_key = std::move(enc_min);
+          prf.encoded_max_key = std::move(enc_max);
+        }
+      }
+
+      std::shared_ptr<const RuntimeFilterState> state = rf.state;
+      const uint32_t probe_col = rf.probe_col_idx;
+      prf.eval_fn = [state = std::move(state), probe_col](
+                        const DataChunk& chunk, SelectionVector* in_out_sel,
+                        uint32_t* in_out_count) {
+        if (state == nullptr || in_out_sel == nullptr ||
+            in_out_count == nullptr || *in_out_count == 0) {
+          return;
+        }
+        const SelectionVector* cur_sel =
+            in_out_sel->empty() ? nullptr : in_out_sel;
+        const uint32_t eval_col =
+            (chunk.column_count() == 1u) ? 0u : probe_col;
+        SelectionVector next_sel;
+        std::string jsonb_scratch;
+        const size_t surviving = state->FilterChunk(
+            chunk, eval_col, cur_sel, *in_out_count, &next_sel, &jsonb_scratch);
+        *in_out_sel = std::move(next_sel);
+        *in_out_count = static_cast<uint32_t>(surviving);
+      };
+    }
+
+    out_pushed_rfs->push_back(std::move(prf));
+  }
+}
+
+struct OpenedScanSession {
+  std::unique_ptr<TableScanSession> session;
+  RowStoreScanSession* row_store_ptr = nullptr;
+  bool using_columnar = false;
+  bool fell_back_to_row_store = false;
+  bool short_circuited = false;
 };
+
+// Opens `ColumnarScanSession` (when `scan_format == COLUMNAR_PAX` and
+// `columnar_manager != nullptr`) with transparent fallback to
+// `RowStoreScanSession` whenever `NeedsRowStoreFallback()` is signaled.
+[[nodiscard]] Result<OpenedScanSession> OpenUnifiedScanSession(
+    StorageFormat scan_format, const TableScanRequest& req,
+    const RowStoreScanOptions& row_opts, const ExecContext* exec_ctx) {
+  OpenedScanSession out;
+
+  if (scan_format == StorageFormat::COLUMNAR_PAX) {
+    ColumnarManager* mgr = (exec_ctx != nullptr)
+                               ? exec_ctx->services.columnar_manager
+                               : nullptr;
+    if (mgr != nullptr) {
+      auto col_sess = std::make_unique<ColumnarScanSession>(mgr);
+      if (Status st = col_sess->Open(req); !st.ok()) {
+        return st;
+      }
+      if (!col_sess->NeedsRowStoreFallback()) {
+        out.session = std::move(col_sess);
+        out.using_columnar = true;
+        return out;
+      }
+      col_sess->Close();
+      out.fell_back_to_row_store = true;
+    } else {
+      out.fell_back_to_row_store = true;
+    }
+  }
+
+  auto row_sess = std::make_unique<RowStoreScanSession>(row_opts);
+  if (Status st = row_sess->Open(req); !st.ok()) {
+    return st;
+  }
+  out.short_circuited = row_sess->IsShortCircuited();
+  out.row_store_ptr = row_sess.get();
+  out.session = std::move(row_sess);
+  out.using_columnar = false;
+  return out;
+}
+
+// Publishes scan telemetry counters (RF filtered rows, RocksDB profile stats,
+// native PAX columnar stats, and disjoint scan-vs-fused-filter stats) into
+// `PipelineTelemetryTable`.
+void PublishScanTelemetry(detail::PipelineTelemetryTable* telemetry,
+                          const PhysicalPlanNode* plan_node,
+                          const PhysicalPlanNode* filter_plan_node,
+                          bool has_pushed_filter, bool using_columnar,
+                          bool fell_back_to_row_store,
+                          const TableScanTelemetry& table_tel,
+                          const RowStoreSessionMetrics* row_metrics,
+                          uint64_t columnar_filter_rows,
+                          double columnar_total_ms,
+                          double columnar_filter_ms) noexcept {
+  if (telemetry == nullptr) {
+    return;
+  }
+
+  if (plan_node != nullptr && table_tel.rows_filtered_rf > 0) {
+    telemetry->AddRfFilteredRows(plan_node, table_tel.rows_filtered_rf);
+  }
+
+  if (plan_node != nullptr && row_metrics != nullptr &&
+      row_metrics->perf_accum.HasAny()) {
+    telemetry->AddProfileStats(
+        plan_node, row_metrics->perf_accum.io_wait_ms, /*lock_wait_ms=*/0.0,
+        row_metrics->perf_accum.multiget_calls,
+        row_metrics->perf_accum.multiget_keys,
+        row_metrics->perf_accum.block_cache_hits,
+        row_metrics->perf_accum.block_cache_misses,
+        row_metrics->perf_accum.storage_bytes_read);
+  }
+
+  const bool effective_fallback =
+      fell_back_to_row_store || table_tel.fell_back_to_row_store;
+  if (plan_node != nullptr && (using_columnar || effective_fallback)) {
+    telemetry->AddColumnarStats(
+        plan_node, table_tel.row_groups_total,
+        table_tel.row_groups_pruned_zonemap, table_tel.row_groups_pruned_rf,
+        table_tel.mini_blocks_skipped_late_mat, table_tel.delta_rows_merged,
+        table_tel.pax_bytes_read, effective_fallback);
+  }
+
+  if (has_pushed_filter) {
+    std::array<detail::PipelineTelemetryTable::StatDelta, 2> deltas;
+    size_t count = 0;
+
+    if (using_columnar) {
+      const uint64_t scan_rows =
+          (table_tel.rows_scanned >= table_tel.rows_filtered_rf)
+              ? (table_tel.rows_scanned - table_tel.rows_filtered_rf)
+              : 0u;
+      const double scan_ms =
+          std::max(0.0, columnar_total_ms - columnar_filter_ms);
+      if (plan_node != nullptr) {
+        deltas[count++] = {plan_node, scan_rows, scan_ms};
+      }
+      if (filter_plan_node != nullptr) {
+        deltas[count++] = {filter_plan_node, columnar_filter_rows,
+                           columnar_filter_ms};
+      }
+    } else if (row_metrics != nullptr) {
+      if (plan_node != nullptr) {
+        deltas[count++] = {plan_node, row_metrics->scan_rows,
+                           row_metrics->scan_ms};
+      }
+      if (filter_plan_node != nullptr) {
+        deltas[count++] = {filter_plan_node, row_metrics->filter_rows,
+                           row_metrics->filter_ms};
+      }
+    } else {
+      // Short-circuited before session execution: register 0-row deltas so
+      // `EXPLAIN ANALYZE` shows `(actual rows=0 time=0.00ms)` cleanly.
+      if (plan_node != nullptr) {
+        deltas[count++] = {plan_node, 0u, 0.0};
+      }
+      if (filter_plan_node != nullptr) {
+        deltas[count++] = {filter_plan_node, 0u, 0.0};
+      }
+    }
+
+    if (count > 0) {
+      telemetry->AddStatsBatch(
+          std::span<const detail::PipelineTelemetryTable::StatDelta>(
+              deltas.data(), count));
+    }
+  }
+}
 
 }  // namespace
 
@@ -666,275 +762,6 @@ bool ApplyRuntimeFiltersToChunk(std::span<const ActiveRuntimeFilter> active_rfs,
 }  // namespace scan_detail
 
 // =============================================================================
-// Unified SeqScan Batch Kernel (`detail::SeqScanBatchKernel`)
-// =============================================================================
-
-namespace detail {
-
-// Drives both sequential `PhysicalSeqScan` and parallel `SeqScanWorkerSource`
-// (Mode A & Mode B) through a single two-stage / single-stage batch loop,
-// timing guard, RocksDB perf profiler, and disjoint telemetry flusher.
-class SeqScanBatchKernel {
- public:
-  SeqScanBatchKernel(const TableCatalogEntry* table,
-                     const std::vector<uint32_t>* projected_col_indices,
-                     const std::vector<LogicalType>* full_schema_types,
-                     const PhysicalExpr* pushed_filter,
-                     const ExecContext* exec_ctx,
-                     detail::PipelineTelemetryTable* telemetry,
-                     const PhysicalPlanNode* plan_node,
-                     const PhysicalPlanNode* filter_plan_node,
-                     bool accumulate_rf_locally)
-      : table_(table),
-        projected_col_indices_(projected_col_indices),
-        full_schema_types_(full_schema_types),
-        pushed_filter_(pushed_filter),
-        exec_ctx_(exec_ctx),
-        telemetry_(telemetry),
-        plan_node_(plan_node),
-        filter_plan_node_(filter_plan_node),
-        accumulate_rf_locally_(accumulate_rf_locally),
-        filter_exec_(exec_ctx),
-        tracker_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
-                                  /*is_spillable=*/false)),
-        raw_arena_(&tracker_) {
-    if (pushed_filter_ != nullptr) {
-      filter_exec_.AddExpression(*pushed_filter_);
-    }
-  }
-
-  void ConfigureLateMat(const std::vector<ProjectedColumnTarget>* early_targets,
-                        const std::vector<ProjectedColumnTarget>* late_targets,
-                        const std::vector<ActiveRuntimeFilter>* active_rfs,
-                        bool use_two_stage) noexcept {
-    early_targets_ = early_targets;
-    late_targets_ = late_targets;
-    active_rfs_ = active_rfs;
-    use_two_stage_ = use_two_stage;
-  }
-
-  [[nodiscard]] bool use_two_stage() const noexcept { return use_two_stage_; }
-
-  // Releases `raw_arena_` on error/cancel WITHOUT marking `telemetry_flushed_`
-  // so `ScanTimingGuard` still accounts for the final call before `Close()`
-  // flushes telemetry once.
-  void ReleaseBuffers() noexcept { raw_arena_.Release(); }
-
-  // Flushes accumulated RF filtered rows, `RocksPerfAccum`, and disjoint
-  // scan-vs-fused-filter telemetry once on `Close()`.
-  void FlushAndClose() noexcept {
-    raw_arena_.Release();
-    if (telemetry_ == nullptr) {
-      return;
-    }
-
-    if (local_rf_filtered_ > 0 && plan_node_ != nullptr) {
-      telemetry_->AddRfFilteredRows(plan_node_, local_rf_filtered_);
-      local_rf_filtered_ = 0;
-    }
-
-    if (plan_node_ != nullptr && perf_accum_.HasAny()) {
-      telemetry_->AddProfileStats(
-          plan_node_, perf_accum_.io_wait_ms, /*lock_wait_ms=*/0.0,
-          perf_accum_.multiget_calls, perf_accum_.multiget_keys,
-          perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
-          perf_accum_.storage_bytes_read);
-      perf_accum_.Reset();
-    }
-
-    if (!telemetry_flushed_ && pushed_filter_ != nullptr) {
-      telemetry_flushed_ = true;
-      std::array<detail::PipelineTelemetryTable::StatDelta, 2> deltas;
-      size_t count = 0;
-      if (plan_node_ != nullptr) {
-        deltas[count++] = {plan_node_, local_scan_rows_, local_scan_ms_};
-      }
-      if (filter_plan_node_ != nullptr) {
-        deltas[count++] = {filter_plan_node_, local_filter_rows_,
-                           local_filter_ms_};
-      }
-      if (count > 0) {
-        telemetry_->AddStatsBatch(
-            std::span<const detail::PipelineTelemetryTable::StatDelta>(
-                deltas.data(), count));
-      }
-    }
-  }
-
-  // Runs one `GetData()` invocation over `ensure_init` + `fetch_batch`:
-  //   - `ensure_init()` runs INSIDE `ScanTimingGuard` and `ScopedRocksPerfGuard`
-  //     so lazy `txn_->ScanRange(...)` (`DBIter` creation + `Seek()`) captures
-  //     RocksDB block-cache/I/O counters and scan timing accurately. Returns
-  //     `true` to continue scanning, or `false` to finish immediately.
-  //   - `fetch_batch(chunk, &raw_arena_, batch_cap)` returns
-  //     `Result<FetchedRowBatch>`.
-  //   - `on_error_or_cancel()` releases caller iterators + `ReleaseBuffers()`
-  //     strictly without flipping `telemetry_flushed_`.
-  template <typename EnsureInitFn, typename FetchFn, typename OnCleanupFn>
-  [[nodiscard]] Result<SourceResult> RunBatch(
-      size_t batch_cap, DataChunk* chunk, EnsureInitFn&& ensure_init,
-      FetchFn&& fetch_batch, OnCleanupFn&& on_error_or_cancel) {
-    const bool self_time = (pushed_filter_ != nullptr && telemetry_ != nullptr);
-    const auto call_t0 = self_time ? std::chrono::steady_clock::now()
-                                   : std::chrono::steady_clock::time_point{};
-    double call_filter_ms = 0.0;
-
-    struct ScanTimingGuard {
-      bool enabled = false;
-      std::chrono::steady_clock::time_point t0;
-      double* filter_ms = nullptr;
-      double* scan_ms_acc = nullptr;
-
-      ~ScanTimingGuard() noexcept {
-        if (enabled) {
-          const double total_ms =
-              std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - t0)
-                  .count();
-          *scan_ms_acc += std::max(0.0, total_ms - *filter_ms);
-        }
-      }
-    } timing_guard{self_time, call_t0, &call_filter_ms, &local_scan_ms_};
-    ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
-
-    auto init_res = ensure_init();
-    if (!init_res.ok()) {
-      on_error_or_cancel();
-      return init_res.status();
-    }
-    if (!init_res.value()) {
-      chunk->Reset();
-      return SourceResult::FINISHED;
-    }
-
-    const std::span<const ActiveRuntimeFilter> active_rfs =
-        (active_rfs_ != nullptr) ? std::span<const ActiveRuntimeFilter>(*active_rfs_)
-                                 : std::span<const ActiveRuntimeFilter>{};
-    const std::span<const ProjectedColumnTarget> early_targets =
-        (early_targets_ != nullptr)
-            ? std::span<const ProjectedColumnTarget>(*early_targets_)
-            : std::span<const ProjectedColumnTarget>{};
-    const std::span<const ProjectedColumnTarget> late_targets =
-        (late_targets_ != nullptr)
-            ? std::span<const ProjectedColumnTarget>(*late_targets_)
-            : std::span<const ProjectedColumnTarget>{};
-
-    while (true) {
-      if (exec_ctx_ != nullptr) {
-        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-          on_error_or_cancel();
-          return st;
-        }
-      }
-
-      chunk->Reset();
-
-      auto fetch_res = fetch_batch(chunk, &raw_arena_, batch_cap);
-      if (!fetch_res.ok()) {
-        on_error_or_cancel();
-        return fetch_res.status();
-      }
-      const FetchedRowBatch batch = fetch_res.value();
-      if (batch.exhausted || batch.row_count == 0) {
-        return SourceResult::FINISHED;
-      }
-
-      if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
-        exec_ctx_->state.workload_budget->OnBatchCheckpoint(
-            batch.row_count, /*spilled_now=*/false, &budget_last_clock_ns_,
-            &budget_chunk_counter_);
-      }
-
-      uint64_t batch_rf_filtered = 0;
-      double batch_filter_ms = 0.0;
-      Result<bool> keep_res = false;
-
-      if (use_two_stage_) {
-        keep_res = ExecuteTwoStageBatch(
-            raw_arena_, batch.early_already_decoded, *table_,
-            *full_schema_types_, early_targets, late_targets, active_rfs,
-            pushed_filter_ != nullptr ? &filter_exec_ : nullptr, &filter_sel_,
-            chunk, &rf_jsonb_scratch_, &batch_rf_filtered, &local_scan_rows_,
-            &local_filter_rows_, &batch_filter_ms, self_time);
-      } else {
-        // Parallel Mode B single-stage path fetches raw payloads under
-        // `iter_mu` and decodes all projected columns lock-free here.
-        if (!batch.early_already_decoded) {
-          for (size_t i = 0; i < raw_arena_.size(); ++i) {
-            if (Status st = DecodeLiveRowToChunk(
-                    raw_arena_.Row(i), *table_, *full_schema_types_,
-                    *projected_col_indices_, chunk, i);
-                !st.ok()) {
-              on_error_or_cancel();
-              return st;
-            }
-          }
-        }
-        keep_res = FinishSingleStageChunk(
-            batch.row_count, active_rfs,
-            pushed_filter_ != nullptr ? &filter_exec_ : nullptr, &filter_sel_,
-            chunk, &rf_jsonb_scratch_, &batch_rf_filtered, &local_scan_rows_,
-            &local_filter_rows_, &batch_filter_ms, self_time);
-      }
-
-      call_filter_ms += batch_filter_ms;
-      local_filter_ms_ += batch_filter_ms;
-      raw_arena_.Clear();
-      if (batch_rf_filtered > 0) {
-        if (accumulate_rf_locally_) {
-          local_rf_filtered_ += batch_rf_filtered;
-        } else if (telemetry_ != nullptr && plan_node_ != nullptr) {
-          telemetry_->AddRfFilteredRows(plan_node_, batch_rf_filtered);
-        }
-      }
-
-      if (!keep_res.ok()) {
-        on_error_or_cancel();
-        return keep_res.status();
-      }
-      if (!keep_res.value()) {
-        continue;
-      }
-      return SourceResult::HAVE_MORE_OUTPUT;
-    }
-  }
-
- private:
-  const TableCatalogEntry* table_ = nullptr;
-  const std::vector<uint32_t>* projected_col_indices_ = nullptr;
-  const std::vector<LogicalType>* full_schema_types_ = nullptr;
-  const PhysicalExpr* pushed_filter_ = nullptr;
-  const ExecContext* exec_ctx_ = nullptr;
-  detail::PipelineTelemetryTable* telemetry_ = nullptr;
-  const PhysicalPlanNode* plan_node_ = nullptr;
-  const PhysicalPlanNode* filter_plan_node_ = nullptr;
-  bool accumulate_rf_locally_ = false;
-
-  const std::vector<ProjectedColumnTarget>* early_targets_ = nullptr;
-  const std::vector<ProjectedColumnTarget>* late_targets_ = nullptr;
-  const std::vector<ActiveRuntimeFilter>* active_rfs_ = nullptr;
-  bool use_two_stage_ = false;
-
-  ExpressionExecutor filter_exec_;
-  SelectionVector filter_sel_;
-  OperatorMemoryPool tracker_;
-  PhysicalSeqScan::RawRowArena raw_arena_;
-  std::string rf_jsonb_scratch_;
-
-  uint64_t local_rf_filtered_ = 0;
-  uint64_t local_scan_rows_ = 0;
-  double local_scan_ms_ = 0.0;
-  uint64_t local_filter_rows_ = 0;
-  double local_filter_ms_ = 0.0;
-  bool telemetry_flushed_ = false;
-  int64_t budget_last_clock_ns_ = 0;
-  uint32_t budget_chunk_counter_ = 0;
-  RocksPerfAccum perf_accum_;
-};
-
-}  // namespace detail
-
-// =============================================================================
 // Sequential `PhysicalSeqScan`
 // =============================================================================
 
@@ -943,9 +770,11 @@ PhysicalSeqScan::PhysicalSeqScan(
     std::vector<uint32_t> projected_col_indices, const Transaction* txn,
     std::vector<RuntimeFilterProbeSpec> rf_probes, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* plan_node, std::unique_ptr<PhysicalExpr> pushed_filter,
+    const PhysicalPlanNode* plan_node,
+    std::unique_ptr<PhysicalExpr> pushed_filter,
     const PhysicalPlanNode* filter_plan_node, bool preserve_order,
-    size_t max_batch_rows, std::optional<ScanReadOptions> read_opts_override)
+    size_t max_batch_rows, std::optional<ScanReadOptions> read_opts_override,
+    StorageFormat scan_format)
     : table_(std::move(table)),
       projected_col_indices_(std::move(projected_col_indices)),
       txn_(txn),
@@ -957,18 +786,15 @@ PhysicalSeqScan::PhysicalSeqScan(
       filter_plan_node_(filter_plan_node),
       preserve_order_(preserve_order),
       max_batch_rows_(max_batch_rows),
+      scan_format_(scan_format),
       read_opts_(read_opts_override.has_value()
                      ? *read_opts_override
                      : scan_detail::SelectScanReadOptions(
                            plan_node, /*is_parallel=*/false,
                            /*null_plan_is_cold=*/true)),
-      has_read_opts_override_(read_opts_override.has_value()) {
+      has_read_opts_override_(read_opts_override.has_value()),
+      residual_exec_(exec_ctx) {
   if (table_ != nullptr) {
-    full_schema_types_.reserve(table_->columns.size());
-    for (const ColumnDef& col : table_->columns) {
-      full_schema_types_.push_back(col.type);
-    }
-
     output_types_.reserve(projected_col_indices_.size());
     for (uint32_t col_idx : projected_col_indices_) {
       if (col_idx < table_->columns.size()) {
@@ -990,9 +816,6 @@ PhysicalSeqScan::PhysicalSeqScan(
       if (!cleared_in_txn &&
           exec_ctx_->services.catalog->GetTableStatsVersion(table_->table_id) >
               0u) {
-        // Consult `LiveTableStatsView::EffectiveRowCount()` so both bulk loads
-        // and bulk deletes committed since the last `ANALYZE` drive accurate
-        // parallel scan gating immediately without waiting for `AUTO-ANALYZE`.
         const LiveTableStatsView live =
             exec_ctx_->services.catalog->GetLiveTableStats(table_->table_id,
                                                            stats_txn);
@@ -1003,20 +826,131 @@ PhysicalSeqScan::PhysicalSeqScan(
       }
     }
   }
-
-  kernel_ = std::make_unique<detail::SeqScanBatchKernel>(
-      table_.get(), &projected_col_indices_, &full_schema_types_,
-      pushed_filter_.get(), exec_ctx_, telemetry_, plan_node_,
-      filter_plan_node_, /*accumulate_rf_locally=*/false);
 }
 
 PhysicalSeqScan::~PhysicalSeqScan() { Close(); }
 
-void PhysicalSeqScan::Close() noexcept {
-  iter_.reset();
-  if (kernel_ != nullptr) {
-    kernel_->FlushAndClose();
+void PhysicalSeqScan::FlushTelemetryOnce() noexcept {
+  if (telemetry_flushed_ || !initialized_) {
+    return;
   }
+  telemetry_flushed_ = true;
+
+  TableScanTelemetry table_tel{};
+  std::optional<RowStoreSessionMetrics> row_metrics;
+  if (session_ != nullptr) {
+    table_tel = session_->Telemetry();
+  }
+  if (row_store_session_ != nullptr) {
+    row_metrics = row_store_session_->Metrics();
+  }
+
+  PublishScanTelemetry(
+      telemetry_, plan_node_, filter_plan_node_, pushed_filter_ != nullptr,
+      using_columnar_session_, fell_back_to_row_store_, table_tel,
+      row_metrics.has_value() ? &(*row_metrics) : nullptr,
+      columnar_filter_rows_, columnar_total_ms_, columnar_filter_ms_);
+}
+
+void PhysicalSeqScan::Close() noexcept {
+  if (session_ != nullptr && worker_opened_) {
+    session_->CloseWorker(0);
+    worker_opened_ = false;
+  }
+  FlushTelemetryOnce();
+  if (session_ != nullptr) {
+    session_->Close();
+    session_.reset();
+  }
+  row_store_session_ = nullptr;
+}
+
+Result<bool> PhysicalSeqScan::EnsureSessionOpened(size_t batch_cap) {
+  if (initialized_) {
+    return !short_circuited_ && session_ != nullptr;
+  }
+  initialized_ = true;
+
+  // 1. Resolve published Runtime Filters and short-circuit immediately on an
+  //    empty build side.
+  std::vector<ActiveRuntimeFilter> active_rfs;
+  if (scan_detail::ResolveActiveRuntimeFilters(rf_probes_, output_types_.size(),
+                                               exec_ctx_, &active_rfs)) {
+    short_circuited_ = true;
+    return false;
+  }
+
+  // 2. Decompose fused `pushed_filter_` into single-column pushed predicates
+  //    and any complex `residual_filter_`.
+  std::vector<PushedColumnPredicate> pushed_preds;
+  ExtractPushedAndResidualPredicates(pushed_filter_.get(), *table_,
+                                     projected_col_indices_, exec_ctx_,
+                                     &pushed_preds, &residual_filter_);
+  if (residual_filter_ != nullptr) {
+    residual_exec_.AddExpression(*residual_filter_);
+  }
+
+  // 3. Wrap resolved Runtime Filters into thread-safe `PushedRuntimeFilter`s.
+  std::vector<PushedRuntimeFilter> pushed_rfs;
+  std::vector<uint32_t> rf_early_slots;
+  BuildPushedRuntimeFilters(*table_, active_rfs, &pushed_rfs, &rf_early_slots);
+
+  // 4. Construct format-agnostic `TableScanRequest` and open `ColumnarScanSession`
+  //    (with transparent fallback to `RowStoreScanSession`).
+  TableScanRequest req;
+  req.table = table_;
+  req.projected_col_indices = projected_col_indices_;
+  req.txn = txn_;
+  req.pushed_predicates = std::move(pushed_preds);
+  req.pushed_rfs = std::move(pushed_rfs);
+  req.preserve_order = preserve_order_;
+  req.max_batch_rows = batch_cap;
+  if (has_read_opts_override_) {
+    req.read_opts_override = read_opts_;
+  }
+  if (exec_ctx_ != nullptr) {
+    req.memory_pool = exec_ctx_->services.memory_pool;
+    req.workload_budget = exec_ctx_->state.workload_budget;
+    req.activity = exec_ctx_->services.activity;
+  }
+
+  RowStoreScanOptions row_opts;
+  row_opts.exec_ctx = exec_ctx_;
+  row_opts.residual_filter = residual_filter_.get();
+  row_opts.extra_early_output_slots = std::move(rf_early_slots);
+  row_opts.initial_read_opts = read_opts_;
+  row_opts.has_read_opts_override = has_read_opts_override_;
+  row_opts.is_parallel_request = false;
+  row_opts.requested_workers = 1;
+  row_opts.estimated_rows =
+      (estimated_rows_ > 0.0)
+          ? estimated_rows_
+          : (plan_node_ != nullptr ? plan_node_->estimated_rows : 0.0);
+  row_opts.collect_perf = (telemetry_ != nullptr);
+  row_opts.time_filter = (pushed_filter_ != nullptr && telemetry_ != nullptr);
+
+  auto open_res =
+      OpenUnifiedScanSession(scan_format_, req, row_opts, exec_ctx_);
+  if (!open_res.ok()) {
+    return open_res.status();
+  }
+
+  OpenedScanSession opened = std::move(open_res).value();
+  session_ = std::move(opened.session);
+  row_store_session_ = opened.row_store_ptr;
+  using_columnar_session_ = opened.using_columnar;
+  fell_back_to_row_store_ = opened.fell_back_to_row_store;
+  short_circuited_ = opened.short_circuited;
+
+  if (short_circuited_) {
+    return false;
+  }
+
+  if (Status st = session_->OpenWorker(0, 1); !st.ok()) {
+    return st;
+  }
+  worker_opened_ = true;
+  return true;
 }
 
 Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
@@ -1045,9 +979,6 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
         "PhysicalSeqScan::GetData: chunk column count mismatch");
   }
 
-  // Clamp per-batch fetch count to `max_batch_rows_` (when unfiltered) and
-  // `chunk->capacity()` so small-LIMIT / adaptive-chunk pipelines never exceed
-  // allocated vector capacity.
   size_t batch_cap = kStandardVectorSize;
   if (max_batch_rows_ > 0 && pushed_filter_ == nullptr && rf_probes_.empty()) {
     batch_cap = std::min(batch_cap, max_batch_rows_);
@@ -1056,167 +987,84 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
     batch_cap = std::min(batch_cap, chunk->capacity());
   }
 
-  auto ensure_init = [&]() -> Result<bool> {
-    if (!initialized_) {
-      rf_short_circuited_ = scan_detail::ResolveActiveRuntimeFilters(
-          rf_probes_, output_types_.size(), exec_ctx_, &active_rfs_);
-      initialized_ = true;
-      if (rf_short_circuited_) {
-        return false;
+  const bool time_columnar =
+      (pushed_filter_ != nullptr && telemetry_ != nullptr);
+  const auto call_t0 = time_columnar ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+
+  auto init_res = EnsureSessionOpened(batch_cap);
+  if (!init_res.ok()) {
+    return init_res.status();
+  }
+  if (!init_res.value()) {
+    chunk->Reset();
+    return SourceResult::FINISHED;
+  }
+
+  if (!using_columnar_session_) {
+    if (Status st = session_->NextChunk(0, chunk); !st.ok()) {
+      return st;
+    }
+    if (chunk->size() == 0) {
+      return SourceResult::FINISHED;
+    }
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+  // Columnar scan loop: `ColumnarScanSession` natively evaluates all pushed
+  // predicates and Runtime Filters; evaluate any remaining complex
+  // `residual_filter_` here until a non-empty chunk survives or EOF.
+  struct ColumnarCallTimer {
+    bool enabled = false;
+    std::chrono::steady_clock::time_point t0;
+    double* total_ms = nullptr;
+
+    ~ColumnarCallTimer() noexcept {
+      if (enabled) {
+        *total_ms += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+      }
+    }
+  } timer{time_columnar, call_t0, &columnar_total_ms_};
+
+  while (true) {
+    if (Status st = session_->NextChunk(0, chunk); !st.ok()) {
+      return st;
+    }
+    if (chunk->size() == 0) {
+      return SourceResult::FINISHED;
+    }
+
+    if (residual_filter_ != nullptr && residual_exec_.expression_count() == 1) {
+      const size_t in_rows = chunk->size();
+      Result<size_t> sel_res = 0u;
+      if (time_columnar) {
+        const auto ft0 = std::chrono::steady_clock::now();
+        sel_res = residual_exec_.Select(*chunk, &residual_sel_);
+        const auto ft1 = std::chrono::steady_clock::now();
+        columnar_filter_ms_ +=
+            std::chrono::duration<double, std::milli>(ft1 - ft0).count();
+      } else {
+        sel_res = residual_exec_.Select(*chunk, &residual_sel_);
       }
 
-      // Resolve MVCC-accurate physical `storage_id` for `txn_->read_ts()` and
-      // register the mapping so SSI predicate locks key by logical `table_id`.
-      const uint32_t read_sid =
-          table_->effective_storage_id_for_read_ts(txn_->read_ts());
-      txn_->RecordStorageTableMapping(read_sid, table_->table_id);
-
-      // Narrow the table scan key range when active Runtime Filters constrain
-      // the leading Primary Key column (`pk_col_indices[0]`).
-      std::string narrowed_start;
-      std::string narrowed_end;
-      bool range_empty = false;
-      ComputeNarrowedTableRange(*table_, read_sid, active_rfs_, &narrowed_start,
-                                &narrowed_end, &range_empty);
-      if (range_empty) {
-        rf_short_circuited_ = true;
-        return false;
+      if (!sel_res.ok()) {
+        return sel_res.status();
       }
 
-      // Build the two-stage late-materialization plan AFTER RF resolution.
-      ComputeLateMatPlan(projected_col_indices_, active_rfs_,
-                         pushed_filter_.get(), &early_targets_, &late_targets_,
-                         &use_two_stage_);
-      kernel_->ConfigureLateMat(&early_targets_, &late_targets_, &active_rfs_,
-                                use_two_stage_);
-
-      narrowed_end_ = narrowed_end;
-      if (!has_read_opts_override_ && exec_ctx_ != nullptr &&
-          exec_ctx_->IsWorkloadDemoted()) {
-        read_opts_ = kOlapScanReadOptions;
+      const size_t surviving = sel_res.value();
+      if (surviving == 0) {
+        continue;
       }
-
-      const SessionActivity* activity =
-          (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
-      iter_ = txn_->ScanRange(narrowed_start, narrowed_end,
-                              ScanDirection::FORWARD, read_opts_, activity);
-      if (!iter_) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalSeqScan failed to open MVCC range iterator");
+      if (surviving < in_rows) {
+        chunk->Slice(residual_sel_, surviving);
       }
     }
 
-    if (rf_short_circuited_ || iter_ == nullptr) {
-      return false;
-    }
-    if (!iter_->status().ok()) {
-      return iter_->status();
-    }
-    return true;
-  };
-
-  auto fetch_serial =
-      [&](DataChunk* dst, RawRowArena* arena,
-          size_t cap) -> Result<FetchedRowBatch> {
-    // Dynamic cache-bypass switch: if runtime MLFQ demotion tripped on a prior
-    // batch while scanning an unanalyzed or underestimated table with
-    // `fill_cache == true`, seamlessly reopen the forward iterator from the
-    // next unread key with `kOlapScanReadOptions` (`fill_cache = false`).
-    if (!has_read_opts_override_ && read_opts_.fill_cache &&
-        exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted() &&
-        iter_ != nullptr && iter_->Valid()) {
-      std::string resume_key(iter_->LogicalKey());
-      read_opts_ = kOlapScanReadOptions;
-      iter_ = txn_->ScanRangeNoSsi(resume_key, narrowed_end_,
-                                   ScanDirection::FORWARD, read_opts_,
-                                   exec_ctx_->services.activity);
-      if (!iter_) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalSeqScan failed to reopen demoted MVCC range iterator");
-      }
-      if (!iter_->status().ok()) {
-        return iter_->status();
-      }
-    }
-
-    if (use_two_stage_) {
-      // Path A: decode `early_targets_` inline zero-copy directly from
-      // `iter_->Value()` BEFORE `iter_->Next()` and append raw bytes to
-      // `arena` for Stage 2 late-column decode of surviving rows.
-      // Stop batching cleanly once `RawRowArena` has buffered >= 1 row and
-      // either exceeds `kMaxRetainedBytes` (256 KiB) or hits the query cap,
-      // leaving `iter_` positioned at the unconsumed row for the next batch.
-      arena->Clear();
-      if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u));
-          !st.ok()) {
-        return st;
-      }
-      const size_t soft_limit = ComputeSeqScanSoftArenaLimit(
-          arena->bytes.pool(), RawRowArena::kMaxRetainedBytes);
-      while (arena->size() < cap && iter_->Valid()) {
-        const std::string_view val = iter_->Value();
-        if (!arena->empty() && arena->bytes.size() + val.size() > soft_limit) {
-          break;
-        }
-        if (Status st = DecodeLiveRowColumnsToChunk(
-                val, *table_, full_schema_types_, early_targets_, dst,
-                arena->size());
-            !st.ok()) {
-          return st;
-        }
-        if (Status st = arena->Append(val); !st.ok()) {
-          if (!arena->empty() &&
-              st.sql_state() == SqlState::OUT_OF_MEMORY) {
-            break;
-          }
-          return st;
-        }
-        iter_->Next();
-        if (!iter_->status().ok()) {
-          return iter_->status();
-        }
-      }
-      if (arena->empty()) {
-        iter_.reset();
-        return FetchedRowBatch{0, true, true};
-      }
-      return FetchedRowBatch{arena->size(), /*early_already_decoded=*/true,
-                             /*exhausted=*/false};
-    }
-
-    // Path B: single-stage direct decode of all projected columns.
-    size_t row_count = 0;
-    while (row_count < cap && iter_->Valid()) {
-      if (Status st = DecodeLiveRowToChunk(iter_->Value(), *table_,
-                                           full_schema_types_,
-                                           projected_col_indices_, dst,
-                                           row_count);
-          !st.ok()) {
-        return st;
-      }
-      ++row_count;
-      iter_->Next();
-      if (!iter_->status().ok()) {
-        return iter_->status();
-      }
-    }
-    if (row_count == 0) {
-      iter_.reset();
-      return FetchedRowBatch{0, true, true};
-    }
-    return FetchedRowBatch{row_count, /*early_already_decoded=*/true,
-                           /*exhausted=*/false};
-  };
-
-  auto on_cleanup = [&]() noexcept {
-    iter_.reset();
-    kernel_->ReleaseBuffers();
-  };
-
-  return kernel_->RunBatch(batch_cap, chunk, ensure_init, fetch_serial,
-                           on_cleanup);
+    columnar_filter_rows_ += chunk->size();
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
 }
 
 // =============================================================================
@@ -1226,32 +1074,57 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
 SeqScanGlobalState::~SeqScanGlobalState() noexcept { Close(); }
 
 void SeqScanGlobalState::Close() noexcept {
-  range_queue.Close();
-  std::lock_guard<std::mutex> lk(iter_mu);
-  shared_iter.reset();
-  iter_exhausted = true;
+  const bool should_flush =
+      !telemetry_flushed &&
+      (any_worker_started.load(std::memory_order_acquire) || short_circuited);
+
+  if (should_flush) {
+    telemetry_flushed = true;
+    TableScanTelemetry table_tel{};
+    std::optional<RowStoreSessionMetrics> row_metrics;
+    if (session != nullptr) {
+      table_tel = session->Telemetry();
+    }
+    if (row_store_session != nullptr) {
+      row_metrics = row_store_session->Metrics();
+    }
+
+    uint64_t c_filter_rows = 0;
+    double c_total_ms = 0.0;
+    double c_filter_ms = 0.0;
+    {
+      std::lock_guard<std::mutex> lk(stats_mu);
+      c_filter_rows = columnar_filter_rows;
+      c_total_ms = columnar_total_ms;
+      c_filter_ms = columnar_filter_ms;
+    }
+
+    PublishScanTelemetry(
+        telemetry, plan_node, filter_plan_node, has_pushed_filter,
+        using_columnar_session, fell_back_to_row_store, table_tel,
+        row_metrics.has_value() ? &(*row_metrics) : nullptr, c_filter_rows,
+        c_total_ms, c_filter_ms);
+  }
+
+  if (session != nullptr) {
+    session->Close();
+    session.reset();
+  }
+  row_store_session = nullptr;
 }
 
 namespace {
 
 class SeqScanWorkerSource final : public PhysicalSource {
  public:
-  explicit SeqScanWorkerSource(std::shared_ptr<SeqScanGlobalState> global,
-                               uint32_t worker_id = 0)
+  SeqScanWorkerSource(std::shared_ptr<SeqScanGlobalState> global,
+                      uint32_t worker_id)
       : global_(std::move(global)),
         worker_id_(worker_id),
-        kernel_(global_ != nullptr ? global_->table.get() : nullptr,
-                global_ != nullptr ? &global_->projected_col_indices : nullptr,
-                global_ != nullptr ? &global_->full_schema_types : nullptr,
-                global_ != nullptr ? global_->pushed_filter.get() : nullptr,
-                global_ != nullptr ? global_->exec_ctx : nullptr,
-                global_ != nullptr ? global_->telemetry : nullptr,
-                global_ != nullptr ? global_->plan_node : nullptr,
-                global_ != nullptr ? global_->filter_plan_node : nullptr,
-                /*accumulate_rf_locally=*/true) {
-    if (global_ != nullptr) {
-      kernel_.ConfigureLateMat(&global_->early_targets, &global_->late_targets,
-                               &global_->active_rfs, global_->use_two_stage);
+        residual_exec_(global_ != nullptr ? global_->exec_ctx : nullptr) {
+    if (global_ != nullptr && global_->using_columnar_session &&
+        global_->residual_filter != nullptr) {
+      residual_exec_.AddExpression(*global_->residual_filter);
     }
   }
 
@@ -1263,8 +1136,19 @@ class SeqScanWorkerSource final : public PhysicalSource {
   }
 
   void Close() noexcept override {
-    ReleaseBuffers();
-    kernel_.FlushAndClose();
+    if (global_ != nullptr && worker_opened_ && global_->session != nullptr) {
+      global_->session->CloseWorker(worker_id_);
+      worker_opened_ = false;
+    }
+
+    if (global_ != nullptr && global_->using_columnar_session &&
+        !local_stats_merged_) {
+      local_stats_merged_ = true;
+      std::lock_guard<std::mutex> lk(global_->stats_mu);
+      global_->columnar_filter_rows += local_columnar_filter_rows_;
+      global_->columnar_total_ms += local_columnar_total_ms_;
+      global_->columnar_filter_ms += local_columnar_filter_ms_;
+    }
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
@@ -1273,286 +1157,104 @@ class SeqScanWorkerSource final : public PhysicalSource {
                            "SeqScanWorkerSource::GetData null argument");
     }
 
-    if (global_->short_circuited) {
+    if (global_->short_circuited || global_->session == nullptr) {
       chunk->Reset();
       Close();
       return SourceResult::FINISHED;
     }
 
-    auto fetch_parallel =
-        [&](DataChunk* dst, PhysicalSeqScan::RawRowArena* arena,
-            size_t cap) -> Result<FetchedRowBatch> {
-      if (global_->use_range_morsels) {
-        return FetchModeABatch(dst, arena, cap);
+    if (!worker_opened_) {
+      global_->any_worker_started.store(true, std::memory_order_release);
+      if (Status st =
+              global_->session->OpenWorker(worker_id_, global_->num_workers);
+          !st.ok()) {
+        return st;
       }
-      return FetchModeBBatch(arena, cap);
-    };
+      worker_opened_ = true;
+    }
 
-    const size_t batch_cap =
-        (chunk->capacity() > 0)
-            ? std::min(kStandardVectorSize, chunk->capacity())
-            : kStandardVectorSize;
-    auto ensure_init = []() -> Result<bool> { return true; };
-    auto on_cleanup = [&]() noexcept { ReleaseBuffers(); };
+    if (!global_->using_columnar_session) {
+      if (Status st = global_->session->NextChunk(worker_id_, chunk);
+          !st.ok()) {
+        return st;
+      }
+      if (chunk->size() == 0) {
+        return SourceResult::FINISHED;
+      }
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
 
-    return kernel_.RunBatch(batch_cap, chunk, ensure_init, fetch_parallel,
-                            on_cleanup);
+    const bool time_columnar =
+        (global_->has_pushed_filter && global_->telemetry != nullptr);
+    const auto call_t0 = time_columnar
+                             ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
+    struct WorkerCallTimer {
+      bool enabled = false;
+      std::chrono::steady_clock::time_point t0;
+      double* total_ms = nullptr;
+
+      ~WorkerCallTimer() noexcept {
+        if (enabled) {
+          *total_ms += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+        }
+      }
+    } timer{time_columnar, call_t0, &local_columnar_total_ms_};
+
+    while (true) {
+      if (Status st = global_->session->NextChunk(worker_id_, chunk);
+          !st.ok()) {
+        return st;
+      }
+      if (chunk->size() == 0) {
+        return SourceResult::FINISHED;
+      }
+
+      if (global_->residual_filter != nullptr &&
+          residual_exec_.expression_count() == 1) {
+        const size_t in_rows = chunk->size();
+        Result<size_t> sel_res = 0u;
+        if (time_columnar) {
+          const auto ft0 = std::chrono::steady_clock::now();
+          sel_res = residual_exec_.Select(*chunk, &residual_sel_);
+          const auto ft1 = std::chrono::steady_clock::now();
+          local_columnar_filter_ms_ +=
+              std::chrono::duration<double, std::milli>(ft1 - ft0).count();
+        } else {
+          sel_res = residual_exec_.Select(*chunk, &residual_sel_);
+        }
+
+        if (!sel_res.ok()) {
+          return sel_res.status();
+        }
+
+        const size_t surviving = sel_res.value();
+        if (surviving == 0) {
+          continue;
+        }
+        if (surviving < in_rows) {
+          chunk->Slice(residual_sel_, surviving);
+        }
+      }
+
+      local_columnar_filter_rows_ += chunk->size();
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
   }
 
  private:
-  // Releases worker-local iterator and raw batch buffers on error/cancel
-  // without marking `telemetry_flushed_ = true`, so `ScanTimingGuard` still
-  // accounts for the final call before `Close()` flushes telemetry once.
-  void ReleaseBuffers() noexcept {
-    range_iter_.reset();
-    if (range_active_ && global_ != nullptr && global_->use_range_morsels) {
-      range_active_ = false;
-      global_->range_queue.MarkWorkerInactive(worker_id_);
-    }
-    kernel_.ReleaseBuffers();
-  }
-
-  [[nodiscard]] Status EnsureModeARangeValid() {
-    while (range_iter_ == nullptr || !range_iter_->Valid() ||
-           range_iter_->LogicalKey() >= local_end_) {
-      if (range_iter_ != nullptr && !range_iter_->status().ok()) {
-        return range_iter_->status();
-      }
-      range_iter_.reset();
-      if (range_active_) {
-        range_active_ = false;
-        global_->range_queue.MarkWorkerInactive(worker_id_);
-      }
-
-      KeyRange rng;
-      if (!global_->range_queue.ClaimRange(worker_id_, &rng)) {
-        return Status::Ok();
-      }
-
-      range_active_ = true;
-      local_end_ = rng.end_key;
-      rows_in_range_ = 0;
-
-      // Dynamically drop BlockCache fills for newly claimed ranges once the
-      // query has been demoted out of `L0_OLTP`, unless an explicit caller
-      // override pinned `read_opts`.
-      ScanReadOptions range_opts = global_->read_opts;
-      if (!global_->has_read_opts_override && range_opts.fill_cache &&
-          global_->exec_ctx != nullptr &&
-          global_->exec_ctx->IsWorkloadDemoted()) {
-        range_opts = kOlapScanReadOptions;
-      }
-      range_iter_fill_cache_ = range_opts.fill_cache;
-
-      const SessionActivity* activity =
-          (global_->exec_ctx != nullptr) ? global_->exec_ctx->services.activity
-                                         : nullptr;
-      range_iter_ = global_->txn->ScanRangeNoSsi(
-          rng.start_key, rng.end_key, ScanDirection::FORWARD, range_opts,
-          activity);
-      if (!range_iter_) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "SeqScanWorkerSource failed to open MVCC range iterator");
-      }
-      if (!range_iter_->status().ok()) {
-        return range_iter_->status();
-      }
-    }
-    return Status::Ok();
-  }
-
-  // Unified Mode A fetcher covering both two-stage (inline early decode +
-  // raw arena copy) and single-stage (inline full decode) with chunk-boundary
-  // dynamic work-stealing (`MaybeSplitActive`).
-  [[nodiscard]] Result<FetchedRowBatch> FetchModeABatch(
-      DataChunk* chunk, PhysicalSeqScan::RawRowArena* arena, size_t cap) {
-    // Dynamic mid-range cache-bypass switch: if runtime MLFQ demotion tripped
-    // while scanning a large SST range that opened with `fill_cache == true`,
-    // seamlessly reopen this worker's iterator at the next unread key with
-    // `kOlapScanReadOptions` (`fill_cache = false`).
-    if (!global_->has_read_opts_override && range_iter_fill_cache_ &&
-        global_->exec_ctx != nullptr &&
-        global_->exec_ctx->IsWorkloadDemoted() && range_iter_ != nullptr &&
-        range_iter_->Valid() && range_iter_->LogicalKey() < local_end_) {
-      std::string resume_key(range_iter_->LogicalKey());
-      range_iter_fill_cache_ = false;
-      range_iter_ = global_->txn->ScanRangeNoSsi(
-          resume_key, local_end_, ScanDirection::FORWARD, kOlapScanReadOptions,
-          global_->exec_ctx->services.activity);
-      if (!range_iter_) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "SeqScanWorkerSource failed to reopen demoted MVCC range iterator");
-      }
-      if (!range_iter_->status().ok()) {
-        return range_iter_->status();
-      }
-    }
-
-    const bool two_stage = global_->use_two_stage;
-    size_t mode_a_soft_limit = PhysicalSeqScan::RawRowArena::kMaxRetainedBytes;
-    if (two_stage) {
-      arena->Clear();
-      if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u));
-          !st.ok()) {
-        return st;
-      }
-      mode_a_soft_limit = ComputeSeqScanSoftArenaLimit(
-          arena->bytes.pool(), PhysicalSeqScan::RawRowArena::kMaxRetainedBytes);
-    }
-
-    size_t row_count = 0;
-    while (row_count < cap) {
-      if (Status st = EnsureModeARangeValid(); !st.ok()) {
-        return st;
-      }
-      if (range_iter_ == nullptr || !range_iter_->Valid()) {
-        break;
-      }
-
-      const std::string_view val = range_iter_->Value();
-      if (two_stage) {
-        if (!arena->empty() &&
-            arena->bytes.size() + val.size() > mode_a_soft_limit) {
-          break;
-        }
-        if (Status st = DecodeLiveRowColumnsToChunk(
-                val, *global_->table, global_->full_schema_types,
-                global_->early_targets, chunk, row_count);
-            !st.ok()) {
-          return st;
-        }
-        if (Status st = arena->Append(val); !st.ok()) {
-          if (!arena->empty() &&
-              st.sql_state() == SqlState::OUT_OF_MEMORY) {
-            break;
-          }
-          return st;
-        }
-      } else {
-        if (Status st = DecodeLiveRowToChunk(
-                val, *global_->table, global_->full_schema_types,
-                global_->projected_col_indices, chunk, row_count);
-            !st.ok()) {
-          return st;
-        }
-      }
-
-      ++row_count;
-      ++rows_in_range_;
-      range_iter_->Next();
-      if (!range_iter_->status().ok()) {
-        return range_iter_->status();
-      }
-    }
-
-    // Chunk-boundary dynamic split check: victim owns `local_end_` exclusively
-    // and splits strictly after the unconsumed `LogicalKey()`.
-    if (range_active_ && range_iter_ != nullptr && range_iter_->Valid() &&
-        range_iter_->LogicalKey() < local_end_) {
-      global_->range_queue.MaybeSplitActive(
-          worker_id_, range_iter_->LogicalKey(), &local_end_, rows_in_range_);
-    }
-
-    return FetchedRowBatch{row_count, /*early_already_decoded=*/true,
-                           /*exhausted=*/(row_count == 0)};
-  }
-
-  // Mode B fetcher: copies raw value payloads under `iter_mu` into `arena` and
-  // returns `early_already_decoded = false` so `SeqScanBatchKernel` decodes
-  // lock-free OUTSIDE `iter_mu`.
-  [[nodiscard]] Result<FetchedRowBatch> FetchModeBBatch(
-      PhysicalSeqScan::RawRowArena* arena, size_t cap) {
-    arena->Clear();
-    {
-      std::lock_guard<std::mutex> lk(global_->iter_mu);
-      if (global_->iter_exhausted || global_->shared_iter == nullptr) {
-        return FetchedRowBatch{0, false, true};
-      }
-      if (!global_->shared_iter->status().ok()) {
-        Status err = global_->shared_iter->status();
-        global_->shared_iter.reset();
-        global_->iter_exhausted = true;
-        return err;
-      }
-
-      // Dynamic Mode B cache-bypass switch under `iter_mu`: once runtime
-      // demotion trips mid-scan, reopen the shared iterator at the next unread
-      // key with `kOlapScanReadOptions` (`fill_cache = false`) while preserving
-      // the coordinator's narrowed key bounds and single SSI read registration.
-      if (!global_->has_read_opts_override && global_->read_opts.fill_cache &&
-          global_->exec_ctx != nullptr &&
-          global_->exec_ctx->IsWorkloadDemoted() &&
-          global_->shared_iter->Valid()) {
-        std::string resume_key(global_->shared_iter->LogicalKey());
-        global_->read_opts = kOlapScanReadOptions;
-        global_->shared_iter = global_->txn->ScanRangeNoSsi(
-            resume_key, global_->narrowed_end, ScanDirection::FORWARD,
-            global_->read_opts, global_->exec_ctx->services.activity);
-        if (!global_->shared_iter) {
-          global_->iter_exhausted = true;
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "SeqScanWorkerSource failed to reopen demoted shared MVCC "
-              "iterator");
-        }
-        if (!global_->shared_iter->status().ok()) {
-          Status err = global_->shared_iter->status();
-          global_->shared_iter.reset();
-          global_->iter_exhausted = true;
-          return err;
-        }
-      }
-
-      if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u));
-          !st.ok()) {
-        return st;
-      }
-      const size_t mode_b_soft_bytes = ComputeSeqScanSoftArenaLimit(
-          arena->bytes.pool(), std::numeric_limits<size_t>::max());
-      while (arena->size() < cap && global_->shared_iter->Valid()) {
-        const std::string_view val = global_->shared_iter->Value();
-        if (!arena->empty() &&
-            arena->bytes.size() + val.size() > mode_b_soft_bytes) {
-          break;
-        }
-        if (Status st = arena->Append(val); !st.ok()) {
-          if (!arena->empty() &&
-              st.sql_state() == SqlState::OUT_OF_MEMORY) {
-            break;
-          }
-          return st;
-        }
-        global_->shared_iter->Next();
-        if (!global_->shared_iter->status().ok()) {
-          Status err = global_->shared_iter->status();
-          global_->shared_iter.reset();
-          global_->iter_exhausted = true;
-          return err;
-        }
-      }
-
-      if (!global_->shared_iter->Valid()) {
-        global_->shared_iter.reset();
-        global_->iter_exhausted = true;
-      }
-    }
-
-    return FetchedRowBatch{arena->size(), /*early_already_decoded=*/false,
-                           /*exhausted=*/arena->empty()};
-  }
-
-  // Declared FIRST so `global_->pushed_filter` outlives `kernel_`'s
-  // `ExpressionExecutor` during destruction.
+  // Declared FIRST so `global_->residual_filter` outlives `residual_exec_`.
   std::shared_ptr<SeqScanGlobalState> global_;
   uint32_t worker_id_ = 0;
-  detail::SeqScanBatchKernel kernel_;
-  std::unique_ptr<TxnIterator> range_iter_;
-  std::string local_end_;
-  uint64_t rows_in_range_ = 0;
-  bool range_active_ = false;
-  bool range_iter_fill_cache_ = false;
+  bool worker_opened_ = false;
+  bool local_stats_merged_ = false;
+  ExpressionExecutor residual_exec_;
+  SelectionVector residual_sel_;
+  uint64_t local_columnar_filter_rows_ = 0;
+  double local_columnar_total_ms_ = 0.0;
+  double local_columnar_filter_ms_ = 0.0;
 };
 
 }  // namespace
@@ -1578,176 +1280,80 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
 
   auto global = std::make_shared<SeqScanGlobalState>();
   global->table = table_;
-  global->projected_col_indices = projected_col_indices_;
-  global->full_schema_types = full_schema_types_;
   global->output_types = output_types_;
-  global->txn = txn_;
   global->exec_ctx = exec_ctx_;
   global->telemetry = telemetry_;
   global->plan_node = plan_node_;
-  global->pushed_filter =
-      pushed_filter_ != nullptr ? pushed_filter_->Clone() : nullptr;
   global->filter_plan_node = filter_plan_node_;
-  global->has_read_opts_override = has_read_opts_override_;
-  global->read_opts = read_opts_;
-  if (!has_read_opts_override_ && exec_ctx_ != nullptr &&
-      exec_ctx_->IsWorkloadDemoted()) {
-    global->read_opts = kOlapScanReadOptions;
-  }
+  global->scan_format = scan_format_;
+  global->has_pushed_filter = (pushed_filter_ != nullptr);
+  global->num_workers = std::max<uint32_t>(1, num_workers);
 
   // 1. Resolve published Runtime Filters once on coordinator.
-  if (scan_detail::ResolveActiveRuntimeFilters(
-          rf_probes_, output_types_.size(), exec_ctx_, &global->active_rfs)) {
+  std::vector<ActiveRuntimeFilter> active_rfs;
+  if (scan_detail::ResolveActiveRuntimeFilters(rf_probes_, output_types_.size(),
+                                               exec_ctx_, &active_rfs)) {
     global->short_circuited = true;
     return global;
   }
 
-  // 2. Resolve MVCC-accurate physical `storage_id` for `txn_->read_ts()` and
-  //    narrow table scan range using leading PK Min/Max Runtime Filters.
-  //    On disjoint multi-RF bounds (`min > max`), short-circuit immediately
-  //    BEFORE `RecordSsiReadRange` and split-key collection (0 seeks, 0 locks).
-  const uint32_t read_sid =
-      table_->effective_storage_id_for_read_ts(txn_->read_ts());
-  txn_->RecordStorageTableMapping(read_sid, table_->table_id);
+  // 2. Decompose fused `pushed_filter_` once on coordinator.
+  std::vector<PushedColumnPredicate> pushed_preds;
+  ExtractPushedAndResidualPredicates(pushed_filter_.get(), *table_,
+                                     projected_col_indices_, exec_ctx_,
+                                     &pushed_preds, &global->residual_filter);
 
-  std::string narrowed_start;
-  std::string narrowed_end;
-  bool range_empty = false;
-  ComputeNarrowedTableRange(*table_, read_sid, global->active_rfs,
-                            &narrowed_start, &narrowed_end, &range_empty);
-  if (range_empty) {
-    global->short_circuited = true;
-    global->active_rfs.clear();
-    return global;
+  // 3. Wrap Runtime Filters into thread-safe `PushedRuntimeFilter`s.
+  std::vector<PushedRuntimeFilter> pushed_rfs;
+  std::vector<uint32_t> rf_early_slots;
+  BuildPushedRuntimeFilters(*table_, active_rfs, &pushed_rfs, &rf_early_slots);
+
+  // 4. Open parallel `ColumnarScanSession` or `RowStoreScanSession`.
+  TableScanRequest req;
+  req.table = table_;
+  req.projected_col_indices = projected_col_indices_;
+  req.txn = txn_;
+  req.pushed_predicates = std::move(pushed_preds);
+  req.pushed_rfs = std::move(pushed_rfs);
+  req.preserve_order = preserve_order_;
+  req.max_batch_rows = kStandardVectorSize;
+  if (has_read_opts_override_) {
+    req.read_opts_override = read_opts_;
   }
-  global->narrowed_end = narrowed_end;
-
-  // 3. Build the two-stage late-materialization plan AFTER RF resolution so
-  //    every worker shares the exact same immutable plan lock-free.
-  ComputeLateMatPlan(global->projected_col_indices, global->active_rfs,
-                     global->pushed_filter.get(), &global->early_targets,
-                     &global->late_targets, &global->use_two_stage);
-
-  // 4. Register narrowed SIRead range ONCE on coordinator; workers use
-  //    lock-free `ScanRangeNoSsi`.
-  if (Status st = txn_->RecordSsiReadRange(narrowed_start, narrowed_end);
-      !st.ok()) {
-    return st;
+  if (exec_ctx_ != nullptr) {
+    req.memory_pool = exec_ctx_->services.memory_pool;
+    req.workload_budget = exec_ctx_->state.workload_budget;
+    req.activity = exec_ctx_->services.activity;
   }
 
-  // 5. Collect byte-weighted SST split keys clipped strictly inside
-  //    `(narrowed_start, narrowed_end)`, then build balanced Mode A morsels:
-  //      - Multi-SST path: probe MVCC+RYOW `[first_key, last_key]` strictly to
-  //        compute balanced interior pre-split keys (avoiding 6-byte bare
-  //        prefix skew on head/tail morsels) while keeping outer bounds pinned
-  //        to `[narrowed_start, narrowed_end)`.
-  //      - Single-SST / large MemTable path: when `CollectTableSplitKeys()`
-  //        yields too few splits AND `est_rows >= max(min_parallel_rows, 8192)`,
-  //        probe `[first_key, last_key]` and bisect interior keys via
-  //        `KeyCodec::ComputeMidpointKey` into Mode A morsels, removing the
-  //        Mode A -> Mode B cliff while keeping small tables on Mode B.
-  const uint32_t eff_workers = std::max<uint32_t>(1, num_workers);
-  const size_t target_morsels = static_cast<size_t>(eff_workers) * 4;
-
-  std::vector<std::string> split_keys;
-  if (txn_->storage_access() != nullptr && num_workers > 1) {
-    std::vector<std::string> raw_splits =
-        txn_->storage_access()->CollectTableSplitKeys(read_sid, target_morsels);
-    split_keys.reserve(raw_splits.size());
-    for (std::string& sk : raw_splits) {
-      if (sk > narrowed_start && sk < narrowed_end) {
-        split_keys.push_back(std::move(sk));
-      }
-    }
-  }
-
-  const double est_rows =
+  RowStoreScanOptions row_opts;
+  row_opts.exec_ctx = exec_ctx_;
+  row_opts.residual_filter = global->residual_filter.get();
+  row_opts.extra_early_output_slots = std::move(rf_early_slots);
+  row_opts.initial_read_opts = read_opts_;
+  row_opts.has_read_opts_override = has_read_opts_override_;
+  row_opts.allow_dynamic_wait = allow_dynamic_wait;
+  row_opts.is_parallel_request = true;
+  row_opts.requested_workers = global->num_workers;
+  row_opts.estimated_rows =
       (estimated_rows_ > 0.0)
           ? estimated_rows_
           : (plan_node_ != nullptr ? plan_node_->estimated_rows : 0.0);
-  const uint64_t cfg_min_par =
-      (exec_ctx_ != nullptr && exec_ctx_->config.min_parallel_rows > 0.0)
-          ? static_cast<uint64_t>(exec_ctx_->config.min_parallel_rows)
-          : 0u;
-  const uint64_t single_sst_mode_a_threshold =
-      std::max<uint64_t>(cfg_min_par, 8192u);
+  row_opts.collect_perf = (telemetry_ != nullptr);
+  row_opts.time_filter = (pushed_filter_ != nullptr && telemetry_ != nullptr);
 
-  const bool multi_sst_mode_a =
-      (!split_keys.empty() && split_keys.size() + 1 >= num_workers);
-  const bool single_sst_mode_a =
-      (!multi_sst_mode_a && num_workers > 1 &&
-       est_rows >= static_cast<double>(single_sst_mode_a_threshold));
-
-  const SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
-  std::vector<std::string> mode_a_splits;
-  if (multi_sst_mode_a || single_sst_mode_a) {
-    std::string first_key;
-    std::string last_key;
-    auto probe_res = ProbeRangeFirstLastKeys(txn_, narrowed_start, narrowed_end,
-                                             activity, &first_key, &last_key);
-    if (!probe_res.ok()) {
-      return probe_res.status();
-    }
-    if (!probe_res.value()) {
-      // Zero MVCC+RYOW-visible rows inside `[narrowed_start, narrowed_end)`.
-      global->short_circuited = true;
-      global->active_rfs.clear();
-      return global;
-    }
-
-    mode_a_splits = BuildBalancedInteriorSplitKeys(first_key, last_key,
-                                                   split_keys, target_morsels);
-    if (mode_a_splits.empty() && multi_sst_mode_a) {
-      mode_a_splits = std::move(split_keys);
-    }
+  auto open_res =
+      OpenUnifiedScanSession(scan_format_, req, row_opts, exec_ctx_);
+  if (!open_res.ok()) {
+    return open_res.status();
   }
 
-  if (!mode_a_splits.empty()) {
-    // Mode A: disjoint half-open key-range morsels pinned to
-    // `[narrowed_start, ..., narrowed_end)` (zero dropped last row, zero
-    // dropped uncommitted RYOW rows, prefix-free interior boundaries) with
-    // skew-resilient dynamic work stealing.
-    global->use_range_morsels = true;
-    std::vector<KeyRange> initial_ranges;
-    initial_ranges.reserve(mode_a_splits.size() + 1);
-    std::string cur_start = narrowed_start;
-    for (std::string& sk : mode_a_splits) {
-      initial_ranges.push_back(KeyRange{std::move(cur_start), sk});
-      cur_start = std::move(sk);
-    }
-    initial_ranges.push_back(KeyRange{std::move(cur_start), narrowed_end});
-
-    global->range_queue.Init(std::move(initial_ranges), eff_workers,
-                             allow_dynamic_wait, exec_ctx_);
-  } else {
-    // Mode B: MemTable / single-SST value-only batched morsels over the
-    // narrowed range `[narrowed_start, narrowed_end)`.
-    global->use_range_morsels = false;
-    RocksPerfAccum init_perf;
-    {
-      ScopedRocksPerfGuard init_guard(telemetry_ != nullptr, &init_perf);
-      global->shared_iter = txn_->ScanRangeNoSsi(
-          narrowed_start, narrowed_end, ScanDirection::FORWARD,
-          global->read_opts, activity);
-    }
-    if (telemetry_ != nullptr && plan_node_ != nullptr && init_perf.HasAny()) {
-      telemetry_->AddProfileStats(
-          plan_node_, init_perf.io_wait_ms, /*lock_wait_ms=*/0.0,
-          init_perf.multiget_calls, init_perf.multiget_keys,
-          init_perf.block_cache_hits, init_perf.block_cache_misses,
-          init_perf.storage_bytes_read);
-    }
-    if (!global->shared_iter) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalSeqScan::CreateGlobalState failed to open MVCC iterator");
-    }
-    if (!global->shared_iter->status().ok()) {
-      return global->shared_iter->status();
-    }
-  }
-
+  OpenedScanSession opened = std::move(open_res).value();
+  global->session = std::move(opened.session);
+  global->row_store_session = opened.row_store_ptr;
+  global->using_columnar_session = opened.using_columnar;
+  global->fell_back_to_row_store = opened.fell_back_to_row_store;
+  global->short_circuited = opened.short_circuited;
   return global;
 }
 

@@ -65,6 +65,15 @@ struct OperatorTelemetry {
   uint64_t block_cache_hits = 0;      // RocksDB PerfContext block_cache_hit_count
   uint64_t block_cache_misses = 0;    // RocksDB PerfContext block_read_count
   uint64_t storage_bytes_read = 0;    // Logical KV bytes (get + multiget + iter)
+
+  // Native PAX columnar scan telemetry (`EXPLAIN (ANALYZE, BUFFERS)`).
+  uint64_t row_groups_total = 0;
+  uint64_t row_groups_pruned_zonemap = 0;
+  uint64_t row_groups_pruned_rf = 0;
+  uint64_t mini_blocks_skipped_late_mat = 0;
+  uint64_t delta_rows_merged = 0;
+  uint64_t pax_bytes_read = 0;
+  bool fell_back_to_row_store = false;
 };
 
 // Discriminator for physical plan nodes.
@@ -179,11 +188,18 @@ struct RuntimeFilterProbeSpec {
   }
 };
 
-// Sequential table scan decoding only `projected_col_indices` from `RowCodec`.
+// Sequential table scan decoding only `projected_col_indices` from either the
+// authoritative transactional RocksDB row store (`ROW_ROCKSDB`) or a per-table
+// native PAX columnar replica (`COLUMNAR_PAX`) via `TableScanSession`.
 struct PhysicalSeqScanNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> projected_col_indices;
   std::vector<RuntimeFilterProbeSpec> rf_probes;
+  // Selected scan storage format (`ROW_ROCKSDB` vs `COLUMNAR_PAX`).
+  StorageFormat scan_format = StorageFormat::ROW_ROCKSDB;
+  // Optimizer-estimated fraction `[0.0, 1.0]` of columnar RowGroups pruned by
+  // ZoneMaps for `COLUMNAR_PAX` scans.
+  double estimated_zonemap_skip_ratio = 0.0;
   // True when an upstream consumer (`ORDER BY` sort-elimination, `StreamAgg`,
   // `MergeJoin`, `SortedDistinct`) relies on this scan's native PK ascending
   // order, preventing parallel morsel workers from scrambling row order.
@@ -195,10 +211,12 @@ struct PhysicalSeqScanNode : PhysicalPlanNode {
 
   PhysicalSeqScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                       std::vector<uint32_t> col_indices,
-                      std::vector<ColumnSchema> out_schema)
+                      std::vector<ColumnSchema> out_schema,
+                      StorageFormat format = StorageFormat::ROW_ROCKSDB)
       : PhysicalPlanNode(PhysicalPlanKind::SEQ_SCAN, std::move(out_schema)),
         table(std::move(tbl)),
-        projected_col_indices(std::move(col_indices)) {}
+        projected_col_indices(std::move(col_indices)),
+        scan_format(format) {}
 };
 
 // Virtual `pg_catalog` metadata scan materializing only `projected_col_indices`.

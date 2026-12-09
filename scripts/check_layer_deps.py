@@ -1615,6 +1615,8 @@ def main() -> int:
     #     - `src/columnar/` must have ZERO transitive includes from
     #       `{parser, binder, function, planner, optimizer, execution, ddl,
     #       server}`, `<rocksdb/...>`, or `<asio/...>`.
+    #     - `src/execution/operators/seq_scan.cpp` must contain ZERO direct
+    #       `KeyCodec::Decode*` or `RowCodec::Decode*` row-decoding calls.
     #     - Zero remaining `TableCatalogEntry::storage_format` (or
     #       `.storage_format` / `->storage_format`) references in non-comment
     #       code across `src/**/*.{hpp,cpp}`.
@@ -1645,6 +1647,20 @@ def main() -> int:
         or inc.startswith("asio/")
     )
 
+    seq_scan_decode_re = re.compile(r"\b(?:KeyCodec|RowCodec)::Decode\w*")
+    seq_scan_decode_hits: list[str] = []
+    seq_scan_path = SRC_ROOT / "execution" / "operators" / "seq_scan.cpp"
+    if seq_scan_path.exists():
+        seq_text = seq_scan_path.read_text(encoding="utf-8", errors="replace")
+        seq_code = comment_re.sub(
+            lambda m: "\n" * m.group(0).count("\n"), seq_text
+        )
+        for lineno, line in enumerate(seq_code.splitlines(), 1):
+            if seq_scan_decode_re.search(line):
+                seq_scan_decode_hits.append(
+                    f"execution/operators/seq_scan.cpp:{lineno}"
+                )
+
     retired_storage_format_re = re.compile(
         r"(?:\bTableCatalogEntry::storage_format\b|(?:->|\.)storage_format\b)"
     )
@@ -1659,23 +1675,31 @@ def main() -> int:
             if retired_storage_format_re.search(line):
                 storage_format_hits.append(f"{rel}:{lineno}")
 
-    if columnar_mod_leaks or columnar_sys_leaks or storage_format_hits:
+    if (
+        columnar_mod_leaks
+        or columnar_sys_leaks
+        or seq_scan_decode_hits
+        or storage_format_hits
+    ):
         failures.append(
             "Columnar engine firewall (Rule 3c) violations: "
             f"mod_leaks={columnar_mod_leaks}, "
             f"sys_leaks={columnar_sys_leaks}, "
+            f"seq_scan_decodes={seq_scan_decode_hits}, "
             f"storage_format_refs={storage_format_hits}"
         )
         print(
             "  [FAIL] Rule 3c columnar engine firewall violations: "
             f"mod_leaks={columnar_mod_leaks}, "
             f"sys_leaks={columnar_sys_leaks}, "
+            f"seq_scan_decodes={seq_scan_decode_hits}, "
             f"storage_format_refs={storage_format_hits}"
         )
     else:
         print(
             "  [OK]   Columnar engine firewall (Rule 3c) enforced "
             "(src/columnar/ isolated from upper/rocksdb/asio layers, "
+            "zero direct KeyCodec/RowCodec decode in seq_scan.cpp, "
             "zero TableCatalogEntry::storage_format references in src/)"
         )
 

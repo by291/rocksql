@@ -89,6 +89,12 @@ struct PipelineTelemetryTable {
                        uint64_t multiget_keys, uint64_t block_cache_hits,
                        uint64_t block_cache_misses,
                        uint64_t storage_bytes_read);
+  void AddColumnarStats(const PhysicalPlanNode* node, uint64_t row_groups_total,
+                        uint64_t row_groups_pruned_zonemap,
+                        uint64_t row_groups_pruned_rf,
+                        uint64_t mini_blocks_skipped_late_mat,
+                        uint64_t delta_rows_merged, uint64_t pax_bytes_read,
+                        bool fell_back_to_row_store);
 
  private:
   size_t RegisterLocked(const PhysicalPlanNode* node);

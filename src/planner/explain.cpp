@@ -594,16 +594,19 @@ std::string FormatNodeLine(
       const std::string_view tbl =
           scan.table ? std::string_view(scan.table->table_name)
                      : std::string_view("<unknown>");
-      const std::string_view format_suffix =
-          (scan.table != nullptr && scan.table->HasReadyColumnarReplica())
-              ? std::string_view(" [columnar]")
-              : std::string_view("");
+      const bool is_columnar =
+          (scan.scan_format == StorageFormat::COLUMNAR_PAX);
+      const std::string_view scan_name =
+          is_columnar ? std::string_view("ColumnarScan")
+                      : std::string_view("SeqScan");
+      const std::string_view format_tag =
+          is_columnar ? std::string_view(" [columnar_replica]")
+                      : std::string_view("");
       if (scan.rf_probes.empty()) {
         return fmt::format(
-            "SeqScan on {} (cols={}){}", tbl,
+            "{} on {}{} (cols={})", scan_name, tbl, format_tag,
             FormatColumnList(scan.table.get(), scan.projected_col_indices,
-                             scan.schema),
-            format_suffix);
+                             scan.schema));
       }
       std::vector<std::string> rf_items;
       rf_items.reserve(scan.rf_probes.size());
@@ -612,10 +615,10 @@ std::string FormatNodeLine(
             FormatRfProbeLabel(rf, scan.schema, scan.table.get()));
       }
       return fmt::format(
-          "SeqScan on {} (cols={}, rf=[{}]){}", tbl,
+          "{} on {}{} (cols={}, rf=[{}])", scan_name, tbl, format_tag,
           FormatColumnList(scan.table.get(), scan.projected_col_indices,
                            scan.schema),
-          fmt::join(rf_items, ", "), format_suffix);
+          fmt::join(rf_items, ", "));
     }
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
@@ -1701,6 +1704,36 @@ void AppendPlanLines(
           fmt::format_to(out, " (storage: cache_hit={} cache_miss={} read={})",
                          tel->block_cache_hits, tel->block_cache_misses,
                          FormatTelemetryBytes(tel->storage_bytes_read));
+        }
+      }
+
+      const bool is_columnar_scan =
+          (node.kind == PhysicalPlanKind::SEQ_SCAN &&
+           static_cast<const PhysicalSeqScanNode&>(node).scan_format ==
+               StorageFormat::COLUMNAR_PAX);
+      const bool has_columnar_stats =
+          (tel->row_groups_total > 0 || tel->row_groups_pruned_zonemap > 0 ||
+           tel->row_groups_pruned_rf > 0 ||
+           tel->mini_blocks_skipped_late_mat > 0 ||
+           tel->delta_rows_merged > 0 || tel->pax_bytes_read > 0 ||
+           tel->fell_back_to_row_store);
+      if (is_columnar_scan || has_columnar_stats) {
+        if (tel->fell_back_to_row_store) {
+          fmt::format_to(
+              out,
+              " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
+              "pax_bytes={} delta_rows={} fallback=row_store)",
+              tel->row_groups_total, tel->row_groups_pruned_zonemap,
+              tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
+              tel->pax_bytes_read, tel->delta_rows_merged);
+        } else {
+          fmt::format_to(
+              out,
+              " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
+              "pax_bytes={} delta_rows={})",
+              tel->row_groups_total, tel->row_groups_pruned_zonemap,
+              tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
+              tel->pax_bytes_read, tel->delta_rows_merged);
         }
       }
     }

@@ -148,6 +148,33 @@ void PipelineTelemetryTable::AddProfileStats(
   records[idx].storage_bytes_read += storage_bytes_read;
 }
 
+void PipelineTelemetryTable::AddColumnarStats(
+    const PhysicalPlanNode* node, uint64_t row_groups_total,
+    uint64_t row_groups_pruned_zonemap, uint64_t row_groups_pruned_rf,
+    uint64_t mini_blocks_skipped_late_mat, uint64_t delta_rows_merged,
+    uint64_t pax_bytes_read, bool fell_back_to_row_store) {
+  if (node == nullptr) {
+    return;
+  }
+  if (row_groups_total == 0 && row_groups_pruned_zonemap == 0 &&
+      row_groups_pruned_rf == 0 && mini_blocks_skipped_late_mat == 0 &&
+      delta_rows_merged == 0 && pax_bytes_read == 0 &&
+      !fell_back_to_row_store) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].row_groups_total += row_groups_total;
+  records[idx].row_groups_pruned_zonemap += row_groups_pruned_zonemap;
+  records[idx].row_groups_pruned_rf += row_groups_pruned_rf;
+  records[idx].mini_blocks_skipped_late_mat += mini_blocks_skipped_late_mat;
+  records[idx].delta_rows_merged += delta_rows_merged;
+  records[idx].pax_bytes_read += pax_bytes_read;
+  records[idx].fell_back_to_row_store =
+      records[idx].fell_back_to_row_store || fell_back_to_row_store;
+}
+
 void FlushLocalTelemetry(PipelineTelemetryTable* telemetry,
                          const PhysicalPlanNode* source_plan,
                          std::span<const PhysicalPlanNode* const> op_plans,

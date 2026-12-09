@@ -32,11 +32,13 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "columnar/table_scan_session.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/perf_profiler.hpp"
 #include "execution/range_split_utils.hpp"
+#include "execution/row_store_scan_session.hpp"
 #include "execution/runtime_filter.hpp"
 #include "execution/tuple_utils.hpp"
 #include "function/table_function.hpp"
@@ -54,10 +56,6 @@ class Transaction;
 class TxnIterator;
 
 struct SeqScanGlobalState;
-
-namespace detail {
-class SeqScanBatchKernel;
-}  // namespace detail
 
 // Shared resolved Runtime Filter entry consumed by `PhysicalSeqScan`,
 // `PhysicalIndexScan`, and `PhysicalMultiIndexScan` (both serial and parallel).
@@ -129,14 +127,20 @@ void RunRuntimeFilterCascadeMask(
 
 }  // namespace scan_detail
 
-// Sequential MVCC table scan decoding only the column indices retained after
-// Planner column pruning directly from `TxnIterator` into columnar `Vector`s.
+// Format-agnostic vectorized MVCC table scan coordinator driving either
+// `ColumnarScanSession` (`COLUMNAR_PAX` replica with transparent RowStore
+// fallback) or `RowStoreScanSession` (`ROW_ROCKSDB` authoritative store)
+// through the unified `TableScanSession` contract.
+//
 // Supports:
-//   - PK-prefix Min/Max Runtime Filter range narrowing (including parallel
-//     Mode A split-key clipping and disjoint empty-range short-circuit).
-//   - Two-stage late materialization over both HashJoin Runtime Filters and
-//     EXPLAIN-preserving fused pure `PhysicalFilter` predicates (decoding
-//     deferred payload columns only for surviving rows).
+//   - Single-column predicate pushdown (`EQ`/`NE`/`LT`/`LE`/`GT`/`GE`/
+//     `BETWEEN`/`IN_LIST`/`IS_NULL`/`IS_NOT_NULL`) for ZoneMap pruning, 4K
+//     Mini-Block Late Materialization, and RowStore Stage-1 inline filtering,
+//     retaining `residual_filter_` for complex non-pushable predicates.
+//   - Runtime Filter pushdown (with pre-encoded Min/Max bounds for RowGroup
+//     ZoneMap pruning and RowStore leading-PK range narrowing).
+//   - Disjoint scan-vs-fused-filter telemetry, RocksDB profiling, and native
+//     PAX columnar counters (`EXPLAIN (ANALYZE, BUFFERS)`).
 class PhysicalSeqScan final : public PhysicalSource {
  public:
   PhysicalSeqScan(std::shared_ptr<const TableCatalogEntry> table,
@@ -151,7 +155,8 @@ class PhysicalSeqScan final : public PhysicalSource {
                   bool preserve_order = false,
                   size_t max_batch_rows = 0,
                   std::optional<ScanReadOptions> read_opts_override =
-                      std::nullopt);
+                      std::nullopt,
+                  StorageFormat scan_format = StorageFormat::ROW_ROCKSDB);
 
   ~PhysicalSeqScan() override;
 
@@ -173,6 +178,9 @@ class PhysicalSeqScan final : public PhysicalSource {
   }
 
   [[nodiscard]] bool preserve_order() const noexcept { return preserve_order_; }
+  [[nodiscard]] StorageFormat scan_format() const noexcept {
+    return scan_format_;
+  }
   [[nodiscard]] bool has_pushed_filter() const noexcept {
     return pushed_filter_ != nullptr;
   }
@@ -224,140 +232,27 @@ class PhysicalSeqScan final : public PhysicalSource {
       std::shared_ptr<GlobalSourceState> global_state,
       uint32_t worker_id) const override;
 
-  // Initializes shared parallel morsel state on the coordinator thread
-  // (checking Runtime Filter empty & disjoint PK-prefix short-circuits,
-  // registering SSI read range ONCE via `RecordSsiReadRange`, selecting Mode A
-  // narrowed multi-SST interior splits vs Mode B value-only batched morsels,
-  // and building the two-stage late-materialization plan).
+  // Initializes shared parallel `TableScanSession` state on the coordinator
+  // thread (choosing `ColumnarScanSession` with transparent fallback to
+  // `RowStoreScanSession`, resolving pushed predicates and Runtime Filters).
   [[nodiscard]] Result<std::shared_ptr<SeqScanGlobalState>> CreateGlobalState(
       uint32_t num_workers, bool allow_dynamic_wait = true) const;
 
-  // Spawns a worker-local source drawing morsels from `global_state`.
+  // Spawns a worker-local source pulling chunks from `global_state->session`.
   [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
       std::shared_ptr<SeqScanGlobalState> global_state,
       uint32_t worker_id = 0) const;
 
   using ActiveRuntimeFilter = rocksql::ActiveRuntimeFilter;
-
-  // Reusable contiguous byte arena replacing per-row `std::vector<std::string>`
-  // allocations in sequential Path A and parallel Mode A/B scans. Backed by
-  // `TrackedByteBuffer` (`NON_SPILLABLE`) and capped to retain at most 256 KiB
-  // across chunks while keeping copied row payloads 100% safe against
-  // `TxnIterator::Value()` invalidation across `Next()` (including `BACKWARD`
-  // and spilled iterators).
-  struct RawRowSpan {
-    size_t offset = 0;
-    size_t length = 0;
-  };
-
-  struct RawRowArena {
-    static constexpr size_t kMaxRetainedBytes = 256u * 1024u;
-    static constexpr size_t kSmallBufferBytes = 64u * 1024u;
-
-    explicit RawRowArena(OperatorMemoryPool* pool = nullptr) noexcept
-        : bytes(pool), spans_res(pool) {}
-    ~RawRowArena() noexcept { Release(); }
-
-    RawRowArena(const RawRowArena&) = delete;
-    RawRowArena& operator=(const RawRowArena&) = delete;
-    RawRowArena(RawRowArena&&) = default;
-    RawRowArena& operator=(RawRowArena&&) = default;
-
-    TrackedByteBuffer bytes;
-    std::vector<RawRowSpan> spans;
-    TrackedReservation spans_res;
-
-    void Clear() noexcept {
-      if (bytes.size() > 0u) {
-        Status st = bytes.Resize(0u);
-        (void)st;
-      }
-      if (bytes.capacity() > kMaxRetainedBytes) {
-        bytes.ShrinkToFit(kMaxRetainedBytes);
-      }
-      spans.clear();
-    }
-
-    void Release() noexcept {
-      std::vector<RawRowSpan>().swap(spans);
-      spans_res.Reset();
-      bytes.Reset();
-    }
-
-    [[nodiscard]] Status ReserveRows(size_t max_rows) {
-      if (max_rows > spans.capacity()) {
-        const uint64_t need =
-            static_cast<uint64_t>(max_rows) * sizeof(RawRowSpan);
-        if (need > spans_res.reserved_bytes()) {
-          const uint64_t delta = need - spans_res.reserved_bytes();
-          if (Status st = spans_res.TryAdd(delta); !st.ok()) {
-            // Keep small <= 64 KiB scan row-span tables resilient even when
-            // concurrent SpillStream scratch buffers transiently exhaust the
-            // OLAP cap, while strictly accounting every byte on the pool.
-            if (need <= kSmallBufferBytes) {
-              spans_res.ForceAdd(delta);
-            } else {
-              return st;
-            }
-          }
-        }
-        spans.reserve(max_rows);
-      }
-      return Status::Ok();
-    }
-
-    [[nodiscard]] Status Append(std::string_view sv) {
-      const size_t off = bytes.size();
-      const size_t need = off + sv.size();
-      if (need > bytes.capacity()) {
-        const size_t doubled = bytes.capacity() * 2u;
-        const size_t grow =
-            std::max<size_t>(need, std::max<size_t>(4096u, doubled));
-        Status st = bytes.Reserve(grow, /*force=*/false);
-        if (!st.ok() && grow > need) {
-          st = bytes.Reserve(need, /*force=*/false);
-        }
-        if (!st.ok() && need <= kSmallBufferBytes) {
-          st = bytes.Reserve(need, /*force=*/true);
-        }
-        if (!st.ok()) {
-          return st;
-        }
-      }
-      if (spans.size() == spans.capacity()) {
-        const size_t next_cap = std::max<size_t>(64u, spans.capacity() * 2u);
-        if (Status st = ReserveRows(next_cap); !st.ok()) {
-          return st;
-        }
-      }
-      if (!sv.empty()) {
-        // Resize before memcpy because `TrackedByteBuffer::Resize` zeroes the
-        // newly exposed `[old_size, need)` tail.
-        Status st = bytes.Resize(need);
-        (void)st;
-        std::memcpy(bytes.data() + off, sv.data(), sv.size());
-      }
-      spans.push_back(RawRowSpan{off, sv.size()});
-      return Status::Ok();
-    }
-
-    [[nodiscard]] size_t size() const noexcept { return spans.size(); }
-    [[nodiscard]] bool empty() const noexcept { return spans.empty(); }
-
-    [[nodiscard]] std::string_view Row(size_t i) const noexcept {
-      const RawRowSpan s = spans[i];
-      if (s.length == 0u || bytes.data() == nullptr) {
-        return std::string_view{};
-      }
-      return std::string_view(
-          reinterpret_cast<const char*>(bytes.data() + s.offset), s.length);
-    }
-  };
+  using RawRowSpan = RowStoreScanSession::RawRowSpan;
+  using RawRowArena = RowStoreScanSession::RawRowArena;
 
  private:
+  [[nodiscard]] Result<bool> EnsureSessionOpened(size_t batch_cap);
+  void FlushTelemetryOnce() noexcept;
+
   std::shared_ptr<const TableCatalogEntry> table_;
   std::vector<uint32_t> projected_col_indices_;
-  std::vector<LogicalType> full_schema_types_;
   std::vector<LogicalType> output_types_;
   const Transaction* txn_ = nullptr;
   std::vector<RuntimeFilterProbeSpec> rf_probes_;
@@ -366,49 +261,43 @@ class PhysicalSeqScan final : public PhysicalSource {
   const PhysicalPlanNode* plan_node_ = nullptr;
 
   // Optional EXPLAIN-preserving fused pure `PhysicalFilter` predicate owned by
-  // this scan for two-stage late materialization. Declared strictly BEFORE
-  // `kernel_` so `kernel_`'s `ExpressionExecutor` destructs before the
-  // referenced `PhysicalExpr` AST.
+  // this scan. Decomposed on open into `pushed_predicates_` + `residual_filter_`
+  // (declared strictly BEFORE `residual_exec_` and `session_` so expressions
+  // outlive both `ExpressionExecutor` and `RowStoreScanSession`).
   std::unique_ptr<PhysicalExpr> pushed_filter_;
+  std::unique_ptr<PhysicalExpr> residual_filter_;
   const PhysicalPlanNode* filter_plan_node_ = nullptr;
   bool preserve_order_ = false;
   size_t max_batch_rows_ = 0;
+  StorageFormat scan_format_ = StorageFormat::ROW_ROCKSDB;
   bool has_table_stats_ = false;
   double estimated_rows_ = 0.0;
   double min_parallel_rows_ = 0.0;
 
-  std::vector<ActiveRuntimeFilter> active_rfs_;
-  bool rf_short_circuited_ = false;
-
-  // Two-stage late-materialization plan built once after RF resolution.
-  std::vector<ProjectedColumnTarget> early_targets_;
-  std::vector<ProjectedColumnTarget> late_targets_;
-  bool use_two_stage_ = false;
-
-  // Unified batch execution kernel (shared with `SeqScanWorkerSource`) owning
-  // filter executor, `RawRowArena`, RF scratch, and disjoint timing/profile
-  // accumulators.
-  std::unique_ptr<detail::SeqScanBatchKernel> kernel_;
-
-  // Initialized lazily on the first `GetData()` call so constructor remains
-  // infallible and any RocksDB scan error propagates cleanly via `Result`.
   ScanReadOptions read_opts_ = kOltpScanReadOptions;
   bool has_read_opts_override_ = false;
-  std::string narrowed_end_;
-  std::unique_ptr<TxnIterator> iter_;
+
+  // Active scan session (`ColumnarScanSession` or `RowStoreScanSession`) and
+  // sequential residual filter state.
+  std::unique_ptr<TableScanSession> session_;
+  RowStoreScanSession* row_store_session_ = nullptr;
+  bool using_columnar_session_ = false;
+  bool fell_back_to_row_store_ = false;
+  bool short_circuited_ = false;
   bool initialized_ = false;
+  bool worker_opened_ = false;
+  bool telemetry_flushed_ = false;
+
+  ExpressionExecutor residual_exec_;
+  SelectionVector residual_sel_;
+  uint64_t columnar_filter_rows_ = 0;
+  double columnar_total_ms_ = 0.0;
+  double columnar_filter_ms_ = 0.0;
 };
 
-// Shared morsel coordinator for parallel `PhysicalSeqScan` stages:
-//   - Mode A (`use_range_morsels == true`): multi-SST interior key-range
-//     morsels claimed lock-free via `next_range_idx` and read via
-//     `txn->ScanRangeNoSsi`.
-//   - Mode B (`use_range_morsels == false`): MemTable / single-SST fallback
-//     where one `TxnIterator` under `iter_mu` hands out value-only raw batches
-//     (`<= 1024` rows) decoded and Runtime-Filtered in parallel across workers.
+// Shared parallel scan coordinator wrapping a single multi-worker
+// `TableScanSession` (`ColumnarScanSession` or `RowStoreScanSession`).
 struct SeqScanGlobalState final : public GlobalSourceState {
-  using KeyRange = rocksql::KeyRange;
-
   ~SeqScanGlobalState() noexcept override;
   void Close() noexcept override;
 
@@ -418,49 +307,42 @@ struct SeqScanGlobalState final : public GlobalSourceState {
 
   [[nodiscard]] uint32_t EffectiveWorkers(
       uint32_t requested) const noexcept override {
-    if (use_range_morsels) {
-      const size_t pending = range_queue.PendingSize();
-      if (pending > 0) {
-        const uint32_t capped =
-            std::min<uint32_t>(requested, static_cast<uint32_t>(pending));
-        return std::max<uint32_t>(1, capped);
-      }
+    if (short_circuited || session == nullptr) {
+      return 1;
     }
-    return std::max<uint32_t>(1, requested);
+    const size_t rec = session->RecommendedWorkers(requested);
+    return static_cast<uint32_t>(std::max<size_t>(1, rec));
   }
 
   std::shared_ptr<const TableCatalogEntry> table;
-  std::vector<uint32_t> projected_col_indices;
-  std::vector<LogicalType> full_schema_types;
   std::vector<LogicalType> output_types;
-  const Transaction* txn = nullptr;
   const ExecContext* exec_ctx = nullptr;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
-
-  // Immutable fused filter + late-materialization plan shared lock-free across
-  // all parallel `SeqScanWorkerSource` threads.
-  std::unique_ptr<PhysicalExpr> pushed_filter;
   const PhysicalPlanNode* filter_plan_node = nullptr;
-  std::vector<ProjectedColumnTarget> early_targets;
-  std::vector<ProjectedColumnTarget> late_targets;
-  bool use_two_stage = false;
+  StorageFormat scan_format = StorageFormat::ROW_ROCKSDB;
+  bool has_pushed_filter = false;
 
-  std::vector<PhysicalSeqScan::ActiveRuntimeFilter> active_rfs;
+  // Declared strictly BEFORE `session` so `RowStoreScanSession` worker
+  // `ExpressionExecutor`s never dangle during teardown.
+  std::unique_ptr<PhysicalExpr> residual_filter;
+
+  std::unique_ptr<TableScanSession> session;
+  RowStoreScanSession* row_store_session = nullptr;
+  bool using_columnar_session = false;
+  bool fell_back_to_row_store = false;
   bool short_circuited = false;
+  uint32_t num_workers = 1;
 
-  // Mode A: skew-resilient work-stealing `[start_key, end_key)` morsels built
-  // from SST interior splits + prefix-free midpoint bisection.
-  ScanReadOptions read_opts = kOlapScanReadOptions;
-  bool has_read_opts_override = false;
-  std::string narrowed_end;
-  bool use_range_morsels = false;
-  DynamicRangeQueue range_queue;
-
-  // Mode B: shared iterator handing out raw value-only batches under `iter_mu`.
-  std::mutex iter_mu;
-  std::unique_ptr<TxnIterator> shared_iter;
-  bool iter_exhausted = false;
+  // Set when at least one `SeqScanWorkerSource` starts pulling so a sequential
+  // Guardrail-G1 fallback (`EffectiveWorkers <= 1`) does not prematurely flush
+  // session telemetry before sequential `PhysicalSeqScan::GetData()` runs.
+  std::atomic<bool> any_worker_started{false};
+  std::mutex stats_mu;
+  uint64_t columnar_filter_rows = 0;
+  double columnar_total_ms = 0.0;
+  double columnar_filter_ms = 0.0;
+  bool telemetry_flushed = false;
 };
 
 // Materializes live `pg_catalog` metadata rows from `Catalog*` on demand in

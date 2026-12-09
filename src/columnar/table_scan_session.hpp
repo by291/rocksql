@@ -116,6 +116,15 @@ void EvalPushedPredicateOnVector(const PushedColumnPredicate& pred,
                                  SelectionVector* in_out_sel,
                                  uint32_t* in_out_count);
 
+// Evaluates a single-column `PushedColumnPredicate` directly against row
+// `row_idx` of a flat `Vector` under PostgreSQL three-valued SQL filter
+// semantics (zero heap allocations). Used by `RowStoreScanSession` Stage-1
+// inline filtering to reject rows BEFORE copying wide payloads into
+// `RawRowArena`.
+[[nodiscard]] bool EvalPushedPredicateOnRow(const PushedColumnPredicate& pred,
+                                            const Vector& vec,
+                                            uint32_t row_idx);
+
 // Format-agnostic pushed HashJoin Runtime Filter hook decoupling
 // `rocksql_columnar` from `execution/runtime_filter.hpp`.
 struct PushedRuntimeFilter {

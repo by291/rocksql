@@ -29,17 +29,22 @@ namespace rocksql::pipeline_builder_detail {
 namespace {
 
 // Returns true iff `pred` can be fused into a directly-underlying
-// `PhysicalSeqScan` for EXPLAIN-preserving two-stage late materialization:
+// `PhysicalSeqScan`:
 //   - Rejects any `SUBQUERY` or `VOLATILE` scalar function so side effects,
 //     sequence increments, and nested subplan lifecycles stay strictly in
 //     `PhysicalFilter`.
 //   - Verifies every referenced `PhysicalColumnRefExpr::col_idx` is in-bounds
-//     (`< projected_col_count`) and that the distinct referenced column count
-//     is strictly less than `projected_col_count` (guaranteeing >= 1 deferred
-//     late column).
+//     (`< projected_col_count`).
+//   - For `ROW_ROCKSDB`, requires `distinct_cols < projected_col_count` so
+//     two-stage late materialization has >= 1 deferred late column.
+//   - For `COLUMNAR_PAX`, relaxes that guard so single-column and zero-column
+//     analytical queries (`SELECT a FROM t WHERE a = 5`, `SELECT COUNT(*) FROM
+//     t WHERE a = 5`) still fuse pushable predicates for RowGroup ZoneMap and
+//     4K Mini-Block Late Materialization pruning.
 [[nodiscard]] bool IsFilterSafeForSeqScanFusion(const PhysicalExpr& pred,
-                                                size_t projected_col_count) {
-  if (projected_col_count == 0) {
+                                                size_t projected_col_count,
+                                                StorageFormat scan_format) {
+  if (projected_col_count == 0 && scan_format != StorageFormat::COLUMNAR_PAX) {
     return false;
   }
 
@@ -76,6 +81,9 @@ namespace {
     }
   });
 
+  if (scan_format == StorageFormat::COLUMNAR_PAX) {
+    return safe;
+  }
   return safe && distinct_cols < projected_col_count;
 }
 
@@ -92,7 +100,8 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           scan.table, scan.projected_col_indices, ctx.txn, scan.rf_probes,
           ctx.exec_ctx, ctx.telemetry, &node, /*pushed_filter=*/nullptr,
           /*filter_plan_node=*/nullptr, scan.preserve_order,
-          scan.max_batch_rows);
+          scan.max_batch_rows, /*read_opts_override=*/std::nullopt,
+          scan.scan_format);
       out.source_plan = &node;
       return out;
     }
@@ -194,13 +203,16 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
         const auto& scan =
             static_cast<const PhysicalSeqScanNode&>(*filter.children[0]);
         if (IsFilterSafeForSeqScanFusion(*filter.predicate,
-                                         scan.projected_col_indices.size())) {
+                                         scan.projected_col_indices.size(),
+                                         scan.scan_format)) {
           LoweredChain out;
           AddRfProbeDeps(scan.rf_probes, ctx.dag, &out.direct_deps);
           out.source = std::make_unique<PhysicalSeqScan>(
               scan.table, scan.projected_col_indices, ctx.txn, scan.rf_probes,
               ctx.exec_ctx, ctx.telemetry, filter.children[0].get(),
-              filter.predicate->Clone(), &node, scan.preserve_order);
+              filter.predicate->Clone(), &node, scan.preserve_order,
+              scan.max_batch_rows, /*read_opts_override=*/std::nullopt,
+              scan.scan_format);
           out.source_plan = nullptr;
           return out;
         }

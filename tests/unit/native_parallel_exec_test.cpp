@@ -1766,7 +1766,8 @@ TEST(NativeParallelExecTest,
                                  &small_node);
       auto gs_res = small_scan.CreateGlobalState(4);
       ASSERT_TRUE(gs_res.ok()) << gs_res.status().message();
-      EXPECT_FALSE(gs_res.value()->use_range_morsels);
+      ASSERT_NE(gs_res.value()->row_store_session, nullptr);
+      EXPECT_FALSE(gs_res.value()->row_store_session->UsingRangeMorsels());
       gs_res.value()->Close();
     }
 
@@ -1784,8 +1785,9 @@ TEST(NativeParallelExecTest,
       auto gs_res = large_scan.CreateGlobalState(4);
       ASSERT_TRUE(gs_res.ok()) << gs_res.status().message();
       auto gs = gs_res.value();
-      ASSERT_TRUE(gs->use_range_morsels);
-      EXPECT_GE(gs->range_queue.PendingSize(), 4u);
+      ASSERT_NE(gs->row_store_session, nullptr);
+      ASSERT_TRUE(gs->row_store_session->UsingRangeMorsels());
+      EXPECT_GE(gs->row_store_session->PendingRangeCount(), 4u);
 
       std::mutex out_mu;
       std::vector<std::pair<int32_t, int32_t>> all_rows;
