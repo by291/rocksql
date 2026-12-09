@@ -265,8 +265,12 @@ void AppendHistoricalRenamedTableMdl(const CatalogView& cat_view,
     }
 
     const TableCatalogEntry& latest_tbl = *latest_tbl_res.value();
-    if (latest_tbl.schema_name != vis_schema ||
-        latest_tbl.table_name != t.name) {
+    const bool schema_changed = (latest_tbl.schema_name != vis_schema);
+    const bool name_changed = (latest_tbl.table_name != t.name);
+    if (schema_changed || name_changed) {
+      // Do not touch `t` or `vis_schema` after mutating `targets`, because
+      // `push_back` can reallocate the vector and invalidate references/views
+      // into its elements.
       targets->push_back(MdlLockTarget{
           LockResourceKind::RELATION,
           latest_tbl.schema_name,
@@ -274,7 +278,7 @@ void AppendHistoricalRenamedTableMdl(const CatalogView& cat_view,
           RowLockMode::ACCESS_SHARE,
           MdlObjectDomain::TABLE,
       });
-      if (latest_tbl.schema_name != vis_schema &&
+      if (schema_changed &&
           latest_tbl.schema_name != Catalog::kPgCatalogSchema) {
         targets->push_back(MdlLockTarget{
             LockResourceKind::OBJECT,
