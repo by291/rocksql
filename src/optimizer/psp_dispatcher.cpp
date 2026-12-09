@@ -41,16 +41,47 @@ bool IsSupportedPspOp(BinaryOp op) noexcept {
          op == BinaryOp::GT || op == BinaryOp::GTE;
 }
 
-bool IsLeadingIndexedColumn(const TableCatalogEntry& table, uint32_t col_idx,
-                            uint64_t snapshot_read_ts) noexcept {
-  if (!table.has_hidden_rowid && !table.pk_col_indices.empty() &&
-      table.pk_col_indices[0] == col_idx) {
+// Returns true iff `col_idx` is the leading key column (`pos == 0`) OR a
+// trailing key column (`pos > 0`) of the primary key or an MVCC-visible
+// secondary index whose entire preceding prefix `0 .. pos - 1` has equality
+// predicates in the same conjunction (`eq_cols`).
+bool IsIndexedColumnWithBoundPrefix(
+    const TableCatalogEntry& table, uint32_t col_idx, uint64_t snapshot_read_ts,
+    const ankerl::unordered_dense::set<uint32_t>* eq_cols) noexcept {
+  auto prefix_all_eq = [&](auto get_col, size_t pos) noexcept -> bool {
+    if (pos == 0) {
+      return true;
+    }
+    if (eq_cols == nullptr) {
+      return false;
+    }
+    for (size_t p = 0; p < pos; ++p) {
+      if (!eq_cols->contains(get_col(p))) {
+        return false;
+      }
+    }
     return true;
+  };
+
+  if (!table.has_hidden_rowid && !table.pk_col_indices.empty()) {
+    for (size_t pos = 0; pos < table.pk_col_indices.size(); ++pos) {
+      if (table.pk_col_indices[pos] == col_idx &&
+          prefix_all_eq([&](size_t p) { return table.pk_col_indices[p]; },
+                        pos)) {
+        return true;
+      }
+    }
   }
   for (const IndexCatalogEntry& idx : table.indexes) {
-    if (idx.created_commit_ts <= snapshot_read_ts && !idx.key_columns.empty() &&
-        idx.key_columns[0].col_idx == col_idx) {
-      return true;
+    if (idx.created_commit_ts > snapshot_read_ts || idx.key_columns.empty()) {
+      continue;
+    }
+    for (size_t pos = 0; pos < idx.key_columns.size(); ++pos) {
+      if (idx.key_columns[pos].col_idx == col_idx &&
+          prefix_all_eq(
+              [&](size_t p) { return idx.key_columns[p].col_idx; }, pos)) {
+        return true;
+      }
     }
   }
   return false;
@@ -101,6 +132,7 @@ struct RawCandidate {
   LogicalType cmp_type{TypeId::INVALID};
   uint32_t param_idx = 0;
   BinaryOp op = BinaryOp::EQ;
+  PspSpecKind kind = PspSpecKind::SINGLE;
   bool is_leading_pk = false;
 };
 
@@ -172,91 +204,109 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
   // NOT / CASE boundaries).
   ScanExprForNestedSubqueries(expr, catalog, snapshot_read_ts, out_candidates);
 
-  // Decompose top-level `AND` conjunctions so each conjunct is analyzed.
-  std::vector<const BoundExpr*> stack{expr};
-  while (!stack.empty()) {
-    const BoundExpr* cur = stack.back();
-    stack.pop_back();
-    if (cur == nullptr) {
-      continue;
-    }
-    if (cur->kind == BoundExprKind::BOOL) {
-      const auto& b = static_cast<const BoundBoolExpr&>(*cur);
-      if (b.op == BoolOp::AND) {
-        for (auto it = b.args.rbegin(); it != b.args.rend(); ++it) {
-          stack.push_back(it->get());
+  // 1. Decompose top-level `AND` conjunctions into a flat conjunct list.
+  std::vector<const BoundExpr*> conjuncts;
+  {
+    std::vector<const BoundExpr*> stack{expr};
+    while (!stack.empty()) {
+      const BoundExpr* cur = stack.back();
+      stack.pop_back();
+      if (cur == nullptr) {
+        continue;
+      }
+      if (cur->kind == BoundExprKind::BOOL) {
+        const auto& b = static_cast<const BoundBoolExpr&>(*cur);
+        if (b.op == BoolOp::AND) {
+          for (auto it = b.args.rbegin(); it != b.args.rend(); ++it) {
+            stack.push_back(it->get());
+          }
+          continue;
         }
       }
-      continue;
+      conjuncts.push_back(cur);
     }
-    if (cur->kind != BoundExprKind::BINARY) {
-      continue;
+  }
+
+  // 2. Collect all equality-bound base columns per `table_index` in this
+  //    conjunction (without type-changing casts on the column) so trailing
+  //    composite index columns `idx.key_columns[pos]` qualify whenever prefix
+  //    columns `0 .. pos - 1` have equality predicates.
+  ankerl::unordered_dense::map<uint64_t,
+                               ankerl::unordered_dense::set<uint32_t>>
+      eq_cols_by_table;
+  auto record_eq_col = [&](const BoundExpr* side) {
+    const BoundColumnRefExpr* ref = UnwrapCastColumnRef(side);
+    if (ref == nullptr || !ref->binding.IsValid()) {
+      return;
     }
-
-    const auto& bin = static_cast<const BoundBinaryExpr&>(*cur);
-    if (!IsSupportedPspOp(bin.op) || bin.left == nullptr ||
-        bin.right == nullptr) {
-      continue;
+    auto tbl_it = scope.base_tables.find(ref->binding.table_index);
+    if (tbl_it == scope.base_tables.end() || tbl_it->second == nullptr) {
+      return;
     }
-
-    const BoundColumnRefExpr* col_ref = nullptr;
-    const BoundParamExpr* param_expr = nullptr;
-    const BoundExpr* col_side = nullptr;
-    BinaryOp norm_op = bin.op;
-    LogicalType cmp_type{TypeId::INVALID};
-
-    if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
-        (param_expr = UnwrapCastParamExpr(bin.right.get())) != nullptr) {
-      col_side = bin.left.get();
-      cmp_type = bin.right->return_type;
-    } else if ((param_expr = UnwrapCastParamExpr(bin.left.get())) != nullptr &&
-               (col_ref = UnwrapCastColumnRef(bin.right.get())) != nullptr) {
-      col_side = bin.right.get();
-      norm_op = FlipComparisonOp(bin.op);
-      cmp_type = bin.left->return_type;
-    } else {
-      continue;
+    const TableCatalogEntry& tbl = *tbl_it->second;
+    const uint32_t col_idx = ref->binding.column_index;
+    if (col_idx >= tbl.columns.size() ||
+        side->return_type != tbl.columns[col_idx].type) {
+      return;
     }
+    eq_cols_by_table[ref->binding.table_index].insert(col_idx);
+  };
 
-    if (param_expr->param_idx < 1 || !col_ref->binding.IsValid()) {
-      continue;
+  for (const BoundExpr* cur : conjuncts) {
+    if (cur->kind == BoundExprKind::BINARY) {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*cur);
+      if (bin.op == BinaryOp::EQ) {
+        record_eq_col(bin.left.get());
+        record_eq_col(bin.right.get());
+      }
+    }
+  }
+
+  // Helper validating table stats, MCV/histogram sensitivity, and index/join
+  // plan impact before appending a `RawCandidate`.
+  auto try_emit_candidate = [&](const BoundColumnRefExpr* col_ref,
+                                const BoundExpr* col_side,
+                                uint32_t param_idx, BinaryOp norm_op,
+                                LogicalType cmp_type, PspSpecKind cand_kind) {
+    if (col_ref == nullptr || param_idx < 1 || !col_ref->binding.IsValid()) {
+      return;
     }
     auto tbl_it = scope.base_tables.find(col_ref->binding.table_index);
     if (tbl_it == scope.base_tables.end() || tbl_it->second == nullptr) {
-      continue;
+      return;
     }
 
     const TableCatalogEntry& table = *tbl_it->second;
     const uint32_t col_idx = col_ref->binding.column_index;
     if (col_idx >= table.columns.size()) {
-      continue;
+      return;
     }
 
     const LiveTableStatsView live = catalog.GetLiveTableStats(table.table_id);
     if (!live.base || std::max(live.base->row_count, live.EffectiveRowCount()) <
                           PspStatementProfile::kMinTableRows) {
-      continue;
+      return;
     }
     const ColumnDef& col_def = table.columns[col_idx];
     const ColumnStats* cs = FindColumnStats(*live.base, col_def.col_id);
-    if (cs == nullptr) {
-      continue;
-    }
-
-    if (!ColumnPassesSkewOrRangeCriterion(*cs, norm_op)) {
-      continue;
+    if (cs == nullptr || !ColumnPassesSkewOrRangeCriterion(*cs, norm_op)) {
+      return;
     }
 
     // A type-changing cast on the column (e.g. `int_col::TEXT = $1`) disables
     // B-tree index usage and cannot be coerced reliably for index selection.
     const bool col_had_type_cast =
         (col_side != nullptr && col_side->return_type != col_def.type);
+    const auto eq_it = eq_cols_by_table.find(col_ref->binding.table_index);
+    const ankerl::unordered_dense::set<uint32_t>* eq_cols =
+        (eq_it != eq_cols_by_table.end()) ? &eq_it->second : nullptr;
     const bool has_plan_impact =
         (!col_had_type_cast &&
-         IsLeadingIndexedColumn(table, col_idx, snapshot_read_ts)) ||
+         IsIndexedColumnWithBoundPrefix(table, col_idx, snapshot_read_ts,
+                                        eq_cols)) ||
         scope.base_table_count >= 2;
     if (!has_plan_impact) {
-      continue;
+      return;
     }
 
     RawCandidate cand;
@@ -266,12 +316,190 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
     cand.col_type = col_def.type;
     cand.cmp_type =
         (cmp_type.id != TypeId::INVALID) ? cmp_type : col_def.type;
-    cand.param_idx = param_expr->param_idx;
+    cand.param_idx = param_idx;
     cand.op = norm_op;
+    cand.kind = cand_kind;
     cand.is_leading_pk =
         (!table.has_hidden_rowid && !table.pk_col_indices.empty() &&
          table.pk_col_indices[0] == col_idx);
     out_candidates->push_back(std::move(cand));
+  };
+
+  // 3. Inspect each conjunct for binary `col <op> $p`, `IN ($1, ...)` OR-list
+  //    equalities, and `col = ANY($1)` / `col = ANY(ARRAY[$1, ...])` predicates.
+  for (const BoundExpr* cur : conjuncts) {
+    if (cur->kind == BoundExprKind::BINARY) {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*cur);
+      if (!IsSupportedPspOp(bin.op) || bin.left == nullptr ||
+          bin.right == nullptr) {
+        continue;
+      }
+
+      const BoundColumnRefExpr* col_ref = nullptr;
+      const BoundParamExpr* param_expr = nullptr;
+      const BoundExpr* col_side = nullptr;
+      BinaryOp norm_op = bin.op;
+      LogicalType cmp_type{TypeId::INVALID};
+
+      if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
+          (param_expr = UnwrapCastParamExpr(bin.right.get())) != nullptr) {
+        col_side = bin.left.get();
+        cmp_type = bin.right->return_type;
+      } else if ((param_expr = UnwrapCastParamExpr(bin.left.get())) !=
+                     nullptr &&
+                 (col_ref = UnwrapCastColumnRef(bin.right.get())) != nullptr) {
+        col_side = bin.right.get();
+        norm_op = FlipComparisonOp(bin.op);
+        cmp_type = bin.left->return_type;
+      } else {
+        continue;
+      }
+
+      try_emit_candidate(col_ref, col_side, param_expr->param_idx, norm_op,
+                         cmp_type, PspSpecKind::SINGLE);
+      continue;
+    }
+
+    // Parameterized `col IN ($1, $2, ...)` lowers in Parser/Binder to a
+    // `BoundBoolExpr(BoolOp::OR)` whose branches are all `col = <param|const>`
+    // on the exact same base column.
+    if (cur->kind == BoundExprKind::BOOL) {
+      const auto& b = static_cast<const BoundBoolExpr&>(*cur);
+      if (b.op != BoolOp::OR || b.args.empty()) {
+        continue;
+      }
+
+      std::optional<ColumnBinding> shared_binding;
+      const BoundColumnRefExpr* shared_col_ref = nullptr;
+      const BoundExpr* shared_col_side = nullptr;
+      bool valid_in_list = true;
+      std::vector<std::pair<uint32_t, LogicalType>> in_params;
+
+      for (const auto& branch_ptr : b.args) {
+        if (branch_ptr == nullptr ||
+            branch_ptr->kind != BoundExprKind::BINARY) {
+          valid_in_list = false;
+          break;
+        }
+        const auto& bin = static_cast<const BoundBinaryExpr&>(*branch_ptr);
+        if (bin.op != BinaryOp::EQ || bin.left == nullptr ||
+            bin.right == nullptr) {
+          valid_in_list = false;
+          break;
+        }
+
+        const BoundColumnRefExpr* col_ref = nullptr;
+        const BoundExpr* col_side = nullptr;
+        const BoundExpr* val_side = nullptr;
+        if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr) {
+          col_side = bin.left.get();
+          val_side = bin.right.get();
+        } else if ((col_ref = UnwrapCastColumnRef(bin.right.get())) !=
+                   nullptr) {
+          col_side = bin.right.get();
+          val_side = bin.left.get();
+        } else {
+          valid_in_list = false;
+          break;
+        }
+
+        if (!col_ref->binding.IsValid()) {
+          valid_in_list = false;
+          break;
+        }
+        if (!shared_binding.has_value()) {
+          shared_binding = col_ref->binding;
+          shared_col_ref = col_ref;
+          shared_col_side = col_side;
+        } else if (*shared_binding != col_ref->binding ||
+                   shared_col_side->return_type != col_side->return_type) {
+          valid_in_list = false;
+          break;
+        }
+
+        if (const BoundParamExpr* p = UnwrapCastParamExpr(val_side)) {
+          in_params.emplace_back(p->param_idx, val_side->return_type);
+        } else if (val_side->kind == BoundExprKind::CONSTANT ||
+                   (val_side->kind == BoundExprKind::CAST &&
+                    static_cast<const BoundCastExpr*>(val_side)->arg !=
+                        nullptr &&
+                    static_cast<const BoundCastExpr*>(val_side)->arg->kind ==
+                        BoundExprKind::CONSTANT)) {
+          // Mixed literal + parameter `IN ($1, 'RARE_2')` is valid; only the
+          // parameterized entries need PSP tracking.
+        } else {
+          valid_in_list = false;
+          break;
+        }
+      }
+
+      if (valid_in_list && shared_col_ref != nullptr) {
+        for (const auto& [p_idx, cmp_t] : in_params) {
+          try_emit_candidate(shared_col_ref, shared_col_side, p_idx,
+                             BinaryOp::EQ, cmp_t, PspSpecKind::SINGLE);
+        }
+      }
+      continue;
+    }
+
+    // Parameterized `col = ANY($1)` (array param) and `col = ANY(ARRAY[$1,
+    // ...])` lower in Parser/Binder to `__array_op_any('=', col, rhs)`.
+    if (cur->kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(*cur);
+      if (sf.func == nullptr || sf.func->name != "__array_op_any" ||
+          sf.args.size() != 3 || sf.args[0] == nullptr ||
+          sf.args[1] == nullptr || sf.args[2] == nullptr) {
+        continue;
+      }
+      if (sf.args[0]->kind != BoundExprKind::CONSTANT) {
+        continue;
+      }
+      const Value& op_val =
+          static_cast<const BoundConstantExpr&>(*sf.args[0]).value;
+      if (op_val.IsNull() || op_val.Type().id != TypeId::TEXT ||
+          op_val.GetText() != "=") {
+        continue;
+      }
+
+      const BoundColumnRefExpr* col_ref = UnwrapCastColumnRef(sf.args[1].get());
+      if (col_ref == nullptr) {
+        continue;
+      }
+      const BoundExpr* col_side = sf.args[1].get();
+      const BoundExpr* rhs = sf.args[2].get();
+
+      // Case A: `col = ANY($1)` where `$1` is an `ARRAY` parameter.
+      if (const BoundParamExpr* arr_param = UnwrapCastParamExpr(rhs)) {
+        LogicalType elem_type = col_side->return_type;
+        if (rhs->return_type.id == TypeId::ARRAY) {
+          elem_type = rhs->return_type.ArrayElemType();
+        }
+        try_emit_candidate(col_ref, col_side, arr_param->param_idx,
+                           BinaryOp::EQ, elem_type, PspSpecKind::ANY_ARRAY);
+        continue;
+      }
+
+      // Case B: `col = ANY(ARRAY[$1, $2, ...])` (`__make_array`).
+      const BoundExpr* unwrapped_rhs = rhs;
+      while (unwrapped_rhs != nullptr &&
+             unwrapped_rhs->kind == BoundExprKind::CAST) {
+        unwrapped_rhs =
+            static_cast<const BoundCastExpr*>(unwrapped_rhs)->arg.get();
+      }
+      if (unwrapped_rhs != nullptr &&
+          unwrapped_rhs->kind == BoundExprKind::SCALAR_FUNC) {
+        const auto& arr_ctor =
+            static_cast<const BoundScalarFuncExpr&>(*unwrapped_rhs);
+        if (arr_ctor.func != nullptr && arr_ctor.func->name == "__make_array") {
+          for (const auto& elem_ptr : arr_ctor.args) {
+            if (const BoundParamExpr* p = UnwrapCastParamExpr(elem_ptr.get())) {
+              try_emit_candidate(col_ref, col_side, p->param_idx, BinaryOp::EQ,
+                                 elem_ptr->return_type, PspSpecKind::SINGLE);
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -521,7 +749,7 @@ PspStatementProfile AnalyzePspSensitivity(const BoundStatement& stmt,
     }
     if (!consumed[i]) {
       PspTrackedSpec sp;
-      sp.kind = PspSpecKind::SINGLE;
+      sp.kind = a.kind;
       sp.table_id = a.table_id;
       sp.col_id = a.col_id;
       sp.col_type = a.col_type;
@@ -600,6 +828,54 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
           const double sel = CostModel::EstimateColumnParamSelectivity(
               *cs, sp.col_type, sp.op, *val_opt, table_rows, &live_ctx);
           bucket = SelectivityToBucket(sel);
+        }
+      } else if (sp.kind == PspSpecKind::ANY_ARRAY) {
+        if (sp.param_idx < 1 || sp.param_idx > bound_params.size()) {
+          bucket = PspSelectivityBucket::NULL_VAL;
+        } else {
+          const Value& raw = bound_params[sp.param_idx - 1];
+          if (raw.IsNull() || raw.Type().id != TypeId::ARRAY) {
+            bucket = PspSelectivityBucket::NULL_VAL;
+          } else {
+            const std::vector<Value>& elems = raw.GetArray();
+            if (elems.empty()) {
+              bucket = PspSelectivityBucket::LOW;
+            } else {
+              double prob_none = 1.0;
+              bool any_non_null = false;
+              for (const Value& elem : elems) {
+                if (elem.IsNull()) {
+                  continue;
+                }
+                std::optional<Value> cast_elem;
+                if (sp.cmp_type.id == TypeId::INVALID ||
+                    elem.Type() == sp.cmp_type) {
+                  cast_elem = elem;
+                } else {
+                  auto cr = elem.CastTo(sp.cmp_type);
+                  if (cr.ok() && !cr.value().IsNull()) {
+                    cast_elem = std::move(cr).value();
+                  }
+                }
+                if (!cast_elem.has_value()) {
+                  continue;
+                }
+                any_non_null = true;
+                const double elem_sel = std::clamp(
+                    CostModel::EstimateColumnParamSelectivity(
+                        *cs, sp.col_type, BinaryOp::EQ, *cast_elem, table_rows,
+                        &live_ctx),
+                    0.0, 1.0);
+                prob_none *= (1.0 - elem_sel);
+              }
+              if (!any_non_null) {
+                bucket = PspSelectivityBucket::NULL_VAL;
+              } else {
+                bucket = SelectivityToBucket(
+                    std::clamp(1.0 - prob_none, 0.0, 1.0));
+              }
+            }
+          }
         }
       } else {
         auto lo_opt = ReadAndCastParam(bound_params, sp.param_idx, sp.cmp_type);

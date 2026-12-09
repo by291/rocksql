@@ -41,6 +41,10 @@ class Value;
 struct CteLogicalPropertiesMap;
 struct PhysicalCteStatsMap;
 
+namespace planner_detail {
+struct SubqueryCompileMemo;
+}  // namespace planner_detail
+
 // Valid GUC bounds for floating-point cost weights (`seq_page_cost`,
 // `random_page_cost`): finite values in `[0.0, 1.0e9]`.
 inline constexpr double kMaxCostParamValue = 1.0e9;
@@ -183,6 +187,8 @@ struct OptimizerStats {
   uint32_t partitioned_topn_rewrites = 0;
   uint32_t cte_inlined_count = 0;
   uint32_t multi_index_scans_selected = 0;
+  uint32_t subquery_memo_hits = 0;
+  uint32_t subquery_memo_misses = 0;
 };
 
 // Authoritative context passed to optimizer passes, `CostModel`, and physical
@@ -210,6 +216,11 @@ struct OptimizerContext {
   // Optional non-owning sample bound parameters for PSP variant compilation
   // (strictly outside `OptimizerConfig` so GUC cache-key equality is unchanged).
   const std::vector<Value>* psp_sample_params = nullptr;
+
+  // Optional non-owning per-compile subquery physical-plan memoization table
+  // keyed by `(orig_subquery, outer_slot_fingerprint)` so competing optimizer
+  // candidates reuse identical compiled expression subplans in O(1).
+  planner_detail::SubqueryCompileMemo* subquery_memo = nullptr;
 };
 
 [[nodiscard]] inline constexpr SelectivityConfig SelectivityConfigFrom(

@@ -9,6 +9,7 @@
 
 #include "optimizer/physical_expr_lowering.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -89,6 +90,86 @@ Status StampClonedSubqueryOuterSlots(
         });
       });
 
+  return err;
+}
+
+// Read-only pre-pass collecting every outer column reference's resolved
+// `((table_index << 32) | col_idx, physical_slot)` binding across `input_slots`
+// (`outer_depth == cur_depth`) and `outer_slot_stack` (`outer_depth ==
+// cur_depth + k + 1`) BEFORE allocating any temporary `cloned_sub`.
+Status CollectSubqueryOuterSlotFingerprint(
+    const BoundSelect& sel, uint32_t base_depth,
+    const planner_detail::SlotMap& input_slots,
+    const std::vector<const planner_detail::SlotMap*>& outer_slot_stack,
+    std::vector<std::pair<uint64_t, uint32_t>>* out_fingerprint) {
+  Status err = Status::Ok();
+  VisitBoundSelectAtDepth(
+      sel, base_depth,
+      [&input_slots, &outer_slot_stack, out_fingerprint,
+       &err](const BoundExpr& expr, uint32_t cur_depth) -> bool {
+        if (!err.ok()) {
+          return false;
+        }
+        VisitBoundExpr(expr, [&](const BoundExpr& node) -> bool {
+          if (!err.ok()) {
+            return false;
+          }
+          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
+            const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
+            if (oref.outer_depth < cur_depth) {
+              return true;
+            }
+            const planner_detail::SlotMap* frame = nullptr;
+            if (oref.outer_depth == cur_depth) {
+              frame = &input_slots;
+            } else {
+              const size_t k =
+                  static_cast<size_t>(oref.outer_depth - cur_depth - 1);
+              if (k < outer_slot_stack.size()) {
+                frame = outer_slot_stack[outer_slot_stack.size() - 1 - k];
+              }
+            }
+            if (frame == nullptr) {
+              return true;
+            }
+            if (!oref.binding.IsValid()) {
+              err = Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "LowerBoundExprToPhysical: BoundOuterColRefExpr missing "
+                  "ColumnBinding for '" +
+                      oref.col_name + "'");
+              return false;
+            }
+            const auto it = frame->find(oref.binding);
+            if (it == frame->end()) {
+              err = Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "LowerBoundExprToPhysical: unresolved outer ColumnBinding (" +
+                      std::to_string(oref.binding.table_index) + ", " +
+                      std::to_string(oref.binding.column_index) + ") for '" +
+                      oref.col_name + "'");
+              return false;
+            }
+            const uint64_t packed_binding =
+                (static_cast<uint64_t>(oref.binding.table_index) << 32) |
+                static_cast<uint64_t>(oref.binding.column_index);
+            out_fingerprint->emplace_back(packed_binding, it->second);
+          } else if (node.kind == BoundExprKind::SUBQUERY) {
+            const auto& nested = static_cast<const BoundSubqueryExpr&>(node);
+            if (nested.subquery != nullptr) {
+              Status nested_st = CollectSubqueryOuterSlotFingerprint(
+                  *nested.subquery, cur_depth + 1, input_slots,
+                  outer_slot_stack, out_fingerprint);
+              if (!nested_st.ok()) {
+                err = std::move(nested_st);
+                return false;
+              }
+            }
+          }
+          return true;
+        });
+        return err.ok();
+      });
   return err;
 }
 
@@ -332,6 +413,47 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
         return test_res.status();
       }
 
+      // Per-compile subquery compilation memoization strictly BEFORE allocating
+      // temporary `cloned_sub`: keyed by `(orig_subquery,
+      // outer_slot_fingerprint)` where `outer_slot_fingerprint` is empty for
+      // uncorrelated subqueries and holds sorted unique resolved outer slot
+      // bindings for correlated subqueries.
+      planner_detail::SubqueryCompileMemo* memo = lctx->opt_ctx.subquery_memo;
+      planner_detail::SubqueryMemoKey memo_key;
+      if (memo != nullptr) {
+        memo_key.orig_subquery = sub.subquery.get();
+        if (sub.is_correlated) {
+          Status fp_st = CollectSubqueryOuterSlotFingerprint(
+              *sub.subquery, /*base_depth=*/1, *input_slots,
+              lctx->outer_slot_stack, &memo_key.outer_slot_fingerprint);
+          if (!fp_st.ok()) {
+            return fp_st;
+          }
+          std::sort(memo_key.outer_slot_fingerprint.begin(),
+                    memo_key.outer_slot_fingerprint.end());
+          memo_key.outer_slot_fingerprint.erase(
+              std::unique(memo_key.outer_slot_fingerprint.begin(),
+                          memo_key.outer_slot_fingerprint.end()),
+              memo_key.outer_slot_fingerprint.end());
+        }
+
+        if (const auto hit = memo->cache.find(memo_key);
+            hit != memo->cache.end()) {
+          ++memo->hits;
+          if (lctx->opt_ctx.stats != nullptr) {
+            ++lctx->opt_ctx.stats->subquery_memo_hits;
+          }
+          const uint64_t phys_subquery_id = AllocatePhysicalSubqueryId();
+          return std::make_unique<PhysicalSubqueryExpr>(
+              sub.sub_kind, sub.return_type, std::move(test_res).value(),
+              sub.is_correlated, phys_subquery_id, hit->second, sub.compare_op);
+        }
+        ++memo->misses;
+        if (lctx->opt_ctx.stats != nullptr) {
+          ++lctx->opt_ctx.stats->subquery_memo_misses;
+        }
+      }
+
       // For correlated subqueries, deep-clone `sub.subquery` locally before
       // pre-stamping correlated outer slot indices so competing physical join
       // orientations lowering the same `const LogicalPlanNode` never overwrite
@@ -366,12 +488,18 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
         return compiled_res.status();
       }
 
+      std::shared_ptr<const PhysicalPlanNode> compiled_plan =
+          std::move(compiled_res).value();
+      if (memo != nullptr) {
+        memo->cache.emplace(std::move(memo_key), compiled_plan);
+      }
+
       // Allocate a fresh `subquery_id` for each newly compiled physical
       // subplan so every distinct `compiled_plan` owns an isolated cache slot.
       const uint64_t phys_subquery_id = AllocatePhysicalSubqueryId();
       return std::make_unique<PhysicalSubqueryExpr>(
           sub.sub_kind, sub.return_type, std::move(test_res).value(),
-          sub.is_correlated, phys_subquery_id, std::move(compiled_res).value(),
+          sub.is_correlated, phys_subquery_id, std::move(compiled_plan),
           sub.compare_op);
     }
 

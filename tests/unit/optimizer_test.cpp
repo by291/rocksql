@@ -20,9 +20,12 @@
 #include <vector>
 
 #include "binder/binder.hpp"
+#include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/logical_properties.hpp"
+#include "optimizer/physical_expr_lowering.hpp"
+#include "optimizer/physical_lowering_helpers.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
@@ -996,6 +999,154 @@ TEST(OptimizerTest, DphypIndexScanParallelEligibilityAndPartitionedTopNCost) {
   ASSERT_EQ(qr1.rows.size(), 1u);
   EXPECT_EQ(qr4.rows[0][0].GetInt8(), 10000);
   EXPECT_EQ(qr4.rows[0][0].GetInt8(), qr1.rows[0][0].GetInt8());
+
+  sess.reset();
+  db.reset();
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(OptimizerTest, BoundSubqueryExprCompilationMemoizationHitsAndMisses) {
+  auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_subquery_memo_test";
+  std::filesystem::remove_all(tmp);
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  auto db = Database::Open(cfg).value();
+  auto sess = std::make_unique<Session>(db.get());
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE mq_outer (id INT PRIMARY KEY, k INT, v INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE mq_inner (id INT PRIMARY KEY, k INT, w INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO mq_outer VALUES (1, 10, 5), (2, 20, 15), "
+                    "(3, 30, 25)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO mq_inner VALUES (1, 10, 100), (2, 20, 200)")
+          .ok());
+
+  auto find_subquery_expr = [](const BoundExpr* root) -> const BoundSubqueryExpr* {
+    const BoundSubqueryExpr* found = nullptr;
+    if (root == nullptr) {
+      return nullptr;
+    }
+    VisitBoundExpr(*root, [&](const BoundExpr& e) -> bool {
+      if (e.kind == BoundExprKind::SUBQUERY) {
+        found = static_cast<const BoundSubqueryExpr*>(&e);
+        return false;
+      }
+      return true;
+    });
+    return found;
+  };
+
+  // 1. Uncorrelated subquery: lowering the same `BoundSubqueryExpr` across
+  //    competing slot layouts hits memo on 2nd call and returns the exact same
+  //    `std::shared_ptr<const PhysicalPlanNode>` without re-compiling.
+  {
+    auto stmts =
+        Parser::Parse(
+            "SELECT id FROM mq_outer WHERE v > (SELECT MAX(w) FROM mq_inner)")
+            .value();
+    auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    const auto& sel = static_cast<const BoundSelect&>(*bound);
+    const BoundSubqueryExpr* sub = find_subquery_expr(sel.where_expr.get());
+    ASSERT_NE(sub, nullptr);
+    ASSERT_FALSE(sub->is_correlated);
+
+    planner_detail::SubqueryCompileMemo memo;
+    OptimizerStats stats;
+    planner_detail::LowerContext lctx;
+    lctx.opt_ctx.catalog = db->catalog()->View();
+    lctx.opt_ctx.subquery_memo = &memo;
+    lctx.opt_ctx.stats = &stats;
+
+    const ColumnBinding outer_v{sel.from_ref != nullptr
+                                    ? static_cast<const BoundBaseTableRef&>(
+                                          *sel.from_ref)
+                                          .table_index
+                                    : 1,
+                                2};
+    planner_detail::SlotMap slots_a{{outer_v, 0u}};
+    planner_detail::SlotMap slots_b{{outer_v, 7u}};
+
+    auto p1_res = LowerBoundExprToPhysical(sub, slots_a, lctx);
+    ASSERT_TRUE(p1_res.ok()) << p1_res.status().message();
+    auto p2_res = LowerBoundExprToPhysical(sub, slots_b, lctx);
+    ASSERT_TRUE(p2_res.ok()) << p2_res.status().message();
+
+    const auto& ps1 = static_cast<const PhysicalSubqueryExpr&>(*p1_res.value());
+    const auto& ps2 = static_cast<const PhysicalSubqueryExpr&>(*p2_res.value());
+    EXPECT_EQ(ps1.compiled_plan.get(), ps2.compiled_plan.get());
+    EXPECT_NE(ps1.subquery_id, ps2.subquery_id);
+    EXPECT_EQ(memo.misses, 1u);
+    EXPECT_EQ(memo.hits, 1u);
+    EXPECT_EQ(stats.subquery_memo_misses, 1u);
+    EXPECT_EQ(stats.subquery_memo_hits, 1u);
+  }
+
+  // 2. Correlated subquery:
+  //    - Identical resolved outer-slot bindings -> O(1) memo HIT (same plan ptr)
+  //    - Differing resolved outer-slot bindings -> clean MISS (distinct plan ptr
+  //      compiled with the new stamped `outer_col_idx`!).
+  {
+    auto stmts =
+        Parser::Parse(
+            "SELECT o.id FROM mq_outer o "
+            "WHERE EXISTS (SELECT 1 FROM mq_inner i WHERE i.k = o.k)")
+            .value();
+    auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    const auto& sel = static_cast<const BoundSelect&>(*bound);
+    const BoundSubqueryExpr* sub = find_subquery_expr(sel.where_expr.get());
+    ASSERT_NE(sub, nullptr);
+    ASSERT_TRUE(sub->is_correlated);
+
+    const uint64_t o_tid =
+        static_cast<const BoundBaseTableRef&>(*sel.from_ref).table_index;
+    const ColumnBinding o_k{o_tid, 1};
+    const ColumnBinding o_v{o_tid, 2};
+
+    planner_detail::SubqueryCompileMemo memo;
+    planner_detail::LowerContext lctx;
+    lctx.opt_ctx.catalog = db->catalog()->View();
+    lctx.opt_ctx.subquery_memo = &memo;
+
+    // Layout A and Layout A2 both map `o.k -> slot 1` (even though unreferenced
+    // `o.v` moves from slot 2 to slot 9): MUST HIT memo!
+    planner_detail::SlotMap slots_a{{o_k, 1u}, {o_v, 2u}};
+    planner_detail::SlotMap slots_a2{{o_k, 1u}, {o_v, 9u}};
+    // Layout B shifts referenced `o.k -> slot 4`: MUST MISS cleanly!
+    planner_detail::SlotMap slots_b{{o_k, 4u}, {o_v, 2u}};
+
+    auto p1_res = LowerBoundExprToPhysical(sub, slots_a, lctx);
+    ASSERT_TRUE(p1_res.ok()) << p1_res.status().message();
+    auto p2_res = LowerBoundExprToPhysical(sub, slots_a2, lctx);
+    ASSERT_TRUE(p2_res.ok()) << p2_res.status().message();
+    auto p3_res = LowerBoundExprToPhysical(sub, slots_b, lctx);
+    ASSERT_TRUE(p3_res.ok()) << p3_res.status().message();
+
+    const auto& ps1 = static_cast<const PhysicalSubqueryExpr&>(*p1_res.value());
+    const auto& ps2 = static_cast<const PhysicalSubqueryExpr&>(*p2_res.value());
+    const auto& ps3 = static_cast<const PhysicalSubqueryExpr&>(*p3_res.value());
+
+    EXPECT_EQ(ps1.compiled_plan.get(), ps2.compiled_plan.get());
+    EXPECT_NE(ps1.compiled_plan.get(), ps3.compiled_plan.get());
+    EXPECT_EQ(memo.misses, 2u);
+    EXPECT_EQ(memo.hits, 1u);
+
+    // Verify end-to-end SQL execution returns exact rows (`id = 1, 2`).
+    auto qr = sess->Execute(
+                      "SELECT o.id FROM mq_outer o "
+                      "WHERE EXISTS (SELECT 1 FROM mq_inner i WHERE i.k = o.k) "
+                      "ORDER BY o.id")
+                  .value()[0];
+    ASSERT_EQ(qr.rows.size(), 2u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(qr.rows[1][0].GetInt4(), 2);
+  }
 
   sess.reset();
   db.reset();

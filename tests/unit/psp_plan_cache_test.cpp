@@ -809,5 +809,204 @@ TEST(PspPlanCacheTest, ClassifyPspBucketForwardsLiveOverlayOnPostAnalyzeRange) {
   }
 }
 
+TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
+  auto db = OpenFreshDb("rocksql_psp_in_any_composite");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE tickets ("
+         "  id INT PRIMARY KEY,"
+         "  tenant TEXT NOT NULL,"
+         "  region TEXT NOT NULL,"
+         "  status TEXT NOT NULL,"
+         "  body TEXT NOT NULL"
+         ")");
+  ExecOk(sess, "CREATE INDEX idx_tickets_status ON tickets (status)");
+  ExecOk(sess,
+         "CREATE INDEX idx_tickets_comp ON tickets (tenant, region, status)");
+
+  // Table with ONLY a composite index `(tenant, region, status)` — no leading
+  // index on `status` — so composite-prefix gating is tested in isolation.
+  ExecOk(sess,
+         "CREATE TABLE comp_only ("
+         "  id INT PRIMARY KEY,"
+         "  tenant TEXT NOT NULL,"
+         "  region TEXT NOT NULL,"
+         "  status TEXT NOT NULL,"
+         "  body TEXT NOT NULL"
+         ")");
+  ExecOk(sess,
+         "CREATE INDEX idx_comp_only ON comp_only (tenant, region, status)");
+
+  // 1000 rows: 950 'ACTIVE', 50 rare ('RARE_1'..'RARE_50').
+  for (const char* tbl : {"tickets", "comp_only"}) {
+    ExecOk(sess,
+           std::string("INSERT INTO ") + tbl +
+               " SELECT g, 'T1', 'US', "
+               "   CASE WHEN g <= 950 THEN 'ACTIVE' "
+               "        ELSE 'RARE_' || (g - 950)::TEXT END, "
+               "   'body_' || g::TEXT "
+               " FROM generate_series(1, 1000) AS g");
+    ExecOk(sess, std::string("ANALYZE ") + tbl);
+  }
+
+  const uint64_t latest_ts = std::numeric_limits<uint64_t>::max();
+  const CatalogView view = db->catalog()->View();
+
+  // 1. Parameterized `IN ($1, $2)`: tracks both parameters as `SINGLE` `EQ`
+  //    specs and separates `(LOW, LOW)` vs `(LOW, HIGH)` vs `(HIGH, HIGH)`.
+  {
+    auto bound =
+        BindSql(*db, "SELECT id, body FROM tickets WHERE status IN ($1, $2)",
+                {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}});
+    ASSERT_NE(bound, nullptr);
+
+    const PspStatementProfile prof =
+        AnalyzePspSensitivity(*bound, view, latest_ts);
+    ASSERT_TRUE(prof.is_sensitive);
+    ASSERT_EQ(prof.specs.size(), 2u);
+    EXPECT_EQ(prof.specs[0].kind, PspSpecKind::SINGLE);
+    EXPECT_EQ(prof.specs[0].param_idx, 1u);
+    EXPECT_EQ(prof.specs[1].kind, PspSpecKind::SINGLE);
+    EXPECT_EQ(prof.specs[1].param_idx, 2u);
+
+    const uint32_t b_rare_rare = ClassifyPspBucket(
+        prof, {Value::MakeText("RARE_1"), Value::MakeText("RARE_2")}, view);
+    const uint32_t b_rare_hot = ClassifyPspBucket(
+        prof, {Value::MakeText("RARE_1"), Value::MakeText("ACTIVE")}, view);
+    const uint32_t b_hot_hot = ClassifyPspBucket(
+        prof, {Value::MakeText("ACTIVE"), Value::MakeText("ACTIVE")}, view);
+
+    const uint32_t low = static_cast<uint32_t>(PspSelectivityBucket::LOW);
+    const uint32_t high = static_cast<uint32_t>(PspSelectivityBucket::HIGH);
+    EXPECT_EQ(b_rare_rare, low | (low << 2u));
+    EXPECT_EQ(b_rare_hot, low | (high << 2u));
+    EXPECT_EQ(b_hot_hot, high | (high << 2u));
+  }
+
+  // 2. Mixed literal + parameter `IN ($1, 'RARE_2')`: tracks `$1`.
+  {
+    auto bound = BindSql(
+        *db, "SELECT id FROM tickets WHERE status IN ($1, 'RARE_2')",
+        {LogicalType{TypeId::TEXT}});
+    ASSERT_NE(bound, nullptr);
+
+    const PspStatementProfile prof =
+        AnalyzePspSensitivity(*bound, view, latest_ts);
+    ASSERT_TRUE(prof.is_sensitive);
+    ASSERT_EQ(prof.specs.size(), 1u);
+    EXPECT_EQ(prof.specs[0].param_idx, 1u);
+    EXPECT_EQ(ClassifyPspBucket(prof, {Value::MakeText("RARE_1")}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::LOW));
+    EXPECT_EQ(ClassifyPspBucket(prof, {Value::MakeText("ACTIVE")}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::HIGH));
+  }
+
+  // 3. `= ANY($1)` with a `TEXT[]` array parameter (`PspSpecKind::ANY_ARRAY`).
+  {
+    const LogicalType text_arr = LogicalType::Array(LogicalType{TypeId::TEXT});
+    auto bound = BindSql(*db, "SELECT id FROM tickets WHERE status = ANY($1)",
+                         {text_arr});
+    ASSERT_NE(bound, nullptr);
+
+    const PspStatementProfile prof =
+        AnalyzePspSensitivity(*bound, view, latest_ts);
+    ASSERT_TRUE(prof.is_sensitive);
+    ASSERT_EQ(prof.specs.size(), 1u);
+    EXPECT_EQ(prof.specs[0].kind, PspSpecKind::ANY_ARRAY);
+
+    const Value rare_arr = Value::MakeArray(
+        text_arr, {Value::MakeText("RARE_1"), Value::MakeText("RARE_2")});
+    const Value mixed_arr = Value::MakeArray(
+        text_arr, {Value::MakeText("RARE_1"), Value::MakeText("ACTIVE")});
+    const Value empty_arr = Value::MakeArray(text_arr, {});
+    const Value null_elem_arr =
+        Value::MakeArray(text_arr, {Value::Null(LogicalType{TypeId::TEXT})});
+
+    EXPECT_EQ(ClassifyPspBucket(prof, {rare_arr}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::LOW));
+    EXPECT_EQ(ClassifyPspBucket(prof, {mixed_arr}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::HIGH));
+    EXPECT_EQ(ClassifyPspBucket(prof, {empty_arr}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::LOW));
+    EXPECT_EQ(ClassifyPspBucket(prof, {null_elem_arr}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::NULL_VAL));
+    EXPECT_EQ(ClassifyPspBucket(prof, {Value::Null(text_arr)}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::NULL_VAL));
+  }
+
+  // 4. `= ANY(ARRAY[$1, $2])`: extracts both parameters.
+  {
+    auto bound = BindSql(
+        *db, "SELECT id FROM tickets WHERE status = ANY(ARRAY[$1, $2])",
+        {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}});
+    ASSERT_NE(bound, nullptr);
+
+    const PspStatementProfile prof =
+        AnalyzePspSensitivity(*bound, view, latest_ts);
+    ASSERT_TRUE(prof.is_sensitive);
+    ASSERT_EQ(prof.specs.size(), 2u);
+  }
+
+  // 5. Trailing composite index column `(tenant, region, status)` on
+  //    `comp_only`:
+  //    - Missing prefix (`status = $1` or `tenant = 'T1' AND status = $1`) or
+  //      non-equality prefix (`tenant > 'T0' AND region = 'US' AND status = $1`)
+  //      must NOT be marked sensitive.
+  //    - Full equality prefix (`tenant = 'T1' AND region = 'US' AND status = $1`
+  //      or `... AND status IN ($1, $2)`) MUST be marked sensitive!
+  {
+    auto b_no_prefix =
+        BindSql(*db, "SELECT id FROM comp_only WHERE status = $1",
+                {LogicalType{TypeId::TEXT}});
+    ASSERT_NE(b_no_prefix, nullptr);
+    EXPECT_FALSE(AnalyzePspSensitivity(*b_no_prefix, view, latest_ts)
+                     .is_sensitive);
+
+    auto b_partial_prefix = BindSql(
+        *db, "SELECT id FROM comp_only WHERE tenant = 'T1' AND status = $1",
+        {LogicalType{TypeId::TEXT}});
+    ASSERT_NE(b_partial_prefix, nullptr);
+    EXPECT_FALSE(AnalyzePspSensitivity(*b_partial_prefix, view, latest_ts)
+                     .is_sensitive);
+
+    auto b_range_prefix = BindSql(
+        *db,
+        "SELECT id FROM comp_only "
+        "WHERE tenant > 'T0' AND region = 'US' AND status = $1",
+        {LogicalType{TypeId::TEXT}});
+    ASSERT_NE(b_range_prefix, nullptr);
+    EXPECT_FALSE(AnalyzePspSensitivity(*b_range_prefix, view, latest_ts)
+                     .is_sensitive);
+
+    auto b_full_prefix = BindSql(
+        *db,
+        "SELECT id, body FROM comp_only "
+        "WHERE tenant = 'T1' AND region = 'US' AND status = $1",
+        {LogicalType{TypeId::TEXT}});
+    ASSERT_NE(b_full_prefix, nullptr);
+    const PspStatementProfile prof_full =
+        AnalyzePspSensitivity(*b_full_prefix, view, latest_ts);
+    ASSERT_TRUE(prof_full.is_sensitive);
+    ASSERT_EQ(prof_full.specs.size(), 1u);
+    EXPECT_EQ(ClassifyPspBucket(prof_full, {Value::MakeText("RARE_1")}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::LOW));
+    EXPECT_EQ(ClassifyPspBucket(prof_full, {Value::MakeText("ACTIVE")}, view),
+              static_cast<uint32_t>(PspSelectivityBucket::HIGH));
+
+    auto b_full_prefix_in = BindSql(
+        *db,
+        "SELECT id FROM comp_only "
+        "WHERE tenant = 'T1' AND region = 'US' AND status IN ($1, $2)",
+        {LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT}});
+    ASSERT_NE(b_full_prefix_in, nullptr);
+    const PspStatementProfile prof_in =
+        AnalyzePspSensitivity(*b_full_prefix_in, view, latest_ts);
+    ASSERT_TRUE(prof_in.is_sensitive);
+    ASSERT_EQ(prof_in.specs.size(), 2u);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

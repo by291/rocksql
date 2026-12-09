@@ -30,10 +30,12 @@ enum class PspSelectivityBucket : uint8_t {
   HIGH = 3,      // sel >= 0.15 (broad match -> SeqScan / HashJoin)
 };
 
-// Discriminator for single-predicate vs paired two-sided range PSP specs.
+// Discriminator for single-predicate, paired two-sided range, and `= ANY($p)`
+// array-parameter PSP specs.
 enum class PspSpecKind : uint8_t {
-  SINGLE = 0,      // `col <op> $p` (`EQ`, `LT`, `LTE`, `GT`, `GTE`)
+  SINGLE = 0,      // `col <op> $p` (`EQ`, `LT`, `LTE`, `GT`, `GTE`) or `IN` item
   RANGE_PAIR = 1,  // `col >/>= $p_low AND col </<= $p_high` (`BETWEEN`)
+  ANY_ARRAY = 2,   // `col = ANY($p)` where `$p` is a bound `ARRAY` parameter
 };
 
 // One sensitive parameterized predicate tracked by `PspStatementProfile`.

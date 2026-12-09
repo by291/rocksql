@@ -84,6 +84,46 @@ struct OrderProbeKeyHash {
 using FailedOrderProbeCache =
     ankerl::unordered_dense::set<OrderProbeKey, OrderProbeKeyHash>;
 
+// Per-compile memoization key for `BoundSubqueryExpr` physical compilation.
+//   - `orig_subquery` points to the immutable original `BoundSelect` inside the
+//     `LogicalPlanNode` (never to a temporary `cloned_sub`).
+//   - `outer_slot_fingerprint` is empty for uncorrelated subqueries
+//     (`!sub.is_correlated`), and holds sorted unique
+//     `((table_index << 32) | col_idx, physical_slot)` pairs for correlated
+//     subqueries so competing optimizer candidates with identical outer-slot
+//     bindings reuse the compiled physical plan in O(1), while differing outer
+//     layouts miss cleanly and compile with exact slot bindings.
+struct SubqueryMemoKey {
+  const BoundSelect* orig_subquery = nullptr;
+  std::vector<std::pair<uint64_t, uint32_t>> outer_slot_fingerprint;
+
+  bool operator==(const SubqueryMemoKey& other) const noexcept = default;
+};
+
+struct SubqueryMemoKeyHash {
+  size_t operator()(const SubqueryMemoKey& key) const noexcept {
+    size_t h = std::hash<const BoundSelect*>{}(key.orig_subquery);
+    auto mix = [&](size_t v) noexcept {
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(key.outer_slot_fingerprint.size());
+    for (const auto& [binding_key, slot] : key.outer_slot_fingerprint) {
+      mix(std::hash<uint64_t>{}(binding_key));
+      mix(std::hash<uint32_t>{}(slot));
+    }
+    return h;
+  }
+};
+
+struct SubqueryCompileMemo {
+  ankerl::unordered_dense::map<SubqueryMemoKey,
+                               std::shared_ptr<const PhysicalPlanNode>,
+                               SubqueryMemoKeyHash>
+      cache;
+  uint64_t hits = 0;
+  uint64_t misses = 0;
+};
+
 // Immutable lowering environment threaded recursively through physical
 // optimization and expression slot resolution so nested `BoundSubqueryExpr`
 // pre-planning observes the exact same `OptimizerContext` as the enclosing

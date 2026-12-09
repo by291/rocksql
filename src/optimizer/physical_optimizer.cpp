@@ -2358,6 +2358,15 @@ Result<std::unique_ptr<PhysicalPlanNode>> PhysicalOptimizer::Optimize(
   }
   (void)lower_opt_ctx.logical_props->Derive(logical);
 
+  // Scope a per-compile `SubqueryCompileMemo` when the caller did not supply
+  // one so competing physical candidates reuse compiled expression subqueries
+  // in O(1) without leaking cache entries across compiles.
+  std::optional<planner_detail::SubqueryCompileMemo> local_subquery_memo;
+  if (lower_opt_ctx.subquery_memo == nullptr) {
+    local_subquery_memo.emplace();
+    lower_opt_ctx.subquery_memo = &(*local_subquery_memo);
+  }
+
   int merge_explore_budget = 16;
   planner_detail::FailedOrderProbeCache failed_order_probes;
   planner_detail::LowerContext lctx{lower_opt_ctx, &merge_explore_budget,
