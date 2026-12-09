@@ -24,6 +24,7 @@
 #include "catalog/catalog.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/logical_properties.hpp"
+#include "optimizer/optimizer.hpp"
 #include "optimizer/physical_expr_lowering.hpp"
 #include "optimizer/physical_lowering_helpers.hpp"
 #include "optimizer/physical_optimizer_internal.hpp"
@@ -1377,5 +1378,203 @@ TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
     physical_opt_detail::AttachRuntimeFilters(root.get());
     ASSERT_EQ(outer->rf_probes.size(), 1u);
     EXPECT_TRUE(inner->rf_probes.empty());
+  }
+}
+
+TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
+  auto tmp = FreshTestDir("rocksql_dual_path_columnar_opt");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.gc_interval_ms = 0;
+  auto db = Database::Open(cfg).value();
+  auto s = db->CreateSession();
+
+  // Wide 12-column fact table with a READY columnar replica + secondary index,
+  // plus a small dimension table for join-ordering & zero-col pruning checks.
+  ASSERT_TRUE(
+      s->Execute(
+           "CREATE TABLE wide_fact ("
+           "  id INT PRIMARY KEY,"
+           "  grp INT NOT NULL,"
+           "  val INT NOT NULL,"
+           "  idx_k INT NOT NULL,"
+           "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT,"
+           "  p5 TEXT, p6 TEXT, p7 TEXT, p8 TEXT"
+           ") WITH (columnar_replica = on, columnar_row_group_rows = 1024)")
+          .ok());
+  ASSERT_TRUE(s->Execute("CREATE INDEX idx_wf_k ON wide_fact (idx_k)").ok());
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE small_dim (grp INT PRIMARY KEY, lbl TEXT)")
+          .ok());
+
+  ASSERT_TRUE(
+      s->Execute(
+           "INSERT INTO wide_fact "
+           "SELECT g, g % 10, g * 2, g, "
+           "  repeat('a', 80), repeat('b', 80), repeat('c', 80), repeat('d', 80),"
+           "  repeat('e', 80), repeat('f', 80), repeat('g', 80), repeat('h', 80) "
+           "FROM generate_series(1, 2000) g")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO small_dim SELECT g, 'd' || g::TEXT "
+                 "FROM generate_series(0, 9) g")
+          .ok());
+  ASSERT_TRUE(s->Execute("ANALYZE wide_fact").ok());
+  ASSERT_TRUE(s->Execute("ANALYZE small_dim").ok());
+
+  // 1. `DeriveSeqScanProperties`: emits PK ascending order STRICTLY for
+  //    `ROW_ROCKSDB`, and `non_null_bindings` ONLY (never PK order!) for
+  //    `COLUMNAR_PAX`.
+  {
+    auto tbl_res = db->catalog()->GetTable("public", "wide_fact");
+    ASSERT_TRUE(tbl_res.ok());
+    const auto& tbl = tbl_res.value();
+
+    std::vector<uint32_t> cols = {0u, 1u, 2u};
+    std::vector<ColumnSchema> sch = {
+        {"id", LogicalType{TypeId::INT4}},
+        {"grp", LogicalType{TypeId::INT4}},
+        {"val", LogicalType{TypeId::INT4}},
+    };
+    LogicalGet get(tbl, cols, sch, /*table_index=*/1);
+
+    const PhysicalProperties row_props =
+        DeriveSeqScanProperties(get, StorageFormat::ROW_ROCKSDB);
+    ASSERT_EQ(row_props.order.Size(), 1u);
+    EXPECT_EQ(row_props.order.keys[0].binding, (ColumnBinding{1u, 0u}));
+    EXPECT_FALSE(row_props.order.keys[0].is_desc);
+    EXPECT_TRUE(row_props.non_null_bindings.contains(ColumnBinding{1u, 0u}));
+    EXPECT_TRUE(row_props.non_null_bindings.contains(ColumnBinding{1u, 1u}));
+
+    const PhysicalProperties col_props =
+        DeriveSeqScanProperties(get, StorageFormat::COLUMNAR_PAX);
+    EXPECT_TRUE(col_props.order.Empty());
+    EXPECT_TRUE(col_props.non_null_bindings.contains(ColumnBinding{1u, 0u}));
+    EXPECT_TRUE(col_props.non_null_bindings.contains(ColumnBinding{1u, 1u}));
+  }
+
+  auto plan_sql = [&](const std::string& sql,
+                      OptimizerConfig opt_cfg = {})
+      -> std::unique_ptr<PhysicalPlanNode> {
+    auto parsed = Parser::Parse(sql);
+    EXPECT_TRUE(parsed.ok()) << sql;
+    CatalogView cat_view(db->catalog(), nullptr);
+    auto bound = Binder::Bind(*parsed.value()[0], cat_view);
+    EXPECT_TRUE(bound.ok()) << sql << " -> " << bound.status().message();
+    OptimizerContext ctx;
+    ctx.catalog = cat_view;
+    ctx.config = opt_cfg;
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(logical.ok()) << sql;
+    auto opt = Optimizer::Optimize(std::move(logical).value(), ctx);
+    EXPECT_NE(opt, nullptr) << sql;
+    auto phys = Planner::CreatePhysicalPlan(*opt, ctx);
+    EXPECT_TRUE(phys.ok()) << sql << " -> " << phys.status().message();
+    return std::move(phys).value();
+  };
+
+  // 2. Wide-table analytical scan selects `COLUMNAR_PAX` `ColumnarScan`.
+  {
+    auto phys = plan_sql("SELECT grp, SUM(val) FROM wide_fact GROUP BY grp");
+    const auto* scan = static_cast<const PhysicalSeqScanNode*>(
+        FindNodeKind(phys.get(), PhysicalPlanKind::SEQ_SCAN));
+    ASSERT_NE(scan, nullptr);
+    EXPECT_EQ(scan->scan_format, StorageFormat::COLUMNAR_PAX);
+    EXPECT_EQ(scan->projected_col_indices.size(), 2u);
+  }
+
+  // 3. Pre-DPhyp column pruning + zero-column pruned cross-join / EXISTS leaf:
+  //    join over wide table projects ONLY needed columns before DPhyp and
+  //    selects `COLUMNAR_PAX` on `wide_fact`; 0-column EXISTS/cross-join leaf
+  //    optimizes safely without crashing.
+  {
+    auto join_phys = plan_sql(
+        "SELECT d.lbl, SUM(w.val) FROM wide_fact w "
+        "JOIN small_dim d ON w.grp = d.grp GROUP BY d.lbl");
+    std::vector<const PhysicalPlanNode*> scans;
+    CollectNodesKind(join_phys.get(), PhysicalPlanKind::SEQ_SCAN, &scans);
+    bool found_col_wide = false;
+    for (const PhysicalPlanNode* n : scans) {
+      const auto* sc = static_cast<const PhysicalSeqScanNode*>(n);
+      if (sc->table != nullptr && sc->table->table_name == "wide_fact") {
+        found_col_wide = (sc->scan_format == StorageFormat::COLUMNAR_PAX &&
+                          sc->projected_col_indices.size() == 2u);
+      }
+    }
+    EXPECT_TRUE(found_col_wide) << FormatExplainTree(*join_phys);
+
+    auto exists_phys = plan_sql(
+        "SELECT d.lbl FROM small_dim d WHERE EXISTS (SELECT 1 FROM wide_fact)");
+    ASSERT_NE(exists_phys, nullptr);
+    auto cross_phys = plan_sql(
+        "SELECT d.lbl FROM small_dim d CROSS JOIN wide_fact");
+    ASSERT_NE(cross_phys, nullptr);
+  }
+
+  // 4. OLTP point lookup, selective secondary index, `ORDER BY pk LIMIT 10`,
+  //    `UPDATE`, `DELETE`, and `SELECT ... FOR UPDATE` stay strictly off
+  //    `COLUMNAR_PAX`.
+  auto assert_no_columnar_scan = [&](const std::string& sql,
+                                     OptimizerConfig opt_cfg = {}) {
+    auto phys = plan_sql(sql, opt_cfg);
+    std::vector<const PhysicalPlanNode*> scans;
+    CollectNodesKind(phys.get(), PhysicalPlanKind::SEQ_SCAN, &scans);
+    for (const PhysicalPlanNode* n : scans) {
+      const auto* sc = static_cast<const PhysicalSeqScanNode*>(n);
+      EXPECT_EQ(sc->scan_format, StorageFormat::ROW_ROCKSDB)
+          << "Unexpected ColumnarScan for: " << sql << "\n"
+          << FormatExplainTree(*phys);
+    }
+    return phys;
+  };
+
+  {
+    auto pk_phys =
+        assert_no_columnar_scan("SELECT val FROM wide_fact WHERE id = 42");
+    EXPECT_NE(FindNodeKind(pk_phys.get(), PhysicalPlanKind::INDEX_SCAN),
+              nullptr)
+        << FormatExplainTree(*pk_phys);
+  }
+  {
+    auto idx_phys =
+        assert_no_columnar_scan("SELECT val FROM wide_fact WHERE idx_k = 42");
+    EXPECT_NE(FindNodeKind(idx_phys.get(), PhysicalPlanKind::INDEX_SCAN),
+              nullptr)
+        << FormatExplainTree(*idx_phys);
+  }
+  {
+    auto ord_phys = assert_no_columnar_scan(
+        "SELECT id, val FROM wide_fact ORDER BY id LIMIT 10");
+    EXPECT_EQ(FindNodeKind(ord_phys.get(), PhysicalPlanKind::SORT), nullptr)
+        << FormatExplainTree(*ord_phys);
+    EXPECT_EQ(FindNodeKind(ord_phys.get(), PhysicalPlanKind::TOP_N), nullptr)
+        << FormatExplainTree(*ord_phys);
+  }
+
+  (void)assert_no_columnar_scan(
+      "UPDATE wide_fact SET val = val + 1 WHERE grp = 3");
+  (void)assert_no_columnar_scan("DELETE FROM wide_fact WHERE grp = 3");
+  (void)assert_no_columnar_scan(
+      "SELECT id, val FROM wide_fact WHERE grp = 3 FOR UPDATE");
+
+  // 5. `enable_columnar_scan = false` routes to RowStore `SeqScan`.
+  {
+    OptimizerConfig no_col;
+    no_col.toggles.enable_columnar_scan = false;
+    auto phys = assert_no_columnar_scan(
+        "SELECT grp, SUM(val) FROM wide_fact GROUP BY grp", no_col);
+    EXPECT_NE(FindNodeKind(phys.get(), PhysicalPlanKind::SEQ_SCAN), nullptr);
+  }
+
+  // 6. `enable_seqscan = false` penalizes BOTH `ROW_ROCKSDB` and `COLUMNAR_PAX`
+  //    so `IndexScan` wins cleanly.
+  {
+    OptimizerConfig no_seq;
+    no_seq.toggles.enable_seqscan = false;
+    auto phys = plan_sql("SELECT val FROM wide_fact WHERE idx_k > 0", no_seq);
+    EXPECT_NE(FindNodeKind(phys.get(), PhysicalPlanKind::INDEX_SCAN), nullptr)
+        << FormatExplainTree(*phys);
+    EXPECT_EQ(FindNodeKind(phys.get(), PhysicalPlanKind::SEQ_SCAN), nullptr)
+        << FormatExplainTree(*phys);
   }
 }

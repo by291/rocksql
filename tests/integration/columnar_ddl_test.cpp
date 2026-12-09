@@ -1064,3 +1064,247 @@ TEST(ColumnarDdlTest,
     EXPECT_EQ(r[2].GetText(), "ok");
   }
 }
+
+// =============================================================================
+// 7. End-to-End Live SQL Execution via `ColumnarScan`, Dual-Path Routing,
+//    `enable_columnar_scan` GUC & PlanCache Invalidation, and EXPLAIN Telemetry
+// =============================================================================
+
+TEST(ColumnarDdlTest,
+     EndToEndColumnarScanExecutionRoutingGucInvalidationAndExplainTelemetry) {
+  ScopedTempDir tmp("col_e2e_scan_routing");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  MustExec(sess.get(),
+           "CREATE TABLE ap_wide ("
+           "  id INT PRIMARY KEY,"
+           "  grp INT NOT NULL,"
+           "  val INT NOT NULL,"
+           "  idx_k INT NOT NULL,"
+           "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT,"
+           "  p5 TEXT, p6 TEXT, p7 TEXT, p8 TEXT"
+           ") WITH (columnar_replica = on, columnar_row_group_rows = 1024)");
+  MustExec(sess.get(), "CREATE INDEX idx_ap_wide_k ON ap_wide (idx_k)");
+  MustExec(sess.get(),
+           "CREATE TABLE dim_grp (grp INT PRIMARY KEY, label TEXT NOT NULL)");
+
+  // Populate 3,500 rows across 4 distinct RowGroups (`grp = (id - 1) / 1024`)
+  // so single-group predicates prune >= 2 RowGroups cleanly via ZoneMaps!
+  MustExec(sess.get(),
+           "INSERT INTO ap_wide "
+           "SELECT g, (g - 1) / 1024, g * 3, g, "
+           "  repeat('a', 100), repeat('b', 100), repeat('c', 100), "
+           "  repeat('d', 100), repeat('e', 100), repeat('f', 100), "
+           "  repeat('g', 100), repeat('h', 100) "
+           "FROM generate_series(1, 3500) g");
+  MustExec(sess.get(),
+           "INSERT INTO dim_grp VALUES (0, 'g0'), (1, 'g1'), (2, 'g2'), "
+           "(3, 'g3')");
+  MustExec(sess.get(), "ANALYZE ap_wide");
+  MustExec(sess.get(), "ANALYZE dim_grp");
+  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+
+  auto explain_text = [&](const std::string& sql) -> std::string {
+    QueryResult qr = MustExec(sess.get(), sql);
+    std::string out;
+    for (const auto& row : qr.rows) {
+      if (!out.empty()) {
+        out.push_back('\n');
+      }
+      if (!row.empty()) {
+        out.append(row[0].ToPgText());
+      }
+    }
+    return out;
+  };
+
+  auto check_col_vs_row_parity = [&](const std::string& sql) {
+    MustExec(sess.get(), "SET enable_columnar_scan = on");
+    QueryResult col_qr = MustExec(sess.get(), sql);
+    MustExec(sess.get(), "SET enable_columnar_scan = off");
+    QueryResult row_qr = MustExec(sess.get(), sql);
+    MustExec(sess.get(), "SET enable_columnar_scan = on");
+
+    ASSERT_EQ(col_qr.rows.size(), row_qr.rows.size()) << sql;
+    for (size_t i = 0; i < col_qr.rows.size(); ++i) {
+      ASSERT_EQ(col_qr.rows[i].size(), row_qr.rows[i].size()) << sql;
+      for (size_t c = 0; c < col_qr.rows[i].size(); ++c) {
+        EXPECT_EQ(col_qr.rows[i][c], row_qr.rows[i][c])
+            << sql << " row=" << i << " col=" << c;
+      }
+    }
+  };
+
+  // 1. Single-column filtered scan (`SELECT grp FROM ap_wide WHERE grp = 2`):
+  //    relaxes `IsFilterSafeForSeqScanFusion` for `COLUMNAR_PAX` so ZoneMaps
+  //    prune non-matching RowGroups!
+  {
+    check_col_vs_row_parity("SELECT grp FROM ap_wide WHERE grp = 2");
+    const std::string ex = explain_text(
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT grp FROM ap_wide WHERE grp = 2");
+    EXPECT_NE(ex.find("ColumnarScan on ap_wide [columnar_replica]"),
+              std::string::npos)
+        << ex;
+    EXPECT_NE(ex.find("row_groups="), std::string::npos) << ex;
+    EXPECT_NE(ex.find("mini_blocks_skipped="), std::string::npos) << ex;
+    EXPECT_NE(ex.find("pax_bytes="), std::string::npos) << ex;
+    EXPECT_EQ(ex.find("fallback=row_store"), std::string::npos) << ex;
+  }
+
+  // 2. Zero-column filtered COUNT(*) (`SELECT COUNT(*) FROM ap_wide WHERE grp = 2`):
+  {
+    check_col_vs_row_parity("SELECT COUNT(*) FROM ap_wide WHERE grp = 2");
+    const std::string ex = explain_text(
+        "EXPLAIN (ANALYZE, BUFFERS) SELECT COUNT(*) FROM ap_wide WHERE grp = 2");
+    EXPECT_NE(ex.find("ColumnarScan on ap_wide [columnar_replica]"),
+              std::string::npos)
+        << ex;
+    EXPECT_NE(ex.find("row_groups="), std::string::npos) << ex;
+    EXPECT_NE(ex.find("pax_bytes="), std::string::npos) << ex;
+  }
+
+  // 3. Wide-table aggregation combining `BETWEEN`, `IN`, `IS NOT NULL`, and a
+  //    complex residual filter (`val % 5 = 0`).
+  check_col_vs_row_parity(
+      "SELECT grp, COUNT(*), SUM(val) FROM ap_wide "
+      "WHERE grp BETWEEN 1 AND 2 AND grp IN (1, 2, 3) AND p1 IS NOT NULL "
+      "  AND (val % 5 = 0) "
+      "GROUP BY grp ORDER BY grp");
+
+  // 4. Join with RuntimeFilter pushdown onto `ColumnarScan`: filtering
+  //    `dim_grp` on its non-join column (`d.label = 'g1'`) builds a HashJoin
+  //    RuntimeFilter on `d.grp` that pushes into `ColumnarScan` and prunes
+  //    3/4 RowGroups via `row_groups=4/0/3`!
+  {
+    const std::string join_sql =
+        "SELECT d.label, a.val "
+        "FROM ap_wide a JOIN dim_grp d ON a.grp = d.grp "
+        "WHERE d.label = 'g1' ORDER BY a.id";
+    check_col_vs_row_parity(join_sql);
+    const std::string ex =
+        explain_text("EXPLAIN (ANALYZE, BUFFERS) " + join_sql);
+    EXPECT_NE(ex.find("ColumnarScan on ap_wide [columnar_replica]"),
+              std::string::npos)
+        << ex;
+    EXPECT_NE(ex.find("rf=["), std::string::npos) << ex;
+    EXPECT_NE(ex.find("row_groups=4/0/3"), std::string::npos) << ex;
+    EXPECT_NE(ex.find("pax_bytes="), std::string::npos) << ex;
+  }
+
+  // 5. OLTP / ordered / DML routing invariants (NEVER `ColumnarScan`):
+  {
+    const std::string ex_pk =
+        explain_text("EXPLAIN SELECT val FROM ap_wide WHERE id = 42");
+    EXPECT_EQ(ex_pk.find("ColumnarScan"), std::string::npos) << ex_pk;
+    EXPECT_NE(ex_pk.find("IndexScan"), std::string::npos) << ex_pk;
+
+    const std::string ex_idx =
+        explain_text("EXPLAIN SELECT val FROM ap_wide WHERE idx_k = 42");
+    EXPECT_EQ(ex_idx.find("ColumnarScan"), std::string::npos) << ex_idx;
+    EXPECT_NE(ex_idx.find("IndexScan"), std::string::npos) << ex_idx;
+
+    const std::string ex_ord = explain_text(
+        "EXPLAIN SELECT id, val FROM ap_wide ORDER BY id LIMIT 10");
+    EXPECT_EQ(ex_ord.find("ColumnarScan"), std::string::npos) << ex_ord;
+
+    const std::string ex_upd =
+        explain_text("EXPLAIN UPDATE ap_wide SET val = val + 1 WHERE grp = 1");
+    EXPECT_EQ(ex_upd.find("ColumnarScan"), std::string::npos) << ex_upd;
+
+    const std::string ex_del =
+        explain_text("EXPLAIN DELETE FROM ap_wide WHERE grp = 999");
+    EXPECT_EQ(ex_del.find("ColumnarScan"), std::string::npos) << ex_del;
+
+    const std::string ex_lock = explain_text(
+        "EXPLAIN SELECT id, val FROM ap_wide WHERE grp = 1 FOR UPDATE");
+    EXPECT_EQ(ex_lock.find("ColumnarScan"), std::string::npos) << ex_lock;
+  }
+
+  // 6. `SET enable_columnar_scan = off` immediately invalidates cached
+  //    prepared statements (via `OptimizerToggles::enable_columnar_scan` and
+  //    `ComputePhysicalPlanShapeHash` mixing `scan_format`) and switches
+  //    execution from `ColumnarScan` to RowStore `SeqScan` (and back on RESET).
+  {
+    QueryResult show_on = MustExec(sess.get(), "SHOW enable_columnar_scan");
+    ASSERT_EQ(show_on.rows.size(), 1u);
+    EXPECT_EQ(show_on.rows[0][0].ToPgText(), "on");
+
+    MustExec(sess.get(), "SET plan_cache_mode = force_generic_plan");
+    ASSERT_TRUE(
+        sess->Parse("q_col_plan",
+                    "SELECT COUNT(*), SUM(val) FROM ap_wide WHERE grp = $1",
+                    {23})
+            .ok());
+
+    auto exec_prepared = [&](const std::string& p) -> PortalExecuteResult {
+      EXPECT_TRUE(sess->BindText("p_col_plan", "q_col_plan", {p}).ok());
+      auto res = sess->ExecutePortal("p_col_plan", 0);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+      EXPECT_TRUE(sess->ClosePortal("p_col_plan").ok());
+      return res.ok() ? res.value() : PortalExecuteResult{};
+    };
+
+    const auto r1 = exec_prepared("2");
+    const auto r2 = exec_prepared("2");
+    ASSERT_EQ(r1.rows.size(), 1u);
+    ASSERT_EQ(r2.rows.size(), 1u);
+    const int64_t expected_cnt = r1.rows[0][0].GetInt8();
+    const int64_t expected_sum = r1.rows[0][1].GetInt8();
+    EXPECT_EQ(expected_cnt, 1024);
+    EXPECT_EQ(r2.rows[0][1].GetInt8(), expected_sum);
+
+    auto st = sess->GetPreparedStatementStats("q_col_plan");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_TRUE(st->has_cached_generic_plan);
+    EXPECT_EQ(st->cache_invalidations, 0u);
+    EXPECT_EQ(st->generic_plan_executions, 2u);
+
+    const std::string ex_on = explain_text(
+        "EXPLAIN SELECT COUNT(*), SUM(val) FROM ap_wide WHERE grp = 2");
+    EXPECT_NE(ex_on.find("ColumnarScan on ap_wide [columnar_replica]"),
+              std::string::npos)
+        << ex_on;
+
+    MustExec(sess.get(), "SET enable_columnar_scan = off");
+    QueryResult show_off = MustExec(sess.get(), "SHOW enable_columnar_scan");
+    EXPECT_EQ(show_off.rows[0][0].ToPgText(), "off");
+
+    const auto r3 = exec_prepared("2");
+    ASSERT_EQ(r3.rows.size(), 1u);
+    EXPECT_EQ(r3.rows[0][0].GetInt8(), expected_cnt);
+    EXPECT_EQ(r3.rows[0][1].GetInt8(), expected_sum);
+    st = sess->GetPreparedStatementStats("q_col_plan");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->cache_invalidations, 1u);
+
+    const std::string ex_off = explain_text(
+        "EXPLAIN SELECT COUNT(*), SUM(val) FROM ap_wide WHERE grp = 2");
+    EXPECT_EQ(ex_off.find("ColumnarScan"), std::string::npos) << ex_off;
+    EXPECT_NE(ex_off.find("SeqScan on ap_wide"), std::string::npos) << ex_off;
+
+    MustExec(sess.get(), "RESET enable_columnar_scan");
+    const auto r4 = exec_prepared("2");
+    ASSERT_EQ(r4.rows.size(), 1u);
+    EXPECT_EQ(r4.rows[0][0].GetInt8(), expected_cnt);
+    EXPECT_EQ(r4.rows[0][1].GetInt8(), expected_sum);
+    st = sess->GetPreparedStatementStats("q_col_plan");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->cache_invalidations, 2u);
+
+    const std::string ex_back = explain_text(
+        "EXPLAIN SELECT COUNT(*), SUM(val) FROM ap_wide WHERE grp = 2");
+    EXPECT_NE(ex_back.find("ColumnarScan on ap_wide [columnar_replica]"),
+              std::string::npos)
+        << ex_back;
+
+    EXPECT_TRUE(sess->CloseStatement("q_col_plan").ok());
+    MustExec(sess.get(), "RESET plan_cache_mode");
+  }
+
+  // 7. Zero-column EXISTS / cross-join parity with pre-DPhyp column pruning:
+  check_col_vs_row_parity(
+      "SELECT COUNT(*) FROM dim_grp d WHERE EXISTS (SELECT 1 FROM ap_wide a)");
+}

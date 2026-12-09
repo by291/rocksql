@@ -838,17 +838,27 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
   EXPECT_LT(c_col10, c_row);
   EXPECT_LT(c_col1_zmap, c_col1);
 
-  // 3. Verify `EXPLAIN` emits `[columnar]` ONLY for `COLUMNAR_PAX` in both
-  //    `SEQ_SCAN` branches (with and without `rf_probes`), leaving `ROW_ROCKSDB`
-  //    EXPLAIN 100% unchanged.
+  // 3. Verify `EXPLAIN` renders `ColumnarScan on <table> [columnar_replica]`
+  //    strictly when `scan_format == StorageFormat::COLUMNAR_PAX` (with and
+  //    without `rf_probes`), leaving `ROW_ROCKSDB` `SeqScan` EXPLAIN 100%
+  //    unchanged even when the table has a ready columnar replica.
   std::vector<ColumnSchema> scan_schema = {{"c0", LogicalType{TypeId::INT4}}};
-  PhysicalSeqScanNode row_scan(row_tbl, {0}, scan_schema);
-  PhysicalSeqScanNode col_scan(col_tbl, {0}, scan_schema);
+  PhysicalSeqScanNode row_scan(row_tbl, {0}, scan_schema,
+                               StorageFormat::ROW_ROCKSDB);
+  PhysicalSeqScanNode col_row_scan(col_tbl, {0}, scan_schema,
+                                   StorageFormat::ROW_ROCKSDB);
+  PhysicalSeqScanNode col_scan(col_tbl, {0}, scan_schema,
+                               StorageFormat::COLUMNAR_PAX);
 
   const std::string row_explain = FormatExplainTree(row_scan);
+  const std::string col_row_explain = FormatExplainTree(col_row_scan);
   const std::string col_explain = FormatExplainTree(col_scan);
-  EXPECT_EQ(row_explain.find("[columnar]"), std::string::npos);
-  EXPECT_NE(col_explain.find("SeqScan on fact (cols=[c0]) [columnar]"),
+  EXPECT_EQ(row_explain.find("[columnar_replica]"), std::string::npos);
+  EXPECT_EQ(col_row_explain.find("[columnar_replica]"), std::string::npos);
+  EXPECT_NE(col_row_explain.find("SeqScan on fact (cols=[c0])"),
+            std::string::npos)
+      << col_row_explain;
+  EXPECT_NE(col_explain.find("ColumnarScan on fact [columnar_replica] (cols=[c0])"),
             std::string::npos)
       << col_explain;
 
@@ -861,8 +871,11 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
 
   const std::string row_rf_explain = FormatExplainTree(row_scan);
   const std::string col_rf_explain = FormatExplainTree(col_scan);
-  EXPECT_EQ(row_rf_explain.find("[columnar]"), std::string::npos);
-  EXPECT_NE(col_rf_explain.find("rf=[rf#1(c0)]) [columnar]"), std::string::npos)
+  EXPECT_EQ(row_rf_explain.find("[columnar_replica]"), std::string::npos);
+  EXPECT_NE(col_rf_explain.find(
+                "ColumnarScan on fact [columnar_replica] (cols=[c0], "
+                "rf=[rf#1(c0)])"),
+            std::string::npos)
       << col_rf_explain;
 }
 
@@ -1016,6 +1029,87 @@ TEST(StatsCostUnitTest, PreEncodedCachesParityAndOutOfBoundsLiveSelectivity) {
                                Value::MakeInt4(3));
     EXPECT_NEAR(eval_pred(mcv_src, gt3.get()), 0.25, 0.02);
   }
+}
+
+TEST(StatsCostUnitTest,
+     DualPathLogicalPhysicalCostingAndColumnarExplainTelemetry) {
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 42;
+  tbl->table_name = "metrics";
+  tbl->columnar_replica = ColumnarReplicaSpec{
+      .replica_id = 7,
+      .state = ColumnarReplicaState::READY,
+  };
+  for (uint32_t i = 0; i < 12; ++i) {
+    tbl->columns.push_back(ColumnDef{
+        i, "c" + std::to_string(i),
+        (i < 2) ? LogicalType{TypeId::INT4} : LogicalType{TypeId::TEXT},
+        false});
+  }
+  tbl->pk_col_indices = {0};
+
+  // 1. `EstimateLogicalPlan(GET)` prices `min(ROW_ROCKSDB, COLUMNAR_PAX)` when
+  //    `enable_columnar_scan == true`, and reverts to `ROW_ROCKSDB` when `off`.
+  std::vector<uint32_t> proj = {0u};
+  std::vector<ColumnSchema> sch = {{"c0", LogicalType{TypeId::INT4}}};
+  LogicalGet get(tbl, proj, sch, /*table_index=*/1);
+
+  OptimizerContext col_on_ctx;
+  col_on_ctx.config.toggles.enable_columnar_scan = true;
+  OptimizerContext col_off_ctx;
+  col_off_ctx.config.toggles.enable_columnar_scan = false;
+
+  const CostEstimate est_on = CostModel::EstimateLogicalPlan(get, col_on_ctx);
+  const CostEstimate est_off = CostModel::EstimateLogicalPlan(get, col_off_ctx);
+  EXPECT_LT(est_on.cost, est_off.cost);
+
+  // 2. `EstimatePhysicalNode(SEQ_SCAN)` honors explicit `scan_format` and
+  //    `estimated_zonemap_skip_ratio`.
+  PhysicalSeqScanNode row_node(tbl, proj, sch, StorageFormat::ROW_ROCKSDB);
+  PhysicalSeqScanNode col_node(tbl, proj, sch, StorageFormat::COLUMNAR_PAX);
+  PhysicalSeqScanNode col_zm_node(tbl, proj, sch, StorageFormat::COLUMNAR_PAX);
+  col_zm_node.estimated_zonemap_skip_ratio = 0.75;
+
+  const double c_row = CostModel::EstimatePhysicalNode(row_node, col_on_ctx).cost;
+  const double c_col = CostModel::EstimatePhysicalNode(col_node, col_on_ctx).cost;
+  const double c_col_zm =
+      CostModel::EstimatePhysicalNode(col_zm_node, col_on_ctx).cost;
+  EXPECT_LT(c_col, c_row);
+  EXPECT_LT(c_col_zm, c_col);
+
+  // 3. `EXPLAIN (ANALYZE, BUFFERS)` columnar telemetry formatting (both normal
+  //    PAX scan and transparent RowStore fallback).
+  OperatorTelemetry tel;
+  tel.plan_node = &col_node;
+  tel.actual_rows = 250;
+  tel.elapsed_ms = 1.25;
+  tel.loops = 1;
+  tel.row_groups_total = 4;
+  tel.row_groups_pruned_zonemap = 2;
+  tel.row_groups_pruned_rf = 1;
+  tel.mini_blocks_skipped_late_mat = 5;
+  tel.delta_rows_merged = 12;
+  tel.pax_bytes_read = 8192;
+  tel.fell_back_to_row_store = false;
+
+  std::vector<OperatorTelemetry> stats = {tel};
+  const std::string ex_col =
+      FormatExplainTree(col_node, &stats, /*total_elapsed_ms=*/1.5,
+                        /*show_buffers=*/true);
+  EXPECT_NE(ex_col.find("ColumnarScan on metrics [columnar_replica]"),
+            std::string::npos)
+      << ex_col;
+  EXPECT_NE(ex_col.find("row_groups=4/2/1"), std::string::npos) << ex_col;
+  EXPECT_NE(ex_col.find("mini_blocks_skipped=5"), std::string::npos) << ex_col;
+  EXPECT_NE(ex_col.find("pax_bytes=8192"), std::string::npos) << ex_col;
+  EXPECT_NE(ex_col.find("delta_rows=12"), std::string::npos) << ex_col;
+  EXPECT_EQ(ex_col.find("fallback=row_store"), std::string::npos) << ex_col;
+
+  stats[0].fell_back_to_row_store = true;
+  const std::string ex_fb =
+      FormatExplainTree(col_node, &stats, /*total_elapsed_ms=*/1.5,
+                        /*show_buffers=*/true);
+  EXPECT_NE(ex_fb.find("fallback=row_store"), std::string::npos) << ex_fb;
 }
 
 }  // namespace
