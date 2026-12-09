@@ -136,6 +136,7 @@ bool DynamicRangeQueue::ClaimRange(uint32_t worker_id, KeyRange* out_range) {
         slots_[worker_id].rows_scanned.store(0, std::memory_order_relaxed);
         slots_[worker_id].steal_requested.store(false,
                                                 std::memory_order_relaxed);
+        slots_[worker_id].splits_done.store(0, std::memory_order_relaxed);
         slots_[worker_id].active.store(true, std::memory_order_release);
       }
       return true;

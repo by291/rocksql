@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <span>
@@ -436,6 +437,115 @@ void ComputeNarrowedTableRange(const TableCatalogEntry& table,
   }
 
   return true;
+}
+
+// Probes the MVCC+RYOW-visible minimum and maximum logical keys inside
+// `[narrowed_start, narrowed_end)` via two O(log N) seeks using
+// `kOlapScanReadOptions` (zero block-cache pollution). Returns `false` when no
+// visible row exists in the range.
+[[nodiscard]] Result<bool> ProbeRangeFirstLastKeys(
+    const Transaction* txn, const std::string& narrowed_start,
+    const std::string& narrowed_end, std::string* out_first,
+    std::string* out_last) {
+  auto fwd = txn->ScanRangeNoSsi(narrowed_start, narrowed_end,
+                                 ScanDirection::FORWARD, kOlapScanReadOptions);
+  if (!fwd) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalSeqScan: failed to open forward key-bound probe iterator");
+  }
+  if (!fwd->status().ok()) {
+    return fwd->status();
+  }
+  if (!fwd->Valid()) {
+    return false;
+  }
+  *out_first = std::string(fwd->LogicalKey());
+  fwd.reset();
+
+  auto bwd = txn->ScanRangeNoSsi(narrowed_start, narrowed_end,
+                                 ScanDirection::BACKWARD, kOlapScanReadOptions);
+  if (!bwd) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalSeqScan: failed to open backward key-bound probe iterator");
+  }
+  if (!bwd->status().ok()) {
+    return bwd->status();
+  }
+  if (!bwd->Valid()) {
+    return false;
+  }
+  *out_last = std::string(bwd->LogicalKey());
+  bwd.reset();
+
+  return (*out_first <= *out_last);
+}
+
+// Computes sorted, prefix-free interior split keys strictly inside
+// `(first_key, last_key)` by seeding with any SST `seed_splits` inside that
+// span and breadth-first bisecting via `KeyCodec::ComputeMidpointKey` until
+// reaching `target_morsels` sub-intervals (or exhausting splittable gaps).
+// Callers keep the outer scan bounds `[narrowed_start, ..., narrowed_end)` so
+// the final row and uncommitted RYOW rows outside `[first_key, last_key]` are
+// never dropped.
+[[nodiscard]] std::vector<std::string> BuildBalancedInteriorSplitKeys(
+    std::string_view first_key, std::string_view last_key,
+    std::span<const std::string> seed_splits, size_t target_morsels,
+    uint32_t max_depth = 8) {
+  if (first_key >= last_key || target_morsels <= 1) {
+    return {};
+  }
+
+  std::deque<KeyRange> intervals;
+  std::string cur_lo(first_key);
+  for (const std::string& sk : seed_splits) {
+    if (sk > cur_lo && sk < last_key) {
+      intervals.push_back(KeyRange{std::move(cur_lo), sk});
+      cur_lo = sk;
+    }
+  }
+  intervals.push_back(KeyRange{std::move(cur_lo), std::string(last_key)});
+
+  for (uint32_t depth = 0;
+       depth < max_depth && intervals.size() < target_morsels; ++depth) {
+    const size_t round_count = intervals.size();
+    bool any_split = false;
+
+    for (size_t i = 0; i < round_count; ++i) {
+      KeyRange cur = std::move(intervals.front());
+      intervals.pop_front();
+
+      if (intervals.size() + 1 < target_morsels) {
+        auto mid = KeyCodec::ComputeMidpointKey(cur.start_key, cur.end_key);
+        if (mid.has_value()) {
+          intervals.push_back(KeyRange{std::move(cur.start_key), *mid});
+          intervals.push_back(
+              KeyRange{std::move(*mid), std::move(cur.end_key)});
+          any_split = true;
+          continue;
+        }
+      }
+
+      intervals.push_back(std::move(cur));
+    }
+
+    if (!any_split) {
+      break;
+    }
+  }
+
+  std::vector<std::string> interior;
+  if (intervals.size() <= 1) {
+    return interior;
+  }
+  interior.reserve(intervals.size() - 1);
+  for (size_t i = 0; i + 1 < intervals.size(); ++i) {
+    interior.push_back(intervals[i].end_key);
+  }
+  std::sort(interior.begin(), interior.end());
+  interior.erase(std::unique(interior.begin(), interior.end()), interior.end());
+  return interior;
 }
 
 // Descriptor returned by a serial or parallel Mode A/B batch fetcher into
@@ -1515,13 +1625,24 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
     return st;
   }
 
-  // 5. Collect SST split keys and clip strictly inside `(narrowed_start,
-  //    narrowed_end)` so Mode A morsels never escape the narrowed RF bounds.
+  // 5. Collect byte-weighted SST split keys clipped strictly inside
+  //    `(narrowed_start, narrowed_end)`, then build balanced Mode A morsels:
+  //      - Multi-SST path: probe MVCC+RYOW `[first_key, last_key]` strictly to
+  //        compute balanced interior pre-split keys (avoiding 6-byte bare
+  //        prefix skew on head/tail morsels) while keeping outer bounds pinned
+  //        to `[narrowed_start, narrowed_end)`.
+  //      - Single-SST / large MemTable path: when `CollectTableSplitKeys()`
+  //        yields too few splits AND `est_rows >= max(min_parallel_rows, 8192)`,
+  //        probe `[first_key, last_key]` and bisect interior keys via
+  //        `KeyCodec::ComputeMidpointKey` into Mode A morsels, removing the
+  //        Mode A -> Mode B cliff while keeping small tables on Mode B.
+  const uint32_t eff_workers = std::max<uint32_t>(1, num_workers);
+  const size_t target_morsels = static_cast<size_t>(eff_workers) * 4;
+
   std::vector<std::string> split_keys;
   if (txn_->storage_access() != nullptr && num_workers > 1) {
     std::vector<std::string> raw_splits =
-        txn_->storage_access()->CollectTableSplitKeys(
-            read_sid, static_cast<size_t>(num_workers) * 4);
+        txn_->storage_access()->CollectTableSplitKeys(read_sid, target_morsels);
     split_keys.reserve(raw_splits.size());
     for (std::string& sk : raw_splits) {
       if (sk > narrowed_start && sk < narrowed_end) {
@@ -1530,24 +1651,63 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
     }
   }
 
-  if (!split_keys.empty() && split_keys.size() + 1 >= num_workers) {
-    // Mode A: narrowed multi-SST disjoint half-open key-range morsels with
-    // prefix-free 4x initial over-partitioning and skew-resilient work stealing.
+  const double est_rows =
+      (estimated_rows_ > 0.0)
+          ? estimated_rows_
+          : (plan_node_ != nullptr ? plan_node_->estimated_rows : 0.0);
+  const uint64_t cfg_min_par =
+      (exec_ctx_ != nullptr && exec_ctx_->config.min_parallel_rows > 0.0)
+          ? static_cast<uint64_t>(exec_ctx_->config.min_parallel_rows)
+          : 0u;
+  const uint64_t single_sst_mode_a_threshold =
+      std::max<uint64_t>(cfg_min_par, 8192u);
+
+  const bool multi_sst_mode_a =
+      (!split_keys.empty() && split_keys.size() + 1 >= num_workers);
+  const bool single_sst_mode_a =
+      (!multi_sst_mode_a && num_workers > 1 &&
+       est_rows >= static_cast<double>(single_sst_mode_a_threshold));
+
+  std::vector<std::string> mode_a_splits;
+  if (multi_sst_mode_a || single_sst_mode_a) {
+    std::string first_key;
+    std::string last_key;
+    auto probe_res = ProbeRangeFirstLastKeys(txn_, narrowed_start, narrowed_end,
+                                             &first_key, &last_key);
+    if (!probe_res.ok()) {
+      return probe_res.status();
+    }
+    if (!probe_res.value()) {
+      // Zero MVCC+RYOW-visible rows inside `[narrowed_start, narrowed_end)`.
+      global->short_circuited = true;
+      global->active_rfs.clear();
+      return global;
+    }
+
+    mode_a_splits = BuildBalancedInteriorSplitKeys(first_key, last_key,
+                                                   split_keys, target_morsels);
+    if (mode_a_splits.empty() && multi_sst_mode_a) {
+      mode_a_splits = std::move(split_keys);
+    }
+  }
+
+  if (!mode_a_splits.empty()) {
+    // Mode A: disjoint half-open key-range morsels pinned to
+    // `[narrowed_start, ..., narrowed_end)` (zero dropped last row, zero
+    // dropped uncommitted RYOW rows, prefix-free interior boundaries) with
+    // skew-resilient dynamic work stealing.
     global->use_range_morsels = true;
     std::vector<KeyRange> initial_ranges;
-    initial_ranges.reserve(split_keys.size() + 1);
+    initial_ranges.reserve(mode_a_splits.size() + 1);
     std::string cur_start = narrowed_start;
-    for (std::string& sk : split_keys) {
+    for (std::string& sk : mode_a_splits) {
       initial_ranges.push_back(KeyRange{std::move(cur_start), sk});
       cur_start = std::move(sk);
     }
     initial_ranges.push_back(KeyRange{std::move(cur_start), narrowed_end});
 
-    const uint32_t eff_workers = std::max<uint32_t>(1, num_workers);
     global->range_queue.Init(std::move(initial_ranges), eff_workers,
                              allow_dynamic_wait, exec_ctx_);
-    global->range_queue.OverPartitionInitial(static_cast<size_t>(eff_workers) *
-                                             4);
   } else {
     // Mode B: MemTable / single-SST value-only batched morsels over the
     // narrowed range `[narrowed_start, narrowed_end)`.

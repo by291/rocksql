@@ -2014,13 +2014,61 @@ std::vector<std::string> RocksEngine::CollectTableSplitKeys(
     return interior;
   }
 
-  // Evenly downsample interior split keys to `max_splits - 1`.
+  // Weight elementary disjoint intervals `[table_prefix, interior[0]), ...,
+  // [interior.back(), next_table_prefix)` by RocksDB approximate bytes
+  // (`INCLUDE_FILES | INCLUDE_MEMTABLES`) so downsampled interior splits
+  // partition data evenly by byte volume rather than unweighted L0 file count.
+  const std::string next_table_prefix = KeyCodec::PrefixUpperBound(table_prefix);
+  const size_t elem_count = interior.size() + 1;
+  std::vector<KeyRangeSpec> elem_specs;
+  elem_specs.reserve(elem_count);
+  elem_specs.push_back(
+      KeyRangeSpec{table_prefix, interior.front(), /*inclusive_end=*/false});
+  for (size_t i = 0; i + 1 < interior.size(); ++i) {
+    elem_specs.push_back(
+        KeyRangeSpec{interior[i], interior[i + 1], /*inclusive_end=*/false});
+  }
+  elem_specs.push_back(
+      KeyRangeSpec{interior.back(), next_table_prefix, /*inclusive_end=*/false});
+
+  std::vector<uint64_t> elem_bytes;
+  EstimateRangesApproximateBytesPerRange(elem_specs, &elem_bytes);
+
+  std::vector<uint64_t> cum_bytes(elem_count, 0u);
+  uint64_t total_bytes = 0;
+  for (size_t i = 0; i < elem_count; ++i) {
+    total_bytes += elem_bytes[i];
+    cum_bytes[i] = total_bytes;
+  }
+
   std::vector<std::string> sampled;
   sampled.reserve(max_keys);
-  for (size_t i = 0; i < max_keys; ++i) {
-    const size_t idx = ((i + 1) * interior.size()) / (max_keys + 1);
-    sampled.push_back(interior[std::min(idx, interior.size() - 1)]);
+  if (total_bytes > 0) {
+    const size_t buckets = max_keys + 1;
+    // `cum_bytes[j]` equals total bytes strictly before `interior[j]`. Pick
+    // the earliest `interior[j]` whose preceding cumulative volume reaches each
+    // equal-byte quantile `target = total_bytes * (i + 1) / buckets`.
+    const auto interior_end =
+        cum_bytes.begin() + static_cast<std::ptrdiff_t>(interior.size());
+    for (size_t i = 0; i < max_keys; ++i) {
+      const uint64_t target = static_cast<uint64_t>(
+          (static_cast<unsigned __int128>(total_bytes) * (i + 1)) / buckets);
+      auto it = std::lower_bound(cum_bytes.begin(), interior_end, target);
+      const size_t idx =
+          (it == interior_end)
+              ? (interior.size() - 1)
+              : static_cast<size_t>(it - cum_bytes.begin());
+      sampled.push_back(interior[idx]);
+    }
+  } else {
+    // Sub-block fallback when RocksDB reports 0 approximate bytes across every
+    // interval: evenly downsample by interior endpoint index.
+    for (size_t i = 0; i < max_keys; ++i) {
+      const size_t idx = ((i + 1) * interior.size()) / (max_keys + 1);
+      sampled.push_back(interior[std::min(idx, interior.size() - 1)]);
+    }
   }
+
   sampled.erase(std::unique(sampled.begin(), sampled.end()), sampled.end());
   return sampled;
 }

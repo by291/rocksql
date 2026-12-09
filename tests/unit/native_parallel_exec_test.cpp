@@ -1555,5 +1555,283 @@ TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEig
   EXPECT_EQ(spill_files, 0u);
 }
 
+TEST(NativeParallelExecTest, DynamicRangeQueueResetsSplitsDoneOnClaimRange) {
+  DynamicRangeQueue q;
+  // Range 1: adjacent unsplittable keys ("a0", "a1") -> saturates splits_done.
+  // Range 2: wide splittable range ("b000", "b999") -> must be splittable
+  //          again as soon as worker 0 claims it!
+  q.Init({KeyRange{"a0", "a1"}, KeyRange{"b000", "b999"}},
+         /*effective_workers=*/2, /*allow_wait=*/true);
+
+  KeyRange r1;
+  ASSERT_TRUE(q.ClaimRange(0, &r1));
+  EXPECT_EQ(r1.start_key, "a0");
+  EXPECT_EQ(r1.end_key, "a1");
+
+  // Trigger adjacent-key split failure, which caps worker 0's `splits_done`.
+  q.MaybeSplitActive(0, "a0", &r1.end_key,
+                     DynamicRangeQueue::kMinRowsBeforeSteal);
+  EXPECT_EQ(r1.end_key, "a1");
+  EXPECT_EQ(q.PendingSize(), 1u);
+
+  // Worker 0 finishes Range 1 and claims Range 2. `ClaimRange()` MUST reset
+  // `splits_done = 0` so proactive splitting and stealing work again!
+  q.MarkWorkerInactive(0);
+  KeyRange r2;
+  ASSERT_TRUE(q.ClaimRange(0, &r2));
+  EXPECT_EQ(r2.start_key, "b000");
+  EXPECT_EQ(r2.end_key, "b999");
+  EXPECT_EQ(q.PendingSize(), 0u);
+
+  // Concurrent thief (worker 1) steals from worker 0 on Range 2.
+  KeyRange stolen;
+  bool thief_got_range = false;
+  std::thread thief([&]() { thief_got_range = q.ClaimRange(1, &stolen); });
+
+  // Wait briefly for thief to request a steal (or proactive split triggers).
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const std::string orig_end = r2.end_key;
+  q.MaybeSplitActive(0, "b000", &r2.end_key,
+                     DynamicRangeQueue::kMinRowsBeforeSteal);
+  thief.join();
+
+  EXPECT_TRUE(thief_got_range);
+  EXPECT_LT(r2.end_key, orig_end);
+  EXPECT_EQ(stolen.start_key, r2.end_key);
+  EXPECT_EQ(stolen.end_key, orig_end);
+  q.MarkWorkerInactive(0);
+  q.MarkWorkerInactive(1);
+}
+
+TEST(NativeParallelExecTest,
+     ByteWeightedSplitKeysAndSingleSstModeAPreservesLastAndRyowRows) {
+  // 1. Byte-weighted `RocksEngine::CollectTableSplitKeys()`:
+  //    Create 6 tiny flushed SSTs (keys 1..6, 1 small row each) followed by
+  //    4 large flushed SSTs (keys 1000..1799, 200 wide rows each). Requesting
+  //    4 splits (3 interior keys) MUST place splits in the heavy byte region
+  //    rather than clustering them in the 6-row tiny L0 prefix!
+  {
+    ScopedTestTempDir tmp("byte_weighted_splits");
+    auto eng_res = RocksEngine::Open(tmp.path());
+    ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+    auto engine = std::move(eng_res).value();
+    TxnManager txn_mgr(engine.get());
+
+    auto flush_data = [&]() {
+      rocksdb::FlushOptions flush_opts;
+      flush_opts.wait = true;
+      ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
+                      ->Flush(flush_opts,
+                              RocksEngineTestAccess::CfData(engine.get()))
+                      .ok());
+    };
+
+    const uint32_t tid = 901;
+    // 6 tiny SSTs: 1 small row each.
+    for (int32_t k = 1; k <= 6; ++k) {
+      auto wtxn = txn_mgr.Begin();
+      const std::vector<Value> pk{Value::MakeInt4(k)};
+      const std::vector<Value> row{Value::MakeInt4(k), Value::MakeText("s")};
+      ASSERT_TRUE(
+          wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tid, pk),
+                          RowCodec::EncodeLiveRow(1, row), WriteIntent::INSERT)
+              .ok());
+      ASSERT_TRUE(wtxn->CommitStatement().ok());
+      ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+      flush_data();
+    }
+
+    // 4 heavy SSTs: 200 rows x 1 KiB payload each (~200 KiB per SST).
+    const std::string heavy_payload(1024, 'H');
+    for (int32_t s = 0; s < 4; ++s) {
+      auto wtxn = txn_mgr.Begin();
+      const int32_t base = 1000 + s * 200;
+      for (int32_t i = 0; i < 200; ++i) {
+        const int32_t k = base + i;
+        const std::vector<Value> pk{Value::MakeInt4(k)};
+        const std::vector<Value> row{Value::MakeInt4(k),
+                                     Value::MakeText(heavy_payload)};
+        ASSERT_TRUE(wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tid, pk),
+                                    RowCodec::EncodeLiveRow(1, row),
+                                    WriteIntent::INSERT)
+                        .ok());
+      }
+      ASSERT_TRUE(wtxn->CommitStatement().ok());
+      ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+      flush_data();
+    }
+
+    const std::vector<std::string> splits =
+        engine->CollectTableSplitKeys(tid, /*max_splits=*/4);
+    ASSERT_FALSE(splits.empty());
+    ASSERT_LE(splits.size(), 3u);
+
+    const std::vector<Value> heavy_pk{Value::MakeInt4(1000)};
+    const std::string heavy_start =
+        KeyCodec::EncodeTableLogicalKey(tid, heavy_pk);
+    size_t in_heavy_region = 0;
+    for (const std::string& sk : splits) {
+      if (sk >= heavy_start) {
+        ++in_heavy_region;
+      }
+    }
+    EXPECT_GE(in_heavy_region, 2u)
+        << "Byte-weighted downsampling must place splits in the heavy SSTs "
+           "instead of the tiny 1-row SST prefix";
+  }
+
+  // 2. Single-SST / MemTable Mode A activation (when estimated_rows >= 8192)
+  //    preserving the exact last committed row AND uncommitted RYOW rows at
+  //    both extremes, while small tables (< 8192) remain on Mode B.
+  {
+    ScopedTestTempDir tmp("single_sst_mode_a_ryow");
+    auto eng_res = RocksEngine::Open(tmp.path());
+    ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+    auto engine = std::move(eng_res).value();
+    TxnManager txn_mgr(engine.get());
+
+    auto tbl = std::make_shared<TableCatalogEntry>();
+    tbl->table_id = 902;
+    tbl->schema_name = "public";
+    tbl->table_name = "mem_mode_a_tbl";
+    tbl->columns = {
+        ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
+        ColumnDef(1, "val", LogicalType{TypeId::INT4}, false),
+    };
+    tbl->pk_col_indices = {0};
+    tbl->has_hidden_rowid = false;
+
+    // Insert 9,000 rows into MemTable (zero FlushAll -> CollectTableSplitKeys
+    // returns empty!).
+    constexpr int32_t kCommittedRows = 9000;
+    {
+      auto wtxn = txn_mgr.Begin();
+      for (int32_t id = 1; id <= kCommittedRows; ++id) {
+        const std::vector<Value> pk{Value::MakeInt4(id)};
+        const std::vector<Value> row{Value::MakeInt4(id),
+                                     Value::MakeInt4(id * 2)};
+        ASSERT_TRUE(wtxn->BufferPut(
+                            KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
+                            RowCodec::EncodeLiveRow(1, row),
+                            WriteIntent::INSERT)
+                        .ok());
+      }
+      ASSERT_TRUE(wtxn->CommitStatement().ok());
+      ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+    }
+    EXPECT_TRUE(engine->CollectTableSplitKeys(tbl->table_id, 16).empty());
+
+    // Open a read-write transaction with uncommitted RYOW puts at BOTH extremes
+    // (id=0 before first committed row, id=999999 after last committed row)
+    // plus an in-place overwrite at id=4500.
+    auto rw_txn = txn_mgr.Begin();
+    const std::vector<Value> pk0{Value::MakeInt4(0)};
+    const std::vector<Value> row0{Value::MakeInt4(0), Value::MakeInt4(777)};
+    ASSERT_TRUE(rw_txn
+                    ->BufferPut(
+                        KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk0),
+                        RowCodec::EncodeLiveRow(1, row0), WriteIntent::INSERT)
+                    .ok());
+    const std::vector<Value> pk_hi{Value::MakeInt4(999999)};
+    const std::vector<Value> row_hi{Value::MakeInt4(999999),
+                                    Value::MakeInt4(888)};
+    ASSERT_TRUE(rw_txn
+                    ->BufferPut(
+                        KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk_hi),
+                        RowCodec::EncodeLiveRow(1, row_hi), WriteIntent::INSERT)
+                    .ok());
+    const std::vector<Value> pk_mid{Value::MakeInt4(4500)};
+    const std::vector<Value> row_mid{Value::MakeInt4(4500),
+                                     Value::MakeInt4(-4500)};
+    ASSERT_TRUE(
+        rw_txn
+            ->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk_mid),
+                        RowCodec::EncodeLiveRow(1, row_mid),
+                        WriteIntent::UPDATE_OR_DELETE)
+            .ok());
+    ASSERT_TRUE(rw_txn->CommitStatement().ok());
+
+    ExecContext ctx;
+    ctx.config.max_parallel_workers = 4;
+    ctx.config.min_parallel_rows = 1000.0;
+
+    // 2a. Small table estimate (< 8192) keeps low-overhead Mode B.
+    {
+      PhysicalSeqScanNode small_node(
+          tbl, {0u, 1u},
+          {ColumnSchema{"id", LogicalType{TypeId::INT4}},
+           ColumnSchema{"val", LogicalType{TypeId::INT4}}});
+      small_node.estimated_rows = 2000.0;
+      PhysicalSeqScan small_scan(tbl, {0u, 1u}, rw_txn.get(), {}, &ctx, nullptr,
+                                 &small_node);
+      auto gs_res = small_scan.CreateGlobalState(4);
+      ASSERT_TRUE(gs_res.ok()) << gs_res.status().message();
+      EXPECT_FALSE(gs_res.value()->use_range_morsels);
+      gs_res.value()->Close();
+    }
+
+    // 2b. Large single-SST/MemTable estimate (>= 8192) activates Mode A and
+    //     scans ALL 9,002 rows (including id=0, updated id=4500, last committed
+    //     id=9000, and RYOW tail id=999999) with zero drops and zero dupes!
+    {
+      PhysicalSeqScanNode large_node(
+          tbl, {0u, 1u},
+          {ColumnSchema{"id", LogicalType{TypeId::INT4}},
+           ColumnSchema{"val", LogicalType{TypeId::INT4}}});
+      large_node.estimated_rows = static_cast<double>(kCommittedRows);
+      PhysicalSeqScan large_scan(tbl, {0u, 1u}, rw_txn.get(), {}, &ctx, nullptr,
+                                 &large_node);
+      auto gs_res = large_scan.CreateGlobalState(4);
+      ASSERT_TRUE(gs_res.ok()) << gs_res.status().message();
+      auto gs = gs_res.value();
+      ASSERT_TRUE(gs->use_range_morsels);
+      EXPECT_GE(gs->range_queue.PendingSize(), 4u);
+
+      std::mutex out_mu;
+      std::vector<std::pair<int32_t, int32_t>> all_rows;
+      std::vector<std::thread> workers;
+      for (uint32_t w = 0; w < 4; ++w) {
+        workers.emplace_back([&, w]() {
+          auto src = large_scan.CreateWorkerSource(gs, w);
+          DataChunk chunk;
+          chunk.Initialize(src->OutputTypes(), kStandardVectorSize);
+          std::vector<std::pair<int32_t, int32_t>> local;
+          while (true) {
+            auto r = src->GetData(&chunk);
+            EXPECT_TRUE(r.ok()) << r.status().message();
+            if (!r.ok()) {
+              break;
+            }
+            for (size_t i = 0; i < chunk.size(); ++i) {
+              local.emplace_back(chunk.data(0).GetInt4(i),
+                                 chunk.data(1).GetInt4(i));
+            }
+            if (r.value() == SourceResult::FINISHED) {
+              break;
+            }
+          }
+          src->Close();
+          std::lock_guard<std::mutex> lk(out_mu);
+          all_rows.insert(all_rows.end(), local.begin(), local.end());
+        });
+      }
+      for (auto& t : workers) {
+        t.join();
+      }
+      gs->Close();
+
+      std::sort(all_rows.begin(), all_rows.end());
+      ASSERT_EQ(all_rows.size(), static_cast<size_t>(kCommittedRows) + 2u);
+      EXPECT_EQ(all_rows.front(), std::make_pair(0, 777));
+      EXPECT_EQ(all_rows.back(), std::make_pair(999999, 888));
+      EXPECT_EQ(all_rows[kCommittedRows],
+                std::make_pair(kCommittedRows, kCommittedRows * 2));
+      EXPECT_EQ(all_rows[4500], std::make_pair(4500, -4500));
+    }
+
+    txn_mgr.Abort(rw_txn.get());
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
