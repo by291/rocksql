@@ -21,8 +21,9 @@
 //  10. `pg_stats_ext`          — formatted extended statistics summaries
 //  11. `rocksql_memory_pools`    — live memory pool tier usage & elastic cache
 //  12. `rocksql_storage_stats`   — live RocksDB cache, WBM, compaction, & GC watermarks
-//  13. `rocksql_spill_stats`     — live spill block, disk quota, & rate-limit telemetry
-//  14. `rocksql_scheduler_stats` — live MLFQ scheduler cores, queues, demotions & yields
+//  13. `rocksql_spill_stats`        — live spill block, disk quota, & rate-limit telemetry
+//  14. `rocksql_scheduler_stats`    — live MLFQ scheduler cores, queues, demotions & yields
+//  15. `rocksql_columnar_replicas`  — live per-table native PAX columnar replica stats
 //
 // Each relation keeps its column schema, row-count estimator, and row
 // synthesizer immediately adjacent so column alignment can be verified at a
@@ -1791,6 +1792,80 @@ std::vector<std::vector<Value>> MaterializeRocksqlSchedulerStats(
   return rows;
 }
 
+// =============================================================================
+// 15. rocksql_columnar_replicas (live per-table PAX columnar replica telemetry)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlColumnarReplicasCols[] = {
+    {"table_id", LogicalType{TypeId::INT4}},
+    {"schema_name", LogicalType{TypeId::TEXT}},
+    {"table_name", LogicalType{TypeId::TEXT}},
+    {"replica_id", LogicalType{TypeId::INT8}},
+    {"state", LogicalType{TypeId::TEXT}},
+    {"compression", LogicalType{TypeId::TEXT}},
+    {"row_group_target_rows", LogicalType{TypeId::INT4}},
+    {"applied_ts", LogicalType{TypeId::INT8}},
+    {"visible_ts", LogicalType{TypeId::INT8}},
+    {"lag_ts", LogicalType{TypeId::INT8}},
+    {"segment_count", LogicalType{TypeId::INT8}},
+    {"row_group_count", LogicalType{TypeId::INT8}},
+    {"live_rows", LogicalType{TypeId::INT8}},
+    {"deleted_rows", LogicalType{TypeId::INT8}},
+    {"delta_rows", LogicalType{TypeId::INT8}},
+    {"compressed_bytes", LogicalType{TypeId::INT8}},
+    {"uncompressed_bytes", LogicalType{TypeId::INT8}},
+    {"compaction_count", LogicalType{TypeId::INT8}},
+};
+
+double EstimateRocksqlColumnarReplicasRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  size_t count = 0;
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl != nullptr && tbl->columnar_replica.has_value()) {
+      ++count;
+    }
+  }
+  return std::max(1.0, static_cast<double>(count));
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlColumnarReplicas(
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<ColumnarReplicaTelemetryRow> stats =
+      catalog.telemetry_provider()->GetColumnarReplicaStats();
+  rows.reserve(stats.size());
+  for (const ColumnarReplicaTelemetryRow& r : stats) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt4(ClampUint32ToInt4(r.table_id)),
+        Value::MakeText(r.schema_name),
+        Value::MakeText(r.table_name),
+        Value::MakeInt8(ClampUint64ToInt8(r.replica_id)),
+        Value::MakeText(r.state),
+        Value::MakeText(r.compression),
+        Value::MakeInt4(ClampUint32ToInt4(r.row_group_target_rows)),
+        Value::MakeInt8(ClampUint64ToInt8(r.applied_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.visible_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.lag_ts)),
+        Value::MakeInt8(ClampUint64ToInt8(r.segment_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.row_group_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.live_rows)),
+        Value::MakeInt8(ClampUint64ToInt8(r.deleted_rows)),
+        Value::MakeInt8(ClampUint64ToInt8(r.delta_rows)),
+        Value::MakeInt8(ClampUint64ToInt8(r.compressed_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(r.uncompressed_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(r.compaction_count)),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1908,6 +1983,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlSchedulerStatsCols,
       .estimate_rows = &EstimateRocksqlSingleRow,
       .materialize = &MaterializeRocksqlSchedulerStats,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_columnar_replicas",
+      .columns = kRocksqlColumnarReplicasCols,
+      .estimate_rows = &EstimateRocksqlColumnarReplicasRows,
+      .materialize = &MaterializeRocksqlColumnarReplicas,
   });
 }
 

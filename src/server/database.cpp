@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
+#include "columnar/columnar_manager.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
 #include "execution/stats/stats_analyzer.hpp"
@@ -38,6 +39,7 @@ Database::Database(
     std::unique_ptr<TxnManager> txn_manager,
     std::unique_ptr<SessionRegistry> session_registry,
     std::unique_ptr<Catalog> catalog,
+    std::unique_ptr<ColumnarManager> columnar_manager,
     std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept
     : config_(std::move(config)),
       spill_dir_(std::move(spill_dir)),
@@ -49,6 +51,7 @@ Database::Database(
       txn_manager_(std::move(txn_manager)),
       session_registry_(std::move(session_registry)),
       catalog_(std::move(catalog)),
+      columnar_manager_(std::move(columnar_manager)),
       resource_scheduler_(std::move(resource_scheduler)) {}
 
 StorageAccess* Database::storage_access() const noexcept {
@@ -65,26 +68,39 @@ CooperativeScheduler* Database::scheduler() const noexcept {
 }
 
 Database::~Database() {
-  // Explicitly stop the intra-query parallel pool and join background
-  // maintenance workers BEFORE `catalog_`, `session_registry_`,
-  // `txn_manager_`, `memory_pool_`, and `engine_` member destructors run.
+  // 1. Explicitly stop the cooperative scheduler and join background
+  //    maintenance workers BEFORE detaching callbacks or tearing down owned
+  //    subsystems.
   if (resource_scheduler_ != nullptr) {
     resource_scheduler_->Stop();
   }
+
+  // 2. Detach all cross-subsystem callbacks before flushing and stopping
+  //    `columnar_manager_` and `change_stream`.
+  if (txn_manager_ != nullptr) {
+    txn_manager_->SetPostCommitMutationCallback(nullptr);
+    txn_manager_->SetPostAbortCallback(nullptr);
+  }
+  if (catalog_ != nullptr) {
+    (void)catalog_->FlushDirtyMutationCounters();
+    catalog_->SetColumnarDropCallback(nullptr);
+    catalog_->SetOldestActiveReadTsCallback(nullptr);
+    catalog_->SetTelemetryProvider(nullptr);
+  }
+
+  // 3. Durably flush buffered columnar deltas and unsubscribe all live
+  //    replicas strictly BEFORE closing `ChangeStream` and tearing down
+  //    `memory_pool_` / `engine_`.
+  if (columnar_manager_ != nullptr) {
+    (void)columnar_manager_->FlushAllReplicas();
+    columnar_manager_->Stop();
+  }
+
+  // 4. Close `ChangeStream` cleanly and clear the elastic BlockCache hook.
   if (txn_manager_ != nullptr) {
     if (ChangeStream* cs = txn_manager_->change_stream(); cs != nullptr) {
       cs->Close();
     }
-    txn_manager_->SetPostCommitMutationCallback(nullptr);
-    txn_manager_->SetPostAbortCallback(nullptr);
-  }
-  // Persist any remaining dirty sharded mutation counters before shutting down
-  // `engine_`, and detach telemetry provider / elastic BlockCache hook strictly
-  // BEFORE `engine_` or `spill_engine_` begins tearing down.
-  if (catalog_ != nullptr) {
-    (void)catalog_->FlushDirtyMutationCounters();
-    catalog_->SetOldestActiveReadTsCallback(nullptr);
-    catalog_->SetTelemetryProvider(nullptr);
   }
   if (memory_pool_ != nullptr) {
     memory_pool_->ClearElasticCacheHook();
@@ -399,24 +415,6 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   catalog->SetLockManager(txn_manager->lock_manager());
   catalog->SetSsiManager(txn_manager->ssi_manager());
 
-  // Wire post-commit per-table statistics delta tracking into `Catalog` so
-  // committed DML batches and barrier commits drive `AUTO-ANALYZE` and online
-  // incremental row deltas / leading-PK watermarks safely without counting
-  // rolled-back transactions.
-  Catalog* raw_catalog = catalog.get();
-  TxnManager* raw_txn_mgr = txn_manager.get();
-  catalog->SetOldestActiveReadTsCallback(
-      [raw_txn_mgr](uint64_t exclude_txn_id) -> uint64_t {
-        return raw_txn_mgr->OldestActiveReadTsExcluding(exclude_txn_id);
-      });
-  txn_manager->SetPostCommitMutationCallback(
-      [raw_catalog](
-          const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
-        raw_catalog->RecordCommittedTableMutations(deltas);
-      });
-  txn_manager->SetPostAbortCallback(
-      [raw_catalog](uint64_t txn_id) { raw_catalog->OnTxnAborted(txn_id); });
-
   // Resolve unified concurrency & maintenance budgets from `normalized` and
   // instantiate `ResourceScheduler` (constructs lazy `CooperativeScheduler`;
   // maintenance threads start strictly AFTER the startup
@@ -426,6 +424,46 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   auto resource_scheduler =
       std::make_unique<ResourceScheduler>(normalized, concurrency_policy);
 
+  // Instantiate `ColumnarManager`, wire deferred columnar directory drop
+  // reclamation and post-commit sync wakeups, and run Zero-WAL startup
+  // recovery strictly BEFORE returning `db` or launching background threads.
+  auto columnar_manager = std::make_unique<ColumnarManager>(
+      engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),
+      resource_scheduler->scheduler());
+  ColumnarManager* raw_col_mgr = columnar_manager.get();
+
+  // Wire post-commit per-table statistics delta tracking and columnar sync
+  // wakeup into `Catalog` / `TxnManager` so committed DML batches and barrier
+  // commits drive `AUTO-ANALYZE`, incremental row deltas, and cooperative
+  // columnar catch-up safely without counting rolled-back transactions.
+  Catalog* raw_catalog = catalog.get();
+  TxnManager* raw_txn_mgr = txn_manager.get();
+  catalog->SetColumnarDropCallback(
+      [raw_col_mgr](uint64_t replica_id) {
+        raw_col_mgr->ReclaimRetiredReplicaDir(replica_id);
+      });
+  catalog->SetOldestActiveReadTsCallback(
+      [raw_txn_mgr](uint64_t exclude_txn_id) -> uint64_t {
+        return raw_txn_mgr->OldestActiveReadTsExcluding(exclude_txn_id);
+      });
+  txn_manager->SetPostCommitMutationCallback(
+      [raw_catalog, raw_col_mgr](
+          const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
+        raw_catalog->RecordCommittedTableMutations(deltas);
+        raw_col_mgr->WakeSync();
+      });
+  txn_manager->SetPostAbortCallback(
+      [raw_catalog](uint64_t txn_id) { raw_catalog->OnTxnAborted(txn_id); });
+
+  if (Status rec_st = columnar_manager->RecoverOnOpen(); !rec_st.ok()) {
+    txn_manager->SetPostCommitMutationCallback(nullptr);
+    txn_manager->SetPostAbortCallback(nullptr);
+    catalog->SetColumnarDropCallback(nullptr);
+    catalog->SetOldestActiveReadTsCallback(nullptr);
+    columnar_manager->Stop();
+    return rec_st;
+  }
+
   const size_t table_count = catalog->ListTables().size();
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
 
@@ -433,7 +471,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       normalized, spill_dir, block_cache_min_bytes, block_cache_max_bytes,
       std::move(engine), std::move(memory_pool), std::move(spill_engine),
       std::move(txn_manager), std::move(session_registry), std::move(catalog),
-      std::move(resource_scheduler)));
+      std::move(columnar_manager), std::move(resource_scheduler)));
   db->catalog_->SetTelemetryProvider(db.get());
 
   const double elapsed_ms =
@@ -631,6 +669,21 @@ SchedulerStatsSnapshot Database::SnapshotSchedulerStats() const {
   return out;
 }
 
+std::vector<ColumnarReplicaTelemetryRow> Database::GetColumnarReplicaStats()
+    const {
+  if (columnar_manager_ == nullptr) {
+    return {};
+  }
+  return columnar_manager_->GetTelemetryRows();
+}
+
+Status Database::FlushColumnarReplicas() {
+  if (columnar_manager_ == nullptr) {
+    return Status::Ok();
+  }
+  return columnar_manager_->FlushAllReplicas();
+}
+
 Result<GcStats> Database::RunVacuum() {
   return resource_scheduler_->RunGcSerialized(
       [this]() { return RunVacuumBody("vacuum"); });
@@ -651,7 +704,42 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
 
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
   const uint64_t oldest_active_read_ts = txn_manager_->OldestActiveReadTs();
-  const uint64_t safe_gc_ts = oldest_active_read_ts;
+
+  // Coordinate columnar replica maintenance before computing RocksDB's MVCC GC
+  // watermark:
+  //   - Explicit `VACUUM` flushes buffered columnar deltas so durable
+  //     `applied_ts` advances and synchronously compacts eligible replicas.
+  //   - Background GC schedules cooperative `L2_OLAP` compaction when any
+  //     replica crosses segment-count or reclaimable-delete thresholds.
+  if (columnar_manager_ != nullptr &&
+      columnar_manager_->ActiveReplicaCount() > 0) {
+    if (trigger == "vacuum") {
+      (void)columnar_manager_->FlushAllReplicas();
+      (void)columnar_manager_->CompactEligibleReplicas(
+          oldest_active_read_ts, /*schedule_async=*/false);
+    } else {
+      columnar_manager_->WakeSync();
+      (void)columnar_manager_->CompactEligibleReplicas(
+          oldest_active_read_ts, /*schedule_async=*/true);
+    }
+  }
+
+  // Coordinate RocksDB's MVCC GC watermark with the minimum durable columnar
+  // `applied_ts` (bounded by a staleness guard so a paused or lagging replica
+  // never pins RocksDB GC indefinitely; if RocksDB advances past
+  // `applied_ts + 1`, `RecoverOnOpen()` detects the gap and rebuilds cleanly).
+  uint64_t safe_gc_ts = oldest_active_read_ts;
+  if (columnar_manager_ != nullptr) {
+    const uint64_t min_applied = columnar_manager_->MinDurableAppliedTs();
+    if (min_applied < safe_gc_ts) {
+      constexpr uint64_t kColumnarGcLagGuardTs = 100'000;
+      const uint64_t min_allowed_gc_ts =
+          (oldest_active_read_ts > kColumnarGcLagGuardTs)
+              ? (oldest_active_read_ts - kColumnarGcLagGuardTs)
+              : 0u;
+      safe_gc_ts = std::max(min_applied, min_allowed_gc_ts);
+    }
+  }
 
   // Reclaim obsolete historical catalog snapshots once all older active
   // readers have completed (lock-free no-op when idle history size == 1).

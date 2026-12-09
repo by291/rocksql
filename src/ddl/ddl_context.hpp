@@ -29,9 +29,11 @@
 namespace rocksql {
 
 class Catalog;
+class ColumnarManager;
 class CooperativeScheduler;
 class SessionRegistry;
 class Transaction;
+class TxnManager;
 
 namespace ddl {
 
@@ -49,6 +51,8 @@ struct DdlResult {
 // Narrow execution context supplied by `Session` to `src/ddl/` entry points.
 struct DdlContext {
   Catalog* catalog = nullptr;
+  ColumnarManager* columnar_manager = nullptr;
+  TxnManager* txn_mgr = nullptr;
   Transaction* txn = nullptr;
   const ExecContext* base_exec_ctx = nullptr;
 
@@ -101,6 +105,12 @@ struct DdlContext {
     effective_ctx.config.stmt_start_pg_usecs = now_usecs;
   }
 
+  if (effective_ctx.services.catalog == nullptr) {
+    effective_ctx.services.catalog = ctx.catalog;
+  }
+  if (effective_ctx.services.columnar_manager == nullptr) {
+    effective_ctx.services.columnar_manager = ctx.columnar_manager;
+  }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = ctx.activity;
   }

@@ -510,6 +510,12 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
     effective_ctx = *base_ctx;
   }
 
+  if (effective_ctx.services.catalog == nullptr && db_ != nullptr) {
+    effective_ctx.services.catalog = db_->catalog();
+  }
+  if (effective_ctx.services.columnar_manager == nullptr && db_ != nullptr) {
+    effective_ctx.services.columnar_manager = db_->columnar_manager();
+  }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = activity_.get();
   }

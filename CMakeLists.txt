@@ -721,6 +721,7 @@ if(BUILD_TESTING)
     tests/unit/radix_dag_gather_parallel_test.cpp
     tests/unit/range_asof_join_rf_test.cpp
     tests/unit/columnar_pax_test.cpp
+    tests/unit/columnar_manager_test.cpp
   )
   target_link_libraries(rocksql_engine_unit_tests
     PRIVATE

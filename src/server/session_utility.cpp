@@ -85,6 +85,8 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
 
   ddl::DdlContext ctx;
   ctx.catalog = (db_ != nullptr) ? db_->catalog() : nullptr;
+  ctx.columnar_manager = (db_ != nullptr) ? db_->columnar_manager() : nullptr;
+  ctx.txn_mgr = (db_ != nullptr) ? db_->txn_manager() : nullptr;
   ctx.txn = txn;
   ctx.base_exec_ctx = exec_ctx;
   ctx.activity = activity_.get();

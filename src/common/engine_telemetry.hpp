@@ -132,6 +132,9 @@ class EngineTelemetryProvider {
 
   [[nodiscard]] virtual SchedulerStatsSnapshot SnapshotSchedulerStats()
       const = 0;
+
+  [[nodiscard]] virtual std::vector<ColumnarReplicaTelemetryRow>
+  GetColumnarReplicaStats() const = 0;
 };
 
 }  // namespace rocksql

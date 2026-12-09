@@ -39,6 +39,7 @@
 namespace rocksql {
 
 class Catalog;
+class ColumnarManager;
 class CooperativeScheduler;
 class Transaction;
 
@@ -121,6 +122,7 @@ struct SessionSequenceState {
 // statement execution.
 struct EngineServices {
   Catalog* catalog = nullptr;
+  ColumnarManager* columnar_manager = nullptr;
   RootMemoryPool* memory_pool = nullptr;
   SpillEngine* spill_engine = nullptr;
   CooperativeScheduler* scheduler = nullptr;

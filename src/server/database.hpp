@@ -37,6 +37,7 @@ namespace rocksql {
 
 class Catalog;
 class ChangeStream;
+class ColumnarManager;
 class CooperativeScheduler;
 class ResourceScheduler;
 class RocksEngine;
@@ -137,6 +138,10 @@ class Database final : public EngineTelemetryProvider {
     return session_registry_.get();
   }
   [[nodiscard]] Catalog* catalog() const noexcept { return catalog_.get(); }
+  [[nodiscard]] ColumnarManager* columnar_manager() const noexcept {
+    return columnar_manager_.get();
+  }
+  [[nodiscard]] Status FlushColumnarReplicas();
   [[nodiscard]] RootMemoryPool* memory_pool() const noexcept {
     return memory_pool_.get();
   }
@@ -165,6 +170,8 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] StorageStatsSnapshot SnapshotStorageStats() const override;
   [[nodiscard]] SpillStatsSnapshot SnapshotSpillStats() const override;
   [[nodiscard]] SchedulerStatsSnapshot SnapshotSchedulerStats() const override;
+  [[nodiscard]] std::vector<ColumnarReplicaTelemetryRow>
+  GetColumnarReplicaStats() const override;
 
  private:
   Database(DbConfig config, std::string spill_dir,
@@ -175,6 +182,7 @@ class Database final : public EngineTelemetryProvider {
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<SessionRegistry> session_registry,
            std::unique_ptr<Catalog> catalog,
+           std::unique_ptr<ColumnarManager> columnar_manager,
            std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept;
 
   // Must be invoked strictly under `resource_scheduler_->RunGcSerialized` (or
@@ -204,6 +212,7 @@ class Database final : public EngineTelemetryProvider {
   std::unique_ptr<TxnManager> txn_manager_;
   std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<Catalog> catalog_;
+  std::unique_ptr<ColumnarManager> columnar_manager_;
 
   // High-water marks observed on the most recent successful GC sweep (guarded
   // by `resource_scheduler_`'s GC serialization mutex). Used by background GC
