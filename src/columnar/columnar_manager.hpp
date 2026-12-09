@@ -32,6 +32,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -256,6 +257,13 @@ class ColumnarManager {
   mutable std::shared_mutex registry_mu_;
   ankerl::unordered_dense::map<uint32_t, std::shared_ptr<ColumnarReplica>>
       replicas_by_table_;
+  // Bounded FIFO-tracked set of replica IDs retired by
+  // `OnReplicaDisabledOrDropped` so a racing post-MDL `RegisterReplica` for an
+  // already-retired replica ID is rejected cleanly instead of installing a
+  // zombie replica.
+  static constexpr size_t kMaxTrackedRetiredReplicaIds = 4096;
+  ankerl::unordered_dense::set<uint64_t> retired_replica_ids_;
+  std::deque<uint64_t> retired_replica_order_;
   std::atomic<size_t> active_replica_count_{0};
 
   std::atomic<bool> stopped_{false};

@@ -960,3 +960,107 @@ TEST(ColumnarDdlTest,
   ASSERT_TRUE(db->RunVacuum().ok());
   EXPECT_FALSE(fs::exists(dir_final));
 }
+
+// =============================================================================
+// 6. Mixed Explicit-Txn Rollback, Savepoint Unwinding of TRUNCATE/DROP, and
+//    Same-Txn Rewrite + O(1) ADD COLUMN ChangeStream Suppression Coalescing
+// =============================================================================
+
+TEST(ColumnarDdlTest,
+     ExplicitTxnMixedAlterRollbackSavepointTruncateDropAndRewriteCoalescing) {
+  ScopedTempDir tmp("col_ddl_review_regressions");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // 6a. Mixed `ALTER TABLE t ADD COLUMN ..., SET (columnar_replica = on)`
+  //     inside an explicit transaction MUST fail with `25001` AND cleanly roll
+  //     back the preceding `ADD COLUMN` action!
+  MustExec(sess.get(), "CREATE TABLE mixed_tx (id INT PRIMARY KEY, v INT)");
+  MustExec(sess.get(), "INSERT INTO mixed_tx VALUES (1, 10)");
+
+  MustExec(sess.get(), "BEGIN");
+  MustExec(sess.get(), "SAVEPOINT before_mixed");
+  ExpectSqlError(sess.get(),
+                 "ALTER TABLE mixed_tx ADD COLUMN ghost INT DEFAULT 7, "
+                 "SET (columnar_replica = on)",
+                 SqlState::ACTIVE_SQL_TRANSACTION);
+  MustExec(sess.get(), "ROLLBACK TO SAVEPOINT before_mixed");
+  MustExec(sess.get(), "COMMIT");
+
+  auto mixed_tbl = db->catalog()->GetTable("public", "mixed_tx");
+  ASSERT_TRUE(mixed_tbl.ok());
+  EXPECT_FALSE(mixed_tbl.value()->HasReadyColumnarReplica());
+  EXPECT_FALSE(mixed_tbl.value()->FindColumnIndex("ghost").has_value());
+  EXPECT_EQ(db->columnar_manager()->GetReplica(mixed_tbl.value()->table_id),
+            nullptr);
+
+  // 6b. Savepoint rollback of `TRUNCATE` and `DROP TABLE` on a replica-enabled
+  //     table MUST preserve the original live replica intact on `COMMIT`!
+  MustExec(sess.get(),
+           "CREATE TABLE sp_tbl (id INT PRIMARY KEY, v INT) "
+           "WITH (columnar_replica = on)");
+  MustExec(sess.get(), "INSERT INTO sp_tbl VALUES (1, 100), (2, 200)");
+  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+
+  auto sp_tbl_before = db->catalog()->GetTable("public", "sp_tbl");
+  ASSERT_TRUE(sp_tbl_before.ok());
+  const uint32_t sp_tid = sp_tbl_before.value()->table_id;
+  const uint64_t sp_rid = sp_tbl_before.value()->columnar_replica->replica_id;
+  ASSERT_NE(db->columnar_manager()->GetReplica(sp_tid), nullptr);
+
+  MustExec(sess.get(), "BEGIN");
+  MustExec(sess.get(), "SAVEPOINT s1");
+  MustExec(sess.get(), "TRUNCATE TABLE sp_tbl");
+  MustExec(sess.get(), "ROLLBACK TO SAVEPOINT s1");
+  MustExec(sess.get(), "SAVEPOINT s2");
+  MustExec(sess.get(), "DROP TABLE sp_tbl");
+  MustExec(sess.get(), "ROLLBACK TO SAVEPOINT s2");
+  MustExec(sess.get(), "INSERT INTO sp_tbl VALUES (3, 300)");
+  MustExec(sess.get(), "COMMIT");
+
+  auto sp_tbl_after = db->catalog()->GetTableById(sp_tid);
+  ASSERT_TRUE(sp_tbl_after.ok());
+  ASSERT_TRUE(sp_tbl_after.value()->HasReadyColumnarReplica());
+  EXPECT_EQ(sp_tbl_after.value()->columnar_replica->replica_id, sp_rid);
+  auto sp_rep = db->columnar_manager()->GetReplica(sp_tid);
+  ASSERT_NE(sp_rep, nullptr);
+  EXPECT_EQ(sp_rep->replica_id(), sp_rid);
+
+  auto sp_rows = ScanAllViaColumnar(db.get(), "sp_tbl");
+  ASSERT_EQ(sp_rows.size(), 3u);
+
+  // 6c. Same-transaction full-table rewrite (`ALTER COLUMN v TYPE BIGINT`)
+  //     followed by O(1) `ADD COLUMN` MUST keep bulk-rewrite `ChangeStream`
+  //     capture suppressed across the coalesced `first_old_rid != final_new_rid`
+  //     transition, while rebuilding the new replica cleanly post-commit!
+  ChangeStream::Subscription probe_sub =
+      db->change_stream()->Subscribe({sp_tid});
+
+  MustExec(sess.get(), "BEGIN");
+  MustExec(sess.get(), "ALTER TABLE sp_tbl ALTER COLUMN v TYPE BIGINT");
+  MustExec(sess.get(), "ALTER TABLE sp_tbl ADD COLUMN tag TEXT DEFAULT 'ok'");
+  MustExec(sess.get(), "COMMIT");
+
+  std::vector<ChangeBatch> batches;
+  uint64_t resync_ts = 0;
+  const ChangePollStatus poll_st =
+      db->change_stream()->Poll(&probe_sub, /*timeout_ms=*/0, &batches,
+                                &resync_ts);
+  EXPECT_EQ(poll_st, ChangePollStatus::TIMEOUT);
+  EXPECT_TRUE(batches.empty());
+
+  auto sp_tbl_rewritten = db->catalog()->GetTableById(sp_tid);
+  ASSERT_TRUE(sp_tbl_rewritten.ok());
+  ASSERT_TRUE(sp_tbl_rewritten.value()->HasReadyColumnarReplica());
+  EXPECT_GT(sp_tbl_rewritten.value()->columnar_replica->replica_id, sp_rid);
+
+  auto rw_rows = ScanAllViaColumnar(db.get(), "sp_tbl");
+  ASSERT_EQ(rw_rows.size(), 3u);
+  for (const auto& r : rw_rows) {
+    ASSERT_EQ(r.size(), 3u);
+    EXPECT_EQ(r[1].Type().id, TypeId::INT8);
+    EXPECT_EQ(r[2].GetText(), "ok");
+  }
+}

@@ -252,6 +252,12 @@ void ColumnarReplica::SetResyncing(bool resyncing) noexcept {
   visible_ts_cv_.notify_all();
 }
 
+void ColumnarReplica::AttachChangeSubscription(
+    ChangeStream::Subscription sub) noexcept {
+  std::lock_guard<std::mutex> lock(mutate_mu_);
+  sub_ = std::move(sub);
+}
+
 void ColumnarReplica::StopAndDetach() noexcept {
   MarkDropping();
   std::lock_guard<std::mutex> lock(mutate_mu_);

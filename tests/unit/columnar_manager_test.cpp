@@ -1840,5 +1840,137 @@ TEST(ColumnarManagerTest, LockFreeCompactionPreservesConcurrentDeletesAndPuts) {
   }
 }
 
+// =============================================================================
+// 12. ActivatePrebuiltReplica RESYNC_REQUIRED -> RebuildFromStorage Preserves
+//     `next_segment_id` & `min_visible_snapshot_ts`, and `RegisterReplica`
+//     Rejects Retired Replica IDs (Post-MDL TOCTOU Guard)
+// =============================================================================
+
+TEST(ColumnarManagerTest,
+     ActivatePrebuiltRebuildPreservesSegmentIdMinVisibleTsAndRejectsRetired) {
+  TempDirGuard tmp("col_prebuilt_rebuild_toctou");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+
+  auto table = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "prebuilt_rebuild_t",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, false),
+          MakeCol(1, "v", LogicalType{TypeId::INT4}, false),
+      },
+      {"id"}, /*rg_rows=*/256, ColumnarCompression::ZSTD);
+
+  // Seed rows 1..5 before opening the pre-backfill subscription.
+  for (int32_t i = 1; i <= 5; ++i) {
+    (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(i)},
+                       {Value::MakeInt4(i), Value::MakeInt4(i * 10)});
+  }
+
+  ChangeStream::Subscription pre_sub =
+      db->change_stream()->Subscribe({table->table_id});
+  const uint64_t backfill_read_ts = db->txn_manager()->CurrentTimestamp();
+  const uint64_t rid = table->columnar_replica->replica_id;
+  const std::string replica_dir = db->columnar_manager()->ReplicaDirPath(rid);
+  uint64_t next_seg_id = 1;
+  auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
+      table, db->storage_access(), replica_dir, rid, backfill_read_ts,
+      &next_seg_id, /*generation=*/1, db->memory_pool());
+  ASSERT_TRUE(segs_res.ok()) << segs_res.status().message();
+  ASSERT_EQ(next_seg_id, 2u);
+  segs_res.value().clear();
+
+  // Advance `FullHistoryTsLow()` strictly past `backfill_read_ts + 1` via
+  // `VACUUM` while no snapshot is open, so a `RESYNC_REQUIRED` during
+  // `ActivatePrebuiltReplica` MUST fall back to `RebuildFromStorage`.
+  (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(6)},
+                     {Value::MakeInt4(6), Value::MakeInt4(60)});
+  (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(7)},
+                     {Value::MakeInt4(7), Value::MakeInt4(70)});
+  ASSERT_TRUE(db->RunVacuum().ok());
+  ASSERT_GT(db->storage_access()->FullHistoryTsLow(), backfill_read_ts + 1);
+
+  // Open a historical `REPEATABLE READ` snapshot BEFORE deleting id=1 and
+  // forcing `RESYNC_REQUIRED` via `PublishOversized`.
+  auto hist_rr = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                          AccessMode::READ_ONLY);
+  ASSERT_NE(hist_rr, nullptr);
+
+  (void)CommitRowDelete(db->txn_manager(), *table, {Value::MakeInt4(1)});
+  const uint64_t commit_ts = db->txn_manager()->CurrentTimestamp();
+  db->change_stream()->PublishOversized(commit_ts, commit_ts);
+
+  // Activate prebuilt replica: hits `RESYNC_REQUIRED` -> `RebuildFromStorage`
+  // (allocating `seg_2.pax` with `next_segment_id_ = 3` and advancing
+  // `min_visible_snapshot_ts_ = commit_ts`).
+  ASSERT_TRUE(db->columnar_manager()
+                  ->ActivatePrebuiltReplica(table, std::move(pre_sub),
+                                            backfill_read_ts, commit_ts)
+                  .ok());
+
+  auto active_rep = db->columnar_manager()->GetReplica(table->table_id);
+  ASSERT_NE(active_rep, nullptr);
+  const auto snap_after_activate = active_rep->PinSnapshot();
+  ASSERT_EQ(snap_after_activate->segments.size(), 1u);
+  const uint64_t rebuilt_seg_id = snap_after_activate->segments[0]->segment_id;
+  EXPECT_GE(rebuilt_seg_id, 2u);
+  EXPECT_GE(snap_after_activate->min_visible_snapshot_ts, commit_ts);
+
+  // Historical `REPEATABLE READ` snapshot predating `RebuildFromStorage` MUST
+  // cleanly request RowStore fallback (proving `min_visible_snapshot_ts` was
+  // preserved on the registered live replica!).
+  {
+    ColumnarScanSession hist_sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = hist_rr.get();
+    ASSERT_TRUE(hist_sess.Open(req).ok());
+    EXPECT_TRUE(hist_sess.NeedsRowStoreFallback());
+  }
+  db->txn_manager()->Abort(hist_rr.get());
+
+  // Subsequent write + `FlushReplica` MUST allocate a strictly higher
+  // `segment_id > rebuilt_seg_id` without overwriting `seg_<rebuilt_seg_id>.pax`!
+  (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(8)},
+                     {Value::MakeInt4(8), Value::MakeInt4(80)});
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  const auto snap_after_flush = active_rep->PinSnapshot();
+  ASSERT_EQ(snap_after_flush->segments.size(), 2u);
+  EXPECT_EQ(snap_after_flush->segments[0]->segment_id, rebuilt_seg_id);
+  EXPECT_GT(snap_after_flush->segments[1]->segment_id, rebuilt_seg_id);
+
+  // Scan all live rows (ids 2..8 = 7 rows) cleanly through `ColumnarScanSession`.
+  {
+    auto cur_txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                            AccessMode::READ_ONLY);
+    ColumnarScanSession cur_sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = cur_txn.get();
+    ASSERT_TRUE(cur_sess.Open(req).ok());
+    ASSERT_FALSE(cur_sess.NeedsRowStoreFallback());
+    auto rows = DrainColumnarSession(&cur_sess);
+    EXPECT_EQ(rows.size(), 7u);
+    db->txn_manager()->Abort(cur_txn.get());
+  }
+
+  // Post-MDL TOCTOU guard: once `OnReplicaDisabledOrDropped` retires `rid`, a
+  // stale/delayed `RegisterReplica` for `rid` MUST be rejected instead of
+  // installing a zombie replica!
+  db->columnar_manager()->OnReplicaDisabledOrDropped(table->table_id, rid);
+  EXPECT_EQ(db->columnar_manager()->GetReplica(table->table_id), nullptr);
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
+  EXPECT_EQ(db->columnar_manager()->GetReplica(table->table_id), nullptr);
+}
+
 }  // namespace
 }  // namespace rocksql

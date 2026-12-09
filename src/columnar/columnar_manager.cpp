@@ -138,6 +138,8 @@ void ColumnarManager::Stop() noexcept {
       }
     }
     replicas_by_table_.clear();
+    retired_replica_ids_.clear();
+    retired_replica_order_.clear();
     active_replica_count_.store(0, std::memory_order_release);
   }
 
@@ -361,6 +363,10 @@ Status ColumnarManager::OnReplicaCommitted(
     build_ts = sub.attached_visible_ts();
   }
 
+  // Clear any stale `.pax`/`.del` files if `OnReplicaCommitted` is invoked as
+  // a fallback inside an existing prebuilt staging directory.
+  RemoveDirectoryContents(replica_dir);
+
   uint64_t next_seg_id = 1;
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
       table, storage_, replica_dir, spec.replica_id, build_ts, &next_seg_id,
@@ -476,14 +482,24 @@ Status ColumnarManager::ActivatePrebuiltReplica(
 
       if (poll_st == ChangePollStatus::RESYNC_REQUIRED) {
         const uint64_t ceiling_ts = cs->ResetCursorToLatest(&pre_backfill_sub);
+        bool tail_ok = false;
         if (backfill_read_ts + 1 >= storage_->FullHistoryTsLow()) {
-          if (Status tail_st = ReplayDeltaTailIntoReplica(
-                  replica, table, backfill_read_ts + 1, ceiling_ts);
-              !tail_st.ok()) {
-            return tail_st;
+          Status tail_st = ReplayDeltaTailIntoReplica(
+              replica, table, backfill_read_ts + 1, ceiling_ts);
+          if (tail_st.ok()) {
+            replica->AdvanceVisibleTs(ceiling_ts);
+            tail_ok = true;
+          } else {
+            // Concurrent GC may have advanced `FullHistoryTsLow()` past
+            // `backfill_read_ts + 1` mid-replay; fall back cleanly in-place to
+            // a full storage snapshot rebuild at `ceiling_ts`.
+            spdlog::warn(
+                "columnar_prebuilt_tail_replay_failed table_id={} "
+                "replica_id={} reason=\"{}\" falling_back_to_rebuild=true",
+                table->table_id, spec.replica_id, tail_st.message());
           }
-          replica->AdvanceVisibleTs(ceiling_ts);
-        } else {
+        }
+        if (!tail_ok) {
           if (Status rebuild_st = replica->RebuildFromStorage(
                   table, storage_, ceiling_ts, &stopped_);
               !rebuild_st.ok()) {
@@ -524,17 +540,13 @@ Status ColumnarManager::ActivatePrebuiltReplica(
     replica->AdvanceVisibleTs(commit_ts);
   }
 
-  // Re-attach `pre_backfill_sub` by constructing the live replica with the
-  // drained segments + delta store and registering it atomically.
-  const std::shared_ptr<const ReplicaSnapshot> drained = replica->PinSnapshot();
-  auto live_replica = std::make_shared<ColumnarReplica>(
-      spec.replica_id, table->table_id, sid, table->schema_name,
-      table->table_name, replica_dir, spec, drained->segments,
-      drained->delta_store, drained->applied_ts, drained->visible_ts,
-      state.manifest.next_segment_id, drained->generation,
-      std::move(pre_backfill_sub), memory_pool_);
+  // Attach `pre_backfill_sub` directly onto the drained `replica` so
+  // `next_segment_id_`, `min_visible_snapshot_ts_`, `structural_epoch_`, and
+  // `generation_` updated during tail replay or `RebuildFromStorage` are
+  // preserved verbatim!
+  replica->AttachChangeSubscription(std::move(pre_backfill_sub));
 
-  RegisterReplica(std::move(live_replica));
+  RegisterReplica(std::move(replica));
   WakeSync();
   return Status::Ok();
 }
@@ -544,6 +556,15 @@ void ColumnarManager::OnReplicaDisabledOrDropped(uint32_t table_id,
   std::shared_ptr<ColumnarReplica> removed;
   {
     std::unique_lock<std::shared_mutex> lock(registry_mu_);
+    if (old_replica_id != 0 &&
+        retired_replica_ids_.insert(old_replica_id).second) {
+      retired_replica_order_.push_back(old_replica_id);
+      while (retired_replica_order_.size() > kMaxTrackedRetiredReplicaIds) {
+        retired_replica_ids_.erase(retired_replica_order_.front());
+        retired_replica_order_.pop_front();
+      }
+    }
+
     const auto it = replicas_by_table_.find(table_id);
     if (it != replicas_by_table_.end() && it->second != nullptr &&
         (old_replica_id == 0 || it->second->replica_id() == old_replica_id)) {
@@ -1047,21 +1068,59 @@ void ColumnarManager::RunCooperativeCompactionPass(uint64_t safe_gc_ts) {
 }
 
 void ColumnarManager::RegisterReplica(std::shared_ptr<ColumnarReplica> replica) {
-  std::shared_ptr<ColumnarReplica> previous;
-  {
-    std::unique_lock<std::shared_mutex> lock(registry_mu_);
-    const uint32_t tid = replica->table_id();
-    auto it = replicas_by_table_.find(tid);
-    if (it != replicas_by_table_.end()) {
-      previous = std::move(it->second);
-      it->second = std::move(replica);
-    } else {
-      replicas_by_table_.emplace(tid, std::move(replica));
-    }
-    active_replica_count_.store(replicas_by_table_.size(),
-                                std::memory_order_release);
+  if (replica == nullptr) {
+    return;
   }
 
+  const uint32_t tid = replica->table_id();
+  const uint64_t rid = replica->replica_id();
+
+  // Verify strictly OUTSIDE `registry_mu_` (preserving lock order) that the
+  // manager is not stopping and `Catalog` still owns this exact `READY`
+  // `replica_id` (closing the post-MDL TOCTOU window against concurrent
+  // `DROP TABLE`, disable, `TRUNCATE`, or full-table rewrite).
+  if (stopped_.load(std::memory_order_acquire)) {
+    replica->StopAndDetach();
+    return;
+  }
+  if (catalog_ != nullptr) {
+    auto tbl_res = catalog_->GetTableById(tid);
+    if (!tbl_res.ok() || tbl_res.value() == nullptr ||
+        !tbl_res.value()->HasReadyColumnarReplica() ||
+        tbl_res.value()->columnar_replica->replica_id != rid) {
+      replica->StopAndDetach();
+      return;
+    }
+  }
+
+  std::shared_ptr<ColumnarReplica> previous;
+  std::shared_ptr<ColumnarReplica> rejected;
+  {
+    std::unique_lock<std::shared_mutex> lock(registry_mu_);
+    if (stopped_.load(std::memory_order_acquire) ||
+        retired_replica_ids_.contains(rid)) {
+      rejected = std::move(replica);
+    } else {
+      auto it = replicas_by_table_.find(tid);
+      if (it != replicas_by_table_.end() && it->second != nullptr &&
+          it->second->replica_id() >= rid) {
+        // A newer (or identical) replica was already registered for `tid`;
+        // refuse to overwrite it with a stale activation.
+        rejected = std::move(replica);
+      } else if (it != replicas_by_table_.end()) {
+        previous = std::move(it->second);
+        it->second = std::move(replica);
+      } else {
+        replicas_by_table_.emplace(tid, std::move(replica));
+      }
+      active_replica_count_.store(replicas_by_table_.size(),
+                                  std::memory_order_release);
+    }
+  }
+
+  if (rejected != nullptr) {
+    rejected->StopAndDetach();
+  }
   if (previous != nullptr) {
     previous->StopAndDetach();
   }

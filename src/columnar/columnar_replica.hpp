@@ -173,6 +173,12 @@ class ColumnarReplica {
   // Marks or clears transient `RESYNCING` state and notifies waiters.
   void SetResyncing(bool resyncing) noexcept;
 
+  // Attaches a pre-drained `ChangeStream::Subscription` directly onto this
+  // replica under `mutate_mu_` (used by `ColumnarManager::ActivatePrebuiltReplica`
+  // so `next_segment_id_`, `min_visible_snapshot_ts_`, and `structural_epoch_`
+  // are preserved verbatim without reconstructing the replica).
+  void AttachChangeSubscription(ChangeStream::Subscription sub) noexcept;
+
   // Unsubscribes this replica's `ChangeStream::Subscription` under `mutate_mu_`
   // and releases pinned segment/delta handles during shutdown.
   void StopAndDetach() noexcept;

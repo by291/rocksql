@@ -2330,16 +2330,28 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     slot.mark_rewritten = slot.mark_rewritten || eff.mark_rewritten;
   }
 
-  // Identify tables whose columnar replica is explicitly preserved without
-  // rotation (e.g., O(1) metadata-only `ADD/DROP COLUMN`): `ChangeStream` must
-  // keep capturing any same-txn DML writes on those tables because post-commit
-  // will NOT rebuild the replica from scratch.
-  std::unordered_map<uint32_t, bool> preserved_replica_by_tid;
+  // Coalesce `columnar_replica_ops_` per `table_id` using `first_old_rid` and
+  // `final_new_rid` (mirroring `Database`'s post-commit coalescing): a table's
+  // columnar replica is preserved (and therefore MUST retain `ChangeStream`
+  // capture for any same-txn DML) ONLY when `first_old_rid != 0 &&
+  // first_old_rid == final_new_rid` across the entire transaction. If ANY
+  // action in the same transaction rotated `replica_id` (e.g., a full-table
+  // rewrite followed by an O(1) `ADD`/`DROP COLUMN`), post-commit rebuilds the
+  // new replica from scratch and bulk-rewrite capture remains suppressed!
+  struct CoalescedReplicaTransition {
+    uint64_t first_old_rid = 0;
+    uint64_t final_new_rid = 0;
+    bool initialized = false;
+  };
+  std::unordered_map<uint32_t, CoalescedReplicaTransition> replica_transitions;
   for (const TxnDdlJournal::ColumnarReplicaDdlOp& op :
        journal.columnar_replica_ops()) {
-    const bool is_preserve =
-        (op.new_replica_id != 0 && op.new_replica_id == op.old_replica_id);
-    preserved_replica_by_tid[op.table_id] = is_preserve;
+    auto& tr = replica_transitions[op.table_id];
+    if (!tr.initialized) {
+      tr.first_old_rid = op.old_replica_id;
+      tr.initialized = true;
+    }
+    tr.final_new_rid = op.new_replica_id;
   }
 
   std::unordered_set<uint32_t> suppress_auto_analyze_tids =
@@ -2350,8 +2362,12 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
       suppress_auto_analyze_tids.insert(tid);
     }
     if (eff.mark_rewritten) {
-      const auto pit = preserved_replica_by_tid.find(tid);
-      if (pit == preserved_replica_by_tid.end() || !pit->second) {
+      const auto trit = replica_transitions.find(tid);
+      const bool replica_preserved_across_txn =
+          (trit != replica_transitions.end() && trit->second.initialized &&
+           trit->second.first_old_rid != 0 &&
+           trit->second.first_old_rid == trit->second.final_new_rid);
+      if (!replica_preserved_across_txn) {
         suppress_change_capture_tids.insert(tid);
       }
     }
