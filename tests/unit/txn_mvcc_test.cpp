@@ -3347,3 +3347,170 @@ TEST(TxnMvccTest, ChangeStreamSubscribeVsInFlightCommitTriggersResync) {
 
   std::filesystem::remove_all(tmp);
 }
+
+TEST(TxnMvccTest,
+     ChunkedPreWriteHidesUncommittedChunksFromReadersAndSignalsOversizedChangeStream) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_chunked_reader_oversized_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  TxnBufferConfig buf_cfg;
+  buf_cfg.spill_bytes = 4ULL * 1024ULL;
+  buf_cfg.max_write_bytes = 0;
+  buf_cfg.commit_chunk_bytes = 4ULL * 1024ULL;
+
+  ChangeStreamConfig cs_cfg;
+  cs_cfg.max_ring_bytes = 2ULL * 1024ULL;
+
+  TxnManager mgr(eng.get(), /*sync_wal=*/true, GroupCommitConfig{}, buf_cfg,
+                 /*memory_pool=*/nullptr, /*spill_engine=*/nullptr, cs_cfg);
+
+  // Seed initial row at ts=1.
+  const std::string k_seed = MakeRowKey(1, 0);
+  {
+    auto seed = mgr.Begin();
+    ASSERT_TRUE(
+        seed->BufferPut(k_seed, MakeRowValue(10), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(seed->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(seed.get()).ok());
+  }
+  ASSERT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  auto sub = mgr.change_stream()->Subscribe({1});
+
+  // Pause Pass 2 right before Chunk 1 (after Chunk 0 already entered RocksDB
+  // MemTable at `commit_ts = 2`, while `VisibleTs()` is still `1`).
+  std::mutex mu;
+  std::condition_variable cv;
+  bool chunk1_reached = false;
+  bool release_chunk1 = false;
+  size_t total_chunks = 0;
+
+  mgr.SetLargeTxnChunkHook([&](size_t chunk_idx) -> Status {
+    std::unique_lock<std::mutex> lock(mu);
+    ++total_chunks;
+    if (chunk_idx == 1) {
+      chunk1_reached = true;
+      cv.notify_all();
+      cv.wait(lock, [&]() { return release_chunk1; });
+    }
+    return Status::Ok();
+  });
+
+  // Build a multi-chunk transaction (~16 KiB across 32 rows of 512 B each).
+  const std::string payload(512, 'x');
+  auto writer = mgr.Begin();
+  for (int i = 1; i <= 32; ++i) {
+    ASSERT_TRUE(
+        writer->BufferPut(MakeRowKey(1, i), payload, WriteIntent::INSERT).ok());
+  }
+  ASSERT_TRUE(writer->CommitStatement().ok());
+
+  Status commit_st = Status::Ok();
+  std::thread writer_th([&]() { commit_st = mgr.Commit(writer.get()); });
+
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                            [&]() { return chunk1_reached; }));
+  }
+
+  // Concurrent MVCC reader is 100% non-blocking and MUST NOT observe any
+  // pre-written Chunk-0 key (`ts = 2`) while `VisibleTs() == 1`.
+  {
+    auto reader = mgr.Begin();
+    EXPECT_EQ(reader->read_ts(), 1u);
+    auto seed_res = reader->Get(k_seed);
+    ASSERT_TRUE(seed_res.ok());
+    ASSERT_TRUE(seed_res.value().has_value());
+    EXPECT_EQ(*seed_res.value(), MakeRowValue(10));
+
+    auto chunk0_key_res = reader->Get(MakeRowKey(1, 1));
+    ASSERT_TRUE(chunk0_key_res.ok());
+    EXPECT_FALSE(chunk0_key_res.value().has_value());
+    ASSERT_TRUE(mgr.Commit(reader.get()).ok());
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    release_chunk1 = true;
+  }
+  cv.notify_all();
+  writer_th.join();
+
+  ASSERT_TRUE(commit_st.ok()) << commit_st.message();
+  EXPECT_GE(total_chunks, 3u);
+  EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
+
+  // Oversized commit (> 2 KiB `max_ring_bytes`) MUST signal `RESYNC_REQUIRED`.
+  std::vector<ChangeBatch> batches;
+  uint64_t resync_through_ts = 0;
+  EXPECT_EQ(mgr.change_stream()->Poll(&sub, /*timeout_ms=*/0, &batches,
+                                      &resync_through_ts),
+            ChangePollStatus::RESYNC_REQUIRED);
+  EXPECT_EQ(resync_through_ts, 2u);
+  EXPECT_TRUE(batches.empty());
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest,
+     ChunkedPreWriteEscalatesSerializableWriteSetAndDetectsWriteSkew) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_chunked_ssi_escalation_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+
+  TxnBufferConfig buf_cfg;
+  buf_cfg.spill_bytes = 8ULL * 1024ULL;
+  buf_cfg.max_write_bytes = 0;
+  buf_cfg.commit_chunk_bytes = 8ULL * 1024ULL;
+
+  TxnManager mgr(eng.get(), /*sync_wal=*/false, GroupCommitConfig{}, buf_cfg);
+
+  // Seed table 1 (row 1) and table 2 (row 1) at ts=1.
+  {
+    auto seed = mgr.Begin();
+    ASSERT_TRUE(
+        seed->BufferPut(MakeRowKey(1, 1), MakeRowValue(1), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(
+        seed->BufferPut(MakeRowKey(2, 1), MakeRowValue(1), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(seed->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(seed.get()).ok());
+  }
+
+  // Classic write skew where T1 performs > 256 writes on table 2 (triggering
+  // BOTH Pass 1 O(1)-RAM SSI write-set escalation AND chunked pre-write).
+  auto t1 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+  auto t2 = mgr.Begin(IsolationLevel::SERIALIZABLE);
+
+  // T1 reads table 1; T2 reads table 2.
+  ASSERT_TRUE(t1->Get(MakeRowKey(1, 1)).ok());
+  ASSERT_TRUE(t2->Get(MakeRowKey(2, 1)).ok());
+
+  // T1 writes 300 rows (> 256 `max_write_locks_per_table`) into table 2.
+  const std::string val(128, 's');
+  for (int i = 2; i <= 301; ++i) {
+    ASSERT_TRUE(
+        t1->BufferPut(MakeRowKey(2, i), val, WriteIntent::INSERT).ok());
+  }
+  ASSERT_TRUE(t1->CommitStatement().ok());
+  ASSERT_TRUE(mgr.Commit(t1.get()).ok());
+
+  // T2 writes row `(1, 1)` (read by T1) -> completes dangerous structure
+  // `T2 ->rw T1 ->rw T2` because T1's 300 writes on table 2 escalated to a
+  // table-level write lock in Pass 1 (conflicting with T2's point read on
+  // `(2, 1)`)!
+  ASSERT_TRUE(t2->BufferPut(MakeRowKey(1, 1), MakeRowValue(99),
+                            WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
+  const Status st2 = mgr.Commit(t2.get());
+  EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  mgr.Abort(t2.get());
+
+  std::filesystem::remove_all(tmp);
+}

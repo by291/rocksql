@@ -1252,3 +1252,225 @@ TEST(LargeTxnSpillTest,
               expected_small_sum);
   }
 }
+
+TEST(LargeTxnSpillTest, MultiChunkDmlAndDdlCommitWithIndexAndCtas) {
+  ScopedTempDir tmp("rocksql_large_chunked_dml_ddl_it");
+  const auto spill_dir = tmp.path / "tmp";
+
+  DbConfig cfg = MakeSpillDbConfig(tmp.path, /*spill_bytes=*/32768,
+                                   /*max_write_bytes=*/0);
+  cfg.txn_commit_chunk_bytes = 64ULL * 1024ULL;
+  cfg.sync_wal = true;
+
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    MustExecOne(sess.get(),
+                "CREATE TABLE chunk_t (id INT PRIMARY KEY, grp INT, val TEXT)");
+    MustExecOne(sess.get(), "CREATE INDEX idx_chunk_grp ON chunk_t (grp)");
+
+    // 1. Multi-chunk DML commit (> 64 KiB across data + secondary index).
+    size_t dml_chunks = 0;
+    db->txn_manager()->SetLargeTxnChunkHook([&](size_t) -> Status {
+      ++dml_chunks;
+      return Status::Ok();
+    });
+    MustExecOne(sess.get(),
+                BuildBulkIdGrpValInsertSql("chunk_t", 1, 320, 16, 650, "dml"));
+    EXPECT_GE(dml_chunks, 3u);
+    EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM chunk_t"), 320);
+    EXPECT_EQ(QueryInt8Scalar(
+                  sess.get(), "SELECT COUNT(*) FROM chunk_t WHERE grp = 5"),
+              20);
+
+    // 2. Multi-chunk DDL commit: CTAS exceeding `commit_chunk_bytes`.
+    size_t ctas_chunks = 0;
+    db->txn_manager()->SetLargeTxnChunkHook([&](size_t) -> Status {
+      ++ctas_chunks;
+      return Status::Ok();
+    });
+    MustExecOne(sess.get(),
+                "CREATE TABLE ctas_t AS SELECT id, grp, val FROM chunk_t");
+    EXPECT_GE(ctas_chunks, 3u);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM ctas_t"), 320);
+
+    // 3. Multi-chunk DDL commit: CREATE INDEX backfill exceeding
+    //    `commit_chunk_bytes` (writes `0x02` index keys across multiple chunks
+    //    and `0x03` catalog metadata atomically in the final chunk).
+    size_t idx_chunks = 0;
+    db->txn_manager()->SetLargeTxnChunkHook([&](size_t) -> Status {
+      ++idx_chunks;
+      return Status::Ok();
+    });
+    MustExecOne(sess.get(), "CREATE INDEX idx_ctas_val ON ctas_t (val)");
+    EXPECT_GE(idx_chunks, 3u);
+
+    const std::string target_val = MakePaddedTag(123, 650, "dml");
+    EXPECT_EQ(QueryInt4Scalar(
+                  sess.get(),
+                  "SELECT id FROM ctas_t WHERE val = '" + target_val + "'"),
+              123);
+
+    // 4. Mid-chunk failure on large DDL (`CTAS`): rolls back pre-written data
+    //    chunks cleanly and leaves catalog completely untouched!
+    db->txn_manager()->SetLargeTxnChunkHook([](size_t chunk_idx) -> Status {
+      if (chunk_idx == 2) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "injected CTAS chunk 2 failure");
+      }
+      return Status::Ok();
+    });
+    auto failed_ctas = sess->Execute(
+        "CREATE TABLE ctas_aborted AS SELECT id, grp, val FROM chunk_t");
+    EXPECT_FALSE(failed_ctas.ok());
+    EXPECT_NE(failed_ctas.status().message().find("CTAS chunk 2 failure"),
+              std::string::npos);
+
+    db->txn_manager()->SetLargeTxnChunkHook(nullptr);
+    auto missing_tbl = sess->Execute("SELECT COUNT(*) FROM ctas_aborted");
+    EXPECT_FALSE(missing_tbl.ok());
+    EXPECT_EQ(missing_tbl.status().sql_state(), SqlState::UNDEFINED_TABLE);
+  }
+
+  // Reopen and verify all committed multi-chunk DML + DDL + index state
+  // survived intact while the aborted CTAS left zero catalog or data residue.
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    EXPECT_EQ(CountSpillFiles(spill_dir), 0u);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM chunk_t"), 320);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM ctas_t"), 320);
+    const std::string target_val = MakePaddedTag(250, 650, "dml");
+    EXPECT_EQ(QueryInt4Scalar(
+                  sess.get(),
+                  "SELECT id FROM ctas_t WHERE val = '" + target_val + "'"),
+              250);
+    auto missing_tbl = sess->Execute("SELECT COUNT(*) FROM ctas_aborted");
+    EXPECT_FALSE(missing_tbl.ok());
+    EXPECT_EQ(missing_tbl.status().sql_state(), SqlState::UNDEFINED_TABLE);
+  }
+}
+
+TEST(LargeTxnSpillTest,
+     MultiChunkRuntimeRollbackAndDoubleCrashRecoverySqlEndToEnd) {
+  ScopedTempDir tmp("rocksql_large_chunked_recovery_sql_it");
+
+  DbConfig cfg = MakeSpillDbConfig(tmp.path, /*spill_bytes=*/32768,
+                                   /*max_write_bytes=*/0);
+  cfg.txn_commit_chunk_bytes = 64ULL * 1024ULL;
+  cfg.sync_wal = true;
+
+  // Phase 1: Seed 200 rows + secondary index, test runtime mid-chunk rollback
+  // of mixed INSERT + UPDATE + DELETE, then simulate an unclean crash mid-chunk
+  // leaving `pending_large_txn:*` manifests on disk.
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    MustExecOne(sess.get(),
+                "CREATE TABLE t (id INT PRIMARY KEY, grp INT, val TEXT)");
+    MustExecOne(sess.get(), "CREATE INDEX idx_t_grp ON t (grp)");
+    MustExecOne(sess.get(),
+                BuildBulkIdGrpValInsertSql("t", 1, 200, 10, 600, "v0"));
+    ASSERT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 200);
+
+    // 1. Runtime mid-chunk failure at Chunk 2 (mixed UPDATE + DELETE + INSERT).
+    db->txn_manager()->SetLargeTxnChunkHook([](size_t chunk_idx) -> Status {
+      if (chunk_idx == 2) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "injected sql chunk 2 EIO");
+      }
+      return Status::Ok();
+    });
+
+    MustExecOne(sess.get(), "BEGIN");
+    MustExecOne(sess.get(),
+                "UPDATE t SET grp = grp + 100, val = val || '_u' WHERE id <= 80");
+    MustExecOne(sess.get(), "DELETE FROM t WHERE id > 80 AND id <= 140");
+    MustExecOne(sess.get(),
+                BuildBulkIdGrpValInsertSql("t", 201, 200, 10, 600, "ins"));
+    auto commit_res = sess->Execute("COMMIT");
+    EXPECT_FALSE(commit_res.ok());
+    EXPECT_NE(commit_res.status().message().find("sql chunk 2 EIO"),
+              std::string::npos);
+
+    db->txn_manager()->SetLargeTxnChunkHook(nullptr);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 200);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp = 3"),
+              20);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp >= 100"),
+              0);
+    EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 1"),
+              MakePaddedTag(1, 600, "v0"));
+    EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 100"),
+              MakePaddedTag(100, 600, "v0"));
+
+    // 2. Simulate crash after Chunks 0..1 (disable runtime rollback via
+    //    `SetRecoveryChunkHook` so `pending_large_txn:*` stays on disk).
+    db->txn_manager()->SetLargeTxnChunkHook([](size_t chunk_idx) -> Status {
+      if (chunk_idx == 2) {
+        return Status::Error(SqlState::INTERNAL_ERROR, "simulated crash");
+      }
+      return Status::Ok();
+    });
+    db->txn_manager()->SetRecoveryChunkHook([](size_t) -> Status {
+      return Status::Error(SqlState::INTERNAL_ERROR, "crash before rollback");
+    });
+
+    MustExecOne(sess.get(), "BEGIN");
+    MustExecOne(sess.get(),
+                "UPDATE t SET grp = grp + 200, val = val || '_c' WHERE id <= 80");
+    MustExecOne(sess.get(), "DELETE FROM t WHERE id > 80 AND id <= 140");
+    MustExecOne(sess.get(),
+                BuildBulkIdGrpValInsertSql("t", 501, 200, 10, 600, "crash"));
+    EXPECT_FALSE(sess->Execute("COMMIT").ok());
+  }
+
+  // Phase 2: Reopen #2 fails mid-recovery (recovery chunk 1) after recovery
+  // chunk 0 already wrote partial restorations -> `Database::Open()` fails!
+  TxnManager::SetStartupRecoveryChunkHookForTest([](size_t chunk_idx) -> Status {
+    if (chunk_idx == 1) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "simulated double crash in recovery");
+    }
+    return Status::Ok();
+  });
+  {
+    auto db_res = Database::Open(cfg);
+    EXPECT_FALSE(db_res.ok());
+    EXPECT_NE(db_res.status().message().find("double crash in recovery"),
+              std::string::npos);
+  }
+  TxnManager::SetStartupRecoveryChunkHookForTest(nullptr);
+
+  // Phase 3: Reopen #3 succeeds idempotently with exact v0 data + index parity!
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 200);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp = 3"),
+              20);
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t WHERE grp >= 100"),
+              0);
+    EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 1"),
+              MakePaddedTag(1, 600, "v0"));
+    EXPECT_EQ(QueryTextScalar(sess.get(), "SELECT val FROM t WHERE id = 100"),
+              MakePaddedTag(100, 600, "v0"));
+
+    // Subsequent writes succeed cleanly.
+    MustExecOne(sess.get(), "INSERT INTO t VALUES (999, 9, 'post_recovery')");
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM t"), 201);
+  }
+}

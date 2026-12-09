@@ -81,12 +81,14 @@ class TxnManager {
 
   // Initializes the manager against `engine`, recovering the monotonic commit
   // watermark from `cf_sys["meta:last_commit_ts"]` (or 0 if absent), harmonized
-  // with `engine->FullHistoryTsLow()`.
+  // with `engine->FullHistoryTsLow()`, and rolling back any uncommitted
+  // `pending_large_txn:*` chunks left behind by an unclean crash.
   explicit TxnManager(RocksEngine* engine, bool sync_wal = true,
                       GroupCommitConfig group_commit_config = {},
                       TxnBufferConfig txn_buffer_config = {},
                       RootMemoryPool* memory_pool = nullptr,
-                      SpillEngine* spill_engine = nullptr);
+                      SpillEngine* spill_engine = nullptr,
+                      ChangeStreamConfig change_stream_config = {});
 
   ~TxnManager() = default;
 
@@ -199,6 +201,23 @@ class TxnManager {
       std::function<Status(size_t batch_txn_count)> hook);
   void SetBeforeWalSyncHookForTest(
       std::function<Status(uint64_t max_ts)> hook);
+
+  // Invoked right before `engine_->WriteBatch` of each chunk (`chunk_idx = 0,
+  // 1, ...`) during Pass 2 streaming large-txn pre-write.
+  void SetLargeTxnChunkHook(std::function<Status(size_t chunk_idx)> hook);
+
+  // Invoked right before each restore batch write (`chunk_idx = 0, 1, ...`)
+  // inside `RollbackPendingLargeTxn`, enabling deterministic mid-recovery
+  // error / double-crash tests.
+  void SetRecoveryChunkHook(std::function<Status(size_t chunk_idx)> hook);
+
+  // Installs a process-wide startup recovery chunk hook copied into the
+  // `TxnManager` constructor before `RecoverPendingLargeTxns()` runs (used by
+  // double-crash recovery tests reopening `TxnManager` or `Database`). Callers
+  // should clear it back to `nullptr` after the reopen completes.
+  static void SetStartupRecoveryChunkHookForTest(
+      std::function<Status(size_t chunk_idx)> hook);
+
   [[nodiscard]] size_t PendingCommitQueueSizeForTest() const;
   [[nodiscard]] uint64_t WrittenToWalTsForTest() const noexcept {
     return written_to_wal_ts_.load(std::memory_order_acquire);
@@ -245,9 +264,39 @@ class TxnManager {
                             uint64_t commit_ts, bool bumped_ts);
   [[nodiscard]] Status InvokeBeforeWriteBatchHook(size_t batch_txn_count) const;
   [[nodiscard]] Status InvokeBeforeWalSyncHook(uint64_t max_ts) const;
+  [[nodiscard]] Status InvokeLargeTxnChunkHook(size_t chunk_idx) const;
+  [[nodiscard]] Status InvokeRecoveryChunkHook(size_t chunk_idx) const;
   void UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept;
   void CompleteCommittedTransaction(Transaction* txn);
   [[nodiscard]] Status ExecuteReadOnlyCommitFastPath(Transaction* txn);
+
+  // Streams surviving `0x01`/`0x02` mutations in bounded `commit_chunk_bytes`
+  // chunks, attaching atomic `cf_sys["pending_large_txn:<ts>:<idx>"]` key
+  // manifests to each intermediate chunk and merging any pre-staged DDL
+  // `cf_meta`/`cf_sys` batch (`ddl_final_meta_batch`), `meta:last_commit_ts`,
+  // and manifest deletions atomically in the final chunk. Shared by both
+  // `ExecuteLargeTxnChunkedCommit` (large DML) and `ExecuteBarrierDdlCommit`
+  // (large DDL).
+  [[nodiscard]] Status CommitChunkedWriteStream(
+      const Transaction& txn, uint64_t commit_ts,
+      const TxnDdlJournal* ddl_journal,
+      const StorageWriteBatch* ddl_final_meta_batch,
+      size_t* flushed_intermediate_chunks_out);
+
+  // Idempotently restores every logical key recorded in
+  // `cf_sys["pending_large_txn:<pending_ts>:*"]` back to its exact
+  // `pending_ts - 1` state at `restore_ts` in bounded chunks, atomically
+  // advancing `meta:last_commit_ts = restore_ts` and deleting all manifests in
+  // the final synced restore batch. Shared by runtime mid-chunk rollback and
+  // startup crash recovery.
+  [[nodiscard]] Status RollbackPendingLargeTxn(uint64_t pending_ts,
+                                               uint64_t restore_ts);
+
+  // Startup crash recovery invoked in the constructor after recovering
+  // `meta:last_commit_ts` and harmonizing `FullHistoryTsLow()`: rolls back any
+  // `pending_ts > *recovered_ts` manifests in ascending order and deletes any
+  // stale manifests with `pending_ts <= *recovered_ts`.
+  [[nodiscard]] Status RecoverPendingLargeTxns(uint64_t* recovered_ts);
 
   // Single-pass commit validator & UDT WriteBatch stager shared by both
   // `ExecuteDmlGroupBatch` and `ExecuteBarrierDdlCommit`. Wraps staged writes
@@ -265,6 +314,7 @@ class TxnManager {
       bool track_ssi, bool capture_changes, StagedTxnWrites* out) const;
 
   [[nodiscard]] Status ExecuteDmlGroupBatch(CommitRequest* leader_req);
+  [[nodiscard]] Status ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req);
   [[nodiscard]] Status ExecuteBarrierDdlCommit(
       Transaction* txn, TxnCommitParticipant* participant,
       SessionActivity* activity);
@@ -326,6 +376,8 @@ class TxnManager {
   mutable std::mutex test_hook_mu_;
   std::function<Status(size_t batch_txn_count)> before_write_batch_hook_;
   std::function<Status(uint64_t max_ts)> before_wal_sync_hook_;
+  std::function<Status(size_t chunk_idx)> large_txn_chunk_hook_;
+  std::function<Status(size_t chunk_idx)> recovery_chunk_hook_;
   PostCommitMutationCallback post_commit_mutation_cb_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
