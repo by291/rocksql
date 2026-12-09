@@ -415,6 +415,9 @@ class Catalog final : public TxnCommitParticipant {
       uint64_t threshold, double scale_factor) const;
 
   [[nodiscard]] uint64_t ddl_epoch() const noexcept;
+  [[nodiscard]] uint64_t schema_ddl_epoch() const noexcept;
+  [[nodiscard]] uint64_t GetTableSchemaEpoch(uint32_t table_id) const noexcept;
+  [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept;
   [[nodiscard]] uint64_t GetTableStatsVersion(uint32_t table_id) const noexcept;
 
   // --- Sequence Runtime & `_rowid` Allocation ------------------------------
@@ -698,6 +701,16 @@ class CatalogView {
 
   [[nodiscard]] uint64_t ddl_epoch() const noexcept {
     return catalog_->ddl_epoch();
+  }
+  [[nodiscard]] uint64_t schema_ddl_epoch() const noexcept {
+    return catalog_->schema_ddl_epoch();
+  }
+  [[nodiscard]] uint64_t GetTableSchemaEpoch(
+      uint32_t table_id) const noexcept {
+    return catalog_->GetTableSchemaEpoch(table_id);
+  }
+  [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept {
+    return catalog_->GetViewSchemaEpoch(view_id);
   }
   [[nodiscard]] uint64_t GetTableStatsVersion(
       uint32_t table_id) const noexcept {

@@ -176,6 +176,7 @@ struct OptimizerConfig {
 struct OptimizerStats {
   uint32_t rewrite_iterations = 0;
   bool rewrite_converged = true;
+  uint32_t plan_feature_walks = 0;
   uint32_t join_dp_csg_cmp_pairs = 0;
   bool join_dp_used_fallback = false;
   uint32_t eager_agg_rewrites = 0;

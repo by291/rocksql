@@ -137,6 +137,19 @@ Result<PostLockCheckResult> CheckPostLockRow(
     return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
   }
 
+  // Fast O(1) conflict-free short-circuit: the upstream scan already confirmed
+  // this row was live at `txn->read_ts()`. Any concurrent transaction that
+  // modified `logical_key` and released its row lock MUST have updated
+  // `TableWriteTsTracker` and published `watermark_->Complete(commit_ts)`
+  // strictly before releasing row locks in `TxnManager::Commit()`. Therefore,
+  // if no commit has been published after `read_ts()` (or none touched
+  // `table.table_id`), no newer committed version can exist — skip the
+  // redundant `RocksEngine::GetAtTimestamp` probe completely.
+  if (txn->VisibleTs() <= txn->read_ts() ||
+      !txn->HasTableWritesAfter(table.table_id)) {
+    return PostLockCheckResult{PostLockCheckAction::KEEP_ORIGINAL, 0, {}};
+  }
+
   auto latest_res = txn->GetLatestCommittedRow(logical_key);
   if (!latest_res.ok()) {
     return latest_res.status();

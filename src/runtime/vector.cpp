@@ -46,8 +46,17 @@ std::string_view StringHeap::AddString(std::string_view sv) {
 
   if (blocks_.empty() ||
       blocks_.back().used + sv.size() > blocks_.back().capacity) {
+    // Start compact (`kSmallBlockSize = 256 B`) for small-capacity vectors and
+    // double on overflow up to `kDefaultBlockSize` (`4096 B`).
+    size_t next_cap =
+        blocks_.empty()
+            ? initial_block_size_
+            : std::min(kDefaultBlockSize, blocks_.back().capacity * 2u);
+    while (next_cap < sv.size() && next_cap < kDefaultBlockSize) {
+      next_cap = std::min(kDefaultBlockSize, next_cap * 2u);
+    }
     Block blk;
-    blk.capacity = kDefaultBlockSize;
+    blk.capacity = next_cap;
     blk.data = std::make_unique<char[]>(blk.capacity);
     blk.used = 0;
     blocks_.push_back(std::move(blk));
@@ -77,6 +86,8 @@ VectorBuffer::VectorBuffer(LogicalType col_type, size_t cap)
     : type(std::move(col_type)),
       capacity(cap),
       validity(cap),
+      string_heap(cap <= 16u ? StringHeap::kSmallBlockSize
+                             : StringHeap::kDefaultBlockSize),
       data(MakeStorage(type, cap)) {
   if (type.id == TypeId::ARRAY) {
     list_child = std::make_shared<Vector>(type.ArrayElemType(), 0);
@@ -97,6 +108,9 @@ void VectorBuffer::Reset(size_t new_capacity) {
   if (new_capacity > capacity) {
     capacity = new_capacity;
     data = MakeStorage(type, capacity);
+    if (capacity > 16u) {
+      string_heap.SetInitialBlockSize(StringHeap::kDefaultBlockSize);
+    }
   } else if (type.IsVarLenBytes()) {
     // Clear stale `std::string_view` slots for TEXT/BYTEA/JSONB before
     // `string_heap.Reset()` frees `large_blocks_` / overflow blocks; otherwise

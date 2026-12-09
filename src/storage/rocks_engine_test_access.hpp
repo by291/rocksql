@@ -56,6 +56,9 @@ class RocksEngineTestAccess {
 
   [[nodiscard]] static uint64_t BypassCacheIteratorCalls(
       const RocksEngine* engine) noexcept;
+
+  [[nodiscard]] static uint64_t GetAtTimestampCalls(
+      const RocksEngine* engine) noexcept;
 };
 
 }  // namespace rocksql

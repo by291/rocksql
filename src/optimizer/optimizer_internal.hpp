@@ -68,7 +68,8 @@ struct PlanFeatures {
 // the tree. Shared by `Optimizer::Optimize` and `cte_cost_optimizer.cpp`.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
-    bool* changed, bool force_fold = false);
+    bool* changed, bool force_fold = false,
+    PlanFeatures* io_feat = nullptr, bool* io_feat_dirty = nullptr);
 
 // -----------------------------------------------------------------------------
 // Shared Predicate, Comparison & Catalog Statistics Helpers

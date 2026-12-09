@@ -331,6 +331,7 @@ class RocksEngine final : public StorageAccess {
   mutable std::atomic<uint64_t> cache_bypass_get_calls_{0};
   mutable std::atomic<uint64_t> cache_bypass_multiget_calls_{0};
   mutable std::atomic<uint64_t> cache_bypass_iterator_calls_{0};
+  mutable std::atomic<uint64_t> total_get_at_ts_calls_{0};
   uint64_t data_ts_low_ = 0;
   uint64_t index_ts_low_ = 0;
   uint64_t meta_ts_low_ = 0;

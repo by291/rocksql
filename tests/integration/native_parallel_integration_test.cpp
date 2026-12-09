@@ -405,12 +405,12 @@ TEST(NativeParallelIntegrationTest,
          "INSERT INTO hj_l "
          "SELECT g, CASE WHEN g % 37 = 0 THEN NULL ELSE g % 2500 END, "
          "       repeat('L', 40) || g::TEXT "
-         "FROM generate_series(1, 3000) AS g");
+         "FROM generate_series(1, 4500) AS g");
   ExecOk(sess,
          "INSERT INTO hj_r "
          "SELECT g, CASE WHEN g % 41 = 0 THEN NULL ELSE (g + 300) % 2700 END, "
          "       repeat('R', 40) || g::TEXT "
-         "FROM generate_series(1, 3200) AS g");
+         "FROM generate_series(1, 4800) AS g");
   ExecOk(sess, "ANALYZE hj_l");
   ExecOk(sess, "ANALYZE hj_r");
 

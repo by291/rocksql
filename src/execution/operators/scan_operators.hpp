@@ -194,6 +194,10 @@ class PhysicalSeqScan final : public PhysicalSource {
         pushed_filter_ == nullptr && rf_probes_.empty()) {
       return false;
     }
+    if (has_table_stats_ && min_parallel_rows_ > 0.0 &&
+        estimated_rows_ < min_parallel_rows_) {
+      return false;
+    }
     return true;
   }
   [[nodiscard]] const PhysicalPlanNode* ParallelPrimaryPlanNode()
@@ -359,6 +363,9 @@ class PhysicalSeqScan final : public PhysicalSource {
   const PhysicalPlanNode* filter_plan_node_ = nullptr;
   bool preserve_order_ = false;
   size_t max_batch_rows_ = 0;
+  bool has_table_stats_ = false;
+  double estimated_rows_ = 0.0;
+  double min_parallel_rows_ = 0.0;
 
   std::vector<ActiveRuntimeFilter> active_rfs_;
   bool rf_short_circuited_ = false;
@@ -805,9 +812,12 @@ class PhysicalValues final : public PhysicalSource {
   // Adaptive batch sizing: single-row / small `VALUES` sources (`<= 16` inline
   // rows) allocate only as many slots as needed.
   [[nodiscard]] size_t PreferredBatchCapacity() const noexcept override {
-    const size_t n = (rows_ref_ != nullptr) ? rows_ref_->size() : 0;
-    if (n <= 16) {
-      return std::max<size_t>(1, n);
+    if (rows_ref_ != nullptr && !rows_ref_->empty() &&
+        rows_ref_->size() <= 16u) {
+      return std::clamp<size_t>(rows_ref_->size(), 1u, kStandardVectorSize);
+    }
+    if (rows_ref_ == nullptr || rows_ref_->empty()) {
+      return 1u;
     }
     return kStandardVectorSize;
   }

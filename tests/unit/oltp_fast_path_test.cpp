@@ -12,27 +12,33 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
+#include "binder/parsed_expr_cache.hpp"
 #include "catalog/catalog.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/expression_executor.hpp"
 #include "common/value.hpp"
 #include "execution/aqe_safety_gates.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/operators/epq_helpers.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/pipeline.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/cost_model_internal.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/physical_optimizer.hpp"
@@ -43,6 +49,8 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -1360,6 +1368,652 @@ TEST(OltpFastPathTest, H6SeqScanContiguousArenaLateMaterialization) {
   ASSERT_TRUE(spilled_res.ok()) << spilled_res.status().message();
   EXPECT_EQ(spilled_res.value()[0].rows[0][0].GetInt8(), expected_cnt + 200);
   ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+}
+
+// =============================================================================
+// Per-Table & Per-View Schema Epochs + Schema DDL Epoch Isolation
+// =============================================================================
+
+TEST(OltpFastPathTest, PerTableSchemaEpochIsolation) {
+  TempDirGuard dir("schema_epoch_iso");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  uint32_t t_oltp_id = 0;
+  uint32_t t_other_id = 0;
+  uint32_t v_oltp_id = 0;
+
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+    Catalog* cat = db->catalog();
+    const CatalogView cat_view = cat->View();
+
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+    EXPECT_EQ(cat_view.schema_ddl_epoch(), 0u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(999999u), 0u);
+    EXPECT_EQ(cat->GetViewSchemaEpoch(999999u), 0u);
+
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE t_oltp (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE t_other (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE VIEW v_oltp AS SELECT id, v FROM t_oltp").ok());
+
+    auto t_oltp_res = cat->GetTable("public", "t_oltp");
+    ASSERT_TRUE(t_oltp_res.ok());
+    t_oltp_id = t_oltp_res.value()->table_id;
+
+    auto t_other_res = cat->GetTable("public", "t_other");
+    ASSERT_TRUE(t_other_res.ok());
+    t_other_id = t_other_res.value()->table_id;
+
+    auto v_oltp_res = cat->GetView("public", "v_oltp");
+    ASSERT_TRUE(v_oltp_res.ok());
+    v_oltp_id = v_oltp_res.value()->view_id;
+
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 1u);
+    EXPECT_EQ(cat_view.GetTableSchemaEpoch(t_oltp_id), 1u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
+    EXPECT_EQ(cat->GetViewSchemaEpoch(v_oltp_id), 1u);
+    EXPECT_EQ(cat_view.GetViewSchemaEpoch(v_oltp_id), 1u);
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+
+    // 1. Unrelated table CREATE + DROP in `public` bumps global `ddl_epoch()`
+    //    but MUST leave `t_oltp`, `t_other`, `v_oltp`, and `schema_ddl_epoch()`
+    //    completely unchanged.
+    const uint64_t ddl_before = cat->ddl_epoch();
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE staging (id INT PRIMARY KEY, x TEXT)")
+            .ok());
+    auto staging_res = cat->GetTable("public", "staging");
+    ASSERT_TRUE(staging_res.ok());
+    const uint32_t staging_id = staging_res.value()->table_id;
+
+    EXPECT_EQ(cat->ddl_epoch(), ddl_before + 1u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(staging_id), 1u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 1u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
+    EXPECT_EQ(cat->GetViewSchemaEpoch(v_oltp_id), 1u);
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+
+    ASSERT_TRUE(sess->Execute("DROP TABLE staging").ok());
+    EXPECT_EQ(cat->ddl_epoch(), ddl_before + 2u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(staging_id), 0u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 1u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
+    EXPECT_EQ(cat->GetViewSchemaEpoch(v_oltp_id), 1u);
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+
+    // 2. DDL on `t_oltp` (ALTER TABLE, CREATE INDEX, DROP INDEX) bumps ONLY
+    //    `t_oltp`'s epoch while leaving `t_other`, `v_oltp`, and
+    //    `schema_ddl_epoch()` untouched.
+    ASSERT_TRUE(sess->Execute("ALTER TABLE t_oltp ADD COLUMN note TEXT").ok());
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 2u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
+    EXPECT_EQ(cat->GetViewSchemaEpoch(v_oltp_id), 1u);
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+
+    ASSERT_TRUE(
+        sess->Execute("CREATE INDEX idx_oltp_note ON t_oltp (note)").ok());
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 3u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+
+    ASSERT_TRUE(sess->Execute("DROP INDEX idx_oltp_note").ok());
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 4u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+
+    // 3. View DDL bumps ONLY `v_oltp`'s view epoch.
+    ASSERT_TRUE(
+        sess->Execute("CREATE OR REPLACE VIEW v_oltp AS SELECT id, v, note "
+                      "FROM t_oltp")
+            .ok());
+    EXPECT_EQ(cat->GetViewSchemaEpoch(v_oltp_id), 2u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 4u);
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+
+    // 4. Child table adding an FK referencing `t_oltp` bumps `t_oltp`'s epoch
+    //    so cached DELETE/UPDATE plans on `t_oltp` refresh FK cascade metadata.
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE t_fk_child (cid INT PRIMARY KEY, "
+                      "pid INT REFERENCES t_oltp(id))")
+            .ok());
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 5u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
+
+    // 5. CREATE / ALTER RENAME / DROP SCHEMA bump `schema_ddl_epoch()`.
+    ASSERT_TRUE(sess->Execute("CREATE SCHEMA s_iso").ok());
+    EXPECT_EQ(cat->schema_ddl_epoch(), 1u);
+    EXPECT_EQ(cat_view.schema_ddl_epoch(), 1u);
+
+    ASSERT_TRUE(sess->Execute("ALTER SCHEMA s_iso RENAME TO s_iso2").ok());
+    EXPECT_EQ(cat->schema_ddl_epoch(), 2u);
+
+    ASSERT_TRUE(sess->Execute("DROP SCHEMA s_iso2").ok());
+    EXPECT_EQ(cat->schema_ddl_epoch(), 3u);
+  }
+
+  // 6. Reopening from disk initializes every loaded table/view epoch to `1`
+  //    and resets `schema_ddl_epoch()` to `0`.
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    Catalog* cat = db->catalog();
+
+    EXPECT_EQ(cat->schema_ddl_epoch(), 0u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_oltp_id), 1u);
+    EXPECT_EQ(cat->GetTableSchemaEpoch(t_other_id), 1u);
+    EXPECT_EQ(cat->GetViewSchemaEpoch(v_oltp_id), 1u);
+  }
+}
+
+// =============================================================================
+// ParsedExprCache: Eliminates Repeat `libpg_query` Calls on CHECK & DEFAULT
+// =============================================================================
+
+TEST(OltpFastPathTest, ParsedExprCacheEliminatesRepeatLibpgQueryCalls) {
+  TempDirGuard dir("parsed_expr_cache");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE t_expr_cache ("
+                    "  id INT PRIMARY KEY,"
+                    "  qty INT NOT NULL DEFAULT (10 + 5),"
+                    "  tag TEXT NOT NULL DEFAULT ('tag_' || 'init'),"
+                    "  CHECK (qty > 0)"
+                    ")")
+          .ok());
+
+  ParsedExprCache::Instance().ClearForTest();
+
+  // First INSERT binds both DEFAULT expressions and the CHECK constraint.
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO t_expr_cache (id) VALUES (1)").ok());
+  const ParsedExprCacheStats after_first =
+      ParsedExprCache::Instance().GetStats();
+  EXPECT_GE(after_first.misses, 3u);
+  EXPECT_GE(after_first.entries, 3u);
+
+  // Subsequent INSERTs and UPDATEs must hit `ParsedExprCache` with ZERO new
+  // `Parser::ParseExpr` misses.
+  for (int i = 2; i <= 6; ++i) {
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO t_expr_cache (id) VALUES (" +
+                      std::to_string(i) + ")")
+            .ok());
+  }
+  for (int i = 1; i <= 5; ++i) {
+    ASSERT_TRUE(
+        sess->Execute("UPDATE t_expr_cache SET qty = qty + 1 WHERE id = " +
+                      std::to_string(i))
+            .ok());
+  }
+
+  const ParsedExprCacheStats after_repeat =
+      ParsedExprCache::Instance().GetStats();
+  EXPECT_EQ(after_repeat.misses, after_first.misses);
+  EXPECT_GT(after_repeat.hits, after_first.hits + 15u);
+
+  // Verify CHECK enforcement still works via the cached AST.
+  auto chk_err =
+      sess->Execute("UPDATE t_expr_cache SET qty = -5 WHERE id = 1");
+  ASSERT_FALSE(chk_err.ok());
+  EXPECT_EQ(chk_err.status().sql_state(), SqlState::CHECK_VIOLATION);
+
+  // Multi-threaded concurrent access under TSan.
+  constexpr int kThreads = 4;
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  std::atomic<bool> ok{true};
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      for (int i = 0; i < 64; ++i) {
+        const std::string expr_sql =
+            (i % 2 == 0) ? "qty > 0"
+                         : ("(qty + " + std::to_string((t * 8) + (i % 8)) +
+                            ") > 0");
+        auto res = ParsedExprCache::Instance().GetOrParseExpr(expr_sql);
+        if (!res.ok() || res.value() == nullptr) {
+          ok.store(false, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  EXPECT_TRUE(ok.load());
+}
+
+// =============================================================================
+// O(1) `CheckPostLockRow` Short-Circuit & Concurrent Write Detection
+// =============================================================================
+
+TEST(OltpWriteFastPathTest,
+     CheckPostLockRowShortCircuitsUncontendedAndDetectsConcurrentWrite) {
+  TempDirGuard dir("post_lock_fast_path");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess1 = db->CreateSession();
+  auto sess2 = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess1->Execute("CREATE TABLE t_write ("
+                     "  id INT PRIMARY KEY,"
+                     "  v INT NOT NULL"
+                     ")")
+          .ok());
+  ASSERT_TRUE(
+      sess1->Execute("CREATE TABLE t_unrelated ("
+                     "  id INT PRIMARY KEY,"
+                     "  v INT NOT NULL"
+                     ")")
+          .ok());
+  ASSERT_TRUE(
+      sess1->Execute("INSERT INTO t_write "
+                     "SELECT g, g FROM generate_series(1, 10) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess1->Execute("INSERT INTO t_unrelated VALUES (1, 10)").ok());
+  ASSERT_TRUE(sess1->Execute("ANALYZE t_write").ok());
+
+  auto tbl_res = db->catalog()->GetTable("public", "t_write");
+  ASSERT_TRUE(tbl_res.ok());
+  const auto table = tbl_res.value();
+
+  std::vector<LogicalType> full_types;
+  std::vector<uint32_t> all_cols;
+  detail::BuildFullTableSchemaTypes(*table, &full_types, &all_cols);
+
+  // 1. Direct `CheckPostLockRow` invokes ZERO `RocksEngine::GetAtTimestamp`
+  //    probes when `VisibleTs() <= read_ts()` OR when only an unrelated table
+  //    committed after `read_ts()` (`!HasTableWritesAfter(table_id)`).
+  {
+    auto txn = db->txn_manager()->Begin();
+    ASSERT_NE(txn, nullptr);
+    EXPECT_LE(txn->VisibleTs(), txn->read_ts());
+
+    const std::vector<Value> pk_vals{Value::MakeInt4(1)};
+    const std::string key1 =
+        KeyCodec::EncodeTableLogicalKey(table->table_id, pk_vals);
+    const uint64_t gets_before =
+        RocksEngineTestAccess::GetAtTimestampCalls(db->engine());
+    auto chk1 = detail::CheckPostLockRow(*table, full_types, all_cols, key1,
+                                         /*allow_single_table_epq=*/true,
+                                         /*epq_predicate=*/nullptr, txn.get(),
+                                         /*exec_ctx=*/nullptr);
+    ASSERT_TRUE(chk1.ok()) << chk1.status().message();
+    EXPECT_EQ(chk1.value().action, detail::PostLockCheckAction::KEEP_ORIGINAL);
+    EXPECT_EQ(RocksEngineTestAccess::GetAtTimestampCalls(db->engine()),
+              gets_before);
+
+    // Commit a write to `t_unrelated`: `VisibleTs() > txn->read_ts()`, but
+    // `!txn->HasTableWritesAfter(table->table_id)` must still short-circuit
+    // with ZERO `GetAtTimestamp` probes!
+    ASSERT_TRUE(
+        sess2->Execute("UPDATE t_unrelated SET v = 99 WHERE id = 1").ok());
+    EXPECT_GT(txn->VisibleTs(), txn->read_ts());
+    EXPECT_FALSE(txn->HasTableWritesAfter(table->table_id));
+
+    const uint64_t gets_before_unrel =
+        RocksEngineTestAccess::GetAtTimestampCalls(db->engine());
+    auto chk2 = detail::CheckPostLockRow(*table, full_types, all_cols, key1,
+                                         /*allow_single_table_epq=*/true,
+                                         /*epq_predicate=*/nullptr, txn.get(),
+                                         /*exec_ctx=*/nullptr);
+    ASSERT_TRUE(chk2.ok()) << chk2.status().message();
+    EXPECT_EQ(chk2.value().action, detail::PostLockCheckAction::KEEP_ORIGINAL);
+    EXPECT_EQ(RocksEngineTestAccess::GetAtTimestampCalls(db->engine()),
+              gets_before_unrel);
+
+    db->txn_manager()->Abort(txn.get());
+  }
+
+  // 2. End-to-end uncontended single-row `UPDATE` and `DELETE` perform ONLY 1
+  //    `RocksEngine::GetAtTimestamp` call each (the PK point scan), with ZERO
+  //    redundant post-lock `GetAtTimestamp` probes!
+  {
+    const uint64_t before_upd =
+        RocksEngineTestAccess::GetAtTimestampCalls(db->engine());
+    auto upd = sess1->Execute("UPDATE t_write SET v = 100 WHERE id = 1");
+    ASSERT_TRUE(upd.ok()) << upd.status().message();
+    EXPECT_EQ(upd.value()[0].rows_affected, 1u);
+    const uint64_t after_upd =
+        RocksEngineTestAccess::GetAtTimestampCalls(db->engine());
+    EXPECT_EQ(after_upd - before_upd, 1u);
+
+    const uint64_t before_del =
+        RocksEngineTestAccess::GetAtTimestampCalls(db->engine());
+    auto del = sess1->Execute("DELETE FROM t_write WHERE id = 2");
+    ASSERT_TRUE(del.ok()) << del.status().message();
+    EXPECT_EQ(del.value()[0].rows_affected, 1u);
+    const uint64_t after_del =
+        RocksEngineTestAccess::GetAtTimestampCalls(db->engine());
+    EXPECT_EQ(after_del - before_del, 1u);
+  }
+
+  // 3. Contended `REPEATABLE READ`: concurrent committed update on row 3 MUST
+  //    still fail with SQLSTATE `40001` (`SERIALIZATION_FAILURE`).
+  {
+    ASSERT_TRUE(
+        sess1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+    auto snap_read = sess1->Execute("SELECT v FROM t_write WHERE id = 3");
+    ASSERT_TRUE(snap_read.ok());
+    EXPECT_EQ(snap_read.value()[0].rows[0][0].GetInt4(), 3);
+
+    ASSERT_TRUE(
+        sess2->Execute("UPDATE t_write SET v = 333 WHERE id = 3").ok());
+
+    auto conflict =
+        sess1->Execute("UPDATE t_write SET v = 444 WHERE id = 3");
+    ASSERT_FALSE(conflict.ok());
+    EXPECT_EQ(conflict.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ASSERT_TRUE(sess1->Execute("ROLLBACK").ok());
+  }
+
+  // 4. Contended `READ COMMITTED`: concurrent committed update on row 4 (still
+  //    matching predicate) MUST trigger exact EPQ refresh (`400 -> 401`), while
+  //    row 5 (failing predicate after concurrent update `5 -> 600`) MUST be
+  //    skipped cleanly (`0` rows affected).
+  {
+    ASSERT_TRUE(sess1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+    ASSERT_TRUE(
+        sess1->Execute("UPDATE t_write SET v = 400 WHERE id = 4").ok());
+    ASSERT_TRUE(
+        sess1->Execute("UPDATE t_write SET v = 600 WHERE id = 5").ok());
+
+    std::promise<void> waiter_started;
+    std::future<void> waiter_ready = waiter_started.get_future();
+
+    std::thread waiter([&]() {
+      ASSERT_TRUE(sess2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+      waiter_started.set_value();
+
+      auto epq_upd = sess2->Execute(
+          "UPDATE t_write SET v = v + 1 WHERE id = 4 AND v < 500");
+      ASSERT_TRUE(epq_upd.ok()) << epq_upd.status().message();
+      EXPECT_EQ(epq_upd.value()[0].rows_affected, 1u);
+
+      auto epq_skip = sess2->Execute(
+          "UPDATE t_write SET v = v + 1 WHERE id = 5 AND v < 500");
+      ASSERT_TRUE(epq_skip.ok()) << epq_skip.status().message();
+      EXPECT_EQ(epq_skip.value()[0].rows_affected, 0u);
+
+      ASSERT_TRUE(sess2->Execute("COMMIT").ok());
+    });
+
+    waiter_ready.wait();
+    // Give `sess2` a brief window to enter the row-lock wait queue on row 4.
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ASSERT_TRUE(sess1->Execute("COMMIT").ok());
+    waiter.join();
+
+    auto verify = sess1->Execute(
+        "SELECT id, v FROM t_write WHERE id IN (4, 5) ORDER BY id");
+    ASSERT_TRUE(verify.ok()) << verify.status().message();
+    ASSERT_EQ(verify.value()[0].rows.size(), 2u);
+    EXPECT_EQ(verify.value()[0].rows[0][1].GetInt4(), 401);
+    EXPECT_EQ(verify.value()[0].rows[1][1].GetInt4(), 600);
+  }
+}
+
+// =============================================================================
+// Adaptive `StringHeap` & `PhysicalValues::PreferredBatchCapacity()`
+// =============================================================================
+
+TEST(OltpFastPathTest, AdaptiveStringHeapAndSmallBatchValues) {
+  // 1. Capacity-1 `DataChunk` allocates a compact `<= 256 B` `StringHeap`
+  //    block (not `4096 B`) on short `TEXT` writes.
+  const std::vector<LogicalType> text_schema{LogicalType{TypeId::TEXT}};
+  DataChunk small_chunk;
+  small_chunk.Initialize(text_schema, /*capacity=*/1);
+  small_chunk.data(0).SetText(0, "hello");
+  small_chunk.SetCardinality(1);
+  EXPECT_EQ(small_chunk.data(0).GetText(0), "hello");
+  EXPECT_GT(small_chunk.data(0).StringHeapAllocatedBytes(), 0u);
+  EXPECT_LE(small_chunk.data(0).StringHeapAllocatedBytes(),
+            StringHeap::kSmallBlockSize);
+
+  // 2. Standard 1024-row `DataChunk` retains the full `4096 B` arena block.
+  DataChunk large_chunk;
+  large_chunk.Initialize(text_schema, kStandardVectorSize);
+  large_chunk.data(0).SetText(0, "hello");
+  large_chunk.SetCardinality(1);
+  EXPECT_EQ(large_chunk.data(0).StringHeapAllocatedBytes(),
+            StringHeap::kDefaultBlockSize);
+
+  // 3. `StringHeap` initialized with `kSmallBlockSize` doubles smoothly on
+  //    overflow up to `kDefaultBlockSize`, preserving pointer stability across
+  //    all previously added views.
+  StringHeap heap(StringHeap::kSmallBlockSize);
+  std::vector<std::string_view> views;
+  std::vector<std::string> expected;
+  for (int i = 0; i < 64; ++i) {
+    std::string payload(64, static_cast<char>('a' + (i % 26)));
+    views.push_back(heap.AddString(payload));
+    expected.push_back(std::move(payload));
+  }
+  for (size_t i = 0; i < views.size(); ++i) {
+    EXPECT_EQ(views[i], expected[i]);
+  }
+  EXPECT_GE(heap.AllocatedBlockBytes(), 64u * 64u);
+
+  // 4. `PhysicalValues::PreferredBatchCapacity()` returns `rows.size()` for
+  //    small inline `VALUES` (`<= 16` rows) and `kStandardVectorSize` above 16.
+  auto make_rows = [](size_t n) {
+    std::vector<std::vector<std::unique_ptr<PhysicalExpr>>> rows;
+    rows.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      std::vector<std::unique_ptr<PhysicalExpr>> row;
+      row.push_back(std::make_unique<PhysicalConstantExpr>(
+          Value::MakeInt4(static_cast<int32_t>(i))));
+      rows.push_back(std::move(row));
+    }
+    return rows;
+  };
+
+  const std::vector<LogicalType> types{LogicalType{TypeId::INT4}};
+  const auto rows_1 = make_rows(1);
+  const auto rows_5 = make_rows(5);
+  const auto rows_16 = make_rows(16);
+  const auto rows_17 = make_rows(17);
+
+  PhysicalValues v1(types, &rows_1);
+  PhysicalValues v5(types, &rows_5);
+  PhysicalValues v16(types, &rows_16);
+  PhysicalValues v17(types, &rows_17);
+
+  EXPECT_EQ(v1.PreferredBatchCapacity(), 1u);
+  EXPECT_EQ(v5.PreferredBatchCapacity(), 5u);
+  EXPECT_EQ(v16.PreferredBatchCapacity(), 16u);
+  EXPECT_EQ(v17.PreferredBatchCapacity(), kStandardVectorSize);
+}
+
+// =============================================================================
+// `PhysicalSeqScan` `min_parallel_rows` Gate, Parameterized `LIMIT $1` Cost
+// Proration, `LowerGetLeaf` PK Short-Circuit & `CollectPlanFeatures` Dedup
+// =============================================================================
+
+TEST(OltpFastPathTest, SeqScanMinParallelRowsAndLimitParamCostProration) {
+  TempDirGuard dir("seq_par_limit_cost");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE t_small (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE t_large (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO t_small "
+                    "SELECT g, g FROM generate_series(1, 50) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO t_large "
+                    "SELECT g, g FROM generate_series(1, 5000) AS g")
+          .ok());
+
+  auto t_small = db->catalog()->GetTable("public", "t_small").value();
+  auto t_large = db->catalog()->GetTable("public", "t_large").value();
+
+  auto txn = db->txn_manager()->Begin();
+  ASSERT_NE(txn, nullptr);
+
+  ExecContext ctx;
+  ctx.services.catalog = db->catalog();
+  ctx.config.txn = txn.get();
+  ctx.config.min_parallel_rows = 4096.0;
+
+  // 1. Before `ANALYZE` (`!has_table_stats`): `PhysicalSeqScan::SupportsParallel`
+  //    remains `true` so parallel scan behavior on unanalyzed tables is intact.
+  {
+    PhysicalSeqScanNode plan_node(t_small, {0, 1}, {});
+    plan_node.estimated_rows = 1000.0;
+    PhysicalSeqScan unanalyzed_scan(t_small, {0, 1}, txn.get(), {}, &ctx,
+                                    nullptr, &plan_node);
+    EXPECT_TRUE(unanalyzed_scan.SupportsParallel());
+  }
+
+  db->txn_manager()->Abort(txn.get());
+
+  // 2. After `ANALYZE`: small analyzed table (`50 < 4096`) disables parallel
+  //    scan, while `min_parallel_rows == 0` or large analyzed table (`5000 >=
+  //    4096`) stays parallel-eligible.
+  ASSERT_TRUE(sess->Execute("ANALYZE t_small").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE t_large").ok());
+
+  txn = db->txn_manager()->Begin();
+  ASSERT_NE(txn, nullptr);
+  ctx.config.txn = txn.get();
+
+  {
+    PhysicalSeqScanNode small_node(t_small, {0, 1}, {});
+    small_node.estimated_rows = 50.0;
+
+    ctx.config.min_parallel_rows = 4096.0;
+    PhysicalSeqScan small_scan_gated(t_small, {0, 1}, txn.get(), {}, &ctx,
+                                     nullptr, &small_node);
+    EXPECT_FALSE(small_scan_gated.SupportsParallel());
+
+    ctx.config.min_parallel_rows = 0.0;
+    PhysicalSeqScan small_scan_zero_thresh(t_small, {0, 1}, txn.get(), {}, &ctx,
+                                           nullptr, &small_node);
+    EXPECT_TRUE(small_scan_zero_thresh.SupportsParallel());
+
+    ctx.config.min_parallel_rows = 50.0;
+    PhysicalSeqScan small_scan_exact_thresh(t_small, {0, 1}, txn.get(), {},
+                                            &ctx, nullptr, &small_node);
+    EXPECT_TRUE(small_scan_exact_thresh.SupportsParallel());
+
+    PhysicalSeqScanNode large_node(t_large, {0, 1}, {});
+    large_node.estimated_rows = 5000.0;
+    ctx.config.min_parallel_rows = 4096.0;
+    PhysicalSeqScan large_scan(t_large, {0, 1}, txn.get(), {}, &ctx, nullptr,
+                               &large_node);
+    EXPECT_TRUE(large_scan.SupportsParallel());
+  }
+
+  // 3. `EstimateLimitCost` with parameterized `BoundParamExpr` `LIMIT $1`
+  //    prorates run cost by ~10% instead of returning full child scan cost.
+  {
+    const CostEstimate child_est{/*rows=*/10000.0, /*cost=*/2000.0,
+                                 /*startup_cost=*/0.0};
+    const BoundParamExpr limit_param(/*param_index=*/1,
+                                     LogicalType{TypeId::INT8});
+    const BoundParamExpr offset_param(/*param_index=*/2,
+                                      LogicalType{TypeId::INT8});
+
+    const CostEstimate lim_only =
+        cost_detail::EstimateLimitCost(child_est, &limit_param, nullptr);
+    EXPECT_LT(lim_only.cost, child_est.cost);
+    EXPECT_NEAR(lim_only.cost, 200.0, 1e-6);
+    EXPECT_NEAR(lim_only.startup_cost, 0.0, 1e-6);
+
+    const CostEstimate lim_and_off =
+        cost_detail::EstimateLimitCost(child_est, &limit_param, &offset_param);
+    EXPECT_LT(lim_and_off.cost, child_est.cost);
+    EXPECT_NEAR(lim_and_off.startup_cost, 100.0, 1e-6);
+    EXPECT_NEAR(lim_and_off.cost, 300.0, 1e-6);
+  }
+
+  // 4. `Optimizer::Optimize` deduplicates `CollectPlanFeatures` walks on clean
+  //    OLTP plans (`plan_feature_walks == 1`), and `LowerGetLeaf` lowers PK
+  //    point lookup directly while honoring `ORDER BY` and `enable_indexscan`.
+  {
+    auto parsed = Parser::Parse("SELECT v FROM t_small WHERE id = $1");
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    std::vector<LogicalType> param_hints{LogicalType{TypeId::INT4}};
+    std::vector<LogicalType> resolved_params;
+    auto bound = Binder::BindWithParams(*parsed.value()[0],
+                                        db->catalog()->View(txn.get()),
+                                        param_hints, &resolved_params);
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    ASSERT_TRUE(logical.ok()) << logical.status().message();
+
+    OptimizerStats stats;
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View(txn.get());
+    opt_ctx.snapshot_read_ts = txn->read_ts();
+    opt_ctx.stats = &stats;
+
+    auto opt_logical = Optimizer::Optimize(std::move(logical).value(), opt_ctx);
+    ASSERT_NE(opt_logical, nullptr);
+    EXPECT_EQ(stats.plan_feature_walks, 1u);
+
+    auto phys = PhysicalOptimizer::Optimize(*opt_logical, opt_ctx);
+    ASSERT_TRUE(phys.ok()) << phys.status().message();
+    ASSERT_NE(phys.value(), nullptr);
+    const PhysicalPlanNode* leaf = phys.value().get();
+    while (!leaf->children.empty() && leaf->children[0] != nullptr) {
+      leaf = leaf->children[0].get();
+    }
+    EXPECT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN);
+
+    // `enable_indexscan = false` still falls back to `SEQ_SCAN`.
+    opt_ctx.config.toggles.enable_indexscan = false;
+    auto seq_phys = PhysicalOptimizer::Optimize(*opt_logical, opt_ctx);
+    ASSERT_TRUE(seq_phys.ok()) << seq_phys.status().message();
+    const PhysicalPlanNode* seq_leaf = seq_phys.value().get();
+    while (!seq_leaf->children.empty() && seq_leaf->children[0] != nullptr) {
+      seq_leaf = seq_leaf->children[0].get();
+    }
+    EXPECT_EQ(seq_leaf->kind, PhysicalPlanKind::SEQ_SCAN);
+  }
+
+  db->txn_manager()->Abort(txn.get());
 }
 
 }  // namespace

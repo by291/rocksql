@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "binder/parsed_expr_cache.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "function/function_registry.hpp"
 #include "parser/parser.hpp"
@@ -235,7 +236,8 @@ Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExprInternal(
   }
 
   if (col.default_expr_sql.has_value()) {
-    auto parsed_res = Parser::ParseExpr(*col.default_expr_sql);
+    auto parsed_res =
+        ParsedExprCache::Instance().GetOrParseExpr(*col.default_expr_sql);
     if (!parsed_res.ok()) {
       return parsed_res.status();
     }
@@ -280,7 +282,8 @@ Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
 
   out.reserve(table.check_constraints.size());
   for (const CheckConstraintDef& def : table.check_constraints) {
-    auto parsed_res = Parser::ParseExpr(def.expr_sql);
+    auto parsed_res =
+        ParsedExprCache::Instance().GetOrParseExpr(def.expr_sql);
     if (!parsed_res.ok()) {
       return parsed_res.status();
     }

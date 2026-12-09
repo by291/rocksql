@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -116,6 +117,15 @@ class Transaction {
 
   [[nodiscard]] uint64_t txn_id() const noexcept { return txn_id_; }
   [[nodiscard]] uint64_t read_ts() const noexcept { return read_ts_; }
+
+  // Returns the highest durably published commit timestamp visible to new
+  // snapshots (`watermark_->VisibleTs()`, or `UINT64_MAX` when no watermark
+  // tracker is attached). Enables O(1) conflict-free short-circuiting after
+  // row-lock acquisition when `VisibleTs() <= read_ts()`.
+  [[nodiscard]] uint64_t VisibleTs() const noexcept {
+    return watermark_ ? watermark_->VisibleTs()
+                      : std::numeric_limits<uint64_t>::max();
+  }
   [[nodiscard]] int64_t start_pg_usecs() const noexcept {
     return start_pg_usecs_;
   }

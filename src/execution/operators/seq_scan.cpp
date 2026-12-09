@@ -842,6 +842,33 @@ PhysicalSeqScan::PhysicalSeqScan(
     }
   }
 
+  if (exec_ctx_ != nullptr) {
+    min_parallel_rows_ = exec_ctx_->config.min_parallel_rows;
+    if (exec_ctx_->services.catalog != nullptr && table_ != nullptr) {
+      const bool cleared_in_txn =
+          (txn_ != nullptr &&
+           txn_->ddl_journal().HasClearedStatsForTable(table_->table_id));
+      if (!cleared_in_txn &&
+          exec_ctx_->services.catalog->GetTableStatsVersion(table_->table_id) >
+              0u) {
+        has_table_stats_ = true;
+        if (plan_node_ != nullptr && plan_node_->estimated_rows > 0.0) {
+          estimated_rows_ = plan_node_->estimated_rows;
+        } else if (auto stats = exec_ctx_->services.catalog->GetTableStats(
+                       table_->table_id, exec_ctx_->config.txn);
+                   stats.has_value()) {
+          estimated_rows_ = static_cast<double>(stats->row_count);
+        }
+        // Account for committed post-ANALYZE mutations so a table analyzed
+        // when tiny and subsequently bulk-loaded past `min_parallel_rows`
+        // still enters parallel scan before background AUTO-ANALYZE runs.
+        estimated_rows_ += static_cast<double>(
+            exec_ctx_->services.catalog->GetTablePendingModifications(
+                table_->table_id));
+      }
+    }
+  }
+
   kernel_ = std::make_unique<detail::SeqScanBatchKernel>(
       table_.get(), &projected_col_indices_, &full_schema_types_,
       pushed_filter_.get(), exec_ctx_, telemetry_, plan_node_,

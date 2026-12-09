@@ -193,16 +193,32 @@ PlanFeatures CollectPlanFeatures(const LogicalPlanNode* root) noexcept {
 
 std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
-    bool* changed, bool force_fold) {
+    bool* changed, bool force_fold, PlanFeatures* io_feat,
+    bool* io_feat_dirty) {
   if (plan == nullptr) {
     return nullptr;
   }
 
+  PlanFeatures local_feat;
+  bool local_dirty = true;
+  PlanFeatures& feat = (io_feat != nullptr) ? *io_feat : local_feat;
+  bool& feat_dirty = (io_feat_dirty != nullptr) ? *io_feat_dirty : local_dirty;
+
+  auto ensure_feat = [&]() -> const PlanFeatures& {
+    if (feat_dirty) {
+      feat = CollectPlanFeatures(plan.get());
+      feat_dirty = false;
+      if (ctx.stats != nullptr) {
+        ++ctx.stats->plan_feature_walks;
+      }
+    }
+    return feat;
+  };
+
   bool iter_changed = false;
-  PlanFeatures feat = CollectPlanFeatures(plan.get());
 
   // Pass 2.1: Outer-join simplification (`LEFT/RIGHT/FULL` -> `INNER`).
-  if (feat.has_outer_join) {
+  if (ensure_feat().has_outer_join) {
     bool pass_changed = false;
     plan = SimplifyOuterJoinsInPlan(std::move(plan), &pass_changed);
     if (plan == nullptr) {
@@ -210,7 +226,7 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
     }
     if (pass_changed) {
       iter_changed = true;
-      feat = CollectPlanFeatures(plan.get());
+      feat_dirty = true;
     }
   }
 
@@ -218,57 +234,68 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
   // CTE consumers. Must run when any join exists (even without a `WHERE`, e.g.
   // single-table `JOIN ... ON` predicates) or any `FILTER` sits above a
   // non-`GET` child (including `Filter(CTE_SCAN)`).
-  if (feat.has_join || (feat.has_filter && feat.has_non_get_filter)) {
-    bool pass_changed = false;
-    plan = PushDownPredicatesInPlan(std::move(plan), &pass_changed);
-    if (plan == nullptr) {
-      return nullptr;
-    }
-    if (pass_changed) {
-      iter_changed = true;
-      feat = CollectPlanFeatures(plan.get());
+  {
+    const PlanFeatures& cur = ensure_feat();
+    if (cur.has_join || (cur.has_filter && cur.has_non_get_filter)) {
+      bool pass_changed = false;
+      plan = PushDownPredicatesInPlan(std::move(plan), &pass_changed);
+      if (plan == nullptr) {
+        return nullptr;
+      }
+      if (pass_changed) {
+        iter_changed = true;
+        feat_dirty = true;
+      }
     }
   }
 
   // Pass 2.3: Equivalence-class transitive closure and contradiction folding.
-  if (feat.has_join || feat.has_filter) {
-    bool pass_changed = false;
-    plan = ApplyEquivalenceClassesInPlan(std::move(plan), &pass_changed);
-    if (plan == nullptr) {
-      return nullptr;
-    }
-    if (pass_changed) {
-      iter_changed = true;
-      feat = CollectPlanFeatures(plan.get());
+  {
+    const PlanFeatures& cur = ensure_feat();
+    if (cur.has_join || cur.has_filter) {
+      bool pass_changed = false;
+      plan = ApplyEquivalenceClassesInPlan(std::move(plan), &pass_changed);
+      if (plan == nullptr) {
+        return nullptr;
+      }
+      if (pass_changed) {
+        iter_changed = true;
+        feat_dirty = true;
+      }
     }
   }
 
   // Pass 2.4: Constraint-driven rewrites (`CHECK`, `NOT NULL`, `PK/UNIQUE`,
   // `FK-PK` join elimination).
-  if (ctx.config.enable_constraint_rewrites &&
-      (feat.has_filter || feat.has_join || feat.has_distinct ||
-       feat.has_aggregate)) {
-    bool pass_changed = false;
-    plan = ApplyConstraintRewritesInPlan(std::move(plan), ctx, &pass_changed);
-    if (plan == nullptr) {
-      return nullptr;
-    }
-    if (pass_changed) {
-      iter_changed = true;
-      feat = CollectPlanFeatures(plan.get());
+  if (ctx.config.enable_constraint_rewrites) {
+    const PlanFeatures& cur = ensure_feat();
+    if (cur.has_filter || cur.has_join || cur.has_distinct ||
+        cur.has_aggregate) {
+      bool pass_changed = false;
+      plan = ApplyConstraintRewritesInPlan(std::move(plan), ctx, &pass_changed);
+      if (plan == nullptr) {
+        return nullptr;
+      }
+      if (pass_changed) {
+        iter_changed = true;
+        feat_dirty = true;
+      }
     }
   }
 
   // Pass 2.5: Partitioned Top-N (`ROW_NUMBER`/`RANK`/`DENSE_RANK` + filter).
-  if (ctx.config.toggles.enable_partitioned_topn && feat.has_window &&
-      feat.has_filter) {
-    bool pass_changed = false;
-    plan = RewritePartitionedTopNInPlan(std::move(plan), ctx, &pass_changed);
-    if (plan == nullptr) {
-      return nullptr;
-    }
-    if (pass_changed) {
-      iter_changed = true;
+  if (ctx.config.toggles.enable_partitioned_topn) {
+    const PlanFeatures& cur = ensure_feat();
+    if (cur.has_window && cur.has_filter) {
+      bool pass_changed = false;
+      plan = RewritePartitionedTopNInPlan(std::move(plan), ctx, &pass_changed);
+      if (plan == nullptr) {
+        return nullptr;
+      }
+      if (pass_changed) {
+        iter_changed = true;
+        feat_dirty = true;
+      }
     }
   }
 
@@ -283,6 +310,7 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
     }
     if (pass_changed) {
       iter_changed = true;
+      feat_dirty = true;
     }
   }
 
@@ -308,17 +336,35 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     return nullptr;
   }
 
+  // Shared dirty-flag structural feature cache across Stages 1b, 2, 2.5, and
+  // 3: `CollectPlanFeatures` walks the logical tree ONLY when a preceding pass
+  // actually mutated `plan`, reducing clean single-table OLTP plans to 1 walk.
+  optimizer_detail::PlanFeatures feat;
+  bool feat_dirty = true;
+  auto ensure_feat = [&]() -> const optimizer_detail::PlanFeatures& {
+    if (feat_dirty) {
+      feat = optimizer_detail::CollectPlanFeatures(plan.get());
+      feat_dirty = false;
+      if (ctx.stats != nullptr) {
+        ++ctx.stats->plan_feature_walks;
+      }
+    }
+    return feat;
+  };
+
   // Stage 1b: Subquery & `LATERAL` decorrelation, gated strictly on whether
   // any `BoundExprKind::SUBQUERY` or `LogicalPlanKind::DEPENDENT_JOIN` exists.
-  optimizer_detail::PlanFeatures feat =
-      optimizer_detail::CollectPlanFeatures(plan.get());
   bool ran_decorrelate = false;
-  if (feat.has_subquery_expr || feat.has_dependent_join) {
-    plan = Optimizer::DecorrelateSubqueries(std::move(plan));
-    if (plan == nullptr) {
-      return nullptr;
+  {
+    const optimizer_detail::PlanFeatures& cur = ensure_feat();
+    if (cur.has_subquery_expr || cur.has_dependent_join) {
+      plan = Optimizer::DecorrelateSubqueries(std::move(plan));
+      if (plan == nullptr) {
+        return nullptr;
+      }
+      ran_decorrelate = true;
+      feat_dirty = true;
     }
-    ran_decorrelate = true;
   }
 
   // Stage 2: Bounded dirty-flag fixed-point rewrite loop.
@@ -336,7 +382,7 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     const bool force_fold = (iter == 0 && ran_decorrelate);
 
     plan = optimizer_detail::RunStage2RewriteIteration(
-        std::move(plan), ctx, &iter_changed, force_fold);
+        std::move(plan), ctx, &iter_changed, force_fold, &feat, &feat_dirty);
     if (plan == nullptr) {
       return nullptr;
     }
@@ -352,29 +398,28 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     ctx.stats->rewrite_converged = converged;
   }
 
-  // Refresh structural features once after Stage 2 convergence to gate Stage
-  // 2.5 and Stage 3 passes accurately.
-  feat = optimizer_detail::CollectPlanFeatures(plan.get());
-
   // Stage 2.5: Post-rewrite CBO structural rewrites:
   //   1. Cost-Based CTE materialization vs inlining (runs before Eager Agg &
   //      Stage 3 so pushed consumer filters & inlined joins optimize globally).
   //   2. Cost-Based Eager Aggregation (runs right before Stage 3 so DPhyp join
   //      ordering sees reduced `PartialAgg(F)` cardinalities).
-  if (feat.has_cte) {
+  if (ensure_feat().has_cte) {
     plan = OptimizeCteDecisionsInPlan(std::move(plan), ctx);
     if (plan == nullptr) {
       return nullptr;
     }
-    feat = optimizer_detail::CollectPlanFeatures(plan.get());
+    feat_dirty = true;
   }
 
-  if (feat.has_aggregate && feat.has_join) {
-    plan = ApplyEagerAggregationInPlan(std::move(plan), ctx);
-    if (plan == nullptr) {
-      return nullptr;
+  {
+    const optimizer_detail::PlanFeatures& cur = ensure_feat();
+    if (cur.has_aggregate && cur.has_join) {
+      plan = ApplyEagerAggregationInPlan(std::move(plan), ctx);
+      if (plan == nullptr) {
+        return nullptr;
+      }
+      feat_dirty = true;
     }
-    feat = optimizer_detail::CollectPlanFeatures(plan.get());
   }
 
   // Stage 3: Pure logical CBO join-order enumeration.
@@ -385,15 +430,15 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   //      `SEMI`/`ANTI` joins), emitting strictly pure logical IR (`LogicalGet`,
   //      `LogicalFilter`, `LogicalJoin`). Physical access-path and 5-way join
   //      selection run exclusively in `PhysicalOptimizer::Optimize`.
-  if (feat.has_in_or_neq) {
+  if (ensure_feat().has_in_or_neq) {
     plan = RewriteLargeInListsInPlan(std::move(plan), ctx);
     if (plan == nullptr) {
       return nullptr;
     }
-    feat = optimizer_detail::CollectPlanFeatures(plan.get());
+    feat_dirty = true;
   }
 
-  if (feat.has_join) {
+  if (ensure_feat().has_join) {
     plan = ReorderJoinsInPlan(std::move(plan), ctx);
     if (plan == nullptr) {
       return nullptr;

@@ -183,6 +183,14 @@ struct CatalogSnapshot {
 
   uint64_t ddl_epoch = 0;
 
+  // Per-object monotonic schema epochs used by plan and MDL caching to avoid
+  // invalidating unaffected prepared statements when unrelated DDL commits.
+  // Initialized to `1` for every loaded table/view and bumped only for objects
+  // actually created, altered, renamed, or dropped (`0` indicates absent).
+  ankerl::unordered_dense::map<uint32_t, uint64_t> table_schema_epochs;
+  ankerl::unordered_dense::map<uint32_t, uint64_t> view_schema_epochs;
+  uint64_t schema_ddl_epoch = 0;
+
   // Rebuilds all derived lookup maps from the primary ID maps, validating
   // schema-name and cross-namespace `(schema, name)` uniqueness.
   [[nodiscard]] Status RebuildDerivedIndexes();
@@ -239,6 +247,18 @@ class CatalogStore {
   [[nodiscard]] uint64_t ddl_epoch() const noexcept {
     return ddl_epoch_.load(std::memory_order_acquire);
   }
+
+  // Monotonic counter bumped strictly when a schema is created, renamed, or
+  // dropped (unaffected by table, index, view, or sequence DDL).
+  [[nodiscard]] uint64_t schema_ddl_epoch() const noexcept {
+    return schema_ddl_epoch_.load(std::memory_order_acquire);
+  }
+
+  // Returns the current monotonic schema epoch for `table_id` (`0` if absent).
+  [[nodiscard]] uint64_t GetTableSchemaEpoch(uint32_t table_id) const noexcept;
+
+  // Returns the current monotonic schema epoch for `view_id` (`0` if absent).
+  [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept;
 
   // --- Transactional DDL Staging (`0x03` UDT `cf_meta` + `TxnDdlJournal`) ---
 
@@ -357,6 +377,7 @@ class CatalogStore {
   mutable std::shared_mutex snapshot_mu_;
   std::shared_ptr<const CatalogSnapshot> committed_snapshot_;
   std::atomic<uint64_t> ddl_epoch_{0};
+  std::atomic<uint64_t> schema_ddl_epoch_{0};
 
   // Mutex-guarded per-transaction RYOW snapshot cache (100% TSan-safe for
   // parallel worker threads sharing one uncommitted DDL `Transaction*`).

@@ -333,7 +333,7 @@ TEST(StorageExecBkaIntegrationTest,
          "  'doc_' || g::TEXT || '_' || repeat('x', 120), "
          "  ('{\"id\":' || g::TEXT || ',\"b\":' || (g % 50)::TEXT || '}')::JSONB, "
          "  ('blob_' || g::TEXT)::BYTEA "
-         "FROM generate_series(1, 3000) AS g");
+         "FROM generate_series(1, 4500) AS g");
 
   ExecOk(sess, "CREATE TABLE small_buckets (b INT PRIMARY KEY, label TEXT)");
   ExecOk(sess,
@@ -355,21 +355,21 @@ TEST(StorageExecBkaIntegrationTest,
   std::string seq_explain = ExplainAnalyzeText(sess, filter_sql);
   EXPECT_NE(seq_explain.find("Filter"), std::string::npos) << seq_explain;
   EXPECT_NE(seq_explain.find("SeqScan"), std::string::npos) << seq_explain;
-  EXPECT_NE(seq_explain.find("actual rows=3000"), std::string::npos)
+  EXPECT_NE(seq_explain.find("actual rows=4500"), std::string::npos)
       << seq_explain;
-  EXPECT_NE(seq_explain.find("actual rows=60"), std::string::npos)
+  EXPECT_NE(seq_explain.find("actual rows=90"), std::string::npos)
       << seq_explain;
   QueryResult seq_filter_res = ExecQuery(sess, filter_sql);
-  ASSERT_EQ(seq_filter_res.rows.size(), 60u);
+  ASSERT_EQ(seq_filter_res.rows.size(), 90u);
 
   ExecOk(sess, "SET max_parallel_workers_per_gather = 4");
   std::string par_explain = ExplainAnalyzeText(sess, filter_sql);
   EXPECT_NE(par_explain.find("Filter"), std::string::npos) << par_explain;
   EXPECT_NE(par_explain.find("SeqScan"), std::string::npos) << par_explain;
   EXPECT_NE(par_explain.find("workers="), std::string::npos) << par_explain;
-  EXPECT_NE(par_explain.find("actual rows=3000"), std::string::npos)
+  EXPECT_NE(par_explain.find("actual rows=4500"), std::string::npos)
       << par_explain;
-  EXPECT_NE(par_explain.find("actual rows=60"), std::string::npos)
+  EXPECT_NE(par_explain.find("actual rows=90"), std::string::npos)
       << par_explain;
   QueryResult par_filter_res = ExecQuery(sess, filter_sql);
   EXPECT_EQ(RowsToText(par_filter_res.rows, true),
@@ -382,7 +382,7 @@ TEST(StorageExecBkaIntegrationTest,
     QueryResult ordered = ExecQuery(
         sess,
         "SELECT id, big_text FROM wide_docs WHERE bucket = 19 ORDER BY id");
-    ASSERT_EQ(ordered.rows.size(), 60u);
+    ASSERT_EQ(ordered.rows.size(), 90u);
     for (size_t i = 1; i < ordered.rows.size(); ++i) {
       EXPECT_LT(ordered.rows[i - 1][0].GetInt4(), ordered.rows[i][0].GetInt4());
     }

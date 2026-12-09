@@ -949,6 +949,19 @@ Status CatalogStore::LoadFromDisk() {
     return st;
   }
 
+  // Initialize every loaded live table and view to schema epoch `1` (`0`
+  // remains the sentinel for dropped or absent objects).
+  snap->table_schema_epochs.reserve(snap->tables_by_id.size());
+  for (const auto& [tid, tbl] : snap->tables_by_id) {
+    (void)tbl;
+    snap->table_schema_epochs.emplace(tid, 1u);
+  }
+  snap->view_schema_epochs.reserve(snap->views_by_id.size());
+  for (const auto& [vid, view] : snap->views_by_id) {
+    (void)view;
+    snap->view_schema_epochs.emplace(vid, 1u);
+  }
+
   // 3. Load non-transactional `cf_sys` subsystems against the loaded catalog.
   if (Status st = seq_mgr_->LoadFromDisk(floors, snap->sequences_by_id);
       !st.ok()) {
@@ -964,8 +977,10 @@ Status CatalogStore::LoadFromDisk() {
   {
     std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
     snap->ddl_epoch = 0;
+    snap->schema_ddl_epoch = 0;
     committed_snapshot_ = std::move(snap);
     ddl_epoch_.store(0, std::memory_order_release);
+    schema_ddl_epoch_.store(0, std::memory_order_release);
   }
 
   return Status::Ok();
@@ -974,6 +989,25 @@ Status CatalogStore::LoadFromDisk() {
 std::shared_ptr<const CatalogSnapshot> CatalogStore::CommittedSnapshot() const {
   std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
   return committed_snapshot_;
+}
+
+uint64_t CatalogStore::GetTableSchemaEpoch(uint32_t table_id) const noexcept {
+  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  if (committed_snapshot_ == nullptr) {
+    return 0;
+  }
+  const auto it = committed_snapshot_->table_schema_epochs.find(table_id);
+  return (it != committed_snapshot_->table_schema_epochs.end()) ? it->second
+                                                                : 0;
+}
+
+uint64_t CatalogStore::GetViewSchemaEpoch(uint32_t view_id) const noexcept {
+  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  if (committed_snapshot_ == nullptr) {
+    return 0;
+  }
+  const auto it = committed_snapshot_->view_schema_epochs.find(view_id);
+  return (it != committed_snapshot_->view_schema_epochs.end()) ? it->second : 0;
 }
 
 std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
@@ -986,6 +1020,9 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
   merged->types_by_id = base->types_by_id;
   merged->sequences_by_id = base->sequences_by_id;
   merged->ddl_epoch = base->ddl_epoch;
+  merged->table_schema_epochs = base->table_schema_epochs;
+  merged->view_schema_epochs = base->view_schema_epochs;
+  merged->schema_ddl_epoch = base->schema_ddl_epoch;
 
   Status apply_st = Status::Ok();
   const Status scan_st = txn.ForEachMetaWriteIncludingStatement(
@@ -3427,6 +3464,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   next_snap->views_by_id = committed->views_by_id;
   next_snap->types_by_id = committed->types_by_id;
   next_snap->sequences_by_id = committed->sequences_by_id;
+  next_snap->table_schema_epochs = committed->table_schema_epochs;
+  next_snap->view_schema_epochs = committed->view_schema_epochs;
+  next_snap->schema_ddl_epoch = committed->schema_ddl_epoch;
 
   struct FinalMetaOp {
     std::string key;
@@ -3438,6 +3478,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
 
   std::vector<uint32_t> dropped_committed_table_ids;
   std::vector<uint32_t> upserted_table_ids;
+  std::unordered_set<uint32_t> bumped_table_ids;
+  bool schema_changed = false;
   std::vector<SequenceManager::CommitLockGuard::SeqCommitOp> seq_ops;
   std::unordered_set<uint32_t> seen_seq_ops;
 
@@ -3491,9 +3533,22 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     if (kind == KeyCodec::kMetaTableKind) {
       if (mw.is_delete) {
         dropped_committed_table_ids.push_back(obj_id);
+        next_snap->table_schema_epochs.erase(obj_id);
       } else {
         upserted_table_ids.push_back(obj_id);
+        uint64_t& ep = next_snap->table_schema_epochs[obj_id];
+        ep = (ep == 0u) ? 1u : (ep + 1u);
+        bumped_table_ids.insert(obj_id);
       }
+    } else if (kind == KeyCodec::kMetaViewKind) {
+      if (mw.is_delete) {
+        next_snap->view_schema_epochs.erase(obj_id);
+      } else {
+        uint64_t& ep = next_snap->view_schema_epochs[obj_id];
+        ep = (ep == 0u) ? 1u : (ep + 1u);
+      }
+    } else if (kind == KeyCodec::kMetaSchemaKind) {
+      schema_changed = true;
     } else if (kind == KeyCodec::kMetaSequenceKind) {
       SequenceManager::CommitLockGuard::SeqCommitOp op;
       op.seq_id = obj_id;
@@ -3514,6 +3569,53 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       seq_ops.push_back(std::move(op));
       seen_seq_ops.insert(obj_id);
     }
+  }
+
+  // If a created, altered, or dropped child table changed its outgoing foreign
+  // keys, bump each referenced live parent table's schema epoch so cached DML
+  // plans on the parent refresh their pre-bound FK cascade metadata.
+  auto bump_fk_targets_if_changed = [&](uint32_t child_tid) {
+    const auto old_it = committed->tables_by_id.find(child_tid);
+    const auto new_it = next_snap->tables_by_id.find(child_tid);
+    const std::vector<ForeignKeyConstraintDef>* old_fks =
+        (old_it != committed->tables_by_id.end() && old_it->second != nullptr)
+            ? &old_it->second->foreign_keys
+            : nullptr;
+    const std::vector<ForeignKeyConstraintDef>* new_fks =
+        (new_it != next_snap->tables_by_id.end() && new_it->second != nullptr)
+            ? &new_it->second->foreign_keys
+            : nullptr;
+    const bool fks_unchanged =
+        (old_fks == nullptr && new_fks == nullptr) ||
+        (old_fks != nullptr && new_fks != nullptr && *old_fks == *new_fks);
+    if (fks_unchanged) {
+      return;
+    }
+    auto bump_parent = [&](uint32_t parent_tid) {
+      if (parent_tid == child_tid || bumped_table_ids.contains(parent_tid) ||
+          !next_snap->tables_by_id.contains(parent_tid)) {
+        return;
+      }
+      uint64_t& ep = next_snap->table_schema_epochs[parent_tid];
+      ep = (ep == 0u) ? 1u : (ep + 1u);
+      bumped_table_ids.insert(parent_tid);
+    };
+    if (old_fks != nullptr) {
+      for (const ForeignKeyConstraintDef& fk : *old_fks) {
+        bump_parent(fk.ref_table_id);
+      }
+    }
+    if (new_fks != nullptr) {
+      for (const ForeignKeyConstraintDef& fk : *new_fks) {
+        bump_parent(fk.ref_table_id);
+      }
+    }
+  };
+  for (uint32_t tid : upserted_table_ids) {
+    bump_fk_targets_if_changed(tid);
+  }
+  for (uint32_t tid : dropped_committed_table_ids) {
+    bump_fk_targets_if_changed(tid);
   }
 
   // Validate cross-namespace `(schema, name)` uniqueness on `next_snap` before
@@ -3640,6 +3742,11 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     const uint64_t next_epoch =
         ddl_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
     next_snap->ddl_epoch = next_epoch;
+    if (schema_changed) {
+      const uint64_t next_schema_epoch =
+          schema_ddl_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      next_snap->schema_ddl_epoch = next_schema_epoch;
+    }
     committed_snapshot_ = next_snap;
   }
 

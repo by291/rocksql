@@ -32,6 +32,7 @@
 //   vector never invalidates live slices or `StringHeap` `std::string_view`s.
 // =============================================================================
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -74,9 +75,12 @@ struct SelectionVector {
 // Binary-safe: preserves arbitrary bytes including embedded `\0`.
 class StringHeap {
  public:
+  static constexpr size_t kSmallBlockSize = 256;
   static constexpr size_t kDefaultBlockSize = 4096;
 
-  StringHeap() = default;
+  explicit StringHeap(size_t initial_block_size = kDefaultBlockSize) noexcept
+      : initial_block_size_(std::clamp(initial_block_size, kSmallBlockSize,
+                                       kDefaultBlockSize)) {}
   StringHeap(const StringHeap&) = delete;
   StringHeap& operator=(const StringHeap&) = delete;
   StringHeap(StringHeap&&) noexcept = default;
@@ -88,6 +92,23 @@ class StringHeap {
   // Releases overflow blocks and rewinds the primary block for batch reuse.
   void Reset() noexcept;
 
+  // Updates the initial block size used when allocating the first arena block
+  // (no-op once a block has already been allocated).
+  void SetInitialBlockSize(size_t initial_block_size) noexcept {
+    initial_block_size_ =
+        std::clamp(initial_block_size, kSmallBlockSize, kDefaultBlockSize);
+  }
+
+  // Returns total capacity in bytes currently allocated across standard arena
+  // blocks (excluding dedicated `large_blocks_` allocations).
+  [[nodiscard]] size_t AllocatedBlockBytes() const noexcept {
+    size_t total = 0;
+    for (const Block& blk : blocks_) {
+      total += blk.capacity;
+    }
+    return total;
+  }
+
  private:
   struct Block {
     std::unique_ptr<char[]> data;
@@ -95,6 +116,7 @@ class StringHeap {
     size_t used = 0;
   };
 
+  size_t initial_block_size_ = kDefaultBlockSize;
   std::vector<Block> blocks_;
   std::vector<std::unique_ptr<char[]>> large_blocks_;
 };
@@ -224,6 +246,9 @@ class Vector {
   [[nodiscard]] VectorType vector_type() const noexcept { return vector_type_; }
   [[nodiscard]] size_t capacity() const noexcept {
     return buffer_ ? buffer_->capacity : 0;
+  }
+  [[nodiscard]] size_t StringHeapAllocatedBytes() const noexcept {
+    return buffer_ ? buffer_->string_heap.AllocatedBlockBytes() : 0;
   }
   [[nodiscard]] const SelectionVector& selection() const noexcept {
     return sel_;

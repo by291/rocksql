@@ -229,6 +229,7 @@ add_library(rocksql_binder STATIC
   src/binder/bind_functions.cpp
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
+  src/binder/parsed_expr_cache.cpp
   src/binder/functions/aggregate_bind.cpp
   src/binder/functions/array_bind.cpp
   src/binder/functions/builtin_binders.cpp

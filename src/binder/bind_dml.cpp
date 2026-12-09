@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "binder/parsed_expr_cache.hpp"
 #include "common/text_utils.hpp"
 
 namespace rocksql {
@@ -1044,7 +1045,8 @@ Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
         FkCascadeTableExprs& entry = (*expr_map)[child_tid];
         entry.check_constraints.reserve(child_table->check_constraints.size());
         for (const CheckConstraintDef& chk : child_table->check_constraints) {
-          auto ast_res = Parser::ParseExpr(chk.expr_sql);
+          auto ast_res =
+              ParsedExprCache::Instance().GetOrParseExpr(chk.expr_sql);
           if (!ast_res.ok()) {
             return ast_res.status();
           }
@@ -1076,7 +1078,8 @@ Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
             continue;
           }
 
-          auto ast_res = Parser::ParseExpr(*col.default_expr_sql);
+          auto ast_res =
+              ParsedExprCache::Instance().GetOrParseExpr(*col.default_expr_sql);
           if (!ast_res.ok()) {
             return ast_res.status();
           }

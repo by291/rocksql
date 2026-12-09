@@ -1273,6 +1273,18 @@ std::vector<uint32_t> Catalog::GetTablesDueForAutoAnalyze(
 
 uint64_t Catalog::ddl_epoch() const noexcept { return store_->ddl_epoch(); }
 
+uint64_t Catalog::schema_ddl_epoch() const noexcept {
+  return store_->schema_ddl_epoch();
+}
+
+uint64_t Catalog::GetTableSchemaEpoch(uint32_t table_id) const noexcept {
+  return store_->GetTableSchemaEpoch(table_id);
+}
+
+uint64_t Catalog::GetViewSchemaEpoch(uint32_t view_id) const noexcept {
+  return store_->GetViewSchemaEpoch(view_id);
+}
+
 uint64_t Catalog::GetTableStatsVersion(uint32_t table_id) const noexcept {
   return stats_mgr_->GetTableStatsVersion(table_id);
 }

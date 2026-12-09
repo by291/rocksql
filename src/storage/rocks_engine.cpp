@@ -640,6 +640,13 @@ uint64_t RocksEngineTestAccess::BypassCacheIteratorCalls(
              : 0u;
 }
 
+uint64_t RocksEngineTestAccess::GetAtTimestampCalls(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr)
+             ? engine->total_get_at_ts_calls_.load(std::memory_order_relaxed)
+             : 0u;
+}
+
 // =============================================================================
 // RocksEngine Lifecycle
 // =============================================================================
@@ -1328,6 +1335,7 @@ Result<bool> RocksEngine::GetAtTimestamp(std::string_view logical_key,
   rocksdb::ReadOptions rocks_opts;
   rocks_opts.timestamp = &ts_slice;
   rocks_opts.fill_cache = read_opts.fill_cache;
+  total_get_at_ts_calls_.fetch_add(1u, std::memory_order_relaxed);
   if (!read_opts.fill_cache) {
     cache_bypass_get_calls_.fetch_add(1u, std::memory_order_relaxed);
   }

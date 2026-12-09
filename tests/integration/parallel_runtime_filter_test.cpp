@@ -905,8 +905,9 @@ TEST_F(ParallelRuntimeFilterTest,
 TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
   auto sess = MakeSession();
 
-  // Setup multi-SST table (4000 rows across 4 flushed SSTs) so Mode A parallel
-  // workers (worker_id 0..3) are guaranteed to execute concurrently.
+  // Setup multi-SST table (4800 rows >= default min_parallel_rows = 4096
+  // across 4 flushed SSTs) so Mode A parallel workers (worker_id 0..3) are
+  // guaranteed to execute concurrently.
   ExecOk(*sess,
          "CREATE TABLE tz_events ("
          "  id INT PRIMARY KEY,"
@@ -915,8 +916,8 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
          "  pad TEXT"
          ")");
   for (int b = 0; b < 4; ++b) {
-    const int lo = b * 1000 + 1;
-    const int hi = (b + 1) * 1000;
+    const int lo = b * 1200 + 1;
+    const int hi = (b + 1) * 1200;
     ExecOk(*sess,
            "INSERT INTO tz_events "
            "SELECT g, TIMESTAMPTZ '2026-06-01 02:30:00+00', (g * 19) % 1000, "
@@ -942,16 +943,16 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
     EXPECT_NE(plan.find("workers="), std::string::npos) << plan;
 
     // 2026-06-01 02:30:00 UTC in America/New_York (EDT, UTC-4) is
-    // 2026-05-31 22:30:00 -> ALL 4000 rows MUST land in (22, 2026-05-31).
+    // 2026-05-31 22:30:00 -> ALL 4800 rows MUST land in (22, 2026-05-31).
     EXPECT_EQ(FormatRows(ExecOk(*sess, grp_sql)),
               (std::vector<std::vector<std::string>>{
-                  {"22", "2026-05-31", "4000"}}));
+                  {"22", "2026-05-31", "4800"}}));
     AssertParallelMatchesSequential(*sess, grp_sql);
 
     const std::string filt_sql =
         "SELECT COUNT(*) FROM tz_events WHERE ts::date = DATE '2026-05-31'";
     EXPECT_EQ(FormatRows(ExecOk(*sess, filt_sql)),
-              (std::vector<std::vector<std::string>>{{"4000"}}));
+              (std::vector<std::vector<std::string>>{{"4800"}}));
     AssertParallelMatchesSequential(*sess, filt_sql);
 
     ExecOk(*sess, "SET TIME ZONE 'UTC'");
@@ -968,7 +969,7 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
     const std::string sp_sql =
         "SELECT current_schema(), COUNT(*) FROM tz_events GROUP BY 1";
     EXPECT_EQ(FormatRows(ExecOk(*sess, sp_sql)),
-              (std::vector<std::vector<std::string>>{{"par_s1", "4000"}}));
+              (std::vector<std::vector<std::string>>{{"par_s1", "4800"}}));
     AssertParallelMatchesSequential(*sess, sp_sql);
 
     ExecOk(*sess, "BEGIN");
@@ -986,7 +987,7 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
     const auto par_rows = FormatRows(ExecOk(*sess, view_sql));
     ASSERT_EQ(par_rows.size(), 1u);
     EXPECT_NE(par_rows[0][0], "<NULL>");
-    EXPECT_EQ(par_rows[0][1], "4000");
+    EXPECT_EQ(par_rows[0][1], "4800");
     AssertParallelMatchesSequential(*sess, view_sql);
 
     ExecOk(*sess, "ROLLBACK");

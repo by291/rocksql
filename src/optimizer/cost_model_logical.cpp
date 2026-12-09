@@ -197,20 +197,51 @@ CostEstimate EstimateLimitCostT(const CostEstimate& child_est,
           ? std::optional<int64_t>{0}
           : CostModel::ExtractConstLimitValue(offset_expr);
 
-  if (!const_limit.has_value() || !const_offset.has_value()) {
-    return CostEstimate{rem, child_est.cost, child_startup};
+  // Offset proration: exact fraction when constant (`0.0` if absent), or
+  // PostgreSQL's `5%` heuristic for parameterized `OFFSET $n`.
+  constexpr double kDefaultParamOffsetFraction = 0.05;
+  double offset_rows = 0.0;
+  double offset_frac = 0.0;
+  if (offset_expr != nullptr) {
+    if (const_offset.has_value()) {
+      offset_rows = static_cast<double>(*const_offset);
+      offset_frac =
+          (child_est.rows > 0.0)
+              ? std::clamp(offset_rows / child_est.rows, 0.0, 1.0)
+              : 0.0;
+    } else {
+      offset_frac = kDefaultParamOffsetFraction;
+      offset_rows = std::max(0.0, child_est.rows) * kDefaultParamOffsetFraction;
+    }
   }
 
-  const double offset_d = static_cast<double>(*const_offset);
-  const double fetch_d =
-      std::min(std::max(0.0, child_est.rows),
-               offset_d + static_cast<double>(*const_limit));
-  const double fetch_frac =
-      (child_est.rows > 0.0) ? std::clamp(fetch_d / child_est.rows, 0.0, 1.0)
-                             : 0.0;
-  const double offset_frac =
-      (child_est.rows > 0.0) ? std::clamp(offset_d / child_est.rows, 0.0, 1.0)
-                             : 0.0;
+  // Without a `LIMIT` clause, all remaining child rows must still be scanned.
+  if (limit_expr == nullptr) {
+    return CostEstimate{rem, child_est.cost,
+                        child_startup + run_cost * offset_frac};
+  }
+
+  // Fetch proration: exact `(offset + limit) / child_rows` when constant, or
+  // PostgreSQL's `10%` default fetch fraction (`max(10, child_rows * 0.10)`)
+  // for parameterized `LIMIT $n` so paginated Generic Plans win over Custom
+  // Plans instead of pricing a full scan.
+  double fetch_frac = 1.0;
+  if (const_limit.has_value()) {
+    const double fetch_d =
+        std::min(std::max(0.0, child_est.rows),
+                 offset_rows + static_cast<double>(*const_limit));
+    fetch_frac = (child_est.rows > 0.0)
+                     ? std::clamp(fetch_d / child_est.rows, 0.0, 1.0)
+                     : 0.0;
+  } else if (child_est.rows > 0.0) {
+    constexpr double kDefaultParamLimitFraction = 0.10;
+    constexpr double kMinDynamicLimitRows = 10.0;
+    const double est_limit_rows =
+        std::max(kMinDynamicLimitRows,
+                 child_est.rows * kDefaultParamLimitFraction);
+    fetch_frac =
+        std::clamp((offset_rows + est_limit_rows) / child_est.rows, 0.0, 1.0);
+  }
 
   return CostEstimate{rem, child_startup + run_cost * fetch_frac,
                       child_startup + run_cost * offset_frac};
