@@ -23,6 +23,7 @@ DOMAIN_MODULES = {
     "storage",
     "txn",
     "catalog",
+    "columnar",
     "parser",
     "binder",
     "function",
@@ -49,6 +50,8 @@ ROCKSDB_HPP_ALLOWLIST = {
 }
 PROTOBUF_CPP_ALLOWLIST = {
     "catalog/catalog_codec.cpp",
+    "columnar/pax_codec.cpp",
+    "columnar/columnar_manifest.cpp",
 }
 
 
@@ -353,8 +356,9 @@ def main() -> int:
             print(f"  [OK]   src/{layer}/ has zero upward module includes")
 
     # 2g. Protobuf isolation: `.pb.h` and `<google/protobuf/...>` are strictly
-    #     confined to `catalog/catalog_codec.cpp`, and `nlohmann` is deleted
-    #     from both `src/` and `tests/`.
+    #     confined to `catalog/catalog_codec.cpp`, `columnar/pax_codec.cpp`,
+    #     and `columnar/columnar_manifest.cpp`, and `nlohmann` is deleted from
+    #     both `src/` and `tests/`.
     proto_leaks = sorted(
         rel
         for rel in direct_local
@@ -365,10 +369,13 @@ def main() -> int:
         )
     )
     if proto_leaks:
-        failures.append(f"Protobuf headers leaked outside catalog_codec.cpp: {proto_leaks}")
+        failures.append(f"Protobuf headers leaked outside allowlisted codecs: {proto_leaks}")
         print(f"  [FAIL] Protobuf header leaks: {proto_leaks}")
     else:
-        print("  [OK]   Protobuf headers (.pb.h / google/protobuf) confined to catalog/catalog_codec.cpp")
+        print(
+            "  [OK]   Protobuf headers (.pb.h / google/protobuf) confined to "
+            "catalog/catalog_codec.cpp and columnar/{pax_codec,columnar_manifest}.cpp"
+        )
 
     nlohmann_leaks: list[str] = []
     tests_root = REPO_ROOT / "tests"
@@ -1075,6 +1082,7 @@ def main() -> int:
         "rocksql_storage_txn_tests": (
             {
                 "runtime",
+                "columnar",
                 "function",
                 "parser",
                 "binder",
@@ -1601,6 +1609,74 @@ def main() -> int:
             "  [OK]   CooperativeScheduler firewall (Rule 3b) enforced "
             "(zero retired scheduling includes across src/ & tests/, "
             "7 legacy paths absent)"
+        )
+
+    # 3c. Columnar Engine & `TableScanSession` Firewall:
+    #     - `src/columnar/` must have ZERO transitive includes from
+    #       `{parser, binder, function, planner, optimizer, execution, ddl,
+    #       server}`, `<rocksdb/...>`, or `<asio/...>`.
+    #     - Zero remaining `TableCatalogEntry::storage_format` (or
+    #       `.storage_format` / `->storage_format`) references in non-comment
+    #       code across `src/**/*.{hpp,cpp}`.
+    columnar_forbidden_mods = {
+        "parser",
+        "binder",
+        "function",
+        "planner",
+        "optimizer",
+        "execution",
+        "ddl",
+        "server",
+    }
+    columnar_mod_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("columnar/")
+        for inc in incs
+        if module_of(inc) in columnar_forbidden_mods
+    )
+    columnar_sys_leaks = sorted(
+        f"{rel} -> <{inc}>"
+        for rel, sys_incs in memo_sys.items()
+        if rel.startswith("columnar/")
+        for inc in sys_incs
+        if inc.startswith("rocksdb/")
+        or inc == "asio.hpp"
+        or inc.startswith("asio/")
+    )
+
+    retired_storage_format_re = re.compile(
+        r"(?:\bTableCatalogEntry::storage_format\b|(?:->|\.)storage_format\b)"
+    )
+    storage_format_hits: list[str] = []
+    for path in all_files:
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = comment_re.sub(
+            lambda m: "\n" * m.group(0).count("\n"), text
+        )
+        for lineno, line in enumerate(code.splitlines(), 1):
+            if retired_storage_format_re.search(line):
+                storage_format_hits.append(f"{rel}:{lineno}")
+
+    if columnar_mod_leaks or columnar_sys_leaks or storage_format_hits:
+        failures.append(
+            "Columnar engine firewall (Rule 3c) violations: "
+            f"mod_leaks={columnar_mod_leaks}, "
+            f"sys_leaks={columnar_sys_leaks}, "
+            f"storage_format_refs={storage_format_hits}"
+        )
+        print(
+            "  [FAIL] Rule 3c columnar engine firewall violations: "
+            f"mod_leaks={columnar_mod_leaks}, "
+            f"sys_leaks={columnar_sys_leaks}, "
+            f"storage_format_refs={storage_format_hits}"
+        )
+    else:
+        print(
+            "  [OK]   Columnar engine firewall (Rule 3c) enforced "
+            "(src/columnar/ isolated from upper/rocksdb/asio layers, "
+            "zero TableCatalogEntry::storage_format references in src/)"
         )
 
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).

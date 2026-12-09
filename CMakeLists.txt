@@ -47,8 +47,33 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
   COMPILE_OPTIONS "-w"
 )
 
+# Generate Protobuf binary columnar bindings into build-tree directory so
+# `protobuf::libprotobuf` and `columnar.pb.h` remain strictly `PRIVATE` to
+# `rocksql_columnar` (`pax_codec.cpp` and `columnar_manifest.cpp`).
+set(COLUMNAR_PROTO_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/columnar/proto/columnar.proto")
+set(COLUMNAR_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${COLUMNAR_PROTO_GEN_DIR}/columnar/proto")
+set(COLUMNAR_PROTO_PB_CC "${COLUMNAR_PROTO_GEN_DIR}/columnar/proto/columnar.pb.cc")
+set(COLUMNAR_PROTO_PB_H "${COLUMNAR_PROTO_GEN_DIR}/columnar/proto/columnar.pb.h")
+
+add_custom_command(
+  OUTPUT "${COLUMNAR_PROTO_PB_CC}" "${COLUMNAR_PROTO_PB_H}"
+  COMMAND $<TARGET_FILE:protobuf::protoc>
+          "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}/src"
+          "--cpp_out=${COLUMNAR_PROTO_GEN_DIR}"
+          "${COLUMNAR_PROTO_FILE}"
+  DEPENDS "${COLUMNAR_PROTO_FILE}" protobuf::protoc
+  COMMENT "Generating Protobuf C++ bindings for columnar.proto"
+  VERBATIM
+)
+
+# Silence third-party generated code warnings under `-Wall -Wextra -Wpedantic`.
+set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
+  COMPILE_OPTIONS "-w"
+)
+
 # =============================================================================
-# Full-Stack Acyclic Static Library DAG (14 Libraries, 0 SCCs)
+# Full-Stack Acyclic Static Library DAG (15 Libraries, 0 SCCs)
 # =============================================================================
 #   rocksql_common        (PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
 #     ├── rocksql_runtime
@@ -57,8 +82,9 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 #     └── rocksql_storage (PRIVATE: RocksDB)
 #           └── rocksql_txn (PUBLIC: unordered_dense)
 #                 └── rocksql_catalog (PRIVATE: protobuf)
+#                       ├── rocksql_columnar (+ rocksql_runtime; PRIVATE: protobuf, lz4, zstd)
 #                       ├── rocksql_physical_plan (+ rocksql_function)
-#                       │     └── rocksql_execution (+ rocksql_runtime)
+#                       │     └── rocksql_execution (+ rocksql_runtime, rocksql_columnar)
 #                       └── rocksql_binder (+ rocksql_parser, rocksql_function)
 #                             └── rocksql_planner (+ rocksql_physical_plan)
 #                                   └── rocksql_optimizer
@@ -208,7 +234,34 @@ target_link_libraries(rocksql_runtime
     rocksql_common
 )
 
-# 7. `rocksql_function`: Pure built-in function metadata descriptors and
+# 7. `rocksql_columnar`: Native PAX columnar replica engine, adaptive
+#    encodings, ZoneMaps, and format-agnostic `TableScanSession` contract
+#    (strictly acyclic over `rocksql_catalog` and `rocksql_runtime`).
+add_library(rocksql_columnar STATIC
+  "${COLUMNAR_PROTO_PB_CC}"
+  src/columnar/table_scan_session.cpp
+)
+target_include_directories(rocksql_columnar
+  SYSTEM PRIVATE "${COLUMNAR_PROTO_GEN_DIR}"
+)
+# Keep `columnar.pb.cc` and columnar protobuf codecs ABI-compatible with
+# prebuilt vcpkg `libprotobuf.a` under `-fsanitize=address`.
+target_compile_definitions(rocksql_columnar
+  PRIVATE
+    PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
+)
+target_compile_options(rocksql_columnar PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_columnar
+  PUBLIC
+    rocksql_catalog
+    rocksql_runtime
+  PRIVATE
+    protobuf::libprotobuf
+    lz4::lz4
+    zstd::libzstd
+)
+
+# 8. `rocksql_function`: Pure built-in function metadata descriptors and
 #    `FunctionRegistry` singleton (strictly acyclic over `rocksql_common`).
 add_library(rocksql_function STATIC
   src/function/builtin_function_metadata.cpp
@@ -350,6 +403,7 @@ target_link_libraries(rocksql_execution
   PUBLIC
     rocksql_physical_plan
     rocksql_runtime
+    rocksql_columnar
 )
 
 # 11. `rocksql_planner`: Bound AST -> `LogicalPlanNode` lowering (`LogicalPlanner`).

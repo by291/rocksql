@@ -1,0 +1,130 @@
+// =============================================================================
+// columnar/proto/columnar.proto — Binary Protobuf Schema for PAX Segments
+//                                 & Atomic Columnar Replica Manifests
+// =============================================================================
+//
+// Compact, schema-versioned binary Protobuf definitions compiled strictly
+// `PRIVATE` inside `rocksql_columnar` (`pax_codec.cpp` and
+// `columnar_manifest.cpp`). No `.pb.h` or `<google/protobuf/...>` header is
+// ever exposed outside those two translation units.
+// =============================================================================
+
+syntax = "proto3";
+
+package rocksql.columnar.pb;
+
+// =============================================================================
+// 1. PAX Segment Encodings, Compression & Metadata
+// =============================================================================
+
+// Adaptive per-Mini-Block encoding selected by `PaxSegmentWriter`.
+enum PaxEncodingPb {
+  PAX_ENCODING_PLAIN = 0;
+  PAX_ENCODING_RLE = 1;
+  PAX_ENCODING_DICTIONARY = 2;
+  PAX_ENCODING_FOR_BITPACK = 3;
+  PAX_ENCODING_DELTA_BITPACK = 4;
+}
+
+// Outer block compression applied to an encoded Mini-Block payload when the
+// compressed output is strictly below 95% of the uncompressed encoded length.
+enum PaxCompressionPb {
+  PAX_COMPRESSION_NONE = 0;
+  PAX_COMPRESSION_LZ4 = 1;
+  PAX_COMPRESSION_ZSTD = 2;
+}
+
+// Per-column, per-RowGroup min/max ZoneMap storing MemComparable ascending
+// keys (`KeyCodec::EncodeValueAsc`) capped at 128 bytes.
+message ColumnZoneMapPb {
+  // True iff every non-NULL key in the RowGroup fit within the 128-byte cap
+  // and `min_encoded_key`/`max_encoded_key` are valid pruning bounds.
+  bool has_zone_map = 1;
+
+  // True iff at least one non-NULL value exists in the RowGroup.
+  bool has_non_null = 2;
+
+  // Exact count of SQL NULL rows for this column in the RowGroup.
+  uint32 null_count = 3;
+
+  // MemComparable ascending lower/upper bounds across all non-NULL values.
+  bytes min_encoded_key = 4;
+  bytes max_encoded_key = 5;
+}
+
+// Physical directory entry for one Mini-Block (up to 4,096 rows) within a
+// column chunk.
+message MiniBlockMetaPb {
+  uint64 offset = 1;
+  uint32 compressed_size = 2;
+  uint32 uncompressed_size = 3;
+  uint32 row_count = 4;
+  uint32 null_count = 5;
+  PaxEncodingPb encoding = 6;
+  PaxCompressionPb compression = 7;
+  uint64 checksum_xxh3 = 8;
+}
+
+// Metadata for a single column (`ColumnDef::col_id` or system column ID)
+// inside one RowGroup.
+message ColumnChunkMetaPb {
+  uint32 col_id = 1;
+  uint32 type_id = 2;
+  ColumnZoneMapPb zone_map = 3;
+  repeated MiniBlockMetaPb mini_blocks = 4;
+}
+
+// Horizontal partition (default target 65,536 rows) subdivided into Mini-Blocks
+// of 4,096 rows for O(1) Late Materialization.
+message RowGroupMetaPb {
+  uint32 row_group_id = 1;
+  uint32 row_count = 2;
+  uint64 base_row_id = 3;
+  uint32 mini_block_rows = 4;
+  repeated ColumnChunkMetaPb columns = 5;
+}
+
+// Trailing Protobuf footer written at the end of every immutable `.pax`
+// segment file and protected by an `XXH3-64` checksum in the 16-byte trailer.
+message PaxSegmentFooterPb {
+  uint32 format_version = 1;
+  uint64 segment_id = 2;
+  uint32 table_id = 3;
+  uint32 storage_id = 4;
+  uint32 schema_version = 5;
+  uint64 total_rows = 6;
+  uint64 min_commit_ts = 7;
+  uint64 max_commit_ts = 8;
+  repeated RowGroupMetaPb row_groups = 9;
+}
+
+// =============================================================================
+// 2. Atomic Per-Replica Manifest (`manifest.pb`)
+// =============================================================================
+
+// Durable descriptor for one immutable `.pax` segment and its optional
+// companion timestamped delete map (`.del`).
+message ManifestSegmentEntryPb {
+  uint64 segment_id = 1;
+  string pax_filename = 2;
+  string del_filename = 3;
+  uint64 row_count = 4;
+  uint64 deleted_row_count = 5;
+  uint64 file_size_bytes = 6;
+  uint64 min_commit_ts = 7;
+  uint64 max_commit_ts = 8;
+}
+
+// Crash-safe atomic manifest persisted at
+// `<data_dir>/columnar/r_<replica_id>/manifest.pb` via write `.tmp` -> fsync ->
+// atomic rename -> directory fsync.
+message ColumnarManifestPb {
+  uint32 format_version = 1;
+  uint64 replica_id = 2;
+  uint32 table_id = 3;
+  uint32 storage_id = 4;
+  uint64 applied_ts = 5;
+  uint64 next_segment_id = 6;
+  uint64 generation = 7;
+  repeated ManifestSegmentEntryPb segments = 8;
+}
