@@ -115,6 +115,12 @@ class StorageWriteBatch {
   void PutSys(std::string_view key, std::string_view value);
   void DeleteSys(std::string_view key);
 
+  // Appends all buffered Put, Delete, and DeleteRange operations from `other`
+  // (which must belong to the same `RocksEngine`) into this batch in order.
+  // Used by chunked DDL commits to merge pre-staged `cf_meta` and `cf_sys`
+  // mutations atomically into the final UDT data chunk.
+  [[nodiscard]] Status AppendFrom(const StorageWriteBatch& other);
+
   // Savepoint stack matching RocksDB `WriteBatch` semantics for single-pass
   // conflict isolation during Group Commit staging.
   void SetSavePoint();

@@ -120,6 +120,28 @@ struct RocksEngine::Impl {
     return DataCfAndNameForKey(logical_key).first;
   }
 
+  // Resolves a RocksDB column-family numeric ID back to its owned handle
+  // (used when replaying records across `StorageWriteBatch::AppendFrom`).
+  [[nodiscard]] rocksdb::ColumnFamilyHandle* CfHandleById(
+      uint32_t cf_id) const noexcept {
+    if (cf_data != nullptr && cf_data->GetID() == cf_id) {
+      return cf_data;
+    }
+    if (cf_index != nullptr && cf_index->GetID() == cf_id) {
+      return cf_index;
+    }
+    if (cf_meta != nullptr && cf_meta->GetID() == cf_id) {
+      return cf_meta;
+    }
+    if (cf_sys != nullptr && cf_sys->GetID() == cf_id) {
+      return cf_sys;
+    }
+    if (cf_default != nullptr && cf_default->GetID() == cf_id) {
+      return cf_default;
+    }
+    return nullptr;
+  }
+
   // Issues a single `DB::CompactRange` call with cooperative cancellation and
   // standardized `QUERY_CANCELED` / `INTERNAL_ERROR` mapping.
   [[nodiscard]] Status CompactCfRange(
@@ -237,6 +259,111 @@ void StorageWriteBatch::DeleteSys(std::string_view key) {
          impl_->engine->impl_ != nullptr);
   impl_->batch.Delete(impl_->engine->impl_->cf_sys,
                       rocksdb::Slice(key.data(), key.size()));
+}
+
+Status StorageWriteBatch::AppendFrom(const StorageWriteBatch& other) {
+  if (this == &other) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StorageWriteBatch::AppendFrom cannot append a batch into itself");
+  }
+  if (impl_ == nullptr || other.impl_ == nullptr ||
+      impl_->engine == nullptr || impl_->engine != other.impl_->engine ||
+      impl_->engine->impl_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StorageWriteBatch::AppendFrom requires batches on the same engine");
+  }
+  if (other.impl_->batch.Count() == 0) {
+    return Status::Ok();
+  }
+
+  class ReplayHandler final : public rocksdb::WriteBatch::Handler {
+   public:
+    ReplayHandler(const RocksEngine::Impl* engine_impl,
+                  rocksdb::WriteBatch* dest)
+        : engine_impl_(engine_impl), dest_(dest) {}
+
+    rocksdb::Status PutCF(uint32_t cf_id, const rocksdb::Slice& key,
+                          const rocksdb::Slice& value) override {
+      rocksdb::ColumnFamilyHandle* cf = engine_impl_->CfHandleById(cf_id);
+      if (cf == nullptr) {
+        return rocksdb::Status::InvalidArgument("unknown column family id");
+      }
+      if (IsUdtCf(cf)) {
+        if (key.size() < sizeof(uint64_t)) {
+          return rocksdb::Status::InvalidArgument(
+              "UDT PutCF key shorter than 8-byte timestamp");
+        }
+        const size_t logical_len = key.size() - sizeof(uint64_t);
+        const rocksdb::Slice logical_key(key.data(), logical_len);
+        const rocksdb::Slice ts(key.data() + logical_len, sizeof(uint64_t));
+        return dest_->Put(cf, logical_key, ts, value);
+      }
+      return dest_->Put(cf, key, value);
+    }
+
+    rocksdb::Status DeleteCF(uint32_t cf_id,
+                             const rocksdb::Slice& key) override {
+      rocksdb::ColumnFamilyHandle* cf = engine_impl_->CfHandleById(cf_id);
+      if (cf == nullptr) {
+        return rocksdb::Status::InvalidArgument("unknown column family id");
+      }
+      if (IsUdtCf(cf)) {
+        if (key.size() < sizeof(uint64_t)) {
+          return rocksdb::Status::InvalidArgument(
+              "UDT DeleteCF key shorter than 8-byte timestamp");
+        }
+        const size_t logical_len = key.size() - sizeof(uint64_t);
+        const rocksdb::Slice logical_key(key.data(), logical_len);
+        const rocksdb::Slice ts(key.data() + logical_len, sizeof(uint64_t));
+        return dest_->Delete(cf, logical_key, ts);
+      }
+      return dest_->Delete(cf, key);
+    }
+
+    rocksdb::Status DeleteRangeCF(uint32_t cf_id,
+                                  const rocksdb::Slice& begin_key,
+                                  const rocksdb::Slice& end_key) override {
+      rocksdb::ColumnFamilyHandle* cf = engine_impl_->CfHandleById(cf_id);
+      if (cf == nullptr) {
+        return rocksdb::Status::InvalidArgument("unknown column family id");
+      }
+      if (IsUdtCf(cf)) {
+        if (begin_key.size() < sizeof(uint64_t) ||
+            end_key.size() < sizeof(uint64_t)) {
+          return rocksdb::Status::InvalidArgument(
+              "UDT DeleteRangeCF key shorter than 8-byte timestamp");
+        }
+        const size_t begin_len = begin_key.size() - sizeof(uint64_t);
+        const size_t end_len = end_key.size() - sizeof(uint64_t);
+        const rocksdb::Slice begin_logical(begin_key.data(), begin_len);
+        const rocksdb::Slice end_logical(end_key.data(), end_len);
+        const rocksdb::Slice ts(begin_key.data() + begin_len, sizeof(uint64_t));
+        return dest_->DeleteRange(cf, begin_logical, end_logical, ts);
+      }
+      return dest_->DeleteRange(cf, begin_key, end_key);
+    }
+
+   private:
+    [[nodiscard]] bool IsUdtCf(
+        const rocksdb::ColumnFamilyHandle* cf) const noexcept {
+      return cf == engine_impl_->cf_data || cf == engine_impl_->cf_index ||
+             cf == engine_impl_->cf_meta;
+    }
+
+    const RocksEngine::Impl* engine_impl_;
+    rocksdb::WriteBatch* dest_;
+  };
+
+  ReplayHandler handler(impl_->engine->impl_.get(), &impl_->batch);
+  const rocksdb::Status st = other.impl_->batch.Iterate(&handler);
+  if (!st.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StorageWriteBatch::AppendFrom failed: " + st.ToString());
+  }
+  return Status::Ok();
 }
 
 void StorageWriteBatch::SetSavePoint() {
