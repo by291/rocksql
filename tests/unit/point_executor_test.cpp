@@ -645,6 +645,12 @@ TEST(PointExecutorTest, ResidualFiltersLimitOffsetAndErrorCodes) {
       db.get(), txn.get(),
       "SELECT 100 / score FROM t_res WHERE id = 3");
 
+  // Unparameterized `CAST(NULL AS NUMERIC)` normalizes `NUMERIC(0, 0)` to
+  // default `NUMERIC(18, 6)` identically to `ExpressionExecutor`.
+  ExpectPointAndPipelineParity(
+      db.get(), txn.get(),
+      "SELECT CAST(NULL AS NUMERIC) FROM t_res WHERE id = 1");
+
   // Ineligible SELECT shapes MUST return `nullptr` from `TryBuildPointSelectPlan`.
   const OptimizerContext opt_ctx = MakeOptCtx(db.get(), txn.get());
   const std::vector<std::string> ineligible_queries = {
@@ -1070,6 +1076,101 @@ TEST(PointExecutorTest, PointDmlBypassInsertUpdateDelete) {
     ASSERT_TRUE(pt.ok()) << q;
     EXPECT_EQ(pt.value(), nullptr) << "Should be ineligible DML: " << q;
   }
+
+  ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+}
+
+// =============================================================================
+// 7. Regression Parity: NULL Key Short-Circuit & Recursive NUMERIC Param Casts
+// =============================================================================
+
+TEST(PointExecutorTest, NullKeyShortCircuitAndRecursiveNumericParamRescale) {
+  TempDirGuard dir("review_regressions");
+  auto db = OpenTestDb(dir);
+  ASSERT_NE(db, nullptr);
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute(
+              "CREATE TABLE t_pair_pk ("
+              "  k1 INT NOT NULL,"
+              "  k2 INT NOT NULL,"
+              "  val TEXT,"
+              "  PRIMARY KEY (k1, k2)"
+              ")")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO t_pair_pk VALUES (1, 2, 'ok')").ok());
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TYPE num_pair AS (label TEXT, amt NUMERIC(10, 2))")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "CREATE TABLE t_nested_num ("
+              "  id INT PRIMARY KEY,"
+              "  arr_col NUMERIC(10, 2)[],"
+              "  rec_col num_pair"
+              ")")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO t_nested_num VALUES "
+              "(1, ARRAY[12.50, 3.25]::numeric(10, 2)[], "
+              "    ROW('item', 42.75)::num_pair)")
+          .ok());
+
+  auto txn = db->txn_manager()->Begin();
+  ASSERT_NE(txn, nullptr);
+
+  // 1. Composite PK where the first key is NULL and the second key would fault
+  //    with division-by-zero (`1 / $2` with `$2 = 0`): must break immediately
+  //    on the first NULL key and return 0 rows identically to
+  //    `PhysicalIndexScan::EvaluateSpecRanges`.
+  ExpectPointAndPipelineParity(
+      db.get(), txn.get(),
+      "SELECT val FROM t_pair_pk WHERE k1 = $1 AND k2 = (1 / $2)",
+      {Value::Null(TypeId::INT4), Value::MakeInt4(0)},
+      {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}},
+      /*expect_covering=*/false, /*expect_unique_index=*/false);
+
+  // 2. Recursive `NUMERIC` precision/scale rescaling on `ARRAY<NUMERIC>` and
+  //    `STRUCT<..., NUMERIC>` bound parameters: caller supplies `NUMERIC(18, 6)`
+  //    while the bound parameter expects `NUMERIC(10, 2)`.
+  const LogicalType num_18_6 = LogicalType::Numeric(18, 6);
+  const LogicalType num_10_2 = LogicalType::Numeric(10, 2);
+  const LogicalType arr_18_6 = LogicalType::Array(num_18_6);
+  const LogicalType arr_10_2 = LogicalType::Array(num_10_2);
+
+  Value arr_param = Value::MakeArray(
+      arr_18_6,
+      {Value::MakeNumeric(12500000, 18, 6), Value::MakeNumeric(3250000, 18, 6)});
+  ExpectPointAndPipelineParity(
+      db.get(), txn.get(),
+      "SELECT id, $1 AS echoed FROM t_nested_num WHERE id = 1 AND arr_col = $1",
+      {arr_param}, {arr_10_2}, /*expect_covering=*/false,
+      /*expect_unique_index=*/false);
+
+  auto tbl_res = db->catalog()->GetTable("public", "t_nested_num");
+  ASSERT_TRUE(tbl_res.ok());
+  const LogicalType rec_type = tbl_res.value()->columns[2].type;
+  ASSERT_EQ(rec_type.id, TypeId::STRUCT);
+  const auto* rec_info = rec_type.GetStructInfo();
+  ASSERT_NE(rec_info, nullptr);
+
+  std::vector<StructField> wide_fields = rec_info->fields;
+  wide_fields[1].type = num_18_6;
+  const LogicalType wide_struct_type = LogicalType::Struct(
+      std::move(wide_fields), rec_info->type_name, rec_info->type_oid);
+  Value struct_param = Value::MakeStruct(
+      wide_struct_type,
+      {Value::MakeText("item"), Value::MakeNumeric(42750000, 18, 6)});
+
+  ExpectPointAndPipelineParity(
+      db.get(), txn.get(),
+      "SELECT id, $1 AS echoed FROM t_nested_num WHERE id = 1 AND rec_col = $1",
+      {struct_param}, {rec_type}, /*expect_covering=*/false,
+      /*expect_unique_index=*/false);
 
   ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
 }

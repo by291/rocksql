@@ -76,10 +76,56 @@ namespace {
 // Zero-Allocation Inline Single-Row Scalar Evaluator (`EvalScalarExpr`)
 // -----------------------------------------------------------------------------
 
-[[nodiscard]] bool NeedsNumericRescale(const LogicalType& actual,
-                                       const LogicalType& expected) noexcept {
-  return actual.id == TypeId::NUMERIC && expected.id == TypeId::NUMERIC &&
-         actual != expected;
+// Returns true iff `src` and `dst` have identical structure up to `NUMERIC`
+// precision/scale differences (recursing through `ARRAY` and `STRUCT`),
+// matching `ExpressionExecutor::EvalParam`'s recursive parameter rescaling.
+[[nodiscard]] bool NeedsRecursiveNumericRescale(
+    const LogicalType& src, const LogicalType& dst) noexcept {
+  if (src == dst) {
+    return false;
+  }
+  if (src.id == TypeId::NUMERIC && dst.id == TypeId::NUMERIC) {
+    return true;
+  }
+  if (src.id == TypeId::ARRAY && dst.id == TypeId::ARRAY) {
+    return NeedsRecursiveNumericRescale(src.ArrayElemType(),
+                                        dst.ArrayElemType());
+  }
+  if (src.id == TypeId::STRUCT && dst.id == TypeId::STRUCT) {
+    const auto* si = src.GetStructInfo();
+    const auto* di = dst.GetStructInfo();
+    if (si == nullptr || di == nullptr ||
+        si->fields.size() != di->fields.size()) {
+      return false;
+    }
+    if (si->type_oid != 0 && di->type_oid != 0 &&
+        si->type_oid != di->type_oid) {
+      return false;
+    }
+    bool any_diff = false;
+    for (size_t i = 0; i < si->fields.size(); ++i) {
+      if (si->fields[i].type == di->fields[i].type) {
+        continue;
+      }
+      if (!NeedsRecursiveNumericRescale(si->fields[i].type,
+                                        di->fields[i].type)) {
+        return false;
+      }
+      any_diff = true;
+    }
+    return any_diff;
+  }
+  return false;
+}
+
+// Normalizes unparameterized `NUMERIC(0, 0)` to default `NUMERIC(18, 6)` so
+// `CAST(NULL AS NUMERIC)` matches `vector_cast.cpp` bit-for-bit.
+[[nodiscard]] LogicalType NormalizeCastReturnType(LogicalType t) noexcept {
+  if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
+    return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
+                                LogicalType::kDefaultNumericScale);
+  }
+  return t;
 }
 
 [[nodiscard]] bool IsComparisonBinaryOp(BinaryOp op) noexcept {
@@ -263,7 +309,7 @@ template <typename IntT>
         return Value::Null(param.return_type);
       }
       if (val.Type() != param.return_type) {
-        if (NeedsNumericRescale(val.Type(), param.return_type)) {
+        if (NeedsRecursiveNumericRescale(val.Type(), param.return_type)) {
           return val.CastTo(param.return_type, exec_ctx.TimeZone());
         }
         return Status::Error(
@@ -399,10 +445,12 @@ template <typename IntT>
         return v_res.status();
       }
       const Value& v = v_res.value();
+      const LogicalType target_type =
+          NormalizeCastReturnType(cast_expr.return_type);
       if (v.IsNull()) {
-        return Value::Null(cast_expr.return_type);
+        return Value::Null(target_type);
       }
-      if (v.Type() == cast_expr.return_type) {
+      if (v.Type() == target_type) {
         return v;
       }
 
@@ -656,12 +704,11 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
     }
   }
 
-  // 3. Evaluate lookup key expressions; evaluate all keys before short-
-  //    circuiting on SQL NULL so any faulting key expression still reports its
-  //    exact error matching `PhysicalIndexScan::EnsureBoundsEvaluated`.
+  // 3. Evaluate lookup key expressions in key order, breaking immediately on
+  //    the first SQL `NULL` key to match `PhysicalIndexScan::EvaluateSpecRanges`
+  //    exact short-circuit semantics (e.g. `k1 = NULL AND k2 = (1 / 0)`).
   std::vector<Value> key_vals;
   key_vals.reserve(plan.key_exprs.size());
-  bool any_null_key = false;
   for (const auto& kexpr : plan.key_exprs) {
     if (kexpr == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -672,12 +719,9 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
       return kv_res.status();
     }
     if (kv_res.value().IsNull()) {
-      any_null_key = true;
+      return false;
     }
     key_vals.push_back(std::move(kv_res).value());
-  }
-  if (any_null_key) {
-    return false;
   }
 
   // 4. Perform direct MVCC storage lookup (handles `TxnWriteBuffer` RYOW and
