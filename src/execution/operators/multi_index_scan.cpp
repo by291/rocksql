@@ -269,10 +269,12 @@ Status PhysicalMultiIndexScan::EnterSeqScanFallback() {
 
   const std::string start_key = KeyCodec::EncodeTablePrefix(read_sid);
   const std::string end_key = KeyCodec::PrefixUpperBound(start_key);
+  const SessionActivity* activity =
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   {
     ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
     fallback_iter_ = txn_->ScanRange(start_key, end_key, ScanDirection::FORWARD,
-                                     kOlapScanReadOptions);
+                                     kOlapScanReadOptions, activity);
   }
   if (!fallback_iter_) {
     return Status::Error(
@@ -493,13 +495,16 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
         }
       }
 
+      const SessionActivity* activity =
+          (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
       for (const PhysicalIndexScan::ScanRange& rng : scan_ranges) {
         const ScanReadOptions branch_opts =
             (exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted())
                 ? kOlapScanReadOptions
                 : read_opts_;
         auto iter = txn_->ScanRange(rng.start_key, rng.end_key,
-                                    ScanDirection::FORWARD, branch_opts);
+                                    ScanDirection::FORWARD, branch_opts,
+                                    activity);
         if (!iter) {
           release_temp();
           return Status::Error(

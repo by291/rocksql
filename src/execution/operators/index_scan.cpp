@@ -905,6 +905,7 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
 
         it->Next();
         if (!it->status().ok()) {
+          on_cancelled();
           return it->status();
         }
       }
@@ -1428,17 +1429,23 @@ Status PhysicalIndexScan::EvaluateSpecRanges(const PhysicalIndexScanSpec& spec,
 }
 
 Status PhysicalIndexScan::EnsureBoundsEvaluated() {
-  if (bounds_evaluated_) {
-    return Status::Ok();
+  if (!bounds_evaluated_) {
+    if (Status st = EvaluateSpecRanges(spec_, exec_ctx_, &resolved_ranges_);
+        !st.ok()) {
+      return st;
+    }
+    bounds_evaluated_ = true;
   }
 
-  if (Status st = EvaluateSpecRanges(spec_, exec_ctx_, &resolved_ranges_);
-      !st.ok()) {
-    return st;
+  // Decouple Runtime Filter resolution from `bounds_evaluated_` so non-BKA
+  // INLJ probes that install pre-evaluated bounds via `ResetForResolvedRanges()`
+  // (`bounds_evaluated_ = true`, `rf_resolved_ = false`) still resolve
+  // `active_rfs_`, tighten ranges, and short-circuit on `IsAlwaysFalse()`.
+  if (!rf_probes_.empty() && !rf_resolved_) {
+    ApplyRuntimeFiltersToResolvedRanges();
+    rf_resolved_ = true;
   }
 
-  ApplyRuntimeFiltersToResolvedRanges();
-  bounds_evaluated_ = true;
   return Status::Ok();
 }
 
@@ -1634,6 +1641,7 @@ void ApplyRuntimeFiltersToRangesShared(
 }  // namespace
 
 void PhysicalIndexScan::ApplyRuntimeFiltersToResolvedRanges() {
+  rf_resolved_ = true;
   if (table_ == nullptr) {
     active_rfs_.clear();
     return;

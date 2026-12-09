@@ -1257,7 +1257,13 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   // collide with each other.
   const uint32_t csid = child_table->effective_storage_id();
   txn_->RecordStorageTableMapping(csid, child_table->table_id);
-  for (const PlannedChildMutation& pm : plan) {
+  for (size_t idx = 0; idx < plan.size(); ++idx) {
+    if (exec_ctx_ != nullptr && (idx & 255u) == 0u) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    const PlannedChildMutation& pm = plan[idx];
     if (pm.old_pk_key != pm.new_pk_key) {
       if (Status st = txn_->BufferDelete(pm.old_pk_key); !st.ok()) {
         return st;
@@ -1345,7 +1351,13 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     return Status::Ok();
   };
 
-  for (const PlannedChildMutation& pm : plan) {
+  for (size_t idx = 0; idx < plan.size(); ++idx) {
+    if (exec_ctx_ != nullptr && (idx & 255u) == 0u) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    const PlannedChildMutation& pm = plan[idx];
     // 1. Pre-compute new index entries and lock non-NULL UNIQUE index keys in
     //    ascending `index_id` order STRICTLY BEFORE locking `pm.new_pk_key`.
     std::vector<detail::EncodedIndexRecord> new_idx_recs;

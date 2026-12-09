@@ -1704,5 +1704,188 @@ TEST(StorageExecBkaTest,
   ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 
+TEST(StorageExecBkaTest, NonBkaInljResetForResolvedRangesAppliesRuntimeFilters) {
+  ScopedTestTempDir tmp("non_bka_inlj_rf");
+  auto eng_res = RocksEngine::Open(tmp.path());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+  TxnManager txn_mgr(engine.get());
+
+  // Inner table: (id INT PRIMARY KEY, grp INT, tag INT) with NON-UNIQUE
+  // secondary index on `grp` so `IsSinglePointLookupSpec()` is FALSE and
+  // `IndexNestedLoopProbeOp` uses the non-BKA `ResetForResolvedRanges() ->
+  // GetData()` path!
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 64;
+  tbl->schema_name = "public";
+  tbl->table_name = "non_bka_rf_inner";
+  tbl->columns = {
+      ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
+      ColumnDef(1, "grp", LogicalType{TypeId::INT4}, false),
+      ColumnDef(2, "tag", LogicalType{TypeId::INT4}, false),
+  };
+  tbl->pk_col_indices = {0};
+  tbl->has_hidden_rowid = false;
+
+  IndexCatalogEntry grp_idx;
+  grp_idx.index_id = 1;
+  grp_idx.index_name = "idx_non_bka_grp";
+  grp_idx.is_unique = false;
+  grp_idx.key_columns = {IndexColumnDef{1u, false}};
+  tbl->indexes.push_back(grp_idx);
+
+  // Insert 12 rows: grp in {1, 2, 3}, 4 rows per grp with tag in {0, 1, 2, 3}.
+  {
+    auto wtxn = txn_mgr.Begin();
+    for (int32_t id = 1; id <= 12; ++id) {
+      const int32_t grp = ((id - 1) / 4) + 1;
+      const int32_t tag = (id - 1) % 4;
+      const std::vector<Value> pk{Value::MakeInt4(id)};
+      const std::vector<Value> row{Value::MakeInt4(id), Value::MakeInt4(grp),
+                                   Value::MakeInt4(tag)};
+      ASSERT_TRUE(
+          wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
+                          RowCodec::EncodeLiveRow(1, row), WriteIntent::INSERT)
+              .ok());
+      const std::vector<Value> idx_vals{Value::MakeInt4(grp)};
+      const std::vector<bool> idx_desc{false};
+      ASSERT_TRUE(
+          wtxn->BufferPut(KeyCodec::EncodeNonUniqueIndexKey(
+                              tbl->table_id, grp_idx.index_id, idx_vals,
+                              idx_desc, pk),
+                          std::string{}, WriteIntent::INSERT)
+              .ok());
+    }
+    ASSERT_TRUE(wtxn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+  }
+
+  auto rtxn = txn_mgr.Begin();
+
+  // RF #20: `tag == 2` (slot 2, table col 2) -> keeps 1 of 4 rows per grp.
+  // RF #21: AlwaysFalse (empty build) -> short-circuits with 0 rows.
+  auto registry = std::make_shared<RuntimeFilterRegistry>();
+  {
+    auto rf_tag2 =
+        std::make_shared<RuntimeFilterState>(20, LogicalType{TypeId::INT4});
+    rf_tag2->BeginIncrementalSpilled(kDefaultWorkMemBytes);
+    const std::vector<LogicalType> single_type{LogicalType{TypeId::INT4}};
+    RowLayout single_lay(single_type);
+    DataChunk one_row;
+    one_row.Initialize(single_type, 1);
+    one_row.data(0).SetInt4(0, 2);
+    one_row.SetCardinality(1);
+    rf_tag2->AddIncrementalKey(Value::MakeInt4(2),
+                               single_lay.HashChunkRow(one_row, 0, 0));
+    rf_tag2->total_build_rows = 1;
+    rf_tag2->FinalizeExactOrBitset();
+    rf_tag2->published = true;
+    registry->Publish(20, rf_tag2);
+
+    auto rf_empty =
+        std::make_shared<RuntimeFilterState>(21, LogicalType{TypeId::INT4});
+    rf_empty->total_build_rows = 0;
+    rf_empty->has_non_null_key = false;
+    rf_empty->published = true;
+    registry->Publish(21, rf_empty);
+  }
+
+  ExecContext ctx;
+  ctx.state.runtime_filters = registry;
+
+  auto make_non_unique_spec = [&]() {
+    PhysicalIndexScanSpec spec;
+    spec.index = grp_idx;
+    spec.is_covering = false;
+    PhysicalIndexScanRange rng;
+    rng.is_point_lookup = false;
+    rng.eq_prefix_exprs.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    spec.ranges.push_back(std::move(rng));
+    return spec;
+  };
+
+  // Confirm `IsSinglePointLookupSpec()` is false (non-BKA path).
+  {
+    PhysicalIndexScan check_scan(tbl, make_non_unique_spec(), {0, 1, 2},
+                                 rtxn.get(), &ctx,
+                                 {RuntimeFilterProbeSpec{20, 2, 2}});
+    EXPECT_FALSE(check_scan.IsSinglePointLookupSpec());
+  }
+
+  const std::vector<LogicalType> outer_types{LogicalType{TypeId::INT4}};
+  const std::vector<LogicalType> inner_types{LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4}};
+  const std::vector<LogicalType> out_types{
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}};
+
+  // Outer probes grp = 1 and grp = 3 (4 inner rows each = 8 total before RF;
+  // only 2 rows have tag == 2, so 6 rows MUST be filtered by `active_rfs_`!).
+  DataChunk outer_chunk;
+  outer_chunk.Initialize(outer_types, 2);
+  outer_chunk.data(0).SetInt4(0, 1);
+  outer_chunk.data(0).SetInt4(1, 3);
+  outer_chunk.SetCardinality(2);
+
+  // 1. Selective RF (`tag == 2`): verifies row filtering AND `rf_filtered_rows`
+  //    telemetry increment across multiple `ResetForResolvedRanges()` cycles.
+  {
+    PhysicalIndexScanNode dummy_inner_plan(
+        tbl, make_non_unique_spec(), {0u, 1u, 2u},
+        {ColumnSchema{"id", LogicalType{TypeId::INT4}},
+         ColumnSchema{"grp", LogicalType{TypeId::INT4}},
+         ColumnSchema{"tag", LogicalType{TypeId::INT4}}});
+    detail::PipelineTelemetryTable telemetry;
+
+    IndexNestedLoopProbeOp op(
+        JoinType::INNER, /*output_outer_first=*/true, outer_types, inner_types,
+        out_types, tbl, make_non_unique_spec(), {0, 1, 2}, nullptr, nullptr,
+        rtxn.get(), &ctx, &telemetry, &dummy_inner_plan, std::nullopt,
+        {RuntimeFilterProbeSpec{20, 2, 2}});
+
+    DataChunk out;
+    out.Initialize(out_types, kStandardVectorSize);
+    std::vector<int32_t> matched_ids;
+    while (true) {
+      auto res = op.Execute(outer_chunk, &out);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        EXPECT_EQ(out.data(3).GetInt4(r), 2);
+        matched_ids.push_back(out.data(1).GetInt4(r));
+      }
+      if (res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+        break;
+      }
+    }
+    op.Close();
+
+    // grp=1 -> id=3 (tag=2), grp=3 -> id=11 (tag=2); 6 non-matching rows filtered!
+    ASSERT_EQ(matched_ids, (std::vector<int32_t>{3, 11}));
+    ASSERT_EQ(telemetry.records.size(), 1u);
+    EXPECT_EQ(telemetry.records[0].rf_filtered_rows, 6u);
+  }
+
+  // 2. AlwaysFalse RF: short-circuits non-BKA `ResetForResolvedRanges()` ->
+  //    `GetData()` with 0 matched rows.
+  {
+    IndexNestedLoopProbeOp op(
+        JoinType::INNER, /*output_outer_first=*/true, outer_types, inner_types,
+        out_types, tbl, make_non_unique_spec(), {0, 1, 2}, nullptr, nullptr,
+        rtxn.get(), &ctx, nullptr, nullptr, std::nullopt,
+        {RuntimeFilterProbeSpec{21, 2, 2}});
+
+    DataChunk out;
+    out.Initialize(out_types, kStandardVectorSize);
+    auto res = op.Execute(outer_chunk, &out);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(out.size(), 0u);
+    op.Close();
+  }
+
+  ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
+}
+
 }  // namespace
 }  // namespace rocksql
