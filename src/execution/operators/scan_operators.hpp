@@ -932,7 +932,8 @@ class PhysicalLockRows final : public PhysicalOperator {
                    Transaction* txn,
                    const ExecContext* exec_ctx = nullptr,
                    detail::PipelineTelemetryTable* telemetry = nullptr,
-                   const PhysicalPlanNode* plan_node = nullptr);
+                   const PhysicalPlanNode* plan_node = nullptr,
+                   const Catalog* catalog = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -956,6 +957,7 @@ class PhysicalLockRows final : public PhysicalOperator {
   const ExecContext* exec_ctx_ = nullptr;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
+  const Catalog* catalog_ = nullptr;
   size_t input_cursor_ = 0;
 };
 

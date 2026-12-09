@@ -3611,6 +3611,11 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
       !st.ok()) {
     return st;
   }
+  if (Status st =
+          catalog->CheckTableWriteCompatible(initial_tbl->table_id, *txn);
+      !st.ok()) {
+    return st;
+  }
 
   ExecContext effective_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/false,
                                                   txn->start_pg_usecs());

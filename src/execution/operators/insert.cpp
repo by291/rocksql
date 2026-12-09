@@ -1377,6 +1377,14 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     return st;
   }
 
+  // Reject DML writes under `REPEATABLE READ` / `SERIALIZABLE` if any DDL
+  // (`ALTER TABLE`, `CREATE/DROP INDEX`, `ADD CHECK/FK`, `TRUNCATE`, `DROP`,
+  // `RENAME`) modified or dropped `table_` strictly after `txn_->read_ts()`.
+  if (Status st = catalog_->CheckTableWriteCompatible(table_->table_id, *txn_);
+      !st.ok()) {
+    return st;
+  }
+
   // Reject writes under `REPEATABLE READ` / `SERIALIZABLE` if a concurrent
   // `TRUNCATE TABLE` committed strictly after `txn_->read_ts()` (swapping the
   // physical `storage_id`), preserving snapshot isolation semantics.
@@ -1608,6 +1616,13 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
 }
 
 Status PhysicalInsert::Finalize() {
+  if (table_ != nullptr && txn_ != nullptr && catalog_ != nullptr) {
+    if (Status st =
+            catalog_->CheckTableWriteCompatible(table_->table_id, *txn_);
+        !st.ok()) {
+      return st;
+    }
+  }
   if (fk_enforcer_ != nullptr) {
     if (Status st = fk_enforcer_->FinalizeAndVerify(); !st.ok()) {
       return st;

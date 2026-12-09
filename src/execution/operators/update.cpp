@@ -541,6 +541,18 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     return st;
   }
 
+  const Catalog* const eff_catalog =
+      (catalog_ != nullptr)
+          ? catalog_
+          : ((exec_ctx_ != nullptr) ? exec_ctx_->services.catalog : nullptr);
+  if (eff_catalog != nullptr) {
+    if (Status st =
+            eff_catalog->CheckTableWriteCompatible(table_->table_id, *txn_);
+        !st.ok()) {
+      return st;
+    }
+  }
+
   const size_t total_cols = table_->columns.size();
   if (!has_from_clause_) {
     if (chunk.column_count() != total_cols) {
@@ -932,6 +944,18 @@ Status PhysicalUpdate::Finalize() {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalUpdate::Finalize called with null table or txn");
+  }
+
+  const Catalog* const eff_catalog =
+      (catalog_ != nullptr)
+          ? catalog_
+          : ((exec_ctx_ != nullptr) ? exec_ctx_->services.catalog : nullptr);
+  if (eff_catalog != nullptr) {
+    if (Status st =
+            eff_catalog->CheckTableWriteCompatible(table_->table_id, *txn_);
+        !st.ok()) {
+      return st;
+    }
   }
 
   if (!modifies_pk_ && !modifies_unique_index_) {

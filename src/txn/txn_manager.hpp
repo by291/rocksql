@@ -181,6 +181,8 @@ class TxnManager {
   // watermarks: `min(active read_ts, CurrentTimestamp())`).
   [[nodiscard]] size_t ActiveTxnCount() const;
   [[nodiscard]] uint64_t OldestActiveReadTs() const;
+  [[nodiscard]] uint64_t OldestActiveReadTsExcluding(
+      uint64_t exclude_txn_id) const;
 
   // Advances `watermark_` from `expected_ts` to `expected_ts + 1` when the
   // database is idle (`ActiveTxnCount() == 0` and no active commit Leader) so

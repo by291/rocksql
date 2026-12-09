@@ -119,19 +119,59 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 }
 
 Status Catalog::ValidateStageAndCommitDdl(
-    uint64_t txn_id, uint64_t effective_commit_ts,
+    uint64_t txn_id, uint64_t base_read_ts, bool is_snapshot_isolated,
+    uint64_t effective_commit_ts,
     const std::vector<StagedMetaWrite>& meta_writes,
     const TxnDdlJournal& ddl_journal, StorageWriteBatch* batch,
     bool* has_surviving_ddl_writes_out,
     const std::function<Status(bool has_surviving_ddl_writes)>&
         write_and_publish_fn) {
   return store_->ValidateStageAndCommitDdl(
-      txn_id, effective_commit_ts, meta_writes, ddl_journal, batch,
-      has_surviving_ddl_writes_out, write_and_publish_fn);
+      txn_id, base_read_ts, is_snapshot_isolated, effective_commit_ts,
+      meta_writes, ddl_journal, batch, has_surviving_ddl_writes_out,
+      write_and_publish_fn);
 }
 
 void Catalog::OnTxnAborted(uint64_t txn_id) noexcept {
   store_->OnTxnAborted(txn_id);
+}
+
+void Catalog::SetOldestActiveReadTsCallback(
+    std::function<uint64_t(uint64_t)> cb) {
+  store_->SetOldestActiveReadTsCallback(std::move(cb));
+}
+
+void Catalog::PruneSnapshotHistory(uint64_t safe_gc_ts) {
+  store_->PruneSnapshotHistory(safe_gc_ts);
+}
+
+size_t Catalog::SnapshotHistorySize() const noexcept {
+  return store_->SnapshotHistorySize();
+}
+
+size_t Catalog::RyowCacheSize() const noexcept {
+  return store_->RyowCacheSize();
+}
+
+bool Catalog::IsHistoricalSnapshot(
+    const Transaction* viewer_txn) const noexcept {
+  return store_->IsHistoricalSnapshot(viewer_txn);
+}
+
+std::shared_ptr<const CatalogSnapshot> Catalog::LatestSnapshotWithRyow(
+    const Transaction* viewer_txn) const {
+  return store_->LatestSnapshotWithRyow(viewer_txn);
+}
+
+Status Catalog::CheckTableWriteCompatible(uint32_t table_id,
+                                          const Transaction& txn) const {
+  return store_->CheckTableWriteCompatible(table_id, txn);
+}
+
+std::shared_ptr<const CatalogSnapshot> Catalog::SnapshotForContext(
+    CatalogReadContext ctx) const {
+  return ctx.use_latest_committed ? store_->LatestSnapshotWithRyow(ctx.txn)
+                                  : store_->VisibleSnapshot(ctx.txn);
 }
 
 // =============================================================================
@@ -294,7 +334,7 @@ std::vector<std::pair<std::shared_ptr<const TableCatalogEntry>,
                       ForeignKeyConstraintDef>>
 Catalog::ListReferencingForeignKeys(uint32_t parent_table_id,
                                     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->referencing_fks_by_target_id.find(parent_table_id);
   if (it == snap->referencing_fks_by_target_id.end()) {
     return {};
@@ -334,7 +374,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::GetTable(
     std::string_view schema, std::string_view name,
     CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema);
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it =
       snap->table_id_by_name.find(CatalogSchemaObjectView{norm_schema, name});
   if (it == snap->table_id_by_name.end()) {
@@ -348,7 +388,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::GetTable(
 
 Result<std::shared_ptr<const TableCatalogEntry>> Catalog::GetTableById(
     uint32_t table_id, CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->tables_by_id.find(table_id);
   if (it == snap->tables_by_id.end() || !it->second) {
     return Status::Error(
@@ -360,7 +400,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::GetTableById(
 
 std::vector<std::shared_ptr<const TableCatalogEntry>> Catalog::ListTables(
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::vector<std::shared_ptr<const TableCatalogEntry>> out;
   out.reserve(snap->tables_by_id.size());
   for (const auto& [tid, tbl] : snap->tables_by_id) {
@@ -380,7 +420,7 @@ Result<IndexCatalogEntry> Catalog::GetIndex(std::string_view schema,
                                             std::string_view index_name,
                                             CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema);
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->index_loc_by_name.find(
       CatalogSchemaObjectView{norm_schema, index_name});
   if (it == snap->index_loc_by_name.end()) {
@@ -405,7 +445,7 @@ Result<SequenceCatalogEntry> Catalog::GetSequence(
     std::string_view schema, std::string_view seq_name,
     CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema);
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->seq_id_by_name.find(
       CatalogSchemaObjectView{norm_schema, seq_name});
   if (it == snap->seq_id_by_name.end()) {
@@ -419,7 +459,7 @@ Result<SequenceCatalogEntry> Catalog::GetSequence(
 
 Result<SequenceCatalogEntry> Catalog::GetSequenceById(
     uint32_t seq_id, CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->sequences_by_id.find(seq_id);
   if (it == snap->sequences_by_id.end()) {
     return Status::Error(
@@ -431,7 +471,7 @@ Result<SequenceCatalogEntry> Catalog::GetSequenceById(
 
 std::vector<SequenceCatalogEntry> Catalog::ListSequences(
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::vector<SequenceCatalogEntry> out;
   out.reserve(snap->sequences_by_id.size());
   for (const auto& [sid, seq] : snap->sequences_by_id) {
@@ -447,7 +487,7 @@ std::vector<SequenceCatalogEntry> Catalog::ListSequences(
 
 std::vector<SequenceCatalogEntry> Catalog::ListOwnedSequences(
     uint32_t table_id, CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::vector<SequenceCatalogEntry> out;
   for (const auto& [sid, seq] : snap->sequences_by_id) {
     (void)sid;
@@ -465,7 +505,7 @@ std::vector<SequenceCatalogEntry> Catalog::ListOwnedSequences(
 bool Catalog::RelationNameExists(std::string_view schema, std::string_view name,
                                  CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema);
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   return snap->RelationNameExists(norm_schema, name);
 }
 
@@ -473,7 +513,7 @@ Result<ResolvedExtendedStat> Catalog::GetExtendedStat(
     std::string_view schema_name, std::string_view stat_name,
     CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema_name);
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->ext_stat_loc_by_name.find(
       CatalogSchemaObjectView{norm_schema, stat_name});
   if (it == snap->ext_stat_loc_by_name.end()) {
@@ -496,7 +536,7 @@ Result<ResolvedExtendedStat> Catalog::GetExtendedStat(
 Result<ResolvedExtendedStat> Catalog::ResolveExtendedStat(
     std::string_view schema_name, std::string_view stat_name,
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   if (!schema_name.empty()) {
     if (schema_name != kPgCatalogSchema &&
         !snap->schema_id_by_name.contains(schema_name)) {
@@ -531,7 +571,7 @@ Result<ResolvedExtendedStat> Catalog::ResolveExtendedStat(
 
 std::vector<ResolvedExtendedStat> Catalog::ListExtendedStats(
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::vector<ResolvedExtendedStat> out;
   for (const auto& [tid, tbl] : snap->tables_by_id) {
     if (!tbl) {
@@ -552,7 +592,7 @@ std::vector<std::shared_ptr<const TableCatalogEntry>>
 Catalog::ListTablesWithExtendedStatsInSchema(std::string_view schema_name,
                                              CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema_name);
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::vector<std::shared_ptr<const TableCatalogEntry>> out;
   for (const auto& [tid, tbl] : snap->tables_by_id) {
     (void)tid;
@@ -606,7 +646,7 @@ std::string Catalog::SynthesizeAnonymousStatName(
     return cand;
   };
 
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   for (uint32_t seq = 0; seq < 1000000; ++seq) {
     std::string cand = make_candidate(seq);
     if (!snap->ext_stat_loc_by_name.contains(
@@ -623,14 +663,14 @@ std::string Catalog::SynthesizeAnonymousStatName(
 
 std::vector<std::string> Catalog::ResolveEffectiveSearchPath(
     bool prepend_implicit_pg_catalog, CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   return ResolveEffectiveSearchPathInSnap(*snap, ctx.search_path,
                                           prepend_implicit_pg_catalog);
 }
 
 Result<std::string> Catalog::ResolveCreationSchema(
     std::string_view explicit_schema, CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   if (!explicit_schema.empty()) {
     if (explicit_schema == kPgCatalogSchema ||
         IsReservedSchemaName(explicit_schema)) {
@@ -662,7 +702,7 @@ Result<std::string> Catalog::ResolveCreationSchema(
 Result<ResolvedRelation> Catalog::ResolveRelation(
     std::string_view explicit_schema, std::string_view name,
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
 
   auto lookup_in_schema = [&](std::string_view sch) -> ResolvedRelation {
     if (sch == kPgCatalogSchema) {
@@ -812,7 +852,7 @@ Result<SequenceCatalogEntry> Catalog::ResolveSequence(
 Result<IndexCatalogEntry> Catalog::ResolveIndex(
     std::string_view explicit_schema, std::string_view index_name,
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   if (!explicit_schema.empty()) {
     if (explicit_schema != kPgCatalogSchema &&
         !snap->schema_id_by_name.contains(explicit_schema)) {
@@ -847,7 +887,7 @@ Result<IndexCatalogEntry> Catalog::ResolveIndex(
 
 Result<SchemaCatalogEntry> Catalog::GetSchema(std::string_view schema_name,
                                               CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->schema_id_by_name.find(schema_name);
   if (it == snap->schema_id_by_name.end()) {
     return Status::Error(
@@ -862,7 +902,7 @@ bool Catalog::SchemaExists(std::string_view schema_name,
   if (schema_name == kPgCatalogSchema) {
     return true;
   }
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   return snap->schema_id_by_name.contains(schema_name);
 }
 
@@ -871,7 +911,7 @@ std::optional<int64_t> Catalog::GetSchemaOid(std::string_view schema_name,
   if (schema_name == kPgCatalogSchema) {
     return kPgCatalogNsOid;
   }
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->schema_id_by_name.find(schema_name);
   if (it == snap->schema_id_by_name.end()) {
     return std::nullopt;
@@ -881,7 +921,7 @@ std::optional<int64_t> Catalog::GetSchemaOid(std::string_view schema_name,
 
 std::vector<SchemaCatalogEntry> Catalog::ListSchemas(
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::vector<SchemaCatalogEntry> out;
   out.reserve(snap->schemas_by_id.size());
   for (const auto& [sid, sch] : snap->schemas_by_id) {
@@ -899,7 +939,7 @@ Result<std::shared_ptr<const ViewCatalogEntry>> Catalog::GetView(
     std::string_view schema, std::string_view name,
     CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema);
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it =
       snap->view_id_by_name.find(CatalogSchemaObjectView{norm_schema, name});
   if (it == snap->view_id_by_name.end()) {
@@ -913,7 +953,7 @@ Result<std::shared_ptr<const ViewCatalogEntry>> Catalog::GetView(
 
 Result<std::shared_ptr<const ViewCatalogEntry>> Catalog::GetViewById(
     uint32_t view_id, CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->views_by_id.find(view_id);
   if (it == snap->views_by_id.end() || !it->second) {
     return Status::Error(
@@ -925,7 +965,7 @@ Result<std::shared_ptr<const ViewCatalogEntry>> Catalog::GetViewById(
 
 std::vector<std::shared_ptr<const ViewCatalogEntry>> Catalog::ListViews(
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::vector<std::shared_ptr<const ViewCatalogEntry>> out;
   out.reserve(snap->views_by_id.size());
   for (const auto& [vid, v] : snap->views_by_id) {
@@ -1036,7 +1076,7 @@ Catalog::CollectTransitiveDependentViewsReverseTopo(
 std::vector<std::shared_ptr<const ViewCatalogEntry>>
 Catalog::ListViewsDependingOnSchema(std::string_view schema,
                                     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::unordered_set<uint32_t> tids;
   std::unordered_set<uint32_t> vids;
   std::unordered_set<uint32_t> typids;
@@ -1099,7 +1139,7 @@ Catalog::ListViewsDependingOnSchema(std::string_view schema,
 Result<std::shared_ptr<const CompositeTypeEntry>> Catalog::ResolveCompositeType(
     std::string_view explicit_schema, std::string_view type_name,
     CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   if (!explicit_schema.empty()) {
     if (explicit_schema != kPgCatalogSchema &&
         !snap->schema_id_by_name.contains(explicit_schema)) {
@@ -1131,7 +1171,7 @@ Result<std::shared_ptr<const CompositeTypeEntry>> Catalog::GetCompositeType(
     std::string_view schema, std::string_view type_name,
     CatalogReadContext ctx) const {
   const std::string_view norm_schema = NormalizeSchema(schema);
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->type_id_by_name.find(
       CatalogSchemaObjectView{norm_schema, type_name});
   if (it == snap->type_id_by_name.end()) {
@@ -1145,7 +1185,7 @@ Result<std::shared_ptr<const CompositeTypeEntry>> Catalog::GetCompositeType(
 
 Result<std::shared_ptr<const CompositeTypeEntry>>
 Catalog::GetCompositeTypeByOid(uint32_t type_id, CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   const auto it = snap->types_by_id.find(type_id);
   if (it == snap->types_by_id.end() || !it->second) {
     return Status::Error(
@@ -1157,7 +1197,7 @@ Catalog::GetCompositeTypeByOid(uint32_t type_id, CatalogReadContext ctx) const {
 
 std::vector<std::shared_ptr<const CompositeTypeEntry>>
 Catalog::ListCompositeTypes(CatalogReadContext ctx) const {
-  auto snap = store_->VisibleSnapshot(ctx.txn);
+  auto snap = SnapshotForContext(ctx);
   std::vector<std::shared_ptr<const CompositeTypeEntry>> out;
   out.reserve(snap->types_by_id.size());
   for (const auto& [typid, ct] : snap->types_by_id) {
@@ -1311,18 +1351,23 @@ std::vector<uint32_t> Catalog::GetTablesDueForAutoAnalyze(
       });
 }
 
-uint64_t Catalog::ddl_epoch() const noexcept { return store_->ddl_epoch(); }
-
-uint64_t Catalog::schema_ddl_epoch() const noexcept {
-  return store_->schema_ddl_epoch();
+uint64_t Catalog::ddl_epoch(const Transaction* viewer_txn) const noexcept {
+  return store_->ddl_epoch(viewer_txn);
 }
 
-uint64_t Catalog::GetTableSchemaEpoch(uint32_t table_id) const noexcept {
-  return store_->GetTableSchemaEpoch(table_id);
+uint64_t Catalog::schema_ddl_epoch(
+    const Transaction* viewer_txn) const noexcept {
+  return store_->schema_ddl_epoch(viewer_txn);
 }
 
-uint64_t Catalog::GetViewSchemaEpoch(uint32_t view_id) const noexcept {
-  return store_->GetViewSchemaEpoch(view_id);
+uint64_t Catalog::GetTableSchemaEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  return store_->GetTableSchemaEpoch(table_id, viewer_txn);
+}
+
+uint64_t Catalog::GetViewSchemaEpoch(
+    uint32_t view_id, const Transaction* viewer_txn) const noexcept {
+  return store_->GetViewSchemaEpoch(view_id, viewer_txn);
 }
 
 uint64_t Catalog::GetTableStatsVersion(uint32_t table_id) const noexcept {

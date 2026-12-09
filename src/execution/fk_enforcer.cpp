@@ -1490,6 +1490,11 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
         !st.ok()) {
       return st;
     }
+    if (Status st =
+            catalog_->CheckTableWriteCompatible(parent_table.table_id, *txn_);
+        !st.ok()) {
+      return st;
+    }
 
     // Under `REPEATABLE READ` / `SERIALIZABLE`, if a concurrent `TRUNCATE`
     // swapped `parent_table`'s `storage_id` after `txn_->read_ts()`, raise
@@ -1720,6 +1725,11 @@ Status FkEnforcer::FinalizeAndVerify() {
       for (const auto& [child_tbl, fk] : referencing) {
         if (Status st =
                 Catalog::CheckTableSnapshotCompatible(*child_tbl, *txn_);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = catalog_->CheckTableWriteCompatible(
+                child_tbl->table_id, *txn_);
             !st.ok()) {
           return st;
         }

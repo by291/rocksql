@@ -32,6 +32,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -241,6 +242,14 @@ struct CatalogSnapshot {
   [[nodiscard]] Status InsertObjectIntoDerivedIndexes(const ObjectDelta& delta);
 };
 
+// One versioned immutable catalog snapshot entry in `CatalogStore`'s
+// `committed_history_` MVCC ring, stamped with the DDL `commit_ts` that
+// established it (`0` for the initial startup snapshot).
+struct VersionedCatalogSnapshot {
+  uint64_t commit_ts = 0;
+  std::shared_ptr<const CatalogSnapshot> snapshot;
+};
+
 class CatalogStore {
  public:
   static constexpr const char* kSchemasInitializedKey =
@@ -270,34 +279,80 @@ class CatalogStore {
   [[nodiscard]] std::shared_ptr<const CatalogSnapshot> CommittedSnapshot()
       const;
 
-  // Returns the effective `CatalogSnapshot` visible to `viewer_txn` (O(1) fast
-  // path for non-DDL transactions, mutex-guarded RYOW cache for active DDL).
+  // Returns the effective `CatalogSnapshot` visible to `viewer_txn`:
+  //   - O(1) fast path when `viewer_txn == nullptr` or `viewer_txn->read_ts()
+  //     >= latest_ddl_commit_ts_`.
+  //   - Binary search over `committed_history_` for historical `REPEATABLE
+  //     READ` / `SERIALIZABLE` snapshots (`read_ts < latest_ddl_commit_ts_`).
+  //   - Mutex-guarded RYOW cache overlay when `viewer_txn->HasMetaWrites()`.
   [[nodiscard]] std::shared_ptr<const CatalogSnapshot> VisibleSnapshot(
       const Transaction* viewer_txn) const;
 
-  // Returns `{visible, committed}` derived from the exact same `committed`
-  // snapshot instant so callers checking `exists_committed` (such as
-  // `Catalog::NextVal`, `SetVal`, and `AllocateRowId`) avoid split-snapshot
-  // TOCTOU against concurrent `DROP SEQUENCE` / `DROP TABLE` commits.
+  // Returns `{visible, latest_committed}` sampled atomically under a single
+  // `snapshot_mu_` acquisition so callers inspecting both the transaction's
+  // visible catalog and latest committed state avoid split-snapshot TOCTOU.
   [[nodiscard]] std::pair<std::shared_ptr<const CatalogSnapshot>,
                           std::shared_ptr<const CatalogSnapshot>>
   VisibleAndCommittedSnapshots(const Transaction* viewer_txn) const;
 
-  [[nodiscard]] uint64_t ddl_epoch() const noexcept {
-    return ddl_epoch_.load(std::memory_order_acquire);
+  // Returns the latest committed `CatalogSnapshot` overlaid with `viewer_txn`'s
+  // uncommitted `0x03` RYOW writes (ignoring `viewer_txn->read_ts()`). Used
+  // strictly by `READ COMMITTED` pre-`BeginStatement()` MDL resolution before
+  // `viewer_txn->read_ts_` is refreshed to the new statement timestamp.
+  [[nodiscard]] std::shared_ptr<const CatalogSnapshot> LatestSnapshotWithRyow(
+      const Transaction* viewer_txn) const;
+
+  // Lock-free (1 atomic acquire load) check returning `true` iff `viewer_txn`
+  // reads a historical catalog snapshot predating the latest committed DDL
+  // (`viewer_txn != nullptr && viewer_txn->read_ts() < latest_ddl_commit_ts_`).
+  [[nodiscard]] bool IsHistoricalSnapshot(
+      const Transaction* viewer_txn) const noexcept;
+
+  // Verifies that `table_id` is write-compatible for `txn`:
+  //   - `READ COMMITTED`: always `Status::Ok()`.
+  //   - `REPEATABLE READ` / `SERIALIZABLE`: returns `40001
+  //     SERIALIZATION_FAILURE` if `table_id` was dropped or had its
+  //     `table_schema_epochs` bumped in `latest` strictly after `txn.read_ts()`.
+  [[nodiscard]] Status CheckTableWriteCompatible(uint32_t table_id,
+                                                 const Transaction& txn) const;
+
+  // Registers the callback returning the oldest active transaction `read_ts`
+  // (excluding an optional committing `txn_id`) used to prune obsolete front
+  // entries from `committed_history_` on DDL commit. Defaults to `UINT64_MAX`
+  // when unset so idle clusters retain strictly 1 snapshot.
+  void SetOldestActiveReadTsCallback(std::function<uint64_t(uint64_t)> cb);
+
+  // Reclaims obsolete historical snapshots from the front of
+  // `committed_history_` whose successor is already `<= safe_gc_ts` (retaining
+  // at least the latest committed snapshot). Called from background GC /
+  // `VACUUM` alongside `DeferredDropQueue::Reclaim(safe_gc_ts)`.
+  void PruneSnapshotHistory(uint64_t safe_gc_ts);
+
+  // Returns the number of committed snapshots currently resident in
+  // `committed_history_` (always `>= 1`).
+  [[nodiscard]] size_t SnapshotHistorySize() const noexcept {
+    return snapshot_history_size_.load(std::memory_order_acquire);
   }
+
+  [[nodiscard]] uint64_t ddl_epoch(
+      const Transaction* viewer_txn = nullptr) const noexcept;
 
   // Monotonic counter bumped strictly when a schema is created, renamed, or
   // dropped (unaffected by table, index, view, or sequence DDL).
-  [[nodiscard]] uint64_t schema_ddl_epoch() const noexcept {
-    return schema_ddl_epoch_.load(std::memory_order_acquire);
-  }
+  [[nodiscard]] uint64_t schema_ddl_epoch(
+      const Transaction* viewer_txn = nullptr) const noexcept;
 
-  // Returns the current monotonic schema epoch for `table_id` (`0` if absent).
-  [[nodiscard]] uint64_t GetTableSchemaEpoch(uint32_t table_id) const noexcept;
+  // Returns the monotonic schema epoch for `table_id` (`0` if absent) in
+  // `viewer_txn`'s visible snapshot (or latest committed when `nullptr`).
+  [[nodiscard]] uint64_t GetTableSchemaEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
 
-  // Returns the current monotonic schema epoch for `view_id` (`0` if absent).
-  [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept;
+  // Returns the monotonic schema epoch for `view_id` (`0` if absent) in
+  // `viewer_txn`'s visible snapshot (or latest committed when `nullptr`).
+  [[nodiscard]] uint64_t GetViewSchemaEpoch(
+      uint32_t view_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
 
   // --- Transactional DDL Staging (`0x03` UDT `cf_meta` + `TxnDdlJournal`) ---
 
@@ -385,7 +440,8 @@ class CatalogStore {
   // --- Commit-Time Validation, Stamping & Atomic Publication ---------------
 
   [[nodiscard]] Status ValidateStageAndCommitDdl(
-      uint64_t txn_id, uint64_t effective_commit_ts,
+      uint64_t txn_id, uint64_t base_read_ts, bool is_snapshot_isolated,
+      uint64_t effective_commit_ts,
       const std::vector<StagedMetaWrite>& meta_writes,
       const TxnDdlJournal& ddl_journal, StorageWriteBatch* batch,
       bool* has_surviving_ddl_writes_out,
@@ -416,9 +472,22 @@ class CatalogStore {
  private:
   struct RyowCacheEntry {
     uint64_t meta_mutation_epoch = 0;
-    uint64_t committed_ddl_epoch = 0;
+    uint64_t base_ddl_epoch = 0;
     std::shared_ptr<const CatalogSnapshot> snapshot;
   };
+
+  // Caller MUST hold shared or unique lock on `snapshot_mu_`.
+  [[nodiscard]] std::shared_ptr<const CatalogSnapshot> SnapshotForReadTsLocked(
+      uint64_t read_ts) const noexcept;
+
+  // Caller MUST hold unique lock on `snapshot_mu_`.
+  void PruneSnapshotHistoryLocked(uint64_t safe_gc_ts) noexcept;
+
+  [[nodiscard]] uint64_t QuerySafeGcTsForCommit(uint64_t exclude_txn_id) const;
+
+  [[nodiscard]] std::shared_ptr<const CatalogSnapshot> GetOrBuildRyowSnapshot(
+      const std::shared_ptr<const CatalogSnapshot>& base,
+      const Transaction& txn) const;
 
   [[nodiscard]] std::shared_ptr<const CatalogSnapshot> BuildRyowSnapshot(
       const std::shared_ptr<const CatalogSnapshot>& base,
@@ -431,9 +500,18 @@ class CatalogStore {
   DeferredDropQueue* drop_queue_ = nullptr;
 
   mutable std::shared_mutex snapshot_mu_;
-  std::shared_ptr<const CatalogSnapshot> committed_snapshot_;
+  // Sorted strictly ascending by `commit_ts`; always non-empty with `back()`
+  // holding the latest committed `CatalogSnapshot`.
+  std::deque<VersionedCatalogSnapshot> committed_history_;
+  std::atomic<uint64_t> latest_ddl_commit_ts_{0};
+  std::atomic<size_t> snapshot_history_size_{1};
   std::atomic<uint64_t> ddl_epoch_{0};
   std::atomic<uint64_t> schema_ddl_epoch_{0};
+
+  // Leaf mutex guarding `oldest_active_read_ts_fn_` installation/teardown;
+  // never held while invoking the callback or nested inside `snapshot_mu_`.
+  mutable std::mutex oldest_active_read_ts_mu_;
+  std::function<uint64_t(uint64_t)> oldest_active_read_ts_fn_;
 
   // Mutex-guarded per-transaction RYOW snapshot cache (100% TSan-safe for
   // parallel worker threads sharing one uncommitted DDL `Transaction*`).

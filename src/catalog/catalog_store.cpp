@@ -1227,8 +1227,11 @@ CatalogStore::CatalogStore(RocksEngine* engine, bool sync_wal,
       sync_wal_(sync_wal),
       seq_mgr_(seq_mgr),
       stats_mgr_(stats_mgr),
-      drop_queue_(drop_queue),
-      committed_snapshot_(std::make_shared<CatalogSnapshot>()) {}
+      drop_queue_(drop_queue) {
+  committed_history_.push_back(
+      VersionedCatalogSnapshot{0, std::make_shared<CatalogSnapshot>()});
+  snapshot_history_size_.store(1, std::memory_order_release);
+}
 
 Status CatalogStore::LoadFromDisk() {
   if (engine_ == nullptr || seq_mgr_ == nullptr || stats_mgr_ == nullptr ||
@@ -1372,7 +1375,10 @@ Status CatalogStore::LoadFromDisk() {
     std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
     snap->ddl_epoch = 0;
     snap->schema_ddl_epoch = 0;
-    committed_snapshot_ = std::move(snap);
+    committed_history_.clear();
+    committed_history_.push_back(VersionedCatalogSnapshot{0, std::move(snap)});
+    latest_ddl_commit_ts_.store(0, std::memory_order_release);
+    snapshot_history_size_.store(1, std::memory_order_release);
     ddl_epoch_.store(0, std::memory_order_release);
     schema_ddl_epoch_.store(0, std::memory_order_release);
   }
@@ -1380,28 +1386,160 @@ Status CatalogStore::LoadFromDisk() {
   return Status::Ok();
 }
 
+std::shared_ptr<const CatalogSnapshot> CatalogStore::SnapshotForReadTsLocked(
+    uint64_t read_ts) const noexcept {
+  assert(!committed_history_.empty());
+
+  // O(1) fast path (99.9% of queries): single snapshot or `read_ts >= latest`.
+  if (committed_history_.size() == 1 ||
+      read_ts >= committed_history_.back().commit_ts) {
+    return committed_history_.back().snapshot;
+  }
+
+  // Binary search `committed_history_` (sorted strictly ascending by
+  // `commit_ts`) for the newest entry with `entry.commit_ts <= read_ts`.
+  auto it = std::upper_bound(
+      committed_history_.begin(), committed_history_.end(), read_ts,
+      [](uint64_t ts, const VersionedCatalogSnapshot& entry) noexcept {
+        return ts < entry.commit_ts;
+      });
+  if (it == committed_history_.begin()) {
+    return committed_history_.front().snapshot;
+  }
+  --it;
+  return it->snapshot;
+}
+
+void CatalogStore::PruneSnapshotHistoryLocked(uint64_t safe_gc_ts) noexcept {
+  // Always keep at least 1 snapshot (`back()` is latest). Front entry `[0]` is
+  // unreachable once its successor `[1]` satisfies `commit_ts <= safe_gc_ts`.
+  while (committed_history_.size() > 1 &&
+         committed_history_[1].commit_ts <= safe_gc_ts) {
+    committed_history_.pop_front();
+  }
+  snapshot_history_size_.store(committed_history_.size(),
+                               std::memory_order_release);
+}
+
+uint64_t CatalogStore::QuerySafeGcTsForCommit(uint64_t exclude_txn_id) const {
+  std::function<uint64_t(uint64_t)> fn;
+  {
+    std::lock_guard<std::mutex> lock(oldest_active_read_ts_mu_);
+    fn = oldest_active_read_ts_fn_;
+  }
+  if (!fn) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return fn(exclude_txn_id);
+}
+
+void CatalogStore::SetOldestActiveReadTsCallback(
+    std::function<uint64_t(uint64_t)> cb) {
+  std::lock_guard<std::mutex> lock(oldest_active_read_ts_mu_);
+  oldest_active_read_ts_fn_ = std::move(cb);
+}
+
+void CatalogStore::PruneSnapshotHistory(uint64_t safe_gc_ts) {
+  // Lock-free fast path when idle clusters already retain strictly 1 snapshot.
+  if (snapshot_history_size_.load(std::memory_order_acquire) <= 1) {
+    return;
+  }
+  std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
+  PruneSnapshotHistoryLocked(safe_gc_ts);
+}
+
 std::shared_ptr<const CatalogSnapshot> CatalogStore::CommittedSnapshot() const {
   std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
-  return committed_snapshot_;
+  return committed_history_.back().snapshot;
 }
 
-uint64_t CatalogStore::GetTableSchemaEpoch(uint32_t table_id) const noexcept {
-  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
-  if (committed_snapshot_ == nullptr) {
-    return 0;
+bool CatalogStore::IsHistoricalSnapshot(
+    const Transaction* viewer_txn) const noexcept {
+  if (viewer_txn == nullptr) {
+    return false;
   }
-  const auto it = committed_snapshot_->table_schema_epochs.find(table_id);
-  return (it != committed_snapshot_->table_schema_epochs.end()) ? it->second
-                                                                : 0;
+  return viewer_txn->read_ts() <
+         latest_ddl_commit_ts_.load(std::memory_order_acquire);
 }
 
-uint64_t CatalogStore::GetViewSchemaEpoch(uint32_t view_id) const noexcept {
+Status CatalogStore::CheckTableWriteCompatible(uint32_t table_id,
+                                               const Transaction& txn) const {
+  if (txn.isolation_level() == IsolationLevel::READ_COMMITTED) {
+    return Status::Ok();
+  }
+
+  // O(1) lock-free fast path when no DDL committed after `txn.read_ts()`.
+  if (!IsHistoricalSnapshot(&txn)) {
+    return Status::Ok();
+  }
+
   std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
-  if (committed_snapshot_ == nullptr) {
+  const std::shared_ptr<const CatalogSnapshot>& latest =
+      committed_history_.back().snapshot;
+  const std::shared_ptr<const CatalogSnapshot> base =
+      SnapshotForReadTsLocked(txn.read_ts());
+  if (base.get() == latest.get()) {
+    return Status::Ok();
+  }
+
+  const auto base_ep = base->table_schema_epochs.find(table_id);
+  if (base_ep == base->table_schema_epochs.end()) {
+    // Table did not exist at `txn.read_ts()` (e.g., created in this txn's own
+    // uncommitted RYOW overlay).
+    return Status::Ok();
+  }
+
+  const auto latest_ep = latest->table_schema_epochs.find(table_id);
+  if (latest_ep == latest->table_schema_epochs.end() ||
+      latest_ep->second != base_ep->second) {
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent schema change");
+  }
+  return Status::Ok();
+}
+
+uint64_t CatalogStore::ddl_epoch(const Transaction* viewer_txn) const noexcept {
+  if (!IsHistoricalSnapshot(viewer_txn)) {
+    return ddl_epoch_.load(std::memory_order_acquire);
+  }
+  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  return SnapshotForReadTsLocked(viewer_txn->read_ts())->ddl_epoch;
+}
+
+uint64_t CatalogStore::schema_ddl_epoch(
+    const Transaction* viewer_txn) const noexcept {
+  if (!IsHistoricalSnapshot(viewer_txn)) {
+    return schema_ddl_epoch_.load(std::memory_order_acquire);
+  }
+  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  return SnapshotForReadTsLocked(viewer_txn->read_ts())->schema_ddl_epoch;
+}
+
+uint64_t CatalogStore::GetTableSchemaEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  const std::shared_ptr<const CatalogSnapshot> snap =
+      (viewer_txn == nullptr) ? committed_history_.back().snapshot
+                              : SnapshotForReadTsLocked(viewer_txn->read_ts());
+  if (snap == nullptr) {
     return 0;
   }
-  const auto it = committed_snapshot_->view_schema_epochs.find(view_id);
-  return (it != committed_snapshot_->view_schema_epochs.end()) ? it->second : 0;
+  const auto it = snap->table_schema_epochs.find(table_id);
+  return (it != snap->table_schema_epochs.end()) ? it->second : 0;
+}
+
+uint64_t CatalogStore::GetViewSchemaEpoch(
+    uint32_t view_id, const Transaction* viewer_txn) const noexcept {
+  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  const std::shared_ptr<const CatalogSnapshot> snap =
+      (viewer_txn == nullptr) ? committed_history_.back().snapshot
+                              : SnapshotForReadTsLocked(viewer_txn->read_ts());
+  if (snap == nullptr) {
+    return 0;
+  }
+  const auto it = snap->view_schema_epochs.find(view_id);
+  return (it != snap->view_schema_epochs.end()) ? it->second : 0;
 }
 
 std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
@@ -1444,41 +1582,65 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
   return merged;
 }
 
-std::pair<std::shared_ptr<const CatalogSnapshot>,
-          std::shared_ptr<const CatalogSnapshot>>
-CatalogStore::VisibleAndCommittedSnapshots(
-    const Transaction* viewer_txn) const {
-  std::shared_ptr<const CatalogSnapshot> committed = CommittedSnapshot();
-  if (viewer_txn == nullptr || !viewer_txn->HasMetaWrites()) {
-    return {committed, committed};
-  }
-
-  const uint64_t tid = viewer_txn->txn_id();
-  const uint64_t meta_epoch = viewer_txn->MetaMutationEpoch();
-  const uint64_t comm_epoch = committed->ddl_epoch;
+std::shared_ptr<const CatalogSnapshot> CatalogStore::GetOrBuildRyowSnapshot(
+    const std::shared_ptr<const CatalogSnapshot>& base,
+    const Transaction& txn) const {
+  const uint64_t tid = txn.txn_id();
+  const uint64_t meta_epoch = txn.MetaMutationEpoch();
+  const uint64_t base_epoch = base->ddl_epoch;
 
   {
     std::lock_guard<std::mutex> cache_lock(ryow_cache_mu_);
     if (const auto it = ryow_cache_.find(tid);
         it != ryow_cache_.end() &&
         it->second.meta_mutation_epoch == meta_epoch &&
-        it->second.committed_ddl_epoch == comm_epoch &&
+        it->second.base_ddl_epoch == base_epoch &&
         it->second.snapshot != nullptr) {
-      return {it->second.snapshot, std::move(committed)};
+      return it->second.snapshot;
     }
   }
 
-  std::shared_ptr<const CatalogSnapshot> built =
-      BuildRyowSnapshot(committed, *viewer_txn);
+  std::shared_ptr<const CatalogSnapshot> built = BuildRyowSnapshot(base, txn);
 
   {
     std::lock_guard<std::mutex> cache_lock(ryow_cache_mu_);
     if (ryow_cache_.size() >= 64) {
       ryow_cache_.clear();
     }
-    ryow_cache_[tid] = RyowCacheEntry{meta_epoch, comm_epoch, built};
+    ryow_cache_[tid] = RyowCacheEntry{meta_epoch, base_epoch, built};
   }
-  return {std::move(built), std::move(committed)};
+  return built;
+}
+
+std::pair<std::shared_ptr<const CatalogSnapshot>,
+          std::shared_ptr<const CatalogSnapshot>>
+CatalogStore::VisibleAndCommittedSnapshots(
+    const Transaction* viewer_txn) const {
+  std::shared_ptr<const CatalogSnapshot> base;
+  std::shared_ptr<const CatalogSnapshot> latest;
+  {
+    std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+    latest = committed_history_.back().snapshot;
+    if (viewer_txn == nullptr) {
+      return {latest, latest};
+    }
+    base = SnapshotForReadTsLocked(viewer_txn->read_ts());
+  }
+
+  if (!viewer_txn->HasMetaWrites()) {
+    return {std::move(base), std::move(latest)};
+  }
+
+  return {GetOrBuildRyowSnapshot(base, *viewer_txn), std::move(latest)};
+}
+
+std::shared_ptr<const CatalogSnapshot> CatalogStore::LatestSnapshotWithRyow(
+    const Transaction* viewer_txn) const {
+  std::shared_ptr<const CatalogSnapshot> latest = CommittedSnapshot();
+  if (viewer_txn == nullptr || !viewer_txn->HasMetaWrites()) {
+    return latest;
+  }
+  return GetOrBuildRyowSnapshot(latest, *viewer_txn);
 }
 
 std::shared_ptr<const CatalogSnapshot> CatalogStore::VisibleSnapshot(
@@ -1923,8 +2085,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   }
 
   const std::string_view norm_schema = NormalizeSchema(schema);
-  auto snap = VisibleSnapshot(txn);
-  auto committed = CommittedSnapshot();
+  auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
 
   const auto tbl_it =
       snap->table_id_by_name.find(CatalogSchemaObjectView{norm_schema, name});
@@ -1948,6 +2109,10 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   const std::shared_ptr<const TableCatalogEntry> target =
       snap->tables_by_id.at(tbl_it->second);
   const uint32_t tid = target->table_id;
+
+  if (Status st = CheckTableWriteCompatible(tid, *txn); !st.ok()) {
+    return st;
+  }
 
   // Reject dropping a table still referenced by another surviving table's FK
   // (`CASCADE` callers strip child FKs first).
@@ -2048,14 +2213,16 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
         "cannot execute TRUNCATE in a read-only transaction");
   }
 
-  auto snap = VisibleSnapshot(txn);
-  auto committed = CommittedSnapshot();
+  auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
 
   const auto tbl_it = snap->tables_by_id.find(table_id);
   if (tbl_it == snap->tables_by_id.end() || tbl_it->second == nullptr) {
     return Status::Error(SqlState::UNDEFINED_TABLE,
                          "relation with table_id " + std::to_string(table_id) +
                              " does not exist");
+  }
+  if (Status st = CheckTableWriteCompatible(table_id, *txn); !st.ok()) {
+    return st;
   }
   const std::shared_ptr<const TableCatalogEntry> old_table = tbl_it->second;
 
@@ -2162,8 +2329,7 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
   }
 
   const std::string_view norm_schema = NormalizeSchema(req.schema_name);
-  auto snap = VisibleSnapshot(txn);
-  auto committed = CommittedSnapshot();
+  auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
 
   const auto tbl_it = snap->table_id_by_name.find(
       CatalogSchemaObjectView{norm_schema, req.table_name});
@@ -2175,6 +2341,11 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
   }
   const std::shared_ptr<const TableCatalogEntry> old_table_ptr =
       snap->tables_by_id.at(tbl_it->second);
+
+  if (Status st = CheckTableWriteCompatible(old_table_ptr->table_id, *txn);
+      !st.ok()) {
+    return st;
+  }
 
   if (const auto idx_it = snap->index_loc_by_name.find(
           CatalogSchemaObjectView{norm_schema, req.index_name});
@@ -2527,8 +2698,7 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
   }
 
   const std::string_view norm_schema = NormalizeSchema(schema);
-  auto snap = VisibleSnapshot(txn);
-  auto committed = CommittedSnapshot();
+  auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
 
   const auto idx_it = snap->index_loc_by_name.find(
       CatalogSchemaObjectView{norm_schema, index_name});
@@ -2544,6 +2714,9 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
 
   const uint32_t tid = idx_it->second.table_id;
   const uint32_t iid = idx_it->second.index_id;
+  if (Status st = CheckTableWriteCompatible(tid, *txn); !st.ok()) {
+    return st;
+  }
   const std::shared_ptr<const TableCatalogEntry> owner =
       snap->tables_by_id.at(tid);
 
@@ -2641,8 +2814,7 @@ Status CatalogStore::StageTableMutationInTxn(
         "CatalogStore::StageTableMutationInTxn called with invalid arguments");
   }
 
-  auto snap = VisibleSnapshot(txn);
-  auto committed = CommittedSnapshot();
+  auto [snap, committed] = VisibleAndCommittedSnapshots(txn);
 
   const uint32_t tid = updated->table_id;
   const auto cur_it = snap->tables_by_id.find(tid);
@@ -2650,6 +2822,9 @@ Status CatalogStore::StageTableMutationInTxn(
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
         "relation \"" + updated->table_name + "\" does not exist");
+  }
+  if (Status st = CheckTableWriteCompatible(tid, *txn); !st.ok()) {
+    return st;
   }
   const std::shared_ptr<const TableCatalogEntry> cur = cur_it->second;
 
@@ -4131,7 +4306,8 @@ Status CatalogStore::DropCompositeTypeInTxn(std::string_view schema,
 // =============================================================================
 
 Status CatalogStore::ValidateStageAndCommitDdl(
-    uint64_t txn_id, uint64_t effective_commit_ts,
+    uint64_t txn_id, uint64_t base_read_ts, bool is_snapshot_isolated,
+    uint64_t effective_commit_ts,
     const std::vector<StagedMetaWrite>& meta_writes,
     const TxnDdlJournal& ddl_journal, StorageWriteBatch* batch,
     bool* has_surviving_ddl_writes_out,
@@ -4140,7 +4316,97 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   assert(batch != nullptr && has_surviving_ddl_writes_out != nullptr);
   *has_surviving_ddl_writes_out = false;
 
-  std::shared_ptr<const CatalogSnapshot> committed = CommittedSnapshot();
+  std::shared_ptr<const CatalogSnapshot> committed;
+  std::shared_ptr<const CatalogSnapshot> base_snap;
+  {
+    std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+    committed = committed_history_.back().snapshot;
+    base_snap = is_snapshot_isolated ? SnapshotForReadTsLocked(base_read_ts)
+                                     : committed;
+  }
+
+  // Optimistic per-object concurrency check for non-`READ_COMMITTED` DDL
+  // transactions: reject with `40001 SERIALIZATION_FAILURE` if any `0x03`
+  // object mutated or deleted by this transaction changed or was dropped
+  // between `base_snap` (`base_read_ts`) and `committed` (`latest`).
+  if (is_snapshot_isolated && base_snap.get() != committed.get()) {
+    for (const StagedMetaWrite& mw : meta_writes) {
+      char kind = 0;
+      uint32_t obj_id = 0;
+      if (!KeyCodec::DecodeMetaKey(mw.key, &kind, &obj_id) || obj_id == 0) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "CatalogStore::ValidateStageAndCommitDdl malformed 0x03 key");
+      }
+
+      bool conflict = false;
+      switch (kind) {
+        case KeyCodec::kMetaTableKind: {
+          if (const auto bit = base_snap->table_schema_epochs.find(obj_id);
+              bit != base_snap->table_schema_epochs.end()) {
+            const auto lit = committed->table_schema_epochs.find(obj_id);
+            if (lit == committed->table_schema_epochs.end() ||
+                lit->second != bit->second) {
+              conflict = true;
+            }
+          }
+          break;
+        }
+        case KeyCodec::kMetaViewKind: {
+          if (const auto bit = base_snap->view_schema_epochs.find(obj_id);
+              bit != base_snap->view_schema_epochs.end()) {
+            const auto lit = committed->view_schema_epochs.find(obj_id);
+            if (lit == committed->view_schema_epochs.end() ||
+                lit->second != bit->second) {
+              conflict = true;
+            }
+          }
+          break;
+        }
+        case KeyCodec::kMetaSchemaKind: {
+          if (const auto bit = base_snap->schemas_by_id.find(obj_id);
+              bit != base_snap->schemas_by_id.end()) {
+            const auto lit = committed->schemas_by_id.find(obj_id);
+            if (lit == committed->schemas_by_id.end() ||
+                !(lit->second == bit->second)) {
+              conflict = true;
+            }
+          }
+          break;
+        }
+        case KeyCodec::kMetaTypeKind: {
+          if (const auto bit = base_snap->types_by_id.find(obj_id);
+              bit != base_snap->types_by_id.end() && bit->second != nullptr) {
+            const auto lit = committed->types_by_id.find(obj_id);
+            if (lit == committed->types_by_id.end() || lit->second == nullptr ||
+                !(*lit->second == *bit->second)) {
+              conflict = true;
+            }
+          }
+          break;
+        }
+        case KeyCodec::kMetaSequenceKind: {
+          if (const auto bit = base_snap->sequences_by_id.find(obj_id);
+              bit != base_snap->sequences_by_id.end()) {
+            const auto lit = committed->sequences_by_id.find(obj_id);
+            if (lit == committed->sequences_by_id.end() ||
+                !(lit->second == bit->second)) {
+              conflict = true;
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+
+      if (conflict) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent schema change");
+      }
+    }
+  }
 
   // Build candidate next committed snapshot by shallow-copying `*committed`
   // (zero `TableCatalogEntry` deep copies), applying surviving `0x03` deltas
@@ -4264,6 +4530,126 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     if (Status st = next_snap->ApplyIncrementalMetaDelta(applied_deltas);
         !st.ok()) {
       return st;
+    }
+
+    // Verify every surviving schema-scoped object still resides in a live
+    // schema in `next_snap` (guarding against concurrent `DROP/RENAME SCHEMA`
+    // under `REPEATABLE READ`).
+    auto verify_schema_alive = [&](std::string_view sch_name) -> Status {
+      if (next_snap->schema_id_by_name.contains(sch_name)) {
+        return Status::Ok();
+      }
+      if (is_snapshot_isolated &&
+          base_snap->schema_id_by_name.contains(sch_name)) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent schema change");
+      }
+      return Status::Error(
+          SqlState::INVALID_SCHEMA_NAME,
+          "schema \"" + std::string(sch_name) + "\" does not exist");
+    };
+
+    for (const CatalogSnapshot::ObjectDelta& d : applied_deltas) {
+      if (d.is_delete) {
+        continue;
+      }
+      switch (d.kind) {
+        case KeyCodec::kMetaTableKind:
+          if (d.table != nullptr) {
+            if (Status st = verify_schema_alive(d.table->schema_name);
+                !st.ok()) {
+              return st;
+            }
+          }
+          break;
+        case KeyCodec::kMetaViewKind:
+          if (d.view != nullptr) {
+            if (Status st = verify_schema_alive(d.view->schema_name);
+                !st.ok()) {
+              return st;
+            }
+          }
+          break;
+        case KeyCodec::kMetaTypeKind:
+          if (d.type != nullptr) {
+            if (Status st = verify_schema_alive(d.type->schema_name);
+                !st.ok()) {
+              return st;
+            }
+          }
+          break;
+        case KeyCodec::kMetaSequenceKind:
+          if (d.sequence.has_value()) {
+            if (Status st = verify_schema_alive(d.sequence->schema_name);
+                !st.ok()) {
+              return st;
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+
+    // Verify that any schema deleted in `applied_deltas` still has zero
+    // surviving child objects in `next_snap` (guarding against concurrent
+    // `CREATE TABLE/VIEW/TYPE/SEQUENCE` inside a schema concurrently dropped
+    // under `REPEATABLE READ`).
+    ankerl::unordered_dense::set<std::string_view> deleted_schema_names;
+    for (const CatalogSnapshot::ObjectDelta& d : applied_deltas) {
+      if (d.kind == KeyCodec::kMetaSchemaKind && d.is_delete) {
+        if (const auto sit = committed->schemas_by_id.find(d.obj_id);
+            sit != committed->schemas_by_id.end()) {
+          deleted_schema_names.insert(sit->second.schema_name);
+        }
+      }
+    }
+    if (!deleted_schema_names.empty()) {
+      auto check_no_orphan = [&](std::string_view sch_name) -> Status {
+        if (!deleted_schema_names.contains(sch_name)) {
+          return Status::Ok();
+        }
+        if (is_snapshot_isolated) {
+          return Status::Error(
+              SqlState::SERIALIZATION_FAILURE,
+              "could not serialize access due to concurrent schema change");
+        }
+        return Status::Error(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop schema \"" + std::string(sch_name) +
+                "\" because other objects depend on it");
+      };
+      for (const auto& [tid, tbl] : next_snap->tables_by_id) {
+        (void)tid;
+        if (tbl != nullptr) {
+          if (Status st = check_no_orphan(tbl->schema_name); !st.ok()) {
+            return st;
+          }
+        }
+      }
+      for (const auto& [vid, view] : next_snap->views_by_id) {
+        (void)vid;
+        if (view != nullptr) {
+          if (Status st = check_no_orphan(view->schema_name); !st.ok()) {
+            return st;
+          }
+        }
+      }
+      for (const auto& [typid, ct] : next_snap->types_by_id) {
+        (void)typid;
+        if (ct != nullptr) {
+          if (Status st = check_no_orphan(ct->schema_name); !st.ok()) {
+            return st;
+          }
+        }
+      }
+      for (const auto& [sid, seq] : next_snap->sequences_by_id) {
+        (void)sid;
+        if (Status st = check_no_orphan(seq.schema_name); !st.ok()) {
+          return st;
+        }
+      }
     }
   }
 
@@ -4437,6 +4823,11 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   seq_guard.ApplyCommitted();
 
   if (!final_meta_ops.empty()) {
+    // Sample `safe_gc_ts` strictly OUTSIDE `snapshot_mu_` (preserving the leaf
+    // lock hierarchy) right after `write_and_publish_fn` published
+    // `watermark_->Complete(effective_commit_ts, 1)`.
+    const uint64_t safe_gc_ts = QuerySafeGcTsForCommit(txn_id);
+
     std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
     const uint64_t next_epoch =
         ddl_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -4446,7 +4837,19 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           schema_ddl_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
       next_snap->schema_ddl_epoch = next_schema_epoch;
     }
-    committed_snapshot_ = next_snap;
+
+    // Append to `committed_history_` strictly ascending by `commit_ts` and
+    // immediately prune obsolete front snapshots no longer needed by any active
+    // reader.
+    if (!committed_history_.empty() &&
+        committed_history_.back().commit_ts == effective_commit_ts) {
+      committed_history_.back().snapshot = next_snap;
+    } else {
+      committed_history_.push_back(
+          VersionedCatalogSnapshot{effective_commit_ts, next_snap});
+    }
+    latest_ddl_commit_ts_.store(effective_commit_ts, std::memory_order_release);
+    PruneSnapshotHistoryLocked(safe_gc_ts);
   }
 
   if (staged_drop.has_value()) {

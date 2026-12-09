@@ -2614,8 +2614,10 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   Status commit_st = Status::Ok();
   if (participant != nullptr) {
     commit_st = participant->ValidateStageAndCommitDdl(
-        txn->txn_id_, commit_ts, staged.meta_writes, journal, &batch,
-        &has_surviving_ddl_writes, write_and_publish_fn);
+        txn->txn_id_, txn->read_ts_,
+        txn->isolation_level_ != IsolationLevel::READ_COMMITTED, commit_ts,
+        staged.meta_writes, journal, &batch, &has_surviving_ddl_writes,
+        write_and_publish_fn);
   } else {
     has_surviving_ddl_writes = !staged.meta_writes.empty() || !journal.Empty();
     for (const StagedMetaWrite& mw : staged.meta_writes) {
@@ -2793,6 +2795,12 @@ size_t TxnManager::ActiveTxnCount() const {
 
 uint64_t TxnManager::OldestActiveReadTs() const {
   return registry_->OldestActiveReadTs(watermark_->VisibleTs());
+}
+
+uint64_t TxnManager::OldestActiveReadTsExcluding(
+    uint64_t exclude_txn_id) const {
+  return registry_->OldestActiveReadTsExcluding(exclude_txn_id,
+                                                watermark_->VisibleTs());
 }
 
 uint64_t TxnManager::TryAdvanceIdleWatermarkForGc(uint64_t expected_ts,

@@ -84,6 +84,18 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     return st;
   }
 
+  const Catalog* const eff_catalog =
+      (catalog_ != nullptr)
+          ? catalog_
+          : ((exec_ctx_ != nullptr) ? exec_ctx_->services.catalog : nullptr);
+  if (eff_catalog != nullptr) {
+    if (Status st =
+            eff_catalog->CheckTableWriteCompatible(table_->table_id, *txn_);
+        !st.ok()) {
+      return st;
+    }
+  }
+
   constexpr uint32_t kPrunedSlot = UINT32_MAX;
   const size_t total_cols = table_->columns.size();
   if (target_col_slots_.size() != total_cols) {
@@ -339,6 +351,19 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
 }
 
 Status PhysicalDelete::Finalize() {
+  if (table_ != nullptr && txn_ != nullptr) {
+    const Catalog* const eff_catalog =
+        (catalog_ != nullptr)
+            ? catalog_
+            : ((exec_ctx_ != nullptr) ? exec_ctx_->services.catalog : nullptr);
+    if (eff_catalog != nullptr) {
+      if (Status st =
+              eff_catalog->CheckTableWriteCompatible(table_->table_id, *txn_);
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
   if (fk_enforcer_ != nullptr) {
     if (Status st = fk_enforcer_->FinalizeAndVerify(); !st.ok()) {
       return st;

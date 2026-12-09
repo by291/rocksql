@@ -1075,16 +1075,19 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   };
 
   // Bypass persistent plan caching for Simple Query statements, non-DML/SELECT
-  // statements, or transactions with staged uncommitted DDL overlays (so RYOW
+  // statements, transactions with staged uncommitted DDL overlays (so RYOW
   // sees uncommitted schema changes and `ROLLBACK` can never leave a poisoned
-  // plan in cache).
+  // plan in cache), and historical `REPEATABLE READ` / `SERIALIZABLE`
+  // snapshots predating the latest committed DDL (compiling directly against
+  // `VisibleSnapshot(txn)` with zero shared-cache ping-pong).
   const bool cache_eligible =
       plan_cache != nullptr &&
       (stmt.kind == ast::StmtKind::SELECT ||
        stmt.kind == ast::StmtKind::INSERT ||
        stmt.kind == ast::StmtKind::UPDATE ||
        stmt.kind == ast::StmtKind::DELETE) &&
-      (txn == nullptr || !txn->HasMetaWrites());
+      (txn == nullptr ||
+       (!txn->HasMetaWrites() && !catalog->IsHistoricalSnapshot(txn)));
 
   if (!cache_eligible) {
     auto bound_res =

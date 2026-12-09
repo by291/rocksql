@@ -83,6 +83,7 @@ Database::~Database() {
   // BEFORE `engine_` or `spill_engine_` begins tearing down.
   if (catalog_ != nullptr) {
     (void)catalog_->FlushDirtyMutationCounters();
+    catalog_->SetOldestActiveReadTsCallback(nullptr);
     catalog_->SetTelemetryProvider(nullptr);
   }
   if (memory_pool_ != nullptr) {
@@ -403,6 +404,11 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   // incremental row deltas / leading-PK watermarks safely without counting
   // rolled-back transactions.
   Catalog* raw_catalog = catalog.get();
+  TxnManager* raw_txn_mgr = txn_manager.get();
+  catalog->SetOldestActiveReadTsCallback(
+      [raw_txn_mgr](uint64_t exclude_txn_id) -> uint64_t {
+        return raw_txn_mgr->OldestActiveReadTsExcluding(exclude_txn_id);
+      });
   txn_manager->SetPostCommitMutationCallback(
       [raw_catalog](
           const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
@@ -645,6 +651,12 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
 
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
   const uint64_t safe_gc_ts = txn_manager_->OldestActiveReadTs();
+
+  // Reclaim obsolete historical catalog snapshots once all older active
+  // readers have completed (lock-free no-op when idle history size == 1).
+  if (catalog_ != nullptr) {
+    catalog_->PruneSnapshotHistory(safe_gc_ts);
+  }
   // `acquire` load pairs with `release` increments in
   // `RocksEngine::NotifyDataRangeDeleted()` after DDL / deferred-drop
   // `DeleteRange` commits.

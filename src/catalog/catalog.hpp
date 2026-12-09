@@ -41,6 +41,7 @@
 namespace rocksql {
 
 class Catalog;
+struct CatalogSnapshot;
 class CatalogStore;
 class CatalogView;
 class DeferredDropQueue;
@@ -79,6 +80,13 @@ struct CatalogReadContext {
   // Non-owning view of the session/view `search_path` list; caller must keep
   // the backing storage alive for the duration of the lookup.
   std::span<const std::string> search_path = DefaultSearchPath();
+
+  // When true, read lookups resolve against the latest committed snapshot
+  // overlaid with `txn`'s uncommitted `0x03` RYOW writes (ignoring
+  // `txn->read_ts()`). Used strictly by pre-`BeginStatement()` `READ COMMITTED`
+  // MDL target collection and MDL-cache validation before `txn->read_ts_` is
+  // refreshed to the new statement timestamp.
+  bool use_latest_committed = false;
 };
 
 class Catalog final : public TxnCommitParticipant {
@@ -120,7 +128,8 @@ class Catalog final : public TxnCommitParticipant {
 
   // `TxnCommitParticipant` implementation invoked by `TxnManager::Commit()`.
   [[nodiscard]] Status ValidateStageAndCommitDdl(
-      uint64_t txn_id, uint64_t effective_commit_ts,
+      uint64_t txn_id, uint64_t base_read_ts, bool is_snapshot_isolated,
+      uint64_t effective_commit_ts,
       const std::vector<StagedMetaWrite>& meta_writes,
       const TxnDdlJournal& ddl_journal, StorageWriteBatch* batch,
       bool* has_surviving_ddl_writes_out,
@@ -158,6 +167,37 @@ class Catalog final : public TxnCommitParticipant {
 
   // Evicts any cached RYOW snapshot owned by an aborted DDL transaction.
   void OnTxnAborted(uint64_t txn_id) noexcept;
+
+  // Wires the callback returning the oldest active transaction `read_ts`
+  // (excluding an optional committing `txn_id`) used to prune obsolete front
+  // entries from `CatalogStore::committed_history_` on DDL commit.
+  void SetOldestActiveReadTsCallback(std::function<uint64_t(uint64_t)> cb);
+
+  // Reclaims obsolete historical snapshots from `committed_history_` whose
+  // successor already satisfies `commit_ts <= safe_gc_ts` (retaining at least
+  // the latest committed snapshot). Invoked from `Database::RunVacuumBody()`.
+  void PruneSnapshotHistory(uint64_t safe_gc_ts);
+
+  // Observability helpers for MVCC snapshot history and RYOW cache sizing.
+  [[nodiscard]] size_t SnapshotHistorySize() const noexcept;
+  [[nodiscard]] size_t RyowCacheSize() const noexcept;
+
+  // Lock-free check returning `true` iff `viewer_txn` reads a historical
+  // catalog snapshot predating the latest committed DDL (`read_ts <
+  // latest_ddl_commit_ts`).
+  [[nodiscard]] bool IsHistoricalSnapshot(
+      const Transaction* viewer_txn) const noexcept;
+
+  // Returns the latest committed `CatalogSnapshot` overlaid with `viewer_txn`'s
+  // uncommitted `0x03` RYOW writes (ignoring `viewer_txn->read_ts()`).
+  [[nodiscard]] std::shared_ptr<const CatalogSnapshot> LatestSnapshotWithRyow(
+      const Transaction* viewer_txn) const;
+
+  // Verifies that `table_id` has not undergone a schema change or `DROP` in
+  // `latest` strictly after `txn.read_ts()` for non-`READ_COMMITTED`
+  // transactions (`40001 SERIALIZATION_FAILURE` on conflict).
+  [[nodiscard]] Status CheckTableWriteCompatible(uint32_t table_id,
+                                                 const Transaction& txn) const;
 
   // --- Deferred Physical Drop Queue ----------------------------------------
 
@@ -428,10 +468,16 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] std::vector<uint32_t> GetTablesDueForAutoAnalyze(
       uint64_t threshold, double scale_factor) const;
 
-  [[nodiscard]] uint64_t ddl_epoch() const noexcept;
-  [[nodiscard]] uint64_t schema_ddl_epoch() const noexcept;
-  [[nodiscard]] uint64_t GetTableSchemaEpoch(uint32_t table_id) const noexcept;
-  [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept;
+  [[nodiscard]] uint64_t ddl_epoch(
+      const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t schema_ddl_epoch(
+      const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetTableSchemaEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetViewSchemaEpoch(
+      uint32_t view_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
   [[nodiscard]] uint64_t GetTableStatsVersion(uint32_t table_id) const noexcept;
 
   // --- Sequence Runtime & `_rowid` Allocation ------------------------------
@@ -458,6 +504,9 @@ class Catalog final : public TxnCommitParticipant {
 
  private:
   Catalog(RocksEngine* engine, bool sync_wal);
+
+  [[nodiscard]] std::shared_ptr<const CatalogSnapshot> SnapshotForContext(
+      CatalogReadContext ctx) const;
 
   std::unique_ptr<SequenceManager> seq_mgr_;
   std::unique_ptr<StatsManager> stats_mgr_;
@@ -488,33 +537,50 @@ class CatalogView {
   explicit CatalogView(
       const Catalog* catalog, Transaction* txn = nullptr,
       std::span<const std::string> search_path =
-          CatalogReadContext::DefaultSearchPath()) noexcept
-      : catalog_(catalog), txn_(txn), search_path_(search_path) {}
+          CatalogReadContext::DefaultSearchPath(),
+      bool use_latest_committed = false) noexcept
+      : catalog_(catalog),
+        txn_(txn),
+        search_path_(search_path),
+        use_latest_committed_(use_latest_committed) {}
 
   [[nodiscard]] const Catalog* catalog() const noexcept { return catalog_; }
   [[nodiscard]] Transaction* txn() const noexcept { return txn_; }
   [[nodiscard]] std::span<const std::string> search_path() const noexcept {
     return search_path_;
   }
+  [[nodiscard]] bool use_latest_committed() const noexcept {
+    return use_latest_committed_;
+  }
   [[nodiscard]] CatalogReadContext read_ctx() const noexcept {
-    return CatalogReadContext{txn_, search_path_};
+    return CatalogReadContext{txn_, search_path_, use_latest_committed_};
   }
   [[nodiscard]] explicit operator bool() const noexcept {
     return catalog_ != nullptr;
   }
 
-  // Returns a derived view sharing `catalog_` and `txn_` with an overridden
-  // `search_path` (e.g. view expansion using `view->created_search_path`; an
-  // empty span explicitly preserves PostgreSQL empty-path semantics).
+  // Returns a derived view sharing `catalog_`, `txn_`, and
+  // `use_latest_committed_` with an overridden `search_path` (e.g. view
+  // expansion using `view->created_search_path`; an empty span explicitly
+  // preserves PostgreSQL empty-path semantics).
   [[nodiscard]] CatalogView WithSearchPath(
       std::span<const std::string> override_path) const noexcept {
-    return CatalogView(catalog_, txn_, override_path);
+    return CatalogView(catalog_, txn_, override_path, use_latest_committed_);
   }
 
   // Returns a derived view sharing `catalog_` and `search_path_` with a
-  // different viewer transaction.
+  // different viewer transaction (clearing `use_latest_committed_` when
+  // switching to an explicit transaction snapshot or `nullptr`).
   [[nodiscard]] CatalogView WithTxn(Transaction* override_txn) const noexcept {
-    return CatalogView(catalog_, override_txn, search_path_);
+    return CatalogView(catalog_, override_txn, search_path_,
+                       /*use_latest_committed=*/false);
+  }
+
+  // Returns a derived view reading the latest committed catalog plus `txn_`'s
+  // uncommitted RYOW writes (ignoring `txn_->read_ts()`).
+  [[nodiscard]] CatalogView WithLatestCommitted() const noexcept {
+    return CatalogView(catalog_, txn_, search_path_,
+                       /*use_latest_committed=*/true);
   }
 
   // --- Forwarding Read Lookups (Zero-Overhead Delegation) ------------------
@@ -718,17 +784,22 @@ class CatalogView {
   }
 
   [[nodiscard]] uint64_t ddl_epoch() const noexcept {
-    return catalog_->ddl_epoch();
+    return catalog_->ddl_epoch(use_latest_committed_ ? nullptr : txn_);
   }
   [[nodiscard]] uint64_t schema_ddl_epoch() const noexcept {
-    return catalog_->schema_ddl_epoch();
+    return catalog_->schema_ddl_epoch(use_latest_committed_ ? nullptr : txn_);
   }
   [[nodiscard]] uint64_t GetTableSchemaEpoch(
       uint32_t table_id) const noexcept {
-    return catalog_->GetTableSchemaEpoch(table_id);
+    return catalog_->GetTableSchemaEpoch(
+        table_id, use_latest_committed_ ? nullptr : txn_);
   }
   [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept {
-    return catalog_->GetViewSchemaEpoch(view_id);
+    return catalog_->GetViewSchemaEpoch(
+        view_id, use_latest_committed_ ? nullptr : txn_);
+  }
+  [[nodiscard]] bool IsHistoricalSnapshot() const noexcept {
+    return !use_latest_committed_ && catalog_->IsHistoricalSnapshot(txn_);
   }
   [[nodiscard]] uint64_t GetTableStatsVersion(
       uint32_t table_id) const noexcept {
@@ -752,6 +823,7 @@ class CatalogView {
   Transaction* txn_ = nullptr;
   std::span<const std::string> search_path_ =
       CatalogReadContext::DefaultSearchPath();
+  bool use_latest_committed_ = false;
 };
 
 inline CatalogView Catalog::View(

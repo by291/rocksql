@@ -48,7 +48,9 @@ class TxnCommitParticipant {
   virtual ~TxnCommitParticipant() = default;
 
   // Validates `meta_writes` and `ddl_journal` against the committed
-  // `CatalogSnapshot`, suppresses ghost tombstones for IDs absent from the
+  // `CatalogSnapshot`, checks optimistic per-object concurrency against
+  // `base_read_ts` when `is_snapshot_isolated` is true (`REPEATABLE READ` /
+  // `SERIALIZABLE`), suppresses ghost tombstones for IDs absent from the
   // committed snapshot, checks cross-namespace `(schema, name)` uniqueness,
   // stamps `pending_*_commit_ts_stamp` fields to `effective_commit_ts`, stages
   // surviving `cf_meta` UDT puts/deletes and `cf_sys` writes (`gc_drop:*`,
@@ -59,7 +61,8 @@ class TxnCommitParticipant {
   // Sets `*has_surviving_ddl_writes_out` to `true` iff at least one durable
   // `cf_meta` write or `cf_sys` DDL side effect survived filtering.
   [[nodiscard]] virtual Status ValidateStageAndCommitDdl(
-      uint64_t txn_id, uint64_t effective_commit_ts,
+      uint64_t txn_id, uint64_t base_read_ts, bool is_snapshot_isolated,
+      uint64_t effective_commit_ts,
       const std::vector<StagedMetaWrite>& meta_writes,
       const TxnDdlJournal& ddl_journal, StorageWriteBatch* batch,
       bool* has_surviving_ddl_writes_out,

@@ -168,6 +168,51 @@ struct ActiveTxnRegistry {
     }
     return oldest;
   }
+
+  // Computes `OldestActiveReadTs` while ignoring a single transaction
+  // (`exclude_txn_id`, typically the DDL transaction currently finalizing its
+  // commit after `watermark_->Complete()`). Touches only the excluded
+  // transaction's single leaf shard mutex while scanning the remaining 63
+  // shards lock-free.
+  [[nodiscard]] uint64_t OldestActiveReadTsExcluding(
+      uint64_t exclude_txn_id, uint64_t current_visible_ts) const noexcept {
+    if (exclude_txn_id == 0) {
+      return OldestActiveReadTs(current_visible_ts);
+    }
+
+    uint64_t oldest = current_visible_ts;
+    const size_t excluded_idx = ShardIndex(exclude_txn_id);
+    for (size_t i = 0; i < kNumShards; ++i) {
+      if (i != excluded_idx) {
+        oldest = std::min(oldest,
+                          shards[i].min_read_ts.load(std::memory_order_seq_cst));
+        continue;
+      }
+
+      const Shard& s = shards[i];
+      std::lock_guard<std::mutex> lock(s.mu);
+      const auto ex_it = s.active_read_ts.find(exclude_txn_id);
+      if (ex_it == s.active_read_ts.end()) {
+        oldest = std::min(oldest, s.min_read_ts.load(std::memory_order_seq_cst));
+        continue;
+      }
+
+      const uint64_t ex_ts = ex_it->second;
+      if (s.read_ts_counts.empty()) {
+        continue;
+      }
+      const auto first_it = s.read_ts_counts.begin();
+      if (first_it->first != ex_ts || first_it->second > 1) {
+        oldest = std::min(oldest, first_it->first);
+      } else {
+        const auto next_it = std::next(first_it);
+        if (next_it != s.read_ts_counts.end()) {
+          oldest = std::min(oldest, next_it->first);
+        }
+      }
+    }
+    return oldest;
+  }
 };
 
 }  // namespace rocksql::detail

@@ -382,7 +382,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
        bound.kind == BoundStmtKind::INSERT ||
        bound.kind == BoundStmtKind::UPDATE ||
        bound.kind == BoundStmtKind::DELETE) &&
-      (active_txn_ == nullptr || !active_txn_->HasMetaWrites());
+      (active_txn_ == nullptr ||
+       (!active_txn_->HasMetaWrites() &&
+        !db_->catalog()->IsHistoricalSnapshot(active_txn_.get())));
   if (bind_cacheable && entry.plan_cache != nullptr) {
     PlanDependencySet bind_deps = PlanCacheManager::BuildPlanDependencySet(
         *entry.parsed_ast, bound_res.value().get(), parse_cat_view);

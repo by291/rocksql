@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/tuple_utils.hpp"
@@ -326,11 +327,28 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
       out.row_count_fn = nullptr;
       out.must_run_serial = true;
 
+      const Catalog* const eff_catalog =
+          (ctx.catalog != nullptr)
+              ? ctx.catalog
+              : ((ctx.exec_ctx != nullptr) ? ctx.exec_ctx->services.catalog
+                                           : nullptr);
+      if (eff_catalog != nullptr && ctx.txn != nullptr) {
+        for (const RowLockPlanTarget& target : lr.targets) {
+          if (target.table != nullptr) {
+            if (Status st = eff_catalog->CheckTableWriteCompatible(
+                    target.table->table_id, *ctx.txn);
+                !st.ok()) {
+              return st;
+            }
+          }
+        }
+      }
+
       out.ops.push_back(std::make_unique<PhysicalLockRows>(
           lr.targets, lr.single_base_table_epq, lr.epq_base_col_map,
           lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr,
           lr.single_row_streaming, ExtractSchemaTypes(lr.schema), ctx.txn,
-          ctx.exec_ctx, ctx.telemetry, &node));
+          ctx.exec_ctx, ctx.telemetry, &node, eff_catalog));
       out.op_plans.push_back(&node);
       return out;
     }

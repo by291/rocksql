@@ -275,7 +275,7 @@ PhysicalLockRows::PhysicalLockRows(
     std::unique_ptr<PhysicalExpr> epq_filter_predicate, bool single_row_streaming,
     std::vector<LogicalType> output_types, Transaction* txn,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* plan_node)
+    const PhysicalPlanNode* plan_node, const Catalog* catalog)
     : targets_(std::move(targets)),
       single_base_table_epq_(single_base_table_epq),
       epq_base_col_map_(std::move(epq_base_col_map)),
@@ -285,7 +285,8 @@ PhysicalLockRows::PhysicalLockRows(
       txn_(txn),
       exec_ctx_(exec_ctx),
       telemetry_(telemetry),
-      plan_node_(plan_node) {
+      plan_node_(plan_node),
+      catalog_(catalog) {
   if (single_base_table_epq_ && !targets_.empty() &&
       targets_[0].table != nullptr) {
     detail::BuildFullTableSchemaTypes(*targets_[0].table,
@@ -309,12 +310,23 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
         "PhysicalLockRows::Execute: input/output column count mismatch");
   }
 
+  const Catalog* const eff_catalog =
+      (catalog_ != nullptr)
+          ? catalog_
+          : ((exec_ctx_ != nullptr) ? exec_ctx_->services.catalog : nullptr);
   for (const RowLockPlanTarget& target : targets_) {
     if (target.table != nullptr) {
       if (Status st =
               Catalog::CheckTableSnapshotCompatible(*target.table, *txn_);
           !st.ok()) {
         return st;
+      }
+      if (eff_catalog != nullptr) {
+        if (Status st = eff_catalog->CheckTableWriteCompatible(
+                target.table->table_id, *txn_);
+            !st.ok()) {
+          return st;
+        }
       }
     }
   }
