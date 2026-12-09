@@ -5,10 +5,9 @@
 // =============================================================================
 //
 // Private to `src/execution/`. Centralizes the pure/fault-free, MVCC, SSI,
-// parallelism-preservation, and adaptive-join eligibility predicates shared by
-// `PipelineBuilder` when wiring AQE-1 (empty-build short-circuit), AQE-2
-// (adaptive INLJ -> HashJoin switch), and AQE-3 (adaptive HashJoin build/probe
-// swap).
+// and adaptive-join eligibility predicates shared by `PipelineBuilder` when
+// wiring AQE-1 (empty-build short-circuit) and AQE-2 (adaptive INLJ ->
+// HashJoin switch).
 // =============================================================================
 
 #include "execution/exec_context.hpp"
@@ -37,26 +36,6 @@ namespace rocksql::aqe_detail {
 // post-snapshot indexes).
 [[nodiscard]] bool IsSubtreeSafeForEmptyBuildSkip(
     const PhysicalPlanNode& node, const Transaction* txn) noexcept;
-
-// Returns true iff `node` is a materialized breaker chain whose materialization
-// must not be deferred/swapped across AQE-3 boundaries.
-[[nodiscard]] bool IsMaterializedBreakerChain(
-    const PhysicalPlanNode& node) noexcept;
-
-// Returns true iff `node` contains a child operator that forbids wrapping the
-// parent `HashJoin` in an `AdaptiveHashJoinSource`.
-[[nodiscard]] bool SubtreeHasForbiddenAdaptiveChild(
-    const PhysicalPlanNode& node) noexcept;
-
-// Returns true iff `node` is rooted at a parallelizable sequential scan.
-[[nodiscard]] bool IsParallelSeqScanSubtree(
-    const PhysicalPlanNode& node) noexcept;
-
-// Parallelism preservation gate (AQE-3): returns true when a multi-worker
-// query has a large parallelizable probe subtree so the native parallel
-// execution path should be preserved instead of wrapping in adaptive join.
-[[nodiscard]] bool ShouldPreserveParallelProbe(
-    const PhysicalHashJoinNode& hj, const ExecContext* exec_ctx) noexcept;
 
 // Returns true iff `inlj` + `inner_scan_node` can safely switch at the stage
 // boundary from `IndexNestedLoopProbeOp` to an in-place inner-build HashJoin.

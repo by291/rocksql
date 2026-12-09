@@ -6,8 +6,9 @@
 # end-to-end against live `rocksql-server` over PostgreSQL v3 wire protocol:
 #   1. `enable_aqe` and `enable_psp_cache` GUCs (`SHOW` / `SET` / `RESET` /
 #      transactional `SET LOCAL`).
-#   2. AQE-1 (`empty-build-skip`), AQE-2 (`inlj-to-hashjoin`), AQE-3
-#      (`build-probe-swap`), and AQE-4 (`dop-adjusted`) via `EXPLAIN ANALYZE`
+#   2. AQE-1 (`empty-build-skip`), AQE-2 (`inlj-to-hashjoin`), AQE-4
+#      (`dop-adjusted`), compile-time optimal build-side selection from online
+#      stats, and native parallel `HashJoin` preservation via `EXPLAIN ANALYZE`
 #      with exact result parity against `enable_aqe = off`.
 #   3. Live wire Extended Query PSP multi-variant caching (`prepare=True`) for
 #      skewed MCV equality (`IndexScan` vs `SeqScan`), paired `BETWEEN` ranges,
@@ -65,8 +66,7 @@ def test_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
             )
             cur.execute("ANALYZE e2e_stale")
             cur.execute("ANALYZE e2e_dim")
-            # Inflate `e2e_stale` to 750 rows without re-running ANALYZE
-            # (`750 > 150 * 4 = 600` triggers AQE-3 Build/Probe swap!).
+            # Inflate `e2e_stale` to 750 rows without re-running ANALYZE.
             cur.execute(
                 "INSERT INTO e2e_stale "
                 "SELECT g, (g % 180) + 1, g % 30 FROM generate_series(2, 750) AS g"
@@ -85,27 +85,61 @@ def test_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
             cur.execute(aqe1_sql)
             assert cur.fetchone() == (0,)
 
-            # AQE-3: build-probe-swap (reference `d.lbl` so constraint rewrites
-            # redundant LEFT JOIN elimination keeps the join!)
-            aqe3_sql = (
+            # Online stats compile-time build-side selection: `e2e_stale` grew
+            # from 1 to 750 rows without ANALYZE, so the optimizer picks the
+            # smaller `e2e_dim` (150 rows) as Build (`build_first=false`)
+            # directly at compile time without any serial swap wrapper.
+            hj_sql = (
                 "WITH b AS MATERIALIZED (SELECT id, k, v FROM e2e_stale) "
                 "SELECT COUNT(d.lbl), COUNT(b.id) FROM b LEFT JOIN e2e_dim d "
                 "ON b.k = d.k AND b.v > d.score"
             )
-            p3 = _explain(cur, aqe3_sql, analyze=True)
-            assert "aqe=[build-probe-swap]" in p3, p3
-            cur.execute(aqe3_sql)
-            aqe3_on = cur.fetchone()
+            p3 = _explain(cur, hj_sql, analyze=True)
+            assert "HashJoin" in p3, p3
+            assert "build_first=false" in p3, p3
+            assert "build-probe-swap" not in p3, p3
+            cur.execute(hj_sql)
+            hj_on = cur.fetchone()
             cur.execute("SET enable_aqe = off")
-            cur.execute(aqe3_sql)
-            aqe3_off = cur.fetchone()
+            cur.execute(hj_sql)
+            hj_off = cur.fetchone()
             cur.execute("SET enable_aqe = on")
-            assert aqe3_on == aqe3_off
+            assert hj_on == hj_off
 
-            # AQE-2: inlj-to-hashjoin
+            # Native parallel HashJoin preservation: large materialized-build
+            # HashJoin retains parallel execution (`workers=`, no serial AQE
+            # wrapper).
+            cur.execute(
+                "CREATE TABLE e2e_par_big (id INT PRIMARY KEY, k INT NOT NULL)"
+            )
+            cur.execute(
+                "INSERT INTO e2e_par_big "
+                "SELECT g, g % 500 FROM generate_series(1, 5000) AS g"
+            )
+            cur.execute("ANALYZE e2e_par_big")
+            cur.execute("SET max_parallel_workers_per_gather = 4")
+            par_hj_sql = (
+                "WITH b AS MATERIALIZED (SELECT id, k FROM e2e_par_big) "
+                "SELECT COUNT(*) FROM b JOIN e2e_par_big p ON b.id = p.id"
+            )
+            p_par = _explain(cur, par_hj_sql, analyze=True)
+            assert "HashJoin" in p_par, p_par
+            assert "workers=" in p_par, p_par
+            assert "build-probe-swap" not in p_par, p_par
+            cur.execute(par_hj_sql)
+            assert cur.fetchone() == (5000,)
+            cur.execute("RESET max_parallel_workers_per_gather")
+
+            # AQE-2: inlj-to-hashjoin — use opaque equality predicates that
+            # retain all 750 rows while causing the optimizer to underestimate
+            # the materialized CTE's row count, triggering runtime
+            # `inlj-to-hashjoin`.
             cur.execute("SET enable_inlj = on")
             aqe2_sql = (
-                "WITH o AS MATERIALIZED (SELECT id, k, v FROM e2e_stale) "
+                "WITH o AS MATERIALIZED ("
+                "  SELECT id, k, v FROM e2e_stale "
+                "  WHERE (v - v) = 0 AND (k - k) = 0 AND (id - id) = 0"
+                ") "
                 "SELECT COUNT(d.lbl), COUNT(o.id) FROM o LEFT JOIN e2e_dim d "
                 "ON o.k = d.k AND d.score < o.v"
             )

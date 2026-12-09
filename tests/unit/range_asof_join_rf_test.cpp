@@ -790,7 +790,7 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
 
 // -----------------------------------------------------------------------------
 // Task 4: Transitive Runtime Filter Pushdown Across Joins, Aggregates, Windows,
-// Breakers + Automatic SQL Composite RF & AQE-3 DAG Ordering Guard
+// Breakers + Automatic SQL Composite RF & Materialized-Build DAG Ordering Guard
 // -----------------------------------------------------------------------------
 
 TEST(RangeAsOfJoinRfTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql) {
@@ -918,8 +918,8 @@ TEST(RangeAsOfJoinRfTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompo
     EXPECT_EQ(rows[1][0].GetInt4(), 2002);
   }
 
-  // 5. AQE-3 DAG ordering guard: materialized CTE build side producing a
-  //    transitive RF under `enable_aqe = on` and `DOP = 4`.
+  // 5. Materialized-build DAG ordering guard: materialized CTE build side
+  //    producing a transitive RF under `enable_aqe = on` and `DOP = 4`.
   {
     ASSERT_TRUE(sess->Execute("SET enable_aqe = on").ok());
     ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());
@@ -1270,8 +1270,8 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
     EXPECT_EQ(nested_rows[1][1].GetInt8(), 0);
   }
 
-  // 4. Important #2: AQE-3 materialized-build `HashJoin` with a lazily-lowered
-  //    probe subtree reading a `CTE_SCAN` under `enable_aqe = on` and `DOP = 4`.
+  // 4. Materialized-build `HashJoin` with a probe subtree reading a `CTE_SCAN`
+  //    under `enable_aqe = on` and `DOP = 4`.
   {
     ASSERT_TRUE(sess->Execute("SET enable_aqe = on").ok());
     ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());

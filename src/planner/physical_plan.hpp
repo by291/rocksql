@@ -41,8 +41,7 @@ enum class AqeActionFlags : uint8_t {
   NONE = 0,
   EMPTY_BUILD_SKIP = 1u << 0,
   INLJ_TO_HASHJOIN = 1u << 1,
-  BUILD_PROBE_SWAP = 1u << 2,
-  DOP_ADJUSTED = 1u << 3,
+  DOP_ADJUSTED = 1u << 2,
 };
 
 struct OperatorTelemetry {

@@ -2466,9 +2466,9 @@ TEST(RadixDagGatherParallelTest, AdaptiveHashJoinParallelPartitionedBuildDoesNot
 
   // Materialized CTE (`5000` rows >= 4096 Radix HashJoin threshold) joined
   // `INNER` with `small_probe` (`2000` rows < `min_parallel_rows = 4096`)
-  // triggers `AdaptiveHashJoinSource` (`aqe3_eligible == true`, `!do_swap`)
-  // whose parallel build populates `in_mem_partitions` while leaving legacy
-  // `build_ht` empty. Must NOT falsely trigger `empty-build-skip`!
+  // uses a parallel partitioned build populating `in_mem_partitions` while
+  // leaving legacy `build_ht` empty. Must NOT falsely trigger
+  // `empty-build-skip`!
   run_sql("SET enable_aqe = on");
   run_sql("SET enable_mergejoin = off");
   run_sql("SET enable_nestloop = off");

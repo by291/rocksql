@@ -3,9 +3,11 @@
 // =============================================================================
 //
 // End-to-end integration tests for Stage-Boundary AQE and PSP caching:
-//   1. All four stage-boundary AQE mechanisms (`empty-build-skip`,
-//      `inlj-to-hashjoin`, `build-probe-swap`, `dop-adjusted`) with full
-//      result parity against `enable_aqe = off` and zero `RootMemoryPool` leaks.
+//   1. Active stage-boundary AQE mechanisms (`empty-build-skip`,
+//      `inlj-to-hashjoin`, `dop-adjusted`), compile-time optimal build-side
+//      selection from online stats, and native parallel `HashJoin`
+//      preservation with full result parity against `enable_aqe = off` and
+//      zero `RootMemoryPool` leaks.
 //   2. Multi-variant Parameter-Sensitive Plan Cache (PSP) across skewed MCV
 //      equality, paired range `BETWEEN`, multi-table joins, streaming portals
 //      (`max_rows`), and `ANALYZE` / DDL / GUC invalidation.
@@ -117,12 +119,56 @@ TEST(AqePspIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
   ExecOk(sess, "ANALYZE int_dim");
   ExecOk(sess, "ANALYZE int_cte_data");
 
-  // Inflate `int_stale` to 800 rows without re-analyzing, and clear the online
-  // mutation delta to simulate stale post-crash statistics so runtime AQE
-  // fallback paths are exercised deterministically.
+  // Inflate `int_stale` to 800 rows without re-analyzing.
   ExecOk(sess,
          "INSERT INTO int_stale "
          "SELECT g, (g % 150) + 1, g % 30 FROM generate_series(3, 800) AS g");
+
+  // Online incremental stats immediately select the smaller `int_dim` (120
+  // rows) as the `HashJoin` build side (`build_first=false`) at compile time
+  // without requiring `ANALYZE` or a serial runtime swap wrapper.
+  ExecOk(sess, "SET enable_runtime_filter = off");
+  ExecOk(sess, "SET enable_inlj = off");
+  ExecOk(sess, "SET enable_mergejoin = off");
+  {
+    const std::string full_sql =
+        "WITH b AS MATERIALIZED (SELECT id, k, v FROM int_stale) "
+        "SELECT b.id, d.label FROM b FULL JOIN int_dim d "
+        "ON b.k = d.k AND b.v >= d.score";
+    const std::string plan = ExplainText(sess, full_sql, /*analyze=*/true);
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("build_first=false"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("build-probe-swap"), std::string::npos) << plan;
+
+    ExecOk(sess, "SET enable_aqe = on");
+    const auto rows_on = NormalizeRows(ExecQuery(sess, full_sql).rows);
+    ExecOk(sess, "SET enable_aqe = off");
+    const auto rows_off = NormalizeRows(ExecQuery(sess, full_sql).rows);
+    ExecOk(sess, "SET enable_aqe = on");
+    EXPECT_EQ(rows_on, rows_off);
+  }
+
+  // Large materialized-build `HashJoin` preserves native parallel execution
+  // (`workers=` present, no serial adaptive wrapper).
+  {
+    ExecOk(sess, "SET max_parallel_workers_per_gather = 4");
+    const std::string par_hj_sql =
+        "WITH c AS MATERIALIZED (SELECT id, v FROM int_cte_data) "
+        "SELECT COUNT(*) FROM c JOIN int_cte_data d ON c.id = d.id";
+    const std::string par_plan =
+        ExplainText(sess, par_hj_sql, /*analyze=*/true);
+    EXPECT_NE(par_plan.find("HashJoin"), std::string::npos) << par_plan;
+    EXPECT_NE(par_plan.find("workers="), std::string::npos) << par_plan;
+    EXPECT_EQ(par_plan.find("build-probe-swap"), std::string::npos) << par_plan;
+
+    auto qr = ExecQuery(sess, par_hj_sql);
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt8(), 5000);
+  }
+
+  // Clear online mutation delta on `int_stale` to simulate stale post-crash
+  // statistics so runtime AQE-2 (`inlj-to-hashjoin`) fallback is exercised
+  // deterministically.
   db->catalog()->ResetTableMutations(
       db->catalog()->GetTable("public", "int_stale").value()->table_id);
 
@@ -142,20 +188,10 @@ TEST(AqePspIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
   };
 
   // AQE-1: Empty build stage short-circuit.
-  ExecOk(sess, "SET enable_runtime_filter = off");
-  ExecOk(sess, "SET enable_inlj = off");
-  ExecOk(sess, "SET enable_mergejoin = off");
   check_parity("AQE-1 empty-build-skip",
                "SELECT COUNT(*) FROM int_stale s JOIN int_dim d ON s.k = d.k "
                "WHERE s.v = -999",
                "aqe=[empty-build-skip]");
-
-  // AQE-3: Adaptive HashJoin Build/Probe swap (FULL OUTER + residual).
-  check_parity("AQE-3 build-probe-swap",
-               "WITH b AS MATERIALIZED (SELECT id, k, v FROM int_stale) "
-               "SELECT b.id, d.label FROM b FULL JOIN int_dim d "
-               "ON b.k = d.k AND b.v >= d.score",
-               "aqe=[build-probe-swap]");
 
   // AQE-2: Adaptive INLJ -> HashJoin fallback (LEFT JOIN + pruned key).
   ExecOk(sess, "SET enable_inlj = on");

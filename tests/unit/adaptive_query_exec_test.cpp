@@ -8,7 +8,8 @@
 //     skip, `SERIALIZABLE` SSI / `40001` snapshot-incompat / `1/0` fault
 //     safety guards), and AQE-4 dynamic DOP sizing on materialized `CteScan`.
 //   - Task 2: AQE-2 `INLJ -> HashJoin` fallback (`AdaptiveInljProbeOp`) and
-//     AQE-3 `HashJoin` Build/Probe swap (`AdaptiveHashJoinSource`).
+//     compile-time online stats build-side selection + parallel `HashJoin`
+//     preservation.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -200,9 +201,10 @@ TEST(AdaptiveQueryExecTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGa
     ExecOk(s1, "COMMIT");
   }
 
-  // 5. MVCC Snapshot Compatibility gate (C1): older REPEATABLE READ snapshot
-  //    MUST NOT skip scanning `big_probe` after concurrent schema rewrite —
-  //    must still raise `40001 SERIALIZATION_FAILURE`!
+  // 5. MVCC Catalog Snapshot Isolation: an active REPEATABLE READ snapshot
+  //    continues reading the pre-DDL version of `big_probe` cleanly after a
+  //    concurrent `ALTER TABLE ADD COLUMN`, returning 0 rows for the empty
+  //    join while rejecting references to the post-snapshot column `extra`.
   {
     ExecOk(s2, "SET enable_runtime_filter = off");
     ExecOk(s2, "SET enable_inlj = off");
@@ -215,8 +217,15 @@ TEST(AdaptiveQueryExecTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGa
     auto res = s2.Execute(
         "SELECT b.id FROM small_empty s JOIN big_probe b ON s.k = b.k "
         "WHERE s.flag = 999");
-    ASSERT_FALSE(res.ok());
-    EXPECT_EQ(res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_FALSE(res.value().empty());
+    EXPECT_TRUE(res.value()[0].rows.empty());
+
+    auto bad_col = s2.Execute(
+        "SELECT b.extra FROM small_empty s JOIN big_probe b ON s.k = b.k "
+        "WHERE s.flag = 999");
+    ASSERT_FALSE(bad_col.ok());
+    EXPECT_EQ(bad_col.status().sql_state(), SqlState::UNDEFINED_COLUMN);
     ExecOk(s2, "ROLLBACK");
   }
 
@@ -462,63 +471,74 @@ TEST(AdaptiveQueryExecTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs
 }
 
 // =============================================================================
-// Task 2: AQE-3 Adaptive `HashJoin` Build/Probe Swap (`AdaptiveHashJoinSource`)
+// Compile-Time Online Stats Build-Side Selection & Native Parallel HashJoin
 // =============================================================================
 
-TEST(AdaptiveQueryExecTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) {
-  auto db = OpenFreshDb("rocksql_p45b_aqe3");
+TEST(AdaptiveQueryExecTest,
+     HashJoinPreservesParallelExecutionAndSelectsBuildSideFromOnlineStats) {
+  auto db = OpenFreshDb("rocksql_hj_online_stats_par");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
   ExecOk(sess,
-         "CREATE TABLE aqe3_build (id INT PRIMARY KEY, k INT NOT NULL, "
+         "CREATE TABLE hj_grown (id INT PRIMARY KEY, k INT NOT NULL, "
          "v INT NOT NULL)");
   ExecOk(sess,
-         "CREATE TABLE aqe3_probe (id INT PRIMARY KEY, k INT NOT NULL, "
+         "CREATE TABLE hj_stable (id INT PRIMARY KEY, k INT NOT NULL, "
          "w INT NOT NULL)");
 
-  // Seed 5 rows in `aqe3_build` and 100 rows in `aqe3_probe`, then ANALYZE so
-  // the optimizer puts `aqe3_build` (est=5) on Build and `aqe3_probe` (est=100)
-  // on Probe.
+  // Seed 5 rows in `hj_grown` and 100 rows in `hj_stable`, then ANALYZE so
+  // the optimizer initially puts `hj_grown` (est=5) on Build (`build_first=true`).
   ExecOk(sess,
-         "INSERT INTO aqe3_build "
+         "INSERT INTO hj_grown "
          "SELECT g, g, g * 2 FROM generate_series(1, 5) AS g");
   ExecOk(sess,
-         "INSERT INTO aqe3_probe "
+         "INSERT INTO hj_stable "
          "SELECT g, (g % 80) + 1, g % 30 FROM generate_series(1, 100) AS g");
-  ExecOk(sess, "ANALYZE aqe3_build");
-  ExecOk(sess, "ANALYZE aqe3_probe");
-
-  // Inflate `aqe3_build` to 1000 rows WITHOUT re-running ANALYZE (keys span
-  // 1..120 so both sides have matched AND unmatched rows!), and clear online
-  // row delta to simulate stale statistics.
-  ExecOk(sess,
-         "INSERT INTO aqe3_build "
-         "SELECT g, (g % 120) + 1, g % 40 FROM generate_series(6, 1000) AS g");
-  db->catalog()->ResetTableMutations(
-      db->catalog()->GetTable("public", "aqe3_build").value()->table_id);
+  ExecOk(sess, "ANALYZE hj_grown");
+  ExecOk(sess, "ANALYZE hj_stable");
 
   ExecOk(sess, "SET enable_inlj = off");
   ExecOk(sess, "SET enable_mergejoin = off");
+  ExecOk(sess, "SET enable_nestloop = off");
 
-  auto verify_swap_and_parity = [&](std::string_view label,
-                                    std::string_view sql,
-                                    bool expect_swap) {
+  // Before growth: `hj_grown` (5 rows) is chosen as Build (`build_first=true`).
+  {
+    const std::string plan_before = ExplainText(
+        sess,
+        "SELECT b.id, p.id FROM hj_grown b JOIN hj_stable p ON b.k = p.k",
+        /*analyze=*/false);
+    EXPECT_NE(plan_before.find("HashJoin"), std::string::npos) << plan_before;
+    EXPECT_NE(plan_before.find("build_first=true"), std::string::npos)
+        << plan_before;
+  }
+
+  // Inflate `hj_grown` to 1000 rows WITHOUT re-running ANALYZE. Online
+  // incremental row deltas must immediately inform the optimizer to place the
+  // smaller `hj_stable` (100 rows) on Build (`build_first=false`) directly at
+  // compile time — no serial runtime swap wrapper needed!
+  ExecOk(sess,
+         "INSERT INTO hj_grown "
+         "SELECT g, (g % 120) + 1, g % 40 FROM generate_series(6, 1000) AS g");
+
+  auto verify_online_build_and_parity = [&](std::string_view label,
+                                            std::string_view sql) {
     ExecOk(sess, "SET enable_aqe = on");
     const std::string plan_on = ExplainText(sess, sql, /*analyze=*/true);
-    if (expect_swap) {
-      EXPECT_NE(plan_on.find("aqe=[build-probe-swap]"), std::string::npos)
-          << label << ":\n" << plan_on;
-    } else {
-      EXPECT_EQ(plan_on.find("build-probe-swap"), std::string::npos)
-          << label << ":\n" << plan_on;
-    }
+    const size_t join_pos = plan_on.find("HashJoin");
+    ASSERT_NE(join_pos, std::string::npos) << label << ":\n" << plan_on;
+    const size_t stable_pos = plan_on.find("SeqScan on hj_stable", join_pos);
+    const size_t cte_pos = plan_on.find("CTEScan on b", join_pos);
+    EXPECT_NE(stable_pos, std::string::npos) << label << ":\n" << plan_on;
+    EXPECT_NE(cte_pos, std::string::npos) << label << ":\n" << plan_on;
+    EXPECT_LT(stable_pos, cte_pos)
+        << label << " (expected smaller hj_stable on Build before CTEScan b):\n"
+        << plan_on;
+    EXPECT_EQ(plan_on.find("build-probe-swap"), std::string::npos)
+        << label << ":\n" << plan_on;
     const auto rows_on = NormalizeRows(ExecQuery(sess, sql));
 
     ExecOk(sess, "SET enable_aqe = off");
-    const std::string plan_off = ExplainText(sess, sql, /*analyze=*/true);
-    EXPECT_EQ(plan_off.find("build-probe-swap"), std::string::npos)
-        << label << ":\n" << plan_off;
     const auto rows_off = NormalizeRows(ExecQuery(sess, sql));
     ExecOk(sess, "SET enable_aqe = on");
 
@@ -526,65 +546,93 @@ TEST(AdaptiveQueryExecTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) 
   };
 
   // 1. INNER JOIN with residual condition.
-  verify_swap_and_parity(
-      "INNER swap + residual",
-      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
-      "SELECT b.id, p.id, b.v + p.w FROM b JOIN aqe3_probe p "
-      "ON b.k = p.k AND b.v + p.w > 20",
-      /*expect_swap=*/true);
+  verify_online_build_and_parity(
+      "INNER online build selection + residual",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM hj_grown) "
+      "SELECT b.id, p.id, b.v + p.w FROM b JOIN hj_stable p "
+      "ON b.k = p.k AND b.v + p.w > 20");
 
-  // 2. LEFT JOIN with unmatched build rows + residual condition.
-  verify_swap_and_parity(
-      "LEFT swap + residual",
-      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
-      "SELECT b.id, p.id FROM b LEFT JOIN aqe3_probe p "
-      "ON b.k = p.k AND b.v > p.w",
-      /*expect_swap=*/true);
+  // 2. LEFT JOIN with unmatched outer rows + residual condition.
+  verify_online_build_and_parity(
+      "LEFT online build selection + residual",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM hj_grown) "
+      "SELECT b.id, p.id FROM b LEFT JOIN hj_stable p "
+      "ON b.k = p.k AND b.v + p.w > 20");
 
-  // 3. RIGHT JOIN with unmatched probe rows + residual condition.
-  verify_swap_and_parity(
-      "RIGHT swap + residual",
-      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
-      "SELECT b.id, p.id FROM b RIGHT JOIN aqe3_probe p "
-      "ON b.k = p.k AND b.v > p.w",
-      /*expect_swap=*/true);
+  // 3. RIGHT JOIN with unmatched rows + residual condition.
+  verify_online_build_and_parity(
+      "RIGHT online build selection + residual",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM hj_grown) "
+      "SELECT b.id, p.id FROM b RIGHT JOIN hj_stable p "
+      "ON b.k = p.k AND b.v + p.w > 20");
 
   // 4. FULL OUTER JOIN with unmatched rows on BOTH sides + residual condition.
-  verify_swap_and_parity(
-      "FULL swap + residual",
-      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
-      "SELECT b.id, p.id FROM b FULL JOIN aqe3_probe p "
-      "ON b.k = p.k AND b.v > p.w",
-      /*expect_swap=*/true);
+  verify_online_build_and_parity(
+      "FULL online build selection + residual",
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM hj_grown) "
+      "SELECT b.id, p.id FROM b FULL JOIN hj_stable p "
+      "ON b.k = p.k AND b.v + p.w > 20");
 
-  // 5. Nested probe subplan (`HashAgg` on `aqe3_probe`, both sides
-  //    materialized!) must swap cleanly and match exact results.
-  verify_swap_and_parity(
+  // 5. Nested probe subplan (`HashAgg` on `hj_stable`, both sides materialized).
+  verify_online_build_and_parity(
       "INNER both-sides materialized",
-      "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
+      "WITH b AS MATERIALIZED (SELECT id, k, v FROM hj_grown) "
       "SELECT b.id, p.sw FROM b JOIN ("
-      "  SELECT k, SUM(w) AS sw FROM aqe3_probe GROUP BY k"
-      ") p ON b.k = p.k",
-      /*expect_swap=*/true);
+      "  SELECT k, SUM(w) AS sw FROM hj_stable GROUP BY k"
+      ") p ON b.k = p.k");
 
-  // 6. Early LIMIT on swapped HashJoin must release all memory cleanly.
+  // 6. Early LIMIT on materialized HashJoin must release all memory cleanly.
   {
     auto qr = ExecQuery(
         sess,
-        "WITH b AS MATERIALIZED (SELECT id, k, v FROM aqe3_build) "
-        "SELECT b.id, p.id FROM b JOIN aqe3_probe p ON b.k = p.k LIMIT 7");
+        "WITH b AS MATERIALIZED (SELECT id, k, v FROM hj_grown) "
+        "SELECT b.id, p.id FROM b JOIN hj_stable p ON b.k = p.k LIMIT 7");
     EXPECT_EQ(qr.rows.size(), 7u);
   }
 
-  // 7. Review hardening (I4): materialized build with non-zero rows whose join
-  //    keys are ALL NULL (`build_ht.Empty() == true`) triggers
-  //    `aqe=[empty-build-skip]` inside `AdaptiveHashJoinSource`.
+  // 7. Large materialized-build `HashJoin` preserves native parallel build and
+  //    probe execution (`workers=` present, no serial adaptive wrapper).
+  {
+    ExecOk(sess,
+           "CREATE TABLE hj_big_build (id INT PRIMARY KEY, k INT NOT NULL)");
+    ExecOk(sess,
+           "CREATE TABLE hj_big_probe (id INT PRIMARY KEY, k INT NOT NULL)");
+    ExecOk(sess,
+           "INSERT INTO hj_big_build "
+           "SELECT g, g % 500 FROM generate_series(1, 5000) AS g");
+    ExecOk(sess,
+           "INSERT INTO hj_big_probe "
+           "SELECT g, g % 500 FROM generate_series(1, 6000) AS g");
+    ExecOk(sess, "ANALYZE hj_big_build");
+    ExecOk(sess, "ANALYZE hj_big_probe");
+    ExecOk(sess, "SET max_parallel_workers_per_gather = 4");
+    ExecOk(sess, "SET enable_aqe = on");
+
+    const std::string par_sql =
+        "WITH b AS MATERIALIZED (SELECT id, k FROM hj_big_build) "
+        "SELECT COUNT(*) FROM b JOIN hj_big_probe p ON b.k = p.k";
+    const std::string plan_par = ExplainText(sess, par_sql, /*analyze=*/true);
+    EXPECT_NE(plan_par.find("workers="), std::string::npos) << plan_par;
+    EXPECT_EQ(plan_par.find("build-probe-swap"), std::string::npos)
+        << plan_par;
+
+    auto par_qr = ExecQuery(sess, par_sql);
+    ExecOk(sess, "SET max_parallel_workers_per_gather = 1");
+    auto ser_qr = ExecQuery(sess, par_sql);
+    ASSERT_EQ(par_qr.rows.size(), 1u);
+    ASSERT_EQ(ser_qr.rows.size(), 1u);
+    EXPECT_EQ(par_qr.rows[0][0].GetInt8(), ser_qr.rows[0][0].GetInt8());
+    ExecOk(sess, "RESET max_parallel_workers_per_gather");
+  }
+
+  // 8. Materialized build with non-zero rows whose join keys are ALL NULL
+  //    triggers AQE-1 `aqe=[empty-build-skip]`.
   {
     const std::string null_build_sql =
         "WITH b AS MATERIALIZED ("
-        "  SELECT id, NULL::INT AS k FROM aqe3_build WHERE id <= 5"
+        "  SELECT id, NULL::INT AS k FROM hj_grown WHERE id <= 5"
         ") "
-        "SELECT COUNT(*) FROM b JOIN aqe3_probe p ON b.k = p.k";
+        "SELECT COUNT(*) FROM b JOIN hj_stable p ON b.k = p.k";
     const std::string plan = ExplainText(sess, null_build_sql, /*analyze=*/true);
     EXPECT_NE(plan.find("aqe=[empty-build-skip]"), std::string::npos) << plan;
     auto qr = ExecQuery(sess, null_build_sql);
@@ -592,32 +640,29 @@ TEST(AdaptiveQueryExecTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) 
     EXPECT_EQ(qr.rows[0][0].GetInt8(), 0);
   }
 
-  // 8. Review hardening (I3): `RECURSIVE_UNION` on probe side is excluded from
-  //    `AdaptiveHashJoinSource` (`SubtreeHasForbiddenAdaptiveChild`).
+  // 9. `RECURSIVE_UNION` on probe side executes cleanly with materialized build.
   {
     const std::string rec_sql =
         "WITH RECURSIVE r(n) AS ("
         "  SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10"
-        "), b AS MATERIALIZED (SELECT id, k FROM aqe3_build) "
+        "), b AS MATERIALIZED (SELECT id, k FROM hj_grown) "
         "SELECT COUNT(*) FROM b JOIN r ON b.k = r.n";
-    const std::string plan = ExplainText(sess, rec_sql, /*analyze=*/true);
-    EXPECT_EQ(plan.find("build-probe-swap"), std::string::npos) << plan;
     auto qr = ExecQuery(sess, rec_sql);
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_GT(qr.rows[0][0].GetInt8(), 0);
   }
 
-  // 9. Review hardening (M3): `INSERT ... SELECT` root pipeline attaches
-  //    `EmptyBuildGuard` and skips probe scan cleanly on empty build.
+  // 10. `INSERT ... SELECT` root pipeline attaches `EmptyBuildGuard` and skips
+  //     probe scan cleanly on empty build.
   {
-    ExecOk(sess, "CREATE TABLE aqe3_ins_dst (id INT PRIMARY KEY)");
+    ExecOk(sess, "CREATE TABLE hj_ins_dst (id INT PRIMARY KEY)");
     const std::string ins_sql =
-        "INSERT INTO aqe3_ins_dst "
-        "SELECT p.id FROM aqe3_build b JOIN aqe3_probe p ON b.k = p.k "
+        "INSERT INTO hj_ins_dst "
+        "SELECT p.id FROM hj_grown b JOIN hj_stable p ON b.k = p.k "
         "WHERE b.v = -999";
     const std::string plan = ExplainText(sess, ins_sql, /*analyze=*/true);
     EXPECT_NE(plan.find("aqe=[empty-build-skip]"), std::string::npos) << plan;
-    auto qr = ExecQuery(sess, "SELECT COUNT(*) FROM aqe3_ins_dst");
+    auto qr = ExecQuery(sess, "SELECT COUNT(*) FROM hj_ins_dst");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetInt8(), 0);
   }

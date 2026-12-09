@@ -1660,10 +1660,6 @@ void AppendPlanLines(
         actions.emplace_back("inlj-to-hashjoin");
       }
       if ((tel->aqe_flags &
-           static_cast<uint8_t>(AqeActionFlags::BUILD_PROBE_SWAP)) != 0) {
-        actions.emplace_back("build-probe-swap");
-      }
-      if ((tel->aqe_flags &
            static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED)) != 0) {
         actions.emplace_back("dop-adjusted");
       }

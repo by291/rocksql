@@ -84,7 +84,7 @@ struct LoweredChain {
   // Optional materialized-row-count callback exposed by breaker sources
   // (`HASH_AGG`, `SORT`, `TOP_N`, `PARTITIONED_TOP_N`, `DISTINCT`, `UNION`,
   // `SET_OP`, `CTE_SCAN`) and preserved across pass-through `PROJECTION` /
-  // `CTE_ANCHOR` for stage-boundary AQE-2/AQE-3 decisions.
+  // `CTE_ANCHOR` for stage-boundary AQE-2/AQE-4 decisions.
   RowCountCallback row_count_fn;
 };
 
@@ -93,9 +93,6 @@ void AddUniqueDep(std::vector<size_t>* deps, size_t stage_idx);
 void MergeUniqueDeps(std::vector<size_t>* dst, const std::vector<size_t>& src);
 void AddRfProbeDeps(const std::vector<RuntimeFilterProbeSpec>& rf_probes,
                     const DagBuildContext* dag, std::vector<size_t>* out_deps);
-void CollectSubtreeLazyDeps(const PhysicalPlanNode& root,
-                            const DagBuildContext* dag,
-                            std::vector<size_t>* out_deps);
 
 // Shared orchestration helpers (defined in `pipeline_builder.cpp`):
 [[nodiscard]] Result<LoweredChain> BuildPipelineChain(

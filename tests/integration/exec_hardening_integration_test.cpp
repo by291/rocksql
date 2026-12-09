@@ -5,8 +5,8 @@
 // End-to-end embedded SQL integration tests for executor hardening & spill telemetry:
 //   1. Streaming `LEFT JOIN` and `FULL JOIN` parity across sequential, parallel
 //      (`max_parallel_workers_per_gather = 4`), streaming portal
-//      (`ExecutePortal` with `max_rows` pagination & early close), AQE-3
-//      build/probe swap, and spilled Grace-Hash paths under tight `work_mem`,
+//      (`ExecutePortal` with `max_rows` pagination & early close), online
+//      stats build-side selection, and spilled Grace-Hash paths under tight `work_mem`,
 //      verifying zero `RootMemoryPool` leaks after every query.
 //   2. Chained `LEFT JOIN` (`a LEFT JOIN (b LEFT JOIN c)` and
 //      `a LEFT JOIN (b INNER JOIN empty_c)`), parallel all-NULL-build `LEFT
@@ -141,7 +141,7 @@ double ExtractFirstSpillBytes(const std::string& explain) {
 }
 
 // =============================================================================
-// 1. Streaming `LEFT` / `FULL` HashJoin: Parity, Parallel, Portal, AQE-3 & Spill
+// 1. Streaming `LEFT` / `FULL` HashJoin: Parity, Parallel, Portal & Spill
 // =============================================================================
 
 TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAndSpill) {
@@ -254,33 +254,34 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
   ASSERT_TRUE(sess.ClosePortal("p_left_early").ok());
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
-  // 1e. AQE-3 build/probe swap on stale-stats `LEFT JOIN`: inflate small build
-  //     table past 4x probe table without re-analyzing, verify exact parity!
-  ExecOk(sess, "CREATE TABLE aqe3_small (id INT PRIMARY KEY, k INT)");
-  ExecOk(sess, "CREATE TABLE aqe3_probe (id INT PRIMARY KEY, k INT)");
-  ExecOk(sess, "INSERT INTO aqe3_small VALUES (1, 1), (2, 2)");
+  // 1e. Online stats build-side selection on grown `LEFT JOIN` table: inflate
+  //     the initially smaller table without re-analyzing and verify compile-
+  //     time build flip + exact parity!
+  ExecOk(sess, "CREATE TABLE hj_left_grown (id INT PRIMARY KEY, k INT)");
+  ExecOk(sess, "CREATE TABLE hj_left_probe (id INT PRIMARY KEY, k INT)");
+  ExecOk(sess, "INSERT INTO hj_left_grown VALUES (1, 1), (2, 2)");
   ExecOk(sess,
-         "INSERT INTO aqe3_probe "
+         "INSERT INTO hj_left_probe "
          "SELECT g, g % 40 FROM generate_series(1, 100) AS g");
-  ExecOk(sess, "ANALYZE aqe3_small");
-  ExecOk(sess, "ANALYZE aqe3_probe");
+  ExecOk(sess, "ANALYZE hj_left_grown");
+  ExecOk(sess, "ANALYZE hj_left_probe");
   ExecOk(sess,
-         "INSERT INTO aqe3_small "
+         "INSERT INTO hj_left_grown "
          "SELECT g, g % 60 FROM generate_series(3, 600) AS g");
-  db->catalog()->ResetTableMutations(
-      db->catalog()->GetTable("public", "aqe3_small").value()->table_id);
 
-  const std::string aqe3_sql =
-      "WITH s AS MATERIALIZED (SELECT id, k FROM aqe3_small) "
-      "SELECT s.id, p.id FROM s LEFT JOIN aqe3_probe p ON s.k = p.k";
+  const std::string grown_sql =
+      "WITH s AS MATERIALIZED (SELECT id, k FROM hj_left_grown) "
+      "SELECT s.id, p.id FROM s LEFT JOIN hj_left_probe p ON s.k = p.k";
   ExecOk(sess, "SET enable_runtime_filter = off");
   ExecOk(sess, "SET enable_aqe = off");
-  const auto aqe3_off = NormalizeRows(ExecQuery(sess, aqe3_sql).rows);
+  const auto grown_off = NormalizeRows(ExecQuery(sess, grown_sql).rows);
   ExecOk(sess, "SET enable_aqe = on");
-  const std::string aqe3_explain = ExplainAnalyzeText(sess, aqe3_sql);
-  EXPECT_NE(aqe3_explain.find("build-probe-swap"), std::string::npos)
-      << aqe3_explain;
-  EXPECT_EQ(NormalizeRows(ExecQuery(sess, aqe3_sql).rows), aqe3_off);
+  const std::string grown_explain = ExplainAnalyzeText(sess, grown_sql);
+  EXPECT_NE(grown_explain.find("build_first=false"), std::string::npos)
+      << grown_explain;
+  EXPECT_EQ(grown_explain.find("build-probe-swap"), std::string::npos)
+      << grown_explain;
+  EXPECT_EQ(NormalizeRows(ExecQuery(sess, grown_sql).rows), grown_off);
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 

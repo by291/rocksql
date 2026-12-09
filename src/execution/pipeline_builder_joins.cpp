@@ -1,11 +1,10 @@
 // =============================================================================
-// execution/pipeline_builder_joins.cpp — Join Operator Lowering (incl. AQE-1/2/3)
+// execution/pipeline_builder_joins.cpp — Join Operator Lowering (incl. AQE-1/2)
 // =============================================================================
 //
 // Lowers all physical join operators:
-//   - `HASH_JOIN` (AQE-3 adaptive orientation flip via `AdaptiveHashJoinSource`,
-//     standard `HashJoinBuildSink` + streaming `HashJoinProbeOp`, AQE-1
-//     `EmptyBuildGuard` scoping, and Runtime Filter DAG edges)
+//   - `HASH_JOIN` (standard `HashJoinBuildSink` + streaming `HashJoinProbeOp`,
+//     AQE-1 `EmptyBuildGuard` scoping, and Runtime Filter DAG edges)
 //   - `RANGE_JOIN`, `ASOF_JOIN`, `MERGE_JOIN`, `NESTED_LOOP_JOIN`,
 //     `DEPENDENT_JOIN`, `INDEX_NESTED_LOOP_JOIN` (AQE-2 `AdaptiveInljProbeOp`)
 // =============================================================================
@@ -28,10 +27,7 @@ namespace rocksql::pipeline_builder_detail {
 namespace {
 
 using aqe_detail::IsAdaptiveInljEligible;
-using aqe_detail::IsMaterializedBreakerChain;
 using aqe_detail::IsSubtreeSafeForEmptyBuildSkip;
-using aqe_detail::ShouldPreserveParallelProbe;
-using aqe_detail::SubtreeHasForbiddenAdaptiveChild;
 
 // Attaches AQE-1 `EmptyBuildGuard` to non-`HashJoinBuild` probe-side breaker
 // stages (`!is_hash_join_build`, adding DAG edge `build_stage_idx -> pi` so
@@ -183,82 +179,13 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
         }
       }
 
-      // Stage-boundary AQE-3 eligibility: when the planned Build side
-      // (`children[0]`) is already materialized by an upstream breaker stage,
-      // wrap the HashJoin in `AdaptiveHashJoinSource` so Build/Probe
-      // orientation can flip before hashing if actual build rows exploded.
-      const bool aqe3_join_kind_ok =
-          (hj.join_type == JoinType::INNER || hj.join_type == JoinType::LEFT ||
-           hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL);
-      const bool aqe3_eligible =
-          (ctx.exec_ctx == nullptr || ctx.exec_ctx->config.enable_aqe) &&
-          aqe3_join_kind_ok && IsMaterializedBreakerChain(*hj.children[0]) &&
-          !SubtreeHasForbiddenAdaptiveChild(*hj.children[1]) &&
-          !ShouldPreserveParallelProbe(hj, ctx.exec_ctx);
-
-      // Lower `children[0]` (Build) once; reused cleanly by both AQE-3 and the
-      // standard fallback path.
+      // Lower `children[0]` (Build) and wire the native parallel-capable
+      // `HashJoinBuildSink` + streaming `HashJoinProbeOp` pipeline stages.
       auto left_res = BuildPipelineChain(*hj.children[0], ctx);
       if (!left_res.ok()) {
         return left_res.status();
       }
-      LoweredChain left_chain = std::move(left_res).value();
-
-      if (aqe3_eligible && left_chain.row_count_fn &&
-          left_chain.guards.empty()) {
-        AdaptiveHashJoinSource::PreLoweredSide left_side;
-        left_side.source = std::move(left_chain.source);
-        left_side.source_plan = left_chain.source_plan;
-        left_side.ops = std::move(left_chain.ops);
-        left_side.op_plans = std::move(left_chain.op_plans);
-        left_side.row_count_fn = std::move(left_chain.row_count_fn);
-
-        std::optional<AdaptiveHashJoinSource::PreLoweredSide> right_side;
-        std::vector<size_t> right_deps;
-        if (IsMaterializedBreakerChain(*hj.children[1]) &&
-            hj.rf_builds.empty()) {
-          auto right_res = BuildPipelineChain(*hj.children[1], ctx);
-          if (!right_res.ok()) {
-            return right_res.status();
-          }
-          LoweredChain rc = std::move(right_res).value();
-          right_deps = std::move(rc.direct_deps);
-          if (rc.guards.empty()) {
-            AdaptiveHashJoinSource::PreLoweredSide rs;
-            rs.source = std::move(rc.source);
-            rs.source_plan = rc.source_plan;
-            rs.ops = std::move(rc.ops);
-            rs.op_plans = std::move(rc.op_plans);
-            rs.row_count_fn = std::move(rc.row_count_fn);
-            right_side = std::move(rs);
-          } else if (rc.source != nullptr) {
-            rc.source->Close();
-          }
-        }
-
-        LoweredChain out;
-        MergeUniqueDeps(&out.direct_deps, left_chain.direct_deps);
-        MergeUniqueDeps(&out.direct_deps, right_deps);
-        if (!right_side.has_value()) {
-          // `children[1]` will be lowered lazily inside
-          // `AdaptiveHashJoinSource::EnsureInitialized()`; propagate outer-DAG
-          // producer stages for ancestor RFs and materialized CTEs so they
-          // finalize strictly before this adaptive stage starts.
-          CollectSubtreeLazyDeps(*hj.children[1], ctx.dag, &out.direct_deps);
-        }
-
-        out.must_run_serial = true;
-        const bool empty_build_skip_safe =
-            (hj.join_type == JoinType::INNER) &&
-            IsSubtreeSafeForEmptyBuildSkip(*hj.children[1], ctx.txn);
-        out.source = std::make_unique<AdaptiveHashJoinSource>(
-            &hj, std::move(left_side), std::move(right_side),
-            empty_build_skip_safe, ctx.txn, ctx.exec_ctx, ctx.telemetry);
-        out.source_plan = &node;
-        return out;
-      }
-
-      return FinishStandardHashJoin(hj, node, std::move(left_chain), ctx);
+      return FinishStandardHashJoin(hj, node, std::move(left_res).value(), ctx);
     }
 
     case PhysicalPlanKind::RANGE_JOIN: {

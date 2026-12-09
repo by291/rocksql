@@ -7,7 +7,7 @@
 //   - `RegisterPlanTelemetry` / `IncrementPlanLoops`: EXPLAIN ANALYZE wiring
 //   - `BuildPipelineChain`: domain dispatcher across scans, joins, analytics,
 //     and set-ops/CTEs/DML
-//   - `PipelineBuilder::BuildExecutor` & `PipelineBuilder::BuildSubplanChain`
+//   - `PipelineBuilder::BuildExecutor`
 //
 // Concrete operator construction lives in four domain-specific TUs
 // (`pipeline_builder_{scans,joins,analytics,setops_dml}.cpp`); this file
@@ -411,46 +411,6 @@ void AddRfProbeDeps(const std::vector<RuntimeFilterProbeSpec>& rf_probes,
   }
 }
 
-void CollectSubtreeLazyDeps(const PhysicalPlanNode& root,
-                            const DagBuildContext* dag,
-                            std::vector<size_t>* out_deps) {
-  if (dag == nullptr || out_deps == nullptr) {
-    return;
-  }
-
-  switch (root.kind) {
-    case PhysicalPlanKind::SEQ_SCAN:
-      AddRfProbeDeps(static_cast<const PhysicalSeqScanNode&>(root).rf_probes,
-                     dag, out_deps);
-      break;
-    case PhysicalPlanKind::INDEX_SCAN:
-      AddRfProbeDeps(static_cast<const PhysicalIndexScanNode&>(root).rf_probes,
-                     dag, out_deps);
-      break;
-    case PhysicalPlanKind::MULTI_INDEX_SCAN:
-      AddRfProbeDeps(
-          static_cast<const PhysicalMultiIndexScanNode&>(root).rf_probes, dag,
-          out_deps);
-      break;
-    case PhysicalPlanKind::CTE_SCAN: {
-      const auto& cs = static_cast<const PhysicalCteScanNode&>(root);
-      auto it = dag->cte_producer_stage.find(cs.cte_id);
-      if (it != dag->cte_producer_stage.end()) {
-        AddUniqueDep(out_deps, it->second);
-      }
-      break;
-    }
-    default:
-      break;
-  }
-
-  for (const auto& child : root.children) {
-    if (child != nullptr) {
-      CollectSubtreeLazyDeps(*child, dag, out_deps);
-    }
-  }
-}
-
 size_t AppendPipelineStage(LowerChainContext& ctx,
                            std::unique_ptr<Pipeline> pipe,
                            std::vector<size_t> deps, bool must_run_serial,
@@ -750,47 +710,6 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
       std::move(effective_ctx), effective_root->kind, effective_root,
       root.result_sink, root.insert_sink, root.update_sink, root.delete_sink,
       std::move(root.dml_returning_state));
-}
-
-Status PipelineBuilder::BuildSubplanChain(
-    const PhysicalPlanNode& node, Transaction* txn, const ExecContext* exec_ctx,
-    detail::PipelineTelemetryTable* telemetry,
-    std::vector<std::unique_ptr<Pipeline>>* dep_pipelines,
-    std::unique_ptr<PhysicalSource>* out_source,
-    const PhysicalPlanNode** out_source_plan,
-    std::vector<std::unique_ptr<PhysicalOperator>>* out_operators,
-    std::vector<const PhysicalPlanNode*>* out_op_plans,
-    std::vector<Pipeline::EmptyBuildGuard>* out_guards) {
-  pipeline_builder_detail::LowerChainContext lctx;
-  lctx.txn = txn;
-  lctx.catalog = (exec_ctx != nullptr) ? exec_ctx->services.catalog : nullptr;
-  lctx.exec_ctx = exec_ctx;
-  lctx.telemetry = telemetry;
-  lctx.pipelines = dep_pipelines;
-  lctx.dag = nullptr;
-
-  auto chain_res = pipeline_builder_detail::BuildPipelineChain(node, lctx);
-  if (!chain_res.ok()) {
-    return chain_res.status();
-  }
-  pipeline_builder_detail::LoweredChain chain = std::move(chain_res).value();
-
-  if (out_source != nullptr) {
-    *out_source = std::move(chain.source);
-  }
-  if (out_source_plan != nullptr) {
-    *out_source_plan = chain.source_plan;
-  }
-  if (out_operators != nullptr) {
-    *out_operators = std::move(chain.ops);
-  }
-  if (out_op_plans != nullptr) {
-    *out_op_plans = std::move(chain.op_plans);
-  }
-  if (out_guards != nullptr) {
-    *out_guards = std::move(chain.guards);
-  }
-  return Status::Ok();
 }
 
 }  // namespace rocksql

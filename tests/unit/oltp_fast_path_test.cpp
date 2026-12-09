@@ -322,10 +322,6 @@ TEST(OltpFastPathTest, H5PkRangeCostAndParallelParity) {
   EXPECT_TRUE(CostModel::PhysicalSubtreeHasParallelSource(phys_rng, nullptr));
   EXPECT_FALSE(CostModel::PhysicalSubtreeHasParallelSource(phys_ord, nullptr));
 
-  EXPECT_FALSE(aqe_detail::IsParallelSeqScanSubtree(phys_pt));
-  EXPECT_TRUE(aqe_detail::IsParallelSeqScanSubtree(phys_rng));
-  EXPECT_FALSE(aqe_detail::IsParallelSeqScanSubtree(phys_ord));
-
   // 3. End-to-end SQL CBO check: a 70% PK range scan on an analyzed 10,000-row
   //    table selects `IndexScan` rather than falling back to a full `SeqScan`.
   TempDirGuard dir("h5_pk_range_cbo");
