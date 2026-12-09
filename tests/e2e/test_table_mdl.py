@@ -450,19 +450,25 @@ def test_table_mdl_index_visibility_and_deferred_drop_restart_vacuum(
             (2, 20, "b")
         ]
 
-        # New-key `INSERT` in `c_old` succeeds and maintains `idx_t2_v`.
-        c_old.execute("INSERT INTO t2 VALUES (3, 30, 'c')")
-        c_old.execute("COMMIT")
+        # Under true MVCC catalog snapshots, `c_old` and `c_old_upd` bound `t2`
+        # at their pre-`CREATE INDEX` snapshot, so DML writes against `t2` are
+        # fenced with `40001` (`SerializationFailure`) rather than silently
+        # missing the newly created secondary index.
+        with pytest.raises(psycopg.errors.SerializationFailure) as ins_exc:
+            c_old.execute("INSERT INTO t2 VALUES (3, 30, 'c')")
+        assert ins_exc.value.sqlstate == "40001"
+        c_old.execute("ROLLBACK")
+        assert c_old.info.transaction_status == TransactionStatus.IDLE
 
-        # Option 1 OCC rule: updating a row indexed after `c_old_upd`'s snapshot
-        # raises `40001` (`SerializationFailure`) on `COMMIT`.
-        c_old_upd.execute("UPDATE t2 SET v = 22 WHERE id = 2")
         with pytest.raises(psycopg.errors.SerializationFailure) as occ_exc:
-            c_old_upd.execute("COMMIT")
+            c_old_upd.execute("UPDATE t2 SET v = 22 WHERE id = 2")
         assert occ_exc.value.sqlstate == "40001"
+        c_old_upd.execute("ROLLBACK")
         assert c_old_upd.info.transaction_status == TransactionStatus.IDLE
 
-        # Fresh `c_new` (`read_ts >= created_commit_ts`) uses `IndexScan`.
+        # Fresh `c_new` (`read_ts >= created_commit_ts`) maintains `idx_t2_v`
+        # on new inserts and serves lookups via `IndexScan`.
+        c_new.execute("INSERT INTO t2 VALUES (3, 30, 'c')")
         new_plan = "\n".join(
             r[0]
             for r in c_new.execute(
