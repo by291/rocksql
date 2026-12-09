@@ -2807,3 +2807,106 @@ TEST(CatalogTest, RepeatableReadCrossObjectAndSchemaReferentialGuards) {
   }
   std::filesystem::remove_all(tmp);
 }
+
+TEST(CatalogTest, HistoricalSnapshotIsolatesPostDdlTableStats) {
+  auto tmp = FreshTestDir("rocksql_catalog_hist_stats_isolation_test");
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get(), false).value();
+    TxnManager mgr(eng.get(), false);
+    cat->SetOldestActiveReadTsCallback([&mgr](uint64_t exclude_txn_id) {
+      return mgr.OldestActiveReadTsExcluding(exclude_txn_id);
+    });
+
+    auto create_simple = [&](const std::string& name) {
+      CreateTableRequest req;
+      req.table_name = name;
+      req.columns = {{0, "id", {TypeId::INT4}, false},
+                     {1, "v", {TypeId::INT4}, true}};
+      req.pk_column_names = {"id"};
+      return test_helpers::TestCreateTable(cat.get(), &mgr, req).value();
+    };
+
+    auto tbl_trunc = create_simple("hist_trunc");
+    auto tbl_alter = create_simple("hist_alter");
+    auto tbl_other = create_simple("hist_other");
+
+    auto publish_rows = [&](uint32_t tid, uint64_t rows) {
+      TableStats st;
+      st.table_id = tid;
+      st.row_count = rows;
+      ASSERT_TRUE(cat->UpdateTableStats(st).ok());
+    };
+    publish_rows(tbl_trunc->table_id, 500);
+    publish_rows(tbl_alter->table_id, 400);
+    publish_rows(tbl_other->table_id, 300);
+
+    // Open a historical `REPEATABLE READ` snapshot before any DDL.
+    auto rr_txn = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+    ASSERT_NE(cat->GetTableStats(tbl_trunc->table_id, rr_txn.get()), nullptr);
+    ASSERT_NE(cat->GetLiveTableStats(tbl_trunc->table_id, rr_txn.get()).base,
+              nullptr);
+
+    // 1. Commit `TRUNCATE` on `hist_trunc` and publish new post-`TRUNCATE`
+    //    stats (`row_count = 1`).
+    {
+      auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      ASSERT_TRUE(
+          cat->TruncateTableInTxn(tbl_trunc->table_id, ddl_txn.get()).ok());
+      ASSERT_TRUE(mgr.Commit(ddl_txn.get(), cat.get()).ok());
+    }
+    publish_rows(tbl_trunc->table_id, 1);
+
+    // Latest snapshot observes `row_count == 1`, while pre-DDL `rr_txn` sees
+    // null/empty stats (never leaking post-`TRUNCATE` row count).
+    ASSERT_NE(cat->GetTableStats(tbl_trunc->table_id), nullptr);
+    EXPECT_EQ(cat->GetTableStats(tbl_trunc->table_id)->row_count, 1u);
+    EXPECT_EQ(cat->GetTableStats(tbl_trunc->table_id, rr_txn.get()), nullptr);
+    EXPECT_EQ(cat->GetLiveTableStats(tbl_trunc->table_id, rr_txn.get()).base,
+              nullptr);
+
+    // Unaffected table `hist_other` still serves stats to `rr_txn`.
+    ASSERT_NE(cat->GetTableStats(tbl_other->table_id, rr_txn.get()), nullptr);
+    EXPECT_EQ(cat->GetTableStats(tbl_other->table_id, rr_txn.get())->row_count,
+              300u);
+    ASSERT_NE(cat->GetLiveTableStats(tbl_other->table_id, rr_txn.get()).base,
+              nullptr);
+
+    // 2. Commit schema-changing `ALTER COLUMN TYPE` (INT4 -> TEXT) on
+    //    `hist_alter` and publish fresh post-`ALTER` stats.
+    {
+      auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+      auto cur = cat->GetTableById(tbl_alter->table_id, {ddl_txn.get()}).value();
+      auto altered = std::make_shared<TableCatalogEntry>(*cur);
+      altered->columns[1].type = LogicalType{TypeId::TEXT};
+      altered->schema_version += 1;
+      TableOverlayMutationFlags flags;
+      flags.clear_stats = true;
+      flags.row_layout_rewritten = true;
+      ASSERT_TRUE(
+          cat->StageTableMutationInTxn(ddl_txn.get(), altered, flags).ok());
+      ASSERT_TRUE(mgr.Commit(ddl_txn.get(), cat.get()).ok());
+    }
+    publish_rows(tbl_alter->table_id, 400);
+
+    ASSERT_NE(cat->GetTableStats(tbl_alter->table_id), nullptr);
+    EXPECT_EQ(cat->GetTableStats(tbl_alter->table_id, rr_txn.get()), nullptr);
+    EXPECT_EQ(cat->GetLiveTableStats(tbl_alter->table_id, rr_txn.get()).base,
+              nullptr);
+
+    // 3. A fresh post-DDL `REPEATABLE READ` transaction sees the updated stats.
+    auto fresh_rr = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+    ASSERT_NE(cat->GetTableStats(tbl_trunc->table_id, fresh_rr.get()), nullptr);
+    EXPECT_EQ(
+        cat->GetTableStats(tbl_trunc->table_id, fresh_rr.get())->row_count, 1u);
+    ASSERT_NE(cat->GetTableStats(tbl_alter->table_id, fresh_rr.get()), nullptr);
+    EXPECT_EQ(
+        cat->GetTableStats(tbl_alter->table_id, fresh_rr.get())->row_count,
+        400u);
+
+    mgr.Abort(fresh_rr.get());
+    mgr.Abort(rr_txn.get());
+    cat->SetOldestActiveReadTsCallback(nullptr);
+  }
+  std::filesystem::remove_all(tmp);
+}

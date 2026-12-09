@@ -14,8 +14,11 @@
 //     linearizable `ANALYZE` vs. post-commit callback handoff
 //
 // Concurrency & Lock Hierarchy:
-//   - `persist_mu_`: serializes concurrent `UpdateTableStats()` disk writes
-//     without blocking readers or unrelated DDL.
+//   - `persist_mu_`: serializes concurrent `UpdateTableStats()`,
+//     `FlushDirtyMutationCounters()`, `OnTableDropped()`, and
+//     `OnStatsCleared()` disk writes and metadata resets strictly above `mu_`,
+//     `mutation_shards_[tid & 63].mu`, and `slot->overlay_mu` without blocking
+//     stats readers or unrelated DDL.
 //   - `mu_` (`std::shared_mutex`): pure leaf lock guarding `stats_by_table_id_`,
 //     `versioned_stats_by_table_id_`, `stats_versions_`, and
 //     `next_stats_version_`. Never held across RocksDB I/O or shard locks.
@@ -203,6 +206,8 @@ class StatsManager {
     std::atomic<bool> dirty_for_persist{false};
 
     mutable std::mutex overlay_mu;
+    uint64_t reset_generation = 0;
+    bool dropped = false;
     uint64_t last_analyzed_read_ts = 0;
     std::string live_min_pk_suffix;
     std::string live_max_pk_suffix;
@@ -217,6 +222,7 @@ class StatsManager {
     ankerl::unordered_dense::map<uint32_t,
                                  std::shared_ptr<AtomicTableMutationSlot>>
         slots;
+    ankerl::unordered_dense::set<uint32_t> dropped_tids;
   };
 
   [[nodiscard]] static constexpr size_t ShardIndex(uint32_t table_id) noexcept {

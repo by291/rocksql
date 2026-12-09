@@ -448,10 +448,10 @@ class Catalog final : public TxnCommitParticipant {
       std::optional<uint64_t> analyzed_read_ts = std::nullopt);
 
   [[nodiscard]] std::shared_ptr<const TableStats> GetTableStats(
-      uint32_t table_id, Transaction* txn = nullptr) const;
+      uint32_t table_id, const Transaction* txn = nullptr) const;
 
   [[nodiscard]] LiveTableStatsView GetLiveTableStats(
-      uint32_t table_id, Transaction* txn = nullptr) const;
+      uint32_t table_id, const Transaction* txn = nullptr) const;
 
   void BeginAnalyze(uint32_t table_id);
   void AbortAnalyze(uint32_t table_id) noexcept;
@@ -507,6 +507,8 @@ class Catalog final : public TxnCommitParticipant {
 
   [[nodiscard]] std::shared_ptr<const CatalogSnapshot> SnapshotForContext(
       CatalogReadContext ctx) const;
+  [[nodiscard]] bool IsTableStatsVisibleForTxn(
+      uint32_t table_id, const Transaction* viewer_txn) const;
 
   std::unique_ptr<SequenceManager> seq_mgr_;
   std::unique_ptr<StatsManager> stats_mgr_;

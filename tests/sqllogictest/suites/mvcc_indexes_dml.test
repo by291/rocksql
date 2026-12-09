@@ -231,8 +231,8 @@ Projection (id, score) (cost=127.00 rows=100)
 query T nosort
 EXPLAIN SELECT id, note FROM items WHERE code = 'c3_new'
 ----
-Projection (id, note) (cost=7.17 rows=1)
-  -> IndexScan on items using idx_code_uniq (point, covering=false, cond=[code = 'c3_new'], cols=[id, code, note]) (cost=7.12 rows=1)
+Projection (id, note) (cost=8.38 rows=1)
+  -> IndexScan on items using idx_code_uniq (point, covering=false, cond=[code = 'c3_new'], cols=[id, code, note]) (cost=8.32 rows=1)
 
 statement ok
 CREATE TABLE big_tbl (id INT PRIMARY KEY, grp INT)

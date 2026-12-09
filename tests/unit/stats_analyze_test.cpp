@@ -1499,3 +1499,262 @@ TEST(StatsAnalyzeTest,
 
   std::filesystem::remove_all(tmp);
 }
+
+TEST(StatsAnalyzeTest,
+     FlushDirtyMutationCountersSerializesWithAnalyzeClearAndDrop) {
+  auto tmp = FreshTestDir("rocksql_stats_mut_race_resurrection_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  uint32_t drop_tid = 0;
+  uint32_t trunc_tid = 0;
+  uint32_t race_tid = 0;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    // 1. Dropped table: `OnTableDropped` clears slot, deletes `stats_mut:<tid>`,
+    //    and blocks delayed mutations / `FlushDirtyMutationCounters` from
+    //    resurrecting `cf_sys["stats_mut:<tid>"]`.
+    ASSERT_TRUE(s->Execute("CREATE TABLE drop_mut_t (id INT PRIMARY KEY)").ok());
+    drop_tid = db->catalog()->GetTable("public", "drop_mut_t").value()->table_id;
+    ASSERT_TRUE(s->Execute("INSERT INTO drop_mut_t VALUES (1), (2), (3)").ok());
+    ASSERT_TRUE(s->Execute("ANALYZE drop_mut_t").ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO drop_mut_t VALUES (4), (5)").ok());
+    ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
+    EXPECT_TRUE(
+        db->engine()->GetSys(StatsManager::StatsMutKey(drop_tid)).value().has_value());
+
+    ASSERT_TRUE(s->Execute("INSERT INTO drop_mut_t VALUES (6)").ok());
+    ASSERT_TRUE(s->Execute("DROP TABLE drop_mut_t").ok());
+
+    // Simulate a delayed post-commit mutation callback arriving after drop.
+    std::unordered_map<uint32_t, TableCommitStatsDelta> delayed;
+    delayed[drop_tid] = TableCommitStatsDelta{
+        .commit_ts = 999999, .total_modifications = 10, .net_row_delta = 10};
+    db->catalog()->RecordCommittedTableMutations(delayed);
+    ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
+
+    EXPECT_FALSE(
+        db->engine()->GetSys(StatsManager::StatsKey(drop_tid)).value().has_value());
+    EXPECT_FALSE(
+        db->engine()->GetSys(StatsManager::StatsMutKey(drop_tid)).value().has_value());
+
+    // 2. Truncated table (`OnStatsCleared`): `FlushDirtyMutationCounters` does
+    //    not resurrect pre-`TRUNCATE` `live_row_delta` onto disk.
+    ASSERT_TRUE(s->Execute("CREATE TABLE trunc_mut_t (id INT PRIMARY KEY)").ok());
+    trunc_tid =
+        db->catalog()->GetTable("public", "trunc_mut_t").value()->table_id;
+    ASSERT_TRUE(
+        s->Execute(
+             "INSERT INTO trunc_mut_t SELECT g FROM generate_series(1, 30) g")
+            .ok());
+    ASSERT_TRUE(s->Execute("ANALYZE trunc_mut_t").ok());
+    ASSERT_TRUE(
+        s->Execute(
+             "INSERT INTO trunc_mut_t SELECT g FROM generate_series(31, 50) g")
+            .ok());
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(trunc_tid).live_row_delta, 20);
+
+    ASSERT_TRUE(s->Execute("TRUNCATE TABLE trunc_mut_t").ok());
+    ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
+
+    EXPECT_EQ(db->catalog()->GetTableStats(trunc_tid), nullptr);
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(trunc_tid).live_row_delta, 0);
+    EXPECT_FALSE(
+        db->engine()->GetSys(StatsManager::StatsKey(trunc_tid)).value().has_value());
+    EXPECT_FALSE(
+        db->engine()->GetSys(StatsManager::StatsMutKey(trunc_tid)).value().has_value());
+
+    // 3. Concurrent `FlushDirtyMutationCounters` vs `ANALYZE` + `TRUNCATE`
+    //    stress loop: never overwrites post-`ANALYZE` zeroed `live_row_delta`
+    //    or resurrects pre-`TRUNCATE` deltas.
+    ASSERT_TRUE(s->Execute("CREATE TABLE race_mut_t (id INT PRIMARY KEY)").ok());
+    race_tid =
+        db->catalog()->GetTable("public", "race_mut_t").value()->table_id;
+
+    std::atomic<bool> stop{false};
+    std::thread flusher([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)db->catalog()->FlushDirtyMutationCounters();
+      }
+    });
+
+    for (int iter = 0; iter < 15; ++iter) {
+      ASSERT_TRUE(
+          s->Execute(
+               "INSERT INTO race_mut_t SELECT g FROM generate_series(1, 20) g")
+              .ok());
+      ASSERT_TRUE(s->Execute("ANALYZE race_mut_t").ok());
+      ASSERT_TRUE(
+          s->Execute(
+               "INSERT INTO race_mut_t SELECT g FROM generate_series(21, 35) g")
+              .ok());
+      ASSERT_TRUE(s->Execute("TRUNCATE TABLE race_mut_t").ok());
+    }
+
+    // Final known state: 12 rows inserted and analyzed, zero subsequent deltas.
+    ASSERT_TRUE(
+        s->Execute(
+             "INSERT INTO race_mut_t SELECT g FROM generate_series(1, 12) g")
+            .ok());
+    ASSERT_TRUE(s->Execute("ANALYZE race_mut_t").ok());
+
+    stop.store(true, std::memory_order_release);
+    flusher.join();
+
+    ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
+    const LiveTableStatsView final_live =
+        db->catalog()->GetLiveTableStats(race_tid);
+    ASSERT_NE(final_live.base, nullptr);
+    EXPECT_EQ(final_live.base->row_count, 12u);
+    EXPECT_EQ(final_live.live_row_delta, 0);
+    EXPECT_EQ(final_live.EffectiveRowCount(), 12u);
+  }
+
+  // Reopen from disk and verify zero resurrected pre-`TRUNCATE` or
+  // pre-`ANALYZE` deltas.
+  {
+    auto db = Database::Open(cfg).value();
+    EXPECT_EQ(db->catalog()->GetTableStats(trunc_tid), nullptr);
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(trunc_tid).live_row_delta, 0);
+
+    const LiveTableStatsView reloaded =
+        db->catalog()->GetLiveTableStats(race_tid);
+    ASSERT_NE(reloaded.base, nullptr);
+    EXPECT_EQ(reloaded.base->row_count, 12u);
+    EXPECT_EQ(reloaded.live_row_delta, 0);
+    EXPECT_EQ(reloaded.EffectiveRowCount(), 12u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest,
+     HistoricalRepeatableReadSnapshotIsolatesPostDdlStatsAndExecutesCleanly) {
+  auto tmp = FreshTestDir("rocksql_rr_historical_stats_isolation_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s1 = db->CreateSession();
+    auto s2 = db->CreateSession();
+
+    ASSERT_TRUE(
+        s1->Execute("CREATE TABLE rr_other (id INT PRIMARY KEY, x INT)").ok());
+    ASSERT_TRUE(
+        s1->Execute(
+              "INSERT INTO rr_other SELECT g, g FROM generate_series(1, 10) g")
+            .ok());
+    ASSERT_TRUE(s1->Execute("ANALYZE rr_other").ok());
+    const uint32_t other_tid =
+        db->catalog()->GetTable("public", "rr_other").value()->table_id;
+
+    // Part A: `REPEATABLE READ` snapshot across `TRUNCATE` + `INSERT 1` +
+    // `ANALYZE`.
+    ASSERT_TRUE(
+        s1->Execute("CREATE TABLE rr_trunc (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        s1->Execute(
+              "INSERT INTO rr_trunc SELECT g, g FROM generate_series(1, 100) g")
+            .ok());
+    ASSERT_TRUE(s1->Execute("ANALYZE rr_trunc").ok());
+    const uint32_t trunc_tid =
+        db->catalog()->GetTable("public", "rr_trunc").value()->table_id;
+
+    ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+    // Establish `s1`'s MVCC snapshot without taking `MDL_SHARED` on `rr_trunc`
+    // so `s2` can commit `TRUNCATE TABLE rr_trunc` concurrently.
+    auto snap_pin = s1->Execute("SELECT COUNT(*) FROM rr_other");
+    ASSERT_TRUE(snap_pin.ok()) << snap_pin.status().message();
+    EXPECT_EQ(snap_pin.value()[0].rows[0][0].GetInt8(), 10);
+    ASSERT_NE(s1->active_txn(), nullptr);
+
+    // Concurrent session truncates, inserts 1 row, and runs `ANALYZE`.
+    ASSERT_TRUE(s2->Execute("TRUNCATE TABLE rr_trunc").ok());
+    ASSERT_TRUE(s2->Execute("INSERT INTO rr_trunc VALUES (999, 999)").ok());
+    ASSERT_TRUE(s2->Execute("ANALYZE rr_trunc").ok());
+
+    // Latest committed stats reflect the post-`TRUNCATE` single row.
+    auto latest_trunc_stats = db->catalog()->GetTableStats(trunc_tid);
+    ASSERT_NE(latest_trunc_stats, nullptr);
+    EXPECT_EQ(latest_trunc_stats->row_count, 1u);
+
+    // Historical `REPEATABLE READ` snapshot MUST NOT see post-`TRUNCATE` stats,
+    // while unaffected tables remain visible.
+    EXPECT_EQ(db->catalog()->GetTableStats(trunc_tid, s1->active_txn()),
+              nullptr);
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(trunc_tid, s1->active_txn()).base,
+              nullptr);
+    ASSERT_NE(db->catalog()->GetTableStats(other_tid, s1->active_txn()),
+              nullptr);
+    EXPECT_EQ(
+        db->catalog()->GetTableStats(other_tid, s1->active_txn())->row_count,
+        10u);
+
+    // Historical query executes cleanly and reads all 100 pre-`TRUNCATE` rows.
+    auto hist_trunc_res =
+        s1->Execute("SELECT COUNT(*), MIN(v), MAX(v) FROM rr_trunc WHERE v >= 1");
+    ASSERT_TRUE(hist_trunc_res.ok()) << hist_trunc_res.status().message();
+    ASSERT_EQ(hist_trunc_res.value()[0].rows.size(), 1u);
+    EXPECT_EQ(hist_trunc_res.value()[0].rows[0][0].GetInt8(), 100);
+    EXPECT_EQ(hist_trunc_res.value()[0].rows[0][1].GetInt4(), 1);
+    EXPECT_EQ(hist_trunc_res.value()[0].rows[0][2].GetInt4(), 100);
+    ASSERT_TRUE(s1->Execute("COMMIT").ok());
+
+    // Part B: `REPEATABLE READ` snapshot across `ALTER TABLE ALTER COLUMN TYPE`
+    // + `ANALYZE`.
+    ASSERT_TRUE(
+        s1->Execute("CREATE TABLE rr_alter (id INT PRIMARY KEY, val INT)").ok());
+    ASSERT_TRUE(
+        s1->Execute(
+              "INSERT INTO rr_alter SELECT g, g FROM generate_series(1, 50) g")
+            .ok());
+    ASSERT_TRUE(s1->Execute("ANALYZE rr_alter").ok());
+    const uint32_t alter_tid =
+        db->catalog()->GetTable("public", "rr_alter").value()->table_id;
+
+    ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+    // Establish `s1`'s MVCC snapshot without taking `MDL_SHARED` on `rr_alter`
+    // so `s2` can commit `ALTER TABLE rr_alter` concurrently.
+    auto snap_pin2 = s1->Execute("SELECT COUNT(*) FROM rr_other");
+    ASSERT_TRUE(snap_pin2.ok()) << snap_pin2.status().message();
+    EXPECT_EQ(snap_pin2.value()[0].rows[0][0].GetInt8(), 10);
+    ASSERT_NE(s1->active_txn(), nullptr);
+
+    // Concurrent session alters `val` from `INT` to `TEXT` and runs `ANALYZE`,
+    // publishing TEXT histogram/MCV bounds in `StatsManager`.
+    auto alter_res = s2->Execute(
+        "ALTER TABLE rr_alter ALTER COLUMN val TYPE TEXT USING val::TEXT");
+    ASSERT_TRUE(alter_res.ok()) << alter_res.status().message();
+    ASSERT_TRUE(s2->Execute("ANALYZE rr_alter").ok());
+
+    // Latest committed stats have TEXT `val` stats, while the pre-DDL
+    // `REPEATABLE READ` snapshot MUST see null/empty stats instead of
+    // mismatched TEXT histogram bounds for its INT4 column schema.
+    ASSERT_NE(db->catalog()->GetTableStats(alter_tid), nullptr);
+    EXPECT_EQ(db->catalog()->GetTableStats(alter_tid, s1->active_txn()),
+              nullptr);
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(alter_tid, s1->active_txn()).base,
+              nullptr);
+
+    // Executing a range predicate on `val` under the historical INT4 schema
+    // succeeds cleanly without interpreting post-DDL TEXT histogram bytes.
+    auto hist_alter_res = s1->Execute(
+        "SELECT COUNT(*) FROM rr_alter WHERE val > 25 AND val <= 40");
+    ASSERT_TRUE(hist_alter_res.ok()) << hist_alter_res.status().message();
+    ASSERT_EQ(hist_alter_res.value()[0].rows.size(), 1u);
+    EXPECT_EQ(hist_alter_res.value()[0].rows[0][0].GetInt8(), 15);
+    ASSERT_TRUE(s1->Execute("COMMIT").ok());
+  }
+
+  std::filesystem::remove_all(tmp);
+}

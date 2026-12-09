@@ -1267,40 +1267,59 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
       analyzed_at_mods, force_bump_version, analyzed_read_ts);
 }
 
-std::shared_ptr<const TableStats> Catalog::GetTableStats(
-    uint32_t table_id, Transaction* txn) const {
-  const Transaction* viewer_txn = txn;
-  if (viewer_txn != nullptr) {
-    if (viewer_txn->ddl_journal().HasClearedStatsForTable(table_id)) {
-      return nullptr;
+bool Catalog::IsTableStatsVisibleForTxn(uint32_t table_id,
+                                        const Transaction* viewer_txn) const {
+  if (viewer_txn == nullptr) {
+    return true;
+  }
+  if (viewer_txn->ddl_journal().HasClearedStatsForTable(table_id)) {
+    return false;
+  }
+  const bool is_historical = store_->IsHistoricalSnapshot(viewer_txn);
+  if (is_historical || viewer_txn->HasMetaWrites()) {
+    const auto [visible, latest] =
+        store_->VisibleAndCommittedSnapshots(viewer_txn);
+    const auto vis_it = visible->tables_by_id.find(table_id);
+    const auto latest_it = latest->tables_by_id.find(table_id);
+    if (vis_it == visible->tables_by_id.end() ||
+        latest_it == latest->tables_by_id.end() || vis_it->second == nullptr ||
+        latest_it->second == nullptr) {
+      return false;
     }
-    if (viewer_txn->HasMetaWrites()) {
-      auto committed = store_->CommittedSnapshot();
-      auto visible = store_->VisibleSnapshot(viewer_txn);
-      if (!committed->tables_by_id.contains(table_id) ||
-          !visible->tables_by_id.contains(table_id)) {
-        return nullptr;
+    if (is_historical) {
+      if (vis_it->second->effective_storage_id() !=
+          latest_it->second->effective_storage_id()) {
+        return false;
+      }
+      const auto vis_ep_it = visible->table_schema_epochs.find(table_id);
+      const auto latest_ep_it = latest->table_schema_epochs.find(table_id);
+      const uint64_t vis_epoch =
+          (vis_ep_it != visible->table_schema_epochs.end()) ? vis_ep_it->second
+                                                            : 0u;
+      const uint64_t latest_epoch =
+          (latest_ep_it != latest->table_schema_epochs.end())
+              ? latest_ep_it->second
+              : 0u;
+      if (vis_epoch != latest_epoch) {
+        return false;
       }
     }
+  }
+  return true;
+}
+
+std::shared_ptr<const TableStats> Catalog::GetTableStats(
+    uint32_t table_id, const Transaction* txn) const {
+  if (!IsTableStatsVisibleForTxn(table_id, txn)) {
+    return nullptr;
   }
   return stats_mgr_->GetTableStats(table_id);
 }
 
 LiveTableStatsView Catalog::GetLiveTableStats(uint32_t table_id,
-                                              Transaction* txn) const {
-  const Transaction* viewer_txn = txn;
-  if (viewer_txn != nullptr) {
-    if (viewer_txn->ddl_journal().HasClearedStatsForTable(table_id)) {
-      return LiveTableStatsView{};
-    }
-    if (viewer_txn->HasMetaWrites()) {
-      auto committed = store_->CommittedSnapshot();
-      auto visible = store_->VisibleSnapshot(viewer_txn);
-      if (!committed->tables_by_id.contains(table_id) ||
-          !visible->tables_by_id.contains(table_id)) {
-        return LiveTableStatsView{};
-      }
-    }
+                                              const Transaction* txn) const {
+  if (!IsTableStatsVisibleForTxn(table_id, txn)) {
+    return LiveTableStatsView{};
   }
   return stats_mgr_->GetLiveTableStats(table_id);
 }

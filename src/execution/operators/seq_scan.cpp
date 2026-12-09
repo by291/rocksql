@@ -982,23 +982,23 @@ PhysicalSeqScan::PhysicalSeqScan(
   if (exec_ctx_ != nullptr) {
     min_parallel_rows_ = exec_ctx_->config.min_parallel_rows;
     if (exec_ctx_->services.catalog != nullptr && table_ != nullptr) {
+      const Transaction* stats_txn =
+          (txn_ != nullptr) ? txn_ : exec_ctx_->config.txn;
       const bool cleared_in_txn =
-          (txn_ != nullptr &&
-           txn_->ddl_journal().HasClearedStatsForTable(table_->table_id));
+          (stats_txn != nullptr &&
+           stats_txn->ddl_journal().HasClearedStatsForTable(table_->table_id));
       if (!cleared_in_txn &&
           exec_ctx_->services.catalog->GetTableStatsVersion(table_->table_id) >
               0u) {
-        has_table_stats_ = true;
         // Consult `LiveTableStatsView::EffectiveRowCount()` so both bulk loads
         // and bulk deletes committed since the last `ANALYZE` drive accurate
         // parallel scan gating immediately without waiting for `AUTO-ANALYZE`.
         const LiveTableStatsView live =
-            exec_ctx_->services.catalog->GetLiveTableStats(
-                table_->table_id, exec_ctx_->config.txn);
+            exec_ctx_->services.catalog->GetLiveTableStats(table_->table_id,
+                                                           stats_txn);
         if (live.base != nullptr) {
+          has_table_stats_ = true;
           estimated_rows_ = static_cast<double>(live.EffectiveRowCount());
-        } else if (plan_node_ != nullptr && plan_node_->estimated_rows > 0.0) {
-          estimated_rows_ = plan_node_->estimated_rows;
         }
       }
     }

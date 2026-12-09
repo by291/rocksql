@@ -192,12 +192,18 @@ StatsManager::GetOrCreateMutationSlot(uint32_t table_id) {
   MutationShard& shard = mutation_shards_[ShardIndex(table_id)];
   {
     std::shared_lock<std::shared_mutex> lock(shard.mu);
+    if (shard.dropped_tids.contains(table_id)) {
+      return nullptr;
+    }
     if (const auto it = shard.slots.find(table_id); it != shard.slots.end()) {
       return it->second;
     }
   }
 
   std::unique_lock<std::shared_mutex> lock(shard.mu);
+  if (shard.dropped_tids.contains(table_id)) {
+    return nullptr;
+  }
   auto& slot = shard.slots[table_id];
   if (!slot) {
     slot = std::make_shared<AtomicTableMutationSlot>();
@@ -217,6 +223,8 @@ Status StatsManager::LoadFromDisk(
                          "StatsManager::LoadFromDisk called with null "
                          "RocksEngine");
   }
+
+  std::lock_guard<std::mutex> persist_lock(persist_mu_);
 
   ankerl::unordered_dense::map<uint32_t, std::shared_ptr<const TableStats>>
       loaded;
@@ -341,6 +349,7 @@ Status StatsManager::LoadFromDisk(
   for (MutationShard& shard : mutation_shards_) {
     std::unique_lock<std::shared_mutex> lock(shard.mu);
     shard.slots.clear();
+    shard.dropped_tids.clear();
   }
 
   for (const LoadedMutationRow& row : loaded_muts) {
@@ -364,8 +373,22 @@ Status StatsManager::FlushDirtyMutationCounters() {
     return Status::Ok();
   }
 
+  // Serialize against `UpdateTableStats()`, `OnTableDropped()`, and
+  // `OnStatsCleared()` (respecting the strict lock hierarchy: `persist_mu_`
+  // above `mu_`, `shard.mu`, and `slot->overlay_mu`) so a background flush
+  // can never overwrite a newer post-`ANALYZE` `stats_mut:<tid>` record or
+  // resurrect a dropped/cleared table's `cf_sys["stats_mut:<tid>"]` key.
+  std::lock_guard<std::mutex> persist_lock(persist_mu_);
+
+  struct DirtyEntry {
+    uint32_t tid = 0;
+    std::shared_ptr<AtomicTableMutationSlot> slot;
+    uint64_t reset_generation = 0;
+  };
+
   // Collect dirty `(table_id, slot)` pairs across all 64 shards without
-  // holding any shard lock across RocksDB I/O.
+  // nesting shard locks with `slot->overlay_mu` or holding any shard lock
+  // across RocksDB I/O.
   std::vector<std::pair<uint32_t, std::shared_ptr<AtomicTableMutationSlot>>>
       dirty_slots;
   for (const MutationShard& shard : mutation_shards_) {
@@ -382,31 +405,57 @@ Status StatsManager::FlushDirtyMutationCounters() {
     return Status::Ok();
   }
 
+  std::vector<DirtyEntry> flushed_entries;
+  flushed_entries.reserve(dirty_slots.size());
   StorageWriteBatch batch = engine_->NewWriteBatch();
-  for (const auto& [tid, slot] : dirty_slots) {
-    // Clear `dirty_for_persist` BEFORE sampling the counters so any concurrent
-    // writer incrementing right after we read re-sets the dirty bit for the
-    // next flush tick.
-    (void)slot->dirty_for_persist.exchange(false, std::memory_order_acq_rel);
-
-    const uint64_t total_mods =
-        slot->total_modifications.load(std::memory_order_relaxed);
-    const uint64_t analyzed_at = std::min(
-        slot->analyzed_at_modifications.load(std::memory_order_relaxed),
-        total_mods);
-    const int64_t live_delta =
-        slot->live_row_delta.load(std::memory_order_relaxed);
+  for (auto& [tid, slot] : dirty_slots) {
+    uint64_t reset_gen = 0;
+    uint64_t total_mods = 0;
+    uint64_t analyzed_at = 0;
+    int64_t live_delta = 0;
+    {
+      std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+      if (slot->dropped) {
+        slot->dirty_for_persist.store(false, std::memory_order_release);
+        continue;
+      }
+      // Clear `dirty_for_persist` BEFORE sampling the counters so any
+      // concurrent writer incrementing right after we read re-sets the dirty
+      // bit for the next flush tick.
+      if (!slot->dirty_for_persist.exchange(false, std::memory_order_acq_rel)) {
+        continue;
+      }
+      reset_gen = slot->reset_generation;
+      total_mods = slot->total_modifications.load(std::memory_order_relaxed);
+      analyzed_at = std::min(
+          slot->analyzed_at_modifications.load(std::memory_order_relaxed),
+          total_mods);
+      live_delta = slot->live_row_delta.load(std::memory_order_relaxed);
+    }
 
     batch.PutSys(StatsMutKey(tid),
                  EncodeMutationRecord(total_mods, analyzed_at, live_delta));
+    flushed_entries.push_back(DirtyEntry{
+        .tid = tid,
+        .slot = std::move(slot),
+        .reset_generation = reset_gen,
+    });
+  }
+
+  if (flushed_entries.empty()) {
+    return Status::Ok();
   }
 
   // Non-sync WAL write: mutation counters are advisory/recoverable telemetry
   // that must never contend with transactional WAL fsyncs.
   Status st = engine_->WriteBatch(&batch, /*sync_wal=*/false);
   if (!st.ok()) {
-    for (const auto& [_, slot] : dirty_slots) {
-      slot->dirty_for_persist.store(true, std::memory_order_release);
+    for (const DirtyEntry& entry : flushed_entries) {
+      std::lock_guard<std::mutex> ov_lock(entry.slot->overlay_mu);
+      if (!entry.slot->dropped &&
+          entry.slot->reset_generation == entry.reset_generation) {
+        entry.slot->dirty_for_persist.store(true, std::memory_order_release);
+      }
     }
     return st;
   }
@@ -423,7 +472,13 @@ void StatsManager::BeginAnalyze(uint32_t table_id) {
     return;
   }
   auto slot = GetOrCreateMutationSlot(table_id);
+  if (!slot) {
+    return;
+  }
   std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+  if (slot->dropped) {
+    return;
+  }
   ++slot->active_analyzes;
 }
 
@@ -465,24 +520,39 @@ Status StatsManager::UpdateTableStats(
 
   const uint32_t tid = stats.table_id;
 
-  // Reject stale out-of-order `ANALYZE` snapshots strictly BEFORE persisting
-  // to `cf_sys` or overwriting newer in-memory statistics. Because
-  // `persist_mu_` serializes all `UpdateTableStats` calls, reading
-  // `last_analyzed_read_ts` here is strictly linearizable with peer publishes.
-  if (analyzed_read_ts.has_value()) {
-    if (auto existing_slot = FindMutationSlot(tid); existing_slot != nullptr) {
-      bool is_stale = false;
-      {
-        std::lock_guard<std::mutex> ov_lock(existing_slot->overlay_mu);
-        if (existing_slot->last_analyzed_read_ts > 0 &&
-            *analyzed_read_ts < existing_slot->last_analyzed_read_ts) {
-          is_stale = true;
-        }
+  // Capture `initial_slot` + `initial_reset_gen` BEFORE slow validation/WAL
+  // I/O and reject stale out-of-order `ANALYZE` snapshots strictly BEFORE
+  // persisting to `cf_sys` or overwriting newer in-memory statistics. Because
+  // `persist_mu_` serializes `UpdateTableStats`, `FlushDirtyMutationCounters`,
+  // `OnTableDropped`, and `OnStatsCleared`, checking `last_analyzed_read_ts`,
+  // `dropped`, and `reset_generation` is linearizable with peer publishes.
+  std::shared_ptr<AtomicTableMutationSlot> initial_slot = FindMutationSlot(tid);
+  uint64_t initial_reset_gen = 0;
+  if (initial_slot != nullptr) {
+    bool is_dropped = false;
+    bool is_stale = false;
+    {
+      std::lock_guard<std::mutex> ov_lock(initial_slot->overlay_mu);
+      initial_reset_gen = initial_slot->reset_generation;
+      if (initial_slot->dropped) {
+        is_dropped = true;
+      } else if (analyzed_read_ts.has_value() &&
+                 initial_slot->last_analyzed_read_ts > 0 &&
+                 *analyzed_read_ts < initial_slot->last_analyzed_read_ts) {
+        is_stale = true;
       }
-      if (is_stale) {
+    }
+    if (is_dropped) {
+      if (analyzed_read_ts.has_value()) {
         AbortAnalyze(tid);
-        return Status::Ok();
       }
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "table with id " + std::to_string(tid) + " does not exist");
+    }
+    if (is_stale) {
+      AbortAnalyze(tid);
+      return Status::Ok();
     }
   }
   std::shared_ptr<const TableCatalogEntry> initial_tbl =
@@ -602,52 +672,100 @@ Status StatsManager::UpdateTableStats(
   // independent leaf locks.
   auto slot = analyzed_read_ts.has_value() ? GetOrCreateMutationSlot(tid)
                                            : FindMutationSlot(tid);
+  bool persist_mut = false;
+  uint64_t expected_reset_gen = 0;
+  uint64_t persist_total = 0;
+  uint64_t persist_analyzed = 0;
+  int64_t persist_delta = 0;
   if (slot != nullptr) {
-    const uint64_t total_mods =
-        slot->total_modifications.load(std::memory_order_relaxed);
-    const uint64_t observed = analyzed_at_mods.value_or(total_mods);
-    const uint64_t target_analyzed_at = std::min(observed, total_mods);
-
-    uint64_t prev_analyzed =
-        slot->analyzed_at_modifications.load(std::memory_order_relaxed);
-    while (prev_analyzed < target_analyzed_at &&
-           !slot->analyzed_at_modifications.compare_exchange_weak(
-               prev_analyzed, target_analyzed_at, std::memory_order_relaxed)) {
-    }
-
     std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
-    if (analyzed_read_ts.has_value()) {
-      // Advance `last_analyzed_read_ts` monotonically and rebuild
-      // `live_row_delta` + live PK watermarks strictly from concurrent commits
-      // whose `commit_ts > cutoff` (neither dropping concurrent commits nor
-      // double-counting commits already included in the `ANALYZE` snapshot).
-      slot->last_analyzed_read_ts =
-          std::max(slot->last_analyzed_read_ts, *analyzed_read_ts);
-      const uint64_t cutoff = slot->last_analyzed_read_ts;
+    const bool slot_invalidated =
+        slot->dropped ||
+        (initial_slot != nullptr &&
+         (slot != initial_slot ||
+          slot->reset_generation != initial_reset_gen));
+    if (!slot_invalidated) {
+      const uint64_t total_mods =
+          slot->total_modifications.load(std::memory_order_relaxed);
+      const uint64_t observed = analyzed_at_mods.value_or(total_mods);
+      const uint64_t target_analyzed_at = std::min(observed, total_mods);
 
-      int64_t rebuilt_delta = 0;
-      std::string rebuilt_min_pk;
-      std::string rebuilt_max_pk;
+      uint64_t prev_analyzed =
+          slot->analyzed_at_modifications.load(std::memory_order_relaxed);
+      while (prev_analyzed < target_analyzed_at &&
+             !slot->analyzed_at_modifications.compare_exchange_weak(
+                 prev_analyzed, target_analyzed_at,
+                 std::memory_order_relaxed)) {
+      }
 
-      for (const PendingAnalyzeDelta& entry : slot->pending_analyze_deltas) {
-        if (entry.commit_ts > cutoff) {
-          rebuilt_delta += entry.net_row_delta;
-          WidenPkBounds(entry.min_pk_prefix, entry.max_pk_prefix,
+      if (analyzed_read_ts.has_value()) {
+        // Advance `last_analyzed_read_ts` monotonically and rebuild
+        // `live_row_delta` + live PK watermarks strictly from concurrent
+        // commits whose `commit_ts > cutoff` (neither dropping concurrent
+        // commits nor double-counting commits already included in the
+        // `ANALYZE` snapshot).
+        slot->last_analyzed_read_ts =
+            std::max(slot->last_analyzed_read_ts, *analyzed_read_ts);
+        const uint64_t cutoff = slot->last_analyzed_read_ts;
+
+        int64_t rebuilt_delta = 0;
+        std::string rebuilt_min_pk;
+        std::string rebuilt_max_pk;
+
+        for (const PendingAnalyzeDelta& entry : slot->pending_analyze_deltas) {
+          if (entry.commit_ts > cutoff) {
+            rebuilt_delta += entry.net_row_delta;
+            WidenPkBounds(entry.min_pk_prefix, entry.max_pk_prefix,
+                          &rebuilt_min_pk, &rebuilt_max_pk);
+          }
+        }
+        if (slot->pending_overflowed &&
+            slot->pending_overflow_agg.commit_ts > cutoff) {
+          rebuilt_delta += slot->pending_overflow_agg.net_row_delta;
+          WidenPkBounds(slot->pending_overflow_agg.min_pk_prefix,
+                        slot->pending_overflow_agg.max_pk_prefix,
                         &rebuilt_min_pk, &rebuilt_max_pk);
         }
-      }
-      if (slot->pending_overflowed &&
-          slot->pending_overflow_agg.commit_ts > cutoff) {
-        rebuilt_delta += slot->pending_overflow_agg.net_row_delta;
-        WidenPkBounds(slot->pending_overflow_agg.min_pk_prefix,
-                      slot->pending_overflow_agg.max_pk_prefix, &rebuilt_min_pk,
-                      &rebuilt_max_pk);
+
+        slot->live_row_delta.store(rebuilt_delta, std::memory_order_relaxed);
+        slot->live_min_pk_suffix = std::move(rebuilt_min_pk);
+        slot->live_max_pk_suffix = std::move(rebuilt_max_pk);
+
+        if (slot->active_analyzes > 0) {
+          --slot->active_analyzes;
+        }
+        if (slot->active_analyzes == 0) {
+          slot->pending_analyze_deltas.clear();
+          slot->pending_overflowed = false;
+          slot->pending_overflow_agg = PendingAnalyzeDelta{};
+        } else {
+          std::erase_if(slot->pending_analyze_deltas,
+                        [cutoff](const PendingAnalyzeDelta& e) {
+                          return e.commit_ts <= cutoff;
+                        });
+          if (slot->pending_overflowed &&
+              slot->pending_overflow_agg.commit_ts <= cutoff) {
+            slot->pending_overflowed = false;
+            slot->pending_overflow_agg = PendingAnalyzeDelta{};
+          }
+        }
+      } else {
+        // Direct stats publication without an `ANALYZE` snapshot scope resets
+        // incremental overlays so synthetic test updates reflect exact rows.
+        slot->live_row_delta.store(0, std::memory_order_relaxed);
+        slot->live_min_pk_suffix.clear();
+        slot->live_max_pk_suffix.clear();
       }
 
-      slot->live_row_delta.store(rebuilt_delta, std::memory_order_relaxed);
-      slot->live_min_pk_suffix = std::move(rebuilt_min_pk);
-      slot->live_max_pk_suffix = std::move(rebuilt_max_pk);
-
+      (void)slot->dirty_for_persist.exchange(false, std::memory_order_acq_rel);
+      persist_total = slot->total_modifications.load(std::memory_order_relaxed);
+      persist_analyzed = std::min(
+          slot->analyzed_at_modifications.load(std::memory_order_relaxed),
+          persist_total);
+      persist_delta = slot->live_row_delta.load(std::memory_order_relaxed);
+      expected_reset_gen = slot->reset_generation;
+      persist_mut = true;
+    } else if (analyzed_read_ts.has_value()) {
       if (slot->active_analyzes > 0) {
         --slot->active_analyzes;
       }
@@ -655,48 +773,25 @@ Status StatsManager::UpdateTableStats(
         slot->pending_analyze_deltas.clear();
         slot->pending_overflowed = false;
         slot->pending_overflow_agg = PendingAnalyzeDelta{};
-      } else {
-        std::erase_if(slot->pending_analyze_deltas,
-                      [cutoff](const PendingAnalyzeDelta& e) {
-                        return e.commit_ts <= cutoff;
-                      });
-        if (slot->pending_overflowed &&
-            slot->pending_overflow_agg.commit_ts <= cutoff) {
-          slot->pending_overflowed = false;
-          slot->pending_overflow_agg = PendingAnalyzeDelta{};
-        }
       }
-    } else {
-      // Direct stats publication without an `ANALYZE` snapshot scope resets
-      // incremental overlays so synthetic test updates reflect exact rows.
-      slot->live_row_delta.store(0, std::memory_order_relaxed);
-      slot->live_min_pk_suffix.clear();
-      slot->live_max_pk_suffix.clear();
     }
-
-    slot->dirty_for_persist.store(true, std::memory_order_release);
   }
 
   // Persist the updated 24-byte `stats_mut:<tid>` record (non-sync WAL) right
   // after releasing `overlay_mu` so a crash immediately following manual
   // `ANALYZE` cannot reload a stale pre-`ANALYZE` `live_row_delta` and
   // double-count rows on recovery.
-  if (slot != nullptr) {
-    (void)slot->dirty_for_persist.exchange(false, std::memory_order_acq_rel);
-    const uint64_t persist_total =
-        slot->total_modifications.load(std::memory_order_relaxed);
-    const uint64_t persist_analyzed = std::min(
-        slot->analyzed_at_modifications.load(std::memory_order_relaxed),
-        persist_total);
-    const int64_t persist_delta =
-        slot->live_row_delta.load(std::memory_order_relaxed);
+  if (persist_mut && slot != nullptr) {
     if (Status mut_st = engine_->PutSys(
             StatsMutKey(tid),
             EncodeMutationRecord(persist_total, persist_analyzed,
                                  persist_delta),
             /*sync_wal=*/false);
         !mut_st.ok()) {
-      slot->dirty_for_persist.store(true, std::memory_order_release);
+      std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+      if (!slot->dropped && slot->reset_generation == expected_reset_gen) {
+        slot->dirty_for_persist.store(true, std::memory_order_release);
+      }
     }
   }
 
@@ -753,16 +848,45 @@ void StatsManager::StageDeleteStats(uint32_t table_id,
 }
 
 void StatsManager::OnTableDropped(uint32_t table_id) {
+  std::lock_guard<std::mutex> persist_lock(persist_mu_);
   {
     std::unique_lock<std::shared_mutex> lock(mu_);
     stats_by_table_id_.erase(table_id);
     versioned_stats_by_table_id_.erase(table_id);
     stats_versions_.erase(table_id);
   }
-  EraseTableMutations(table_id);
+
+  std::shared_ptr<AtomicTableMutationSlot> slot;
+  if (table_id != 0) {
+    MutationShard& shard = mutation_shards_[ShardIndex(table_id)];
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    shard.dropped_tids.insert(table_id);
+    if (const auto it = shard.slots.find(table_id); it != shard.slots.end()) {
+      slot = std::move(it->second);
+      shard.slots.erase(it);
+    }
+  }
+  if (slot != nullptr) {
+    std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+    ++slot->reset_generation;
+    slot->dropped = true;
+    slot->live_row_delta.store(0, std::memory_order_relaxed);
+    slot->live_min_pk_suffix.clear();
+    slot->live_max_pk_suffix.clear();
+    slot->pending_analyze_deltas.clear();
+    slot->pending_overflowed = false;
+    slot->pending_overflow_agg = PendingAnalyzeDelta{};
+    slot->dirty_for_persist.store(false, std::memory_order_release);
+  }
+  if (engine_ != nullptr && table_id != 0) {
+    StorageWriteBatch batch = engine_->NewWriteBatch();
+    StageDeleteStats(table_id, &batch);
+    (void)engine_->WriteBatch(&batch, /*sync_wal=*/false);
+  }
 }
 
 void StatsManager::OnStatsCleared(uint32_t table_id, bool reset_mutations) {
+  std::lock_guard<std::mutex> persist_lock(persist_mu_);
   {
     std::unique_lock<std::shared_mutex> lock(mu_);
     stats_by_table_id_.erase(table_id);
@@ -773,21 +897,25 @@ void StatsManager::OnStatsCleared(uint32_t table_id, bool reset_mutations) {
   // Always clear post-`ANALYZE` online row deltas and leading-PK bounds on
   // `TRUNCATE` or schema-changing DDL so stale pre-clear bounds never leak.
   if (auto slot = FindMutationSlot(table_id); slot != nullptr) {
-    {
-      std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
-      slot->live_row_delta.store(0, std::memory_order_relaxed);
-      slot->live_min_pk_suffix.clear();
-      slot->live_max_pk_suffix.clear();
-      slot->pending_analyze_deltas.clear();
-      slot->pending_overflowed = false;
-      slot->pending_overflow_agg = PendingAnalyzeDelta{};
-    }
+    std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+    ++slot->reset_generation;
+    slot->live_row_delta.store(0, std::memory_order_relaxed);
+    slot->live_min_pk_suffix.clear();
+    slot->live_max_pk_suffix.clear();
+    slot->pending_analyze_deltas.clear();
+    slot->pending_overflowed = false;
+    slot->pending_overflow_agg = PendingAnalyzeDelta{};
     if (reset_mutations) {
       const uint64_t total =
           slot->total_modifications.load(std::memory_order_relaxed);
       slot->analyzed_at_modifications.store(total, std::memory_order_relaxed);
     }
-    slot->dirty_for_persist.store(true, std::memory_order_release);
+    slot->dirty_for_persist.store(false, std::memory_order_release);
+  }
+  if (engine_ != nullptr && table_id != 0) {
+    StorageWriteBatch batch = engine_->NewWriteBatch();
+    StageDeleteStats(table_id, &batch);
+    (void)engine_->WriteBatch(&batch, /*sync_wal=*/false);
   }
 }
 
@@ -865,6 +993,9 @@ void StatsManager::RecordCommittedTableMutations(
     }
 
     auto slot = GetOrCreateMutationSlot(tid);
+    if (!slot) {
+      continue;
+    }
 
     // 1. Always increment cumulative `AUTO-ANALYZE` modification counter
     //    atomically so delayed callbacks still trigger future refreshes.
@@ -880,6 +1011,9 @@ void StatsManager::RecordCommittedTableMutations(
     if (delta.net_row_delta != 0 || !delta.min_pk_prefix.empty() ||
         !delta.max_pk_prefix.empty()) {
       std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+      if (slot->dropped) {
+        continue;
+      }
       if (slot->last_analyzed_read_ts > 0 &&
           delta.commit_ts <= slot->last_analyzed_read_ts) {
         continue;
@@ -949,6 +1083,7 @@ void StatsManager::ResetTableMutations(uint32_t table_id) noexcept {
   slot->analyzed_at_modifications.store(total, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+    ++slot->reset_generation;
     slot->live_row_delta.store(0, std::memory_order_relaxed);
     slot->live_min_pk_suffix.clear();
     slot->live_max_pk_suffix.clear();
@@ -957,9 +1092,26 @@ void StatsManager::ResetTableMutations(uint32_t table_id) noexcept {
 }
 
 void StatsManager::EraseTableMutations(uint32_t table_id) noexcept {
-  MutationShard& shard = mutation_shards_[ShardIndex(table_id)];
-  std::unique_lock<std::shared_mutex> lock(shard.mu);
-  shard.slots.erase(table_id);
+  std::shared_ptr<AtomicTableMutationSlot> erased_slot;
+  {
+    MutationShard& shard = mutation_shards_[ShardIndex(table_id)];
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    if (const auto it = shard.slots.find(table_id); it != shard.slots.end()) {
+      erased_slot = std::move(it->second);
+      shard.slots.erase(it);
+    }
+  }
+  if (erased_slot != nullptr) {
+    std::lock_guard<std::mutex> ov_lock(erased_slot->overlay_mu);
+    ++erased_slot->reset_generation;
+    erased_slot->live_row_delta.store(0, std::memory_order_relaxed);
+    erased_slot->live_min_pk_suffix.clear();
+    erased_slot->live_max_pk_suffix.clear();
+    erased_slot->pending_analyze_deltas.clear();
+    erased_slot->pending_overflowed = false;
+    erased_slot->pending_overflow_agg = PendingAnalyzeDelta{};
+    erased_slot->dirty_for_persist.store(false, std::memory_order_release);
+  }
 }
 
 std::vector<uint32_t> StatsManager::GetTablesDueForAutoAnalyze(
