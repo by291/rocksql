@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "common/status.hpp"
+#include "storage/scan_options.hpp"
 
 namespace rocksql {
 
@@ -119,6 +121,21 @@ class StorageAccess {
 
   // Returns the root filesystem directory backing this storage engine.
   [[nodiscard]] virtual const std::string& data_dir() const noexcept = 0;
+
+  // Returns the highest `full_history_ts_low` watermark durably applied across
+  // all UDT column families. Used by Zero-WAL columnar recovery to verify
+  // whether incremental delta replay `(applied_ts, recovered_ts]` is still
+  // retained in storage history.
+  [[nodiscard]] virtual uint64_t FullHistoryTsLow() const noexcept = 0;
+
+  // Opens a RocksDB-free `StorageIterator` over the UDT column family owning
+  // `cf_key_hint`, scoped to MVCC snapshot `read_ts` and logical key bounds
+  // `[start_key, end_key)` (empty `start_key`/`end_key` denotes unbounded).
+  [[nodiscard]] virtual std::unique_ptr<StorageIterator> NewStorageIterator(
+      std::string_view cf_key_hint, uint64_t read_ts,
+      std::string_view start_key, std::string_view end_key,
+      ScanReadOptions scan_opts = kOltpScanReadOptions,
+      ScanDirection direction = ScanDirection::FORWARD) const = 0;
 
   // Inspects underlying storage metadata (e.g. RocksDB SST boundaries) to
   // collect up to `max_splits - 1` sorted, deduplicated **interior** logical

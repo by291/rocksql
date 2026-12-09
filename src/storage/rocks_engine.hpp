@@ -200,7 +200,7 @@ class RocksEngine final : public StorageAccess {
 
   // Returns the highest `full_history_ts_low` watermark durably applied across
   // all UDT column families. Recovered on `Open()`.
-  [[nodiscard]] uint64_t FullHistoryTsLow() const noexcept {
+  [[nodiscard]] uint64_t FullHistoryTsLow() const noexcept override {
     return last_ts_low_.load(std::memory_order_acquire);
   }
 
@@ -326,7 +326,7 @@ class RocksEngine final : public StorageAccess {
       std::string_view cf_key_hint, uint64_t read_ts,
       std::string_view start_key, std::string_view end_key,
       ScanReadOptions scan_opts = kOltpScanReadOptions,
-      ScanDirection direction = ScanDirection::FORWARD) const;
+      ScanDirection direction = ScanDirection::FORWARD) const override;
 
   // Inspects `cf_data` SST metadata to collect up to `max_splits - 1` sorted,
   // deduplicated **interior** logical split keys strictly inside table
