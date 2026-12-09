@@ -158,6 +158,15 @@ TEST(ChangeStreamTest, TableFilteringMultiSubscriberOrderingAndBlockingPoll) {
   EXPECT_EQ(woken_out[0].events.size(), 1u);
   EXPECT_EQ(woken_out[0].events[0].logical_pk, "pk1b");
   EXPECT_EQ(woken_out[0].events[0].commit_ts, 15u);
+
+  // `Poll()` with `out == nullptr` MUST NOT spuriously return OK on a
+  // bloom-colliding non-matching table (`65 & 63 == 1 & 63`).
+  stream.Publish(MakeSingleEventBatch(65, 16, ChangeOp::PUT, "pk65", "v65"));
+  EXPECT_EQ(stream.Poll(&sub_t1, /*timeout_ms=*/0, /*out=*/nullptr),
+            ChangePollStatus::TIMEOUT);
+  stream.Publish(MakeSingleEventBatch(1, 17, ChangeOp::PUT, "pk1c", "v1c"));
+  EXPECT_EQ(stream.Poll(&sub_t1, /*timeout_ms=*/0, /*out=*/nullptr),
+            ChangePollStatus::OK);
 }
 
 TEST(ChangeStreamTest, BoundedRingEvictionTriggersResyncAndResetCursor) {
@@ -181,8 +190,9 @@ TEST(ChangeStreamTest, BoundedRingEvictionTriggersResyncAndResetCursor) {
     EXPECT_TRUE(out.empty());
     EXPECT_EQ(resync_ts, 5u);
 
-    // After catching up from RocksDB, `ResetCursorToLatest` resumes live tail.
-    stream.ResetCursorToLatest(&slow_sub);
+    // After catching up from RocksDB, `ResetCursorToLatest` returns the
+    // catch-up timestamp ceiling and resumes live tail streaming.
+    EXPECT_EQ(stream.ResetCursorToLatest(&slow_sub), 5u);
     EXPECT_EQ(stream.Poll(&slow_sub, 0, &out), ChangePollStatus::TIMEOUT);
 
     stream.Publish(MakeSingleEventBatch(1, 6, ChangeOp::PUT, "k6", "v6"));

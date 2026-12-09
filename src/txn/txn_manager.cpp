@@ -85,6 +85,7 @@ struct TxnManager::StagedTxnWrites {
   std::vector<ChangeEvent> change_events;
   size_t change_approx_bytes = 0;
   bool change_events_oversized = false;
+  bool has_uncaptured_table_writes = false;
 };
 
 TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
@@ -566,6 +567,9 @@ Status TxnManager::StageAndValidateTxnWrites(
         (static_cast<uint32_t>(static_cast<uint8_t>(lk[2])) << 16) |
         (static_cast<uint32_t>(static_cast<uint8_t>(lk[3])) << 8) |
         static_cast<uint32_t>(static_cast<uint8_t>(lk[4]));
+    if (tid == 0) {
+      return std::nullopt;
+    }
     return tid;
   };
 
@@ -792,27 +796,31 @@ Status TxnManager::StageAndValidateTxnWrites(
         }
 
         if (capture_changes && change_stream_ != nullptr &&
-            !out->change_events_oversized &&
             change_stream_->IsTableSubscribed(*tid)) {
-          ChangeEvent ev;
-          ev.table_id = *tid;
-          ev.commit_ts = candidate_ts;
-          ev.op = item.write_entry.is_delete ? ChangeOp::DELETE : ChangeOp::PUT;
-          ev.logical_pk.assign(item.logical_key.data() + 6,
-                               item.logical_key.size() - 6);
-          if (!item.write_entry.is_delete) {
-            ev.row_payload = item.write_entry.value;
-          }
+          if (!out->change_events_oversized) {
+            ChangeEvent ev;
+            ev.table_id = *tid;
+            ev.commit_ts = candidate_ts;
+            ev.op =
+                item.write_entry.is_delete ? ChangeOp::DELETE : ChangeOp::PUT;
+            ev.logical_pk.assign(item.logical_key.data() + 6,
+                                 item.logical_key.size() - 6);
+            if (!item.write_entry.is_delete) {
+              ev.row_payload = item.write_entry.value;
+            }
 
-          const size_t ev_bytes = ChangeStream::EstimateEventBytes(ev);
-          if (out->change_approx_bytes + ev_bytes > max_change_ring_bytes) {
-            out->change_events_oversized = true;
-            out->change_events.clear();
-            out->change_approx_bytes = 0;
-          } else {
-            out->change_approx_bytes += ev_bytes;
-            out->change_events.push_back(std::move(ev));
+            const size_t ev_bytes = ChangeStream::EstimateEventBytes(ev);
+            if (out->change_approx_bytes + ev_bytes > max_change_ring_bytes) {
+              out->change_events_oversized = true;
+              out->change_events.clear();
+              out->change_approx_bytes = 0;
+            } else {
+              out->change_approx_bytes += ev_bytes;
+              out->change_events.push_back(std::move(ev));
+            }
           }
+        } else {
+          out->has_uncaptured_table_writes = true;
         }
       }
 
@@ -1038,8 +1046,13 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   // `[base_ts + 1, base_ts + accepted_count]`.
   const uint64_t base_ts = watermark_->AllocatedTs();
 
-  // Single relaxed atomic check: zero `ChangeEvent` allocation when no
-  // `ChangeStream` subscriber is attached.
+  // Sample `SubscriptionEpoch()` (`seq_cst`) STRICTLY BEFORE checking
+  // `HasAnySubscriber()` / `IsTableSubscribed()`. Paired with Stage 3's
+  // post-`watermark_->Complete()` epoch check, this guarantees Dekker total
+  // ordering so no subscriber attaching between Stage 1 and Stage 3 can ever
+  // suffer a silent event gap.
+  const uint64_t stage1_sub_epoch =
+      (change_stream_ != nullptr) ? change_stream_->SubscriptionEpoch() : 0u;
   const bool capture_changes =
       change_stream_ != nullptr && change_stream_->HasAnySubscriber();
   const size_t max_change_ring_bytes =
@@ -1047,6 +1060,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                                   : 0u;
   ChangeBatch staged_change_batch;
   bool batch_change_oversized = false;
+  bool batch_has_uncaptured_table_writes = false;
 
   // Deduplicated per-table high-water commit timestamps and row-mutation counts
   // across all accepted transactions in this group batch.
@@ -1113,6 +1127,10 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       if (candidate_ts > max_slot) {
         max_slot = candidate_ts;
       }
+    }
+
+    if (staged.has_uncaptured_table_writes) {
+      batch_has_uncaptured_table_writes = true;
     }
 
     if (capture_changes && !batch_change_oversized) {
@@ -1356,8 +1374,15 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
 
       // 4. Publish subscribed post-commit `ChangeStream` deltas (strictly
       //    after `watermark_->Complete()`, leaf lock `ChangeStream::State::mu`).
+      //    If any table write was skipped during Stage 1 and a new subscriber
+      //    attached before Stage 3 (`SubscriptionEpoch() != stage1_sub_epoch`),
+      //    emit `PublishOversized` so the new subscriber cleanly receives
+      //    `RESYNC_REQUIRED` instead of a silent gap.
       if (change_stream_ != nullptr) {
-        if (batch_change_oversized) {
+        const bool sub_epoch_changed =
+            batch_has_uncaptured_table_writes &&
+            change_stream_->SubscriptionEpoch() != stage1_sub_epoch;
+        if (batch_change_oversized || sub_epoch_changed) {
           change_stream_->PublishOversized(first_ts, max_ts);
         } else if (!staged_change_batch.events.empty()) {
           staged_change_batch.min_commit_ts = first_ts;
@@ -1469,6 +1494,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   const bool track_ssi =
       txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !txn->safe_snapshot_exempt_ && ssi_manager_ != nullptr;
+  const uint64_t stage1_sub_epoch =
+      (change_stream_ != nullptr) ? change_stream_->SubscriptionEpoch() : 0u;
   const bool capture_changes =
       change_stream_ != nullptr && change_stream_->HasAnySubscriber();
 
@@ -1597,7 +1624,10 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     }
 
     if (change_stream_ != nullptr) {
-      if (staged.change_events_oversized) {
+      const bool sub_epoch_changed =
+          staged.has_uncaptured_table_writes &&
+          change_stream_->SubscriptionEpoch() != stage1_sub_epoch;
+      if (staged.change_events_oversized || sub_epoch_changed) {
         change_stream_->PublishOversized(commit_ts, commit_ts);
       } else if (!staged.change_events.empty()) {
         ChangeBatch cb;

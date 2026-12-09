@@ -200,6 +200,9 @@ class TxnManager {
   void SetBeforeWalSyncHookForTest(
       std::function<Status(uint64_t max_ts)> hook);
   [[nodiscard]] size_t PendingCommitQueueSizeForTest() const;
+  [[nodiscard]] uint64_t WrittenToWalTsForTest() const noexcept {
+    return written_to_wal_ts_.load(std::memory_order_acquire);
+  }
 
   // Registers an optional post-commit callback receiving per-table committed
   // row-modification counts (`KeyCodec::kTablePrefix` keys only, invoked

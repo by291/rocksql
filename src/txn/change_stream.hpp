@@ -151,7 +151,7 @@ class ChangeStream {
            event.row_payload.size();
   }
 
-  // Single relaxed atomic load checking whether at least one subscriber is
+  // Single acquire atomic load checking whether at least one subscriber is
   // currently attached. Zero-overhead hot-path gate for `TxnManager` Stage 1.
   [[nodiscard]] bool HasAnySubscriber() const noexcept;
 
@@ -159,6 +159,13 @@ class ChangeStream {
   // least one active subscriber (`all_table_subscribers_ > 0` or matching bit
   // in `subscribed_table_mask_`).
   [[nodiscard]] bool IsTableSubscribed(uint32_t table_id) const noexcept;
+
+  // Monotonic `seq_cst` subscription-change epoch incremented by `Subscribe()`
+  // strictly AFTER updating subscriber masks and BEFORE sampling
+  // `visible_ts_sampler`. Paired with `CommitWatermarkTracker::VisibleTs()`
+  // (`seq_cst`) so `TxnManager` Stage 3 detects subscribers that attached
+  // between Stage 1 capture and Stage 3 publication with zero silent gaps.
+  [[nodiscard]] uint64_t SubscriptionEpoch() const noexcept;
 
   // Registers a new RAII subscription starting at the current stream tail
   // (`next_seq_no_`). An empty `table_ids` vector subscribes to ALL tables.
@@ -191,10 +198,17 @@ class ChangeStream {
       Subscription* sub, uint64_t timeout_ms, std::vector<ChangeBatch>* out,
       uint64_t* resync_through_ts_out = nullptr);
 
-  // Advances `sub`'s cursor to the current stream tail (`next_seq_no_`) after
-  // the consumer finishes catching up from RocksDB following
-  // `RESYNC_REQUIRED`.
-  void ResetCursorToLatest(Subscription* sub);
+  // Advances `sub`'s cursor to the current stream tail (`next_seq_no_`) and
+  // returns the current visible timestamp ceiling (sampled via
+  // `visible_ts_sampler`, or `latest_published_ts_` when unset).
+  //
+  // Catch-Up Ordering Contract:
+  //   Consumers recovering from `RESYNC_REQUIRED` MUST call
+  //   `ResetCursorToLatest(sub)` BEFORE scanning RocksDB UDT `cf_data` up to
+  //   the returned catch-up ceiling, then apply subsequent `Poll()` batches
+  //   idempotently. Resetting the cursor strictly before sampling `VisibleTs()`
+  //   guarantees zero missed deltas across the snapshot-to-stream handoff.
+  uint64_t ResetCursorToLatest(Subscription* sub);
 
   // Marks the stream closed and wakes all blocked `Poll()` callers cleanly.
   // Idempotent; called during `Database::~Database()` before `TxnManager`

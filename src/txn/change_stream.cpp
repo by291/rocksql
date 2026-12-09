@@ -64,10 +64,11 @@ struct ChangeStream::State {
   ChangeStreamConfig config;
   std::function<uint64_t()> visible_ts_sampler;
 
-  // Lock-free hot-path atomics read by `TxnManager` Stage 1.
+  // Lock-free hot-path atomics read by `TxnManager` Stage 1/3.
   std::atomic<uint32_t> active_subscribers{0};
   std::atomic<uint32_t> all_table_subscribers{0};
   std::atomic<uint64_t> subscribed_table_mask{0};
+  std::atomic<uint64_t> subscription_epoch{0};
 
   // Strict leaf mutex protecting the ring buffer, cursors, and subscriber map.
   std::mutex mu;
@@ -183,16 +184,20 @@ ChangeStream::ChangeStream(ChangeStreamConfig config,
 ChangeStream::~ChangeStream() { Close(); }
 
 bool ChangeStream::HasAnySubscriber() const noexcept {
-  return state_->active_subscribers.load(std::memory_order_relaxed) > 0;
+  return state_->active_subscribers.load(std::memory_order_acquire) > 0;
 }
 
 bool ChangeStream::IsTableSubscribed(uint32_t table_id) const noexcept {
-  if (state_->all_table_subscribers.load(std::memory_order_relaxed) > 0) {
+  if (state_->all_table_subscribers.load(std::memory_order_acquire) > 0) {
     return true;
   }
   const uint64_t bit = uint64_t{1} << (table_id & 63u);
-  return (state_->subscribed_table_mask.load(std::memory_order_relaxed) &
+  return (state_->subscribed_table_mask.load(std::memory_order_acquire) &
           bit) != 0;
+}
+
+uint64_t ChangeStream::SubscriptionEpoch() const noexcept {
+  return state_->subscription_epoch.load(std::memory_order_seq_cst);
 }
 
 ChangeStream::Subscription ChangeStream::Subscribe(
@@ -210,12 +215,22 @@ ChangeStream::Subscription ChangeStream::Subscribe(
 
   const uint64_t sub_id = state_->next_sub_id++;
   const uint64_t start_seq = state_->next_seq_no;
-  const uint64_t visible_ts = state_->visible_ts_sampler
-                                  ? state_->visible_ts_sampler()
-                                  : state_->latest_published_ts;
 
   state_->subscribers.emplace(sub_id, filter_set);
   state_->RebuildSubscriberMasksLocked();
+
+  // Dekker total-order fence paired with `TxnManager` Stage 1->3:
+  //   1. Publish updated masks (`release`),
+  //   2. Increment `subscription_epoch` (`seq_cst`),
+  //   3. Sample `visible_ts_sampler()` (`CommitWatermarkTracker::VisibleTs()`,
+  //      `seq_cst`).
+  // Any concurrent commit either observes the new masks/epoch in Stage 1 or
+  // Stage 3, or its `watermark_->Complete()` is already reflected in
+  // `visible_ts`.
+  state_->subscription_epoch.fetch_add(1, std::memory_order_seq_cst);
+  const uint64_t visible_ts = state_->visible_ts_sampler
+                                  ? state_->visible_ts_sampler()
+                                  : state_->latest_published_ts;
 
   return Subscription(state_, sub_id, start_seq, visible_ts,
                       std::move(table_ids), std::move(filter_set));
@@ -313,10 +328,12 @@ ChangePollStatus ChangeStream::Poll(Subscription* sub, uint64_t timeout_ms,
           state_->ring.begin(), state_->ring.end(), sub->next_seq_no_,
           [](const ChangeBatch& b, uint64_t seq) { return b.seq_no < seq; });
 
+      bool matched_any = false;
       for (; it != state_->ring.end(); ++it) {
         sub->next_seq_no_ = it->seq_no + 1;
 
         if (sub->table_filter_.empty()) {
+          matched_any = true;
           if (out != nullptr) {
             out->push_back(*it);
           }
@@ -339,16 +356,21 @@ ChangePollStatus ChangeStream::Poll(Subscription* sub, uint64_t timeout_ms,
                   std::max(filtered.max_commit_ts, ev.commit_ts);
             }
             filtered.approx_bytes += EstimateEventBytes(ev);
-            filtered.events.push_back(ev);
+            if (out != nullptr) {
+              filtered.events.push_back(ev);
+            }
           }
         }
 
-        if (has_match && out != nullptr) {
-          out->push_back(std::move(filtered));
+        if (has_match) {
+          matched_any = true;
+          if (out != nullptr) {
+            out->push_back(std::move(filtered));
+          }
         }
       }
 
-      if (out == nullptr || !out->empty()) {
+      if (matched_any) {
         return ChangePollStatus::OK;
       }
     }
@@ -385,12 +407,14 @@ ChangePollStatus ChangeStream::Poll(Subscription* sub, uint64_t timeout_ms,
   }
 }
 
-void ChangeStream::ResetCursorToLatest(Subscription* sub) {
+uint64_t ChangeStream::ResetCursorToLatest(Subscription* sub) {
   if (sub == nullptr || !sub->is_open()) {
-    return;
+    return 0;
   }
   std::lock_guard<std::mutex> lock(state_->mu);
   sub->next_seq_no_ = state_->next_seq_no;
+  return state_->visible_ts_sampler ? state_->visible_ts_sampler()
+                                    : state_->latest_published_ts;
 }
 
 void ChangeStream::Close() {

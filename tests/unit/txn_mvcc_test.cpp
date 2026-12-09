@@ -2653,6 +2653,13 @@ TEST(TxnMvccTest, RocksEngineBatchHasPutInTimestampRangeParityAcrossCfs) {
   verify_parity({11, 11, 11, 11, 11, 11, 11}, /*end_ts=*/10);
   verify_parity({1, 1, 1, 1, 1, 1, 1}, /*end_ts=*/3);
 
+  // Flush & compact MemTables into on-disk SSTs to exercise SST prefix-bloom
+  // seeks across all 3 UDT column families as well as MemTable seeks.
+  ASSERT_TRUE(eng->CompactData().ok());
+  verify_parity({1, 5, 1, 6, 4, 1, 7}, /*end_ts=*/10);
+  verify_parity({5, 9, 12, 7, 8, 2, 6}, /*end_ts=*/10);
+  verify_parity({1, 1, 1, 1, 1, 1, 1}, /*end_ts=*/3);
+
   // Advance `FullHistoryTsLow()` to 6 and verify clamping parity (both
   // `eff_start_ts <= end_ts` and `eff_start_ts > end_ts`).
   ASSERT_TRUE(eng->AdvanceFullHistoryTsLow(6).ok());
@@ -2745,22 +2752,16 @@ TEST(TxnMvccTest, PipelinedThreeStageCommitOverlapsAndCoalescesSyncWal) {
                                  [&]() { return batch2_passed_stage1_hook; }));
   }
 
-  // Give Batch 2 a brief moment to finish `WriteBatch(sync=false)` and update
-  // `written_to_wal_ts_` before releasing Batch 1's `SyncWAL()`. Wait until
-  // `t2` is parked on `wal_sync_mu_` (deterministic via small loop or yield:
-  // since Stage 1's `WriteBatch(sync=false)` is fast, poll `HasPutInTimestampRange`
-  // at ts=2 which is visible in MemTable strictly right before `written_to_wal_ts_`
-  // is stored!).
+  // Wait deterministically for Batch 2's Stage 1 to publish `written_to_wal_ts_
+  // >= 2` (exact happens-before signal proving Batch 2's `WriteBatch(sync=false)`
+  // completed before Batch 1 starts `SyncWAL()`).
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (std::chrono::steady_clock::now() < deadline) {
-    auto res = eng->GetAtTimestamp(MakeRowKey(1, 2), 2, nullptr);
-    if (res.ok() && res.value()) {
-      break;
-    }
+  while (mgr.WrittenToWalTsForTest() < 2u &&
+         std::chrono::steady_clock::now() < deadline) {
     std::this_thread::yield();
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_GE(mgr.WrittenToWalTsForTest(), 2u);
 
   {
     std::lock_guard<std::mutex> lock(sync_mu);
@@ -3256,6 +3257,93 @@ TEST(TxnMvccTest, ChangeStreamIntegrationWithCommittedTransactions) {
 
   sub.Close();
   EXPECT_FALSE(mgr.change_stream()->HasAnySubscriber());
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest, ChangeStreamSubscribeVsInFlightCommitTriggersResync) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_change_stream_sub_race_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/true);
+
+  std::mutex sync_mu;
+  std::condition_variable sync_cv;
+  bool batch1_in_stage2 = false;
+  bool release_batch1 = false;
+
+  mgr.SetBeforeWalSyncHookForTest([&](uint64_t max_ts) -> Status {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    if (max_ts == 1) {
+      batch1_in_stage2 = true;
+      sync_cv.notify_all();
+      sync_cv.wait(lock, [&]() { return release_batch1; });
+    }
+    return Status::Ok();
+  });
+
+  // Batch 1 writes table 1 while ZERO subscribers are attached in Stage 1,
+  // then pauses in Stage 2 strictly before `SyncWAL()`.
+  const std::string k1 = MakeRowKey(1, 1);
+  const std::string k2 = MakeRowKey(1, 2);
+  auto t1 = mgr.Begin();
+  ASSERT_TRUE(t1->BufferPut(k1, MakeRowValue(111), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t1->CommitStatement().ok());
+
+  Status st1 = Status::Ok();
+  std::thread th1([&]() { st1 = mgr.Commit(t1.get()); });
+
+  {
+    std::unique_lock<std::mutex> lock(sync_mu);
+    ASSERT_TRUE(sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&]() { return batch1_in_stage2; }));
+  }
+
+  // Consumer subscribes to table 1 while Batch 1 is in flight between Stage 1
+  // and Stage 3: `attached_visible_ts` is still 0, and Batch 1 did not capture
+  // `k1` during Stage 1.
+  auto sub = mgr.change_stream()->Subscribe({1});
+  EXPECT_EQ(sub.attached_visible_ts(), 0u);
+
+  // Release Batch 1 to complete Stage 2 `SyncWAL()` and Stage 3 publication.
+  {
+    std::lock_guard<std::mutex> lock(sync_mu);
+    release_batch1 = true;
+  }
+  sync_cv.notify_all();
+  th1.join();
+  ASSERT_TRUE(st1.ok()) << st1.message();
+  EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
+
+  // Stage 3's Dekker `SubscriptionEpoch()` check MUST emit `PublishOversized`,
+  // forcing `sub` cleanly through `RESYNC_REQUIRED` (zero silent gap!).
+  std::vector<ChangeBatch> batches;
+  uint64_t resync_through_ts = 0;
+  EXPECT_EQ(mgr.change_stream()->Poll(&sub, /*timeout_ms=*/0, &batches,
+                                      &resync_through_ts),
+            ChangePollStatus::RESYNC_REQUIRED);
+  EXPECT_GE(resync_through_ts, 1u);
+  EXPECT_TRUE(batches.empty());
+
+  // Consumer resets cursor BEFORE scanning RocksDB up to `catchup_ts`, then
+  // resumes live streaming cleanly for subsequent commits.
+  const uint64_t catchup_ts = mgr.change_stream()->ResetCursorToLatest(&sub);
+  EXPECT_GE(catchup_ts, 1u);
+
+  auto t2 = mgr.Begin();
+  ASSERT_TRUE(t2->BufferPut(k2, MakeRowValue(222), WriteIntent::INSERT).ok());
+  ASSERT_TRUE(t2->CommitStatement().ok());
+  ASSERT_TRUE(mgr.Commit(t2.get()).ok());
+
+  ASSERT_EQ(mgr.change_stream()->Poll(&sub, /*timeout_ms=*/0, &batches),
+            ChangePollStatus::OK);
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches[0].events.size(), 1u);
+  EXPECT_EQ(batches[0].events[0].table_id, 1u);
+  EXPECT_EQ(batches[0].events[0].commit_ts, 2u);
+  EXPECT_EQ(batches[0].events[0].op, ChangeOp::PUT);
+  EXPECT_EQ(batches[0].events[0].logical_pk, k2.substr(6));
 
   std::filesystem::remove_all(tmp);
 }
