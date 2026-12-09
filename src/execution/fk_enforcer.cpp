@@ -533,10 +533,18 @@ FkEnforcer::FindParentRowPkIncludingStatement(
 
   const uint32_t psid = parent_table.effective_storage_id();
   txn_->RecordStorageTableMapping(psid, parent_table.table_id);
+  const SessionActivity* activity =
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   std::optional<std::string> matched_parent_key;
+  uint64_t scanned_rows = 0;
   Status scan_st = txn_->ForEachPrefixIncludingLatest(
       KeyCodec::EncodeTablePrefix(psid),
       [&](const Transaction::LatestMergedEntryView& entry) -> Result<bool> {
+        if (exec_ctx_ != nullptr && (++scanned_rows & 255u) == 0u) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
         if (entry.from_post_snapshot_commit &&
             txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
           return true;
@@ -560,7 +568,7 @@ FkEnforcer::FindParentRowPkIncludingStatement(
         }
         return true;
       },
-      kOlapScanReadOptions);
+      kOlapScanReadOptions, activity);
   if (!scan_st.ok()) {
     return scan_st;
   }
@@ -677,11 +685,19 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
       scan_prefixes.push_back(std::move(p));
     }
 
+    const SessionActivity* activity =
+        (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
     std::unordered_set<std::string> seen_pks;
+    uint64_t scanned_idx_rows = 0;
     for (const std::string& pfx : scan_prefixes) {
       Status idx_scan_st = txn_->ForEachPrefixIncludingLatest(
           pfx,
           [&](const Transaction::LatestMergedEntryView& ie) -> Result<bool> {
+            if (exec_ctx_ != nullptr && (++scanned_idx_rows & 255u) == 0u) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
             auto dec_idx = KeyCodec::DecodeIndexEntry(
                 ie.logical_key, ie.value, best_idx->is_unique, idx_types,
                 idx_is_desc, pk_types);
@@ -754,7 +770,7 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
             }
             return true;
           },
-          kOltpScanReadOptions);
+          kOltpScanReadOptions, activity);
       if (!idx_scan_st.ok()) {
         return idx_scan_st;
       }
@@ -765,9 +781,17 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
   // Table prefix scan fallback (used when no child index covers `fk.col_ids`).
   const uint32_t csid = child_table.effective_storage_id();
   txn_->RecordStorageTableMapping(csid, child_table.table_id);
+  const SessionActivity* activity =
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
+  uint64_t scanned_tbl_rows = 0;
   Status table_scan_st = txn_->ForEachPrefixIncludingLatest(
       KeyCodec::EncodeTablePrefix(csid),
       [&](const Transaction::LatestMergedEntryView& entry) -> Result<bool> {
+        if (exec_ctx_ != nullptr && (++scanned_tbl_rows & 255u) == 0u) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
         if (deleted_row_tokens_.contains(
                 MakeRowToken(child_table.table_id, entry.logical_key))) {
           return true;
@@ -797,7 +821,7 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
         }
         return true;
       },
-      kOlapScanReadOptions);
+      kOlapScanReadOptions, activity);
   if (!table_scan_st.ok()) {
     return table_scan_st;
   }
@@ -1675,6 +1699,11 @@ Status FkEnforcer::FinalizeAndVerify() {
   // ---------------------------------------------------------------------------
   size_t depth = 0;
   while (!parent_events_.empty()) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
     if (depth >= kMaxFkCascadeDepth) {
       return Status::Errorf(
           SqlState::STATEMENT_TOO_COMPLEX,
@@ -1783,10 +1812,16 @@ Status FkEnforcer::FinalizeAndVerify() {
     }
 
     // Pass 1: Evaluate all `RESTRICT` checks on un-mutated wave state.
+    uint64_t restrict_checked = 0;
     for (const FkWaveItem& item : wave_items) {
       if (!item.del_old_keys.empty() &&
           item.fk.on_delete == ForeignKeyAction::RESTRICT) {
         for (const auto& old_key : item.del_old_keys) {
+          if (exec_ctx_ != nullptr && (++restrict_checked & 255u) == 0u) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
           TrackedReservation restrict_res(&tracker_);
           auto m_res = FindMatchingChildRows(
               *item.child_tbl, item.fk, old_key, &restrict_res);
@@ -1817,6 +1852,11 @@ Status FkEnforcer::FinalizeAndVerify() {
       if (!item.upd_keys.empty() &&
           item.fk.on_update == ForeignKeyAction::RESTRICT) {
         for (const UpdKeyPair& kp : item.upd_keys) {
+          if (exec_ctx_ != nullptr && (++restrict_checked & 255u) == 0u) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
           TrackedReservation restrict_res(&tracker_);
           auto m_res = FindMatchingChildRows(
               *item.child_tbl, item.fk, kp.old_key, &restrict_res);
@@ -1847,11 +1887,17 @@ Status FkEnforcer::FinalizeAndVerify() {
 
     // Pass 2: Execute `CASCADE` / `SET NULL` / `SET DEFAULT` mutations and
     // enqueue deferred `NO ACTION` checks.
+    uint64_t cascade_keys_visited = 0;
     for (FkWaveItem& item : wave_items) {
       if (!item.del_old_keys.empty() &&
           item.fk.on_delete != ForeignKeyAction::RESTRICT) {
         if (item.fk.on_delete == ForeignKeyAction::NO_ACTION) {
           for (auto& old_key : item.del_old_keys) {
+            if (exec_ctx_ != nullptr && (++cascade_keys_visited & 255u) == 0u) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
             const uint64_t na_bytes =
                 sizeof(NoActionCheckItem) +
                 EstimateStringBytes(item.fk.name) +
@@ -1871,6 +1917,11 @@ Status FkEnforcer::FinalizeAndVerify() {
           std::unordered_set<std::string> seen_child_pks;
           std::vector<MatchedChildRow> wave_matches;
           for (const auto& old_key : item.del_old_keys) {
+            if (exec_ctx_ != nullptr && (++cascade_keys_visited & 255u) == 0u) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
             auto m_res = FindMatchingChildRows(
                 *item.child_tbl, item.fk, old_key, &wave_match_res);
             if (!m_res.ok()) {
@@ -1916,6 +1967,11 @@ Status FkEnforcer::FinalizeAndVerify() {
           item.fk.on_update != ForeignKeyAction::RESTRICT) {
         if (item.fk.on_update == ForeignKeyAction::NO_ACTION) {
           for (UpdKeyPair& kp : item.upd_keys) {
+            if (exec_ctx_ != nullptr && (++cascade_keys_visited & 255u) == 0u) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
             const uint64_t na_bytes =
                 sizeof(NoActionCheckItem) +
                 EstimateStringBytes(item.fk.name) +
@@ -1938,6 +1994,11 @@ Status FkEnforcer::FinalizeAndVerify() {
           std::unordered_set<std::string> seen_child_pks;
           std::vector<ChildWaveUpdateSpec> specs;
           for (const UpdKeyPair& kp : item.upd_keys) {
+            if (exec_ctx_ != nullptr && (++cascade_keys_visited & 255u) == 0u) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
             auto m_res = FindMatchingChildRows(
                 *item.child_tbl, item.fk, kp.old_key, &wave_match_res);
             if (!m_res.ok()) {
@@ -1974,7 +2035,13 @@ Status FkEnforcer::FinalizeAndVerify() {
   // ---------------------------------------------------------------------------
   // Step B: Deferred `NO ACTION` Checks (after all cascades & PK shifts)
   // ---------------------------------------------------------------------------
+  uint64_t deferred_checked = 0;
   for (const NoActionCheckItem& chk : deferred_no_action_) {
+    if (exec_ctx_ != nullptr && (++deferred_checked & 255u) == 0u) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
     // If another parent row still holds `old_parent_key_vals` (e.g. `UPDATE
     // parent SET id = id + 1`), `NO ACTION` succeeds without error!
     auto parent_still = FindParentRowPkIncludingStatement(
@@ -2018,7 +2085,13 @@ Status FkEnforcer::FinalizeAndVerify() {
   // ---------------------------------------------------------------------------
   TrackedReservation verified_res(&tracker_);
   std::unordered_set<std::string> verified_child_tokens;
+  uint64_t child_checked = 0;
   for (const ChildCheckItem& item : child_checks_) {
+    if (exec_ctx_ != nullptr && (++child_checked & 255u) == 0u) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
     const std::string tok =
         MakeRowToken(item.child_table->table_id, item.child_pk_key);
     if (verified_child_tokens.contains(tok)) {

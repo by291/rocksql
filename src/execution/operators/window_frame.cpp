@@ -816,8 +816,16 @@ bool WindowPageSegmentTree::SyncLeafDynamicBytes(size_t page_idx,
 }
 
 Result<bool> WindowPageSegmentTree::Build(uint64_t* shared_used,
-                                          uint64_t budget) {
+                                          uint64_t budget,
+                                          const ExecContext* exec_ctx) {
+  uint64_t visited_nodes = 0;
   for (size_t p = leaf_base_ - 1; p >= 1; --p) {
+    if (exec_ctx != nullptr && (++visited_nodes & 4095u) == 0u) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
     const size_t lc = 2 * p;
     const size_t rc = 2 * p + 1;
     if (populated_[lc] == 0 && populated_[rc] == 0) {

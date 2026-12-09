@@ -544,28 +544,29 @@ Status Transaction::RecordSsiReadRange(std::string_view start_key,
 
 std::unique_ptr<TxnIterator> Transaction::ScanRangeNoSsi(
     std::string_view start_key, std::string_view end_key, ScanDirection dir,
-    ScanReadOptions read_opts) const {
+    ScanReadOptions read_opts, const SessionActivity* activity) const {
   return std::make_unique<TxnIterator>(
       engine_, write_buffer_.NewCommittedIterator(start_key, end_key, dir),
-      read_ts_, start_key, end_key, dir, read_opts);
+      read_ts_, start_key, end_key, dir, read_opts, activity);
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanRange(
     std::string_view start_key, std::string_view end_key, ScanDirection dir,
-    ScanReadOptions read_opts) const {
+    ScanReadOptions read_opts, const SessionActivity* activity) const {
   // Register the identical half-open `[start_key, end_key)` SIRead range lock
   // regardless of scan direction so SSI conflict detection is direction-invariant.
   if (Status st = RecordSsiReadRange(start_key, end_key); !st.ok()) {
     return TxnIterator::FromError(std::move(st));
   }
 
-  return ScanRangeNoSsi(start_key, end_key, dir, read_opts);
+  return ScanRangeNoSsi(start_key, end_key, dir, read_opts, activity);
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
-    std::string_view prefix, ScanReadOptions read_opts) const {
+    std::string_view prefix, ScanReadOptions read_opts,
+    const SessionActivity* activity) const {
   return ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix),
-                   ScanDirection::FORWARD, read_opts);
+                   ScanDirection::FORWARD, read_opts, activity);
 }
 
 Result<std::optional<std::string>> Transaction::GetIncludingStatement(
@@ -613,7 +614,7 @@ Result<std::optional<std::string>> Transaction::GetIncludingStatement(
 Status Transaction::ForEachPrefixIncludingLatest(
     std::string_view prefix,
     const std::function<Result<bool>(const LatestMergedEntryView&)>& callback,
-    ScanReadOptions read_opts) const {
+    ScanReadOptions read_opts, const SessionActivity* activity) const {
   if (engine_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -663,7 +664,9 @@ Status Transaction::ForEachPrefixIncludingLatest(
 
   // Stream a pure 2-way merge between `local_it` (`stmt_` > `committed_`) and
   // `db_iter` (UDT `@ visible_ts`) in strictly O(1) RAM with early termination
-  // whenever `callback` returns `false`.
+  // whenever `callback` returns `false`, checking cooperative cancellation
+  // every 1,024 skipped local tombstones.
+  uint64_t skipped_tombstones = 0;
   while (true) {
     const bool has_local = local_it.Valid();
     const bool has_db =
@@ -689,6 +692,10 @@ Status Transaction::ForEachPrefixIncludingLatest(
         if (!cont.value()) {
           return Status::Ok();
         }
+      } else if (activity != nullptr && (++skipped_tombstones & 1023u) == 0u) {
+        if (Status cancel_st = activity->CheckCancelled(); !cancel_st.ok()) {
+          return cancel_st;
+        }
       }
       local_it.Next();
       if (!local_it.status().ok()) {
@@ -712,6 +719,10 @@ Status Transaction::ForEachPrefixIncludingLatest(
         }
         if (!cont.value()) {
           return Status::Ok();
+        }
+      } else if (activity != nullptr && (++skipped_tombstones & 1023u) == 0u) {
+        if (Status cancel_st = activity->CheckCancelled(); !cancel_st.ok()) {
+          return cancel_st;
         }
       }
       local_it.Next();

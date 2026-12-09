@@ -43,6 +43,7 @@
 namespace rocksql {
 
 class RocksEngine;
+class SessionActivity;
 
 // MVCC snapshot range iterator yielding live `(LogicalKey, Value)` pairs in
 // ascending (`FORWARD`) or descending (`BACKWARD`) logical-key byte order over
@@ -50,12 +51,21 @@ class RocksEngine;
 class TxnIterator {
  public:
   // Callers must ensure the underlying `TxnWriteBuffer` backing `mem_iter`
-  // outlives this `TxnIterator` and is not mutated while scanning.
+  // outlives this `TxnIterator` and is not mutated while scanning. When
+  // `activity` is non-null, checks cooperative query cancellation every 1,024
+  // skipped versions/tombstones and surfaces `SqlState::QUERY_CANCELED`.
   TxnIterator(const RocksEngine* engine, TxnWriteBuffer::Iterator mem_iter,
               uint64_t read_ts, std::string_view start_key,
               std::string_view end_key,
               ScanDirection dir = ScanDirection::FORWARD,
-              ScanReadOptions scan_read_opts = kOltpScanReadOptions);
+              ScanReadOptions scan_read_opts = kOltpScanReadOptions,
+              const SessionActivity* activity = nullptr);
+
+  // Attaches or replaces the cooperative cancellation handle checked during
+  // tombstone-heavy scan loops.
+  void SetActivity(const SessionActivity* activity) noexcept {
+    activity_ = activity;
+  }
 
   // Constructs a failed iterator holding `err` without allocating a storage
   // iterator (`Valid()` returns `false`, `Next()` is a no-op, and `status()`
@@ -101,6 +111,11 @@ class TxnIterator {
   // Advances `db_iter_` by one live key in `dir_` and captures storage errors.
   void StepDbIterator();
 
+  // Checks `activity_->CheckCancelled()` every 1,024 skipped versions or
+  // tombstones. Returns true iff the iterator was cancelled (`status_` set to
+  // `QUERY_CANCELED` and `active_source_` cleared).
+  [[nodiscard]] bool CheckCancelledOnSkip();
+
   // Executes the two-way merge step between `mem_iter_` and `db_iter_`,
   // suppressing write-buffer deletes until a live entry or EOF is reached.
   // Leaves active cursors parked on the yielded entry so `LogicalKey()` and
@@ -114,6 +129,8 @@ class TxnIterator {
   std::string end_key_;
 
   std::unique_ptr<StorageIterator> db_iter_;
+  const SessionActivity* activity_ = nullptr;
+  uint64_t skipped_entries_ = 0;
 
   Source active_source_ = Source::NONE;
   Status status_ = Status::Ok();

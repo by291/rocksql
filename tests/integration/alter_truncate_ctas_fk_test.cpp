@@ -26,10 +26,13 @@
 
 #include "catalog/catalog.hpp"
 #include "common/memory_pool.hpp"
+#include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "common/value.hpp"
 #include "ddl/ddl_context.hpp"
 #include "ddl/ddl_executor.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/fk_enforcer.hpp"
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -2074,6 +2077,84 @@ TEST(AlterTruncateCtasFkTest, FullLifecycleOnPostTruncateSwappedStorageIdAcrossR
   EXPECT_FALSE(raw_iter->Valid());
   raw_iter.reset();
   env.db->txn_manager()->Abort(check_txn.get());
+}
+
+TEST(AlterTruncateCtasFkIntegrationTest,
+     FkEnforcerScanAndCascadeLoopsHonorCancellation) {
+  P22bTestDb env("fk_enforcer_cancel");
+
+  env.MustExec("CREATE TABLE fk_p (id INT PRIMARY KEY, v INT)");
+  env.MustExec(
+      "CREATE TABLE fk_c ("
+      "  id INT PRIMARY KEY, "
+      "  p_id INT REFERENCES fk_p(id) ON DELETE CASCADE"
+      ")");
+  env.MustExec(
+      "INSERT INTO fk_p SELECT g, g FROM generate_series(1, 400) AS g");
+  env.MustExec(
+      "INSERT INTO fk_c SELECT g, ((g - 1) % 400) + 1 "
+      "FROM generate_series(1, 600) AS g");
+
+  auto p_tbl = env.db->catalog()->GetTable("public", "fk_p").value();
+  auto c_tbl = env.db->catalog()->GetTable("public", "fk_c").value();
+
+  // 1. Cancelled `FkEnforcer` parent->child cascade / scan aborts promptly with
+  //    `SqlState::QUERY_CANCELED`.
+  {
+    auto txn = env.db->txn_manager()->Begin();
+    SessionActivity activity(/*pid=*/101);
+    activity.BeginStatementExecution(/*statement_timeout_ms=*/0);
+    ExecContext ctx;
+    ctx.services.activity = &activity;
+    ctx.services.catalog = env.db->catalog();
+
+    FkEnforcer enforcer(txn.get(), env.db->catalog(), &ctx);
+    for (int32_t id = 1; id <= 300; ++id) {
+      ASSERT_TRUE(
+          enforcer
+              .RecordParentDelete(p_tbl, {Value::MakeInt4(id), Value::MakeInt4(id)})
+              .ok());
+    }
+
+    activity.RequestCancel();
+    Status st = enforcer.FinalizeAndVerify();
+    EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+
+    activity.EndStatementExecution();
+    env.db->txn_manager()->Abort(txn.get());
+  }
+
+  // 2. Cancelled `FkEnforcer` child->parent verification loop (300+ recorded
+  //    child rows) aborts at the 256-row checkpoint with `QUERY_CANCELED`.
+  {
+    auto txn = env.db->txn_manager()->Begin();
+    SessionActivity activity(/*pid=*/102);
+    activity.BeginStatementExecution(/*statement_timeout_ms=*/0);
+    ExecContext ctx;
+    ctx.services.activity = &activity;
+    ctx.services.catalog = env.db->catalog();
+
+    FkEnforcer enforcer(txn.get(), env.db->catalog(), &ctx);
+    for (int32_t id = 1; id <= 300; ++id) {
+      ASSERT_TRUE(
+          enforcer
+              .RecordChildRow(c_tbl, {Value::MakeInt4(id), Value::MakeInt4(1)})
+              .ok());
+    }
+
+    activity.RequestCancel();
+    Status st = enforcer.FinalizeAndVerify();
+    EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+
+    activity.EndStatementExecution();
+    env.db->txn_manager()->Abort(txn.get());
+  }
+
+  // Verify database state is 100% untouched.
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM fk_p").rows[0][0].GetInt8(),
+            400);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM fk_c").rows[0][0].GetInt8(),
+            600);
 }
 
 }  // namespace

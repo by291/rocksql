@@ -330,8 +330,10 @@ class WindowPageSegmentTree {
                                           uint64_t budget) noexcept;
 
   // Builds bottom-up internal nodes strictly left child (`2*p`) then right
-  // child (`2*p + 1`). Returns `false` if dynamic bytes breach `budget`.
-  [[nodiscard]] Result<bool> Build(uint64_t* shared_used, uint64_t budget);
+  // child (`2*p + 1`). Returns `false` if dynamic bytes breach `budget`. When
+  // `exec_ctx` is non-null, checks cooperative cancellation every 4,096 nodes.
+  [[nodiscard]] Result<bool> Build(uint64_t* shared_used, uint64_t budget,
+                                   const ExecContext* exec_ctx = nullptr);
 
   // Combines all populated page leaves in half-open `[l, r)` into `dst`
   // strictly left-to-right so non-commutative aggregates (`STRING_AGG`,

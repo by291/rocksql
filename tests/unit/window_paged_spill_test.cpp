@@ -42,6 +42,7 @@
 #include "execution/exec_context.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
+#include "common/session_activity.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/window_setop_operators.hpp"
 #include "execution/tuple_utils.hpp"
@@ -1577,6 +1578,117 @@ TEST(WindowPagedSpillTest,
     }
   }
   EXPECT_EQ(leftover, 0u);
+}
+
+TEST(WindowPagedSpillTest, WindowPageSegmentTreeBuildHonorsCancellation) {
+  // Construct a sliding-frame partition with 4,100 pages (`kSlidingMaxPageRows`
+  // = 64 => 262,400 tiny INT4 rows in RAM, `leaf_base = 8192` => 8,191 internal
+  // nodes). Wrap `sum`'s `combine` to trigger `activity.RequestCancel()` on its
+  // 10th call — proving `WindowPageSegmentTree::Build()` catches cancellation
+  // at its 4,096-node periodic check, propagates `SqlState::QUERY_CANCELED`,
+  // and releases 100% of tracked memory cleanly!
+  const AggregateFunction* sum_fn =
+      FunctionRegistry::Instance().LookupAggregate("sum");
+  ASSERT_NE(sum_fn, nullptr);
+  ASSERT_NE(sum_fn->combine, nullptr);
+
+  static std::atomic<SessionActivity*> g_cancel_target{nullptr};
+  static std::atomic<uint64_t> g_combine_calls{0};
+  static AggStateCombineFn g_real_combine = nullptr;
+  g_real_combine = sum_fn->combine;
+  g_combine_calls.store(0, std::memory_order_relaxed);
+
+  SessionActivity activity(/*pid=*/77);
+  activity.BeginStatementExecution(/*statement_timeout_ms=*/0);
+  g_cancel_target.store(&activity, std::memory_order_release);
+
+  AggregateFunction cancel_sum_fn = *sum_fn;
+  cancel_sum_fn.combine = [](const AggregateExecSpec& spec, const uint8_t* src,
+                             uint8_t* dst) -> Status {
+    const uint64_t n = g_combine_calls.fetch_add(1, std::memory_order_relaxed);
+    if (n == 10u) {
+      if (SessionActivity* act =
+              g_cancel_target.load(std::memory_order_acquire)) {
+        act->RequestCancel();
+      }
+    }
+    return g_real_combine(spec, src, dst);
+  };
+
+  RootMemoryPool mgr(/*max_query_memory_bytes=*/0);
+  ExecContext ctx;
+  ctx.services.memory_pool = &mgr;
+  ctx.services.activity = &activity;
+  ctx.config.work_mem_bytes = 64ULL * 1024ULL * 1024ULL;
+  ctx.config.spill_dir = "";
+
+  const std::vector<LogicalType> c_types{LogicalType{TypeId::INT4},
+                                         LogicalType{TypeId::INT4}};
+  const std::vector<LogicalType> o_types{LogicalType{TypeId::INT4},
+                                         LogicalType{TypeId::INT4},
+                                         LogicalType{TypeId::INT8}};
+
+  std::vector<PhysicalOrderByItem> ob;
+  ob.push_back(PhysicalOrderByItem{
+      std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+      /*is_desc=*/false, /*nulls_first=*/false});
+
+  PhysicalWindowFrame frame;
+  frame.mode = WindowFrameMode::ROWS;
+  frame.start.kind = WindowFrameBoundKind::OFFSET_PRECEDING;
+  frame.start.offset =
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(100));
+  frame.end.kind = WindowFrameBoundKind::OFFSET_FOLLOWING;
+  frame.end.offset =
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(100));
+  frame.exclude = WindowFrameExclude::NO_OTHERS;
+
+  PhysicalWindowSpec w0;
+  w0.win_kind = WindowFuncKind::AGGREGATE;
+  w0.agg_func = &cancel_sum_fn;
+  w0.return_type = LogicalType{TypeId::INT8};
+  w0.args.push_back(
+      std::make_unique<PhysicalColumnRefExpr>(1u, LogicalType{TypeId::INT4}));
+  w0.frame = std::move(frame);
+
+  std::vector<PhysicalWindowSpec> wins;
+  wins.push_back(std::move(w0));
+
+  PhysicalWindowOperator op({}, std::move(ob), std::move(wins), c_types,
+                            o_types, &ctx);
+
+  constexpr size_t kTotalRows = 4100u * 64u;
+  DataChunk in;
+  in.Initialize(c_types, kStandardVectorSize);
+  DataChunk out;
+  out.Initialize(o_types, kStandardVectorSize);
+
+  for (size_t base = 0; base < kTotalRows; base += kStandardVectorSize) {
+    const size_t n = std::min<size_t>(kStandardVectorSize, kTotalRows - base);
+    in.Reset();
+    for (size_t i = 0; i < n; ++i) {
+      in.data(0).SetInt4(i, static_cast<int32_t>(base + i));
+      in.data(1).SetInt4(i, 1);
+    }
+    in.SetCardinality(n);
+    auto exec_res = op.Execute(in, &out);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+  }
+
+  auto drain_res = op.Drain(&out);
+  ASSERT_FALSE(drain_res.ok());
+  EXPECT_EQ(drain_res.status().sql_state(), SqlState::QUERY_CANCELED);
+
+  // Stopped at the 4,096-node checkpoint strictly before combining all 8,191
+  // internal nodes (2 combines per populated internal node).
+  const uint64_t combines = g_combine_calls.load(std::memory_order_relaxed);
+  EXPECT_GT(combines, 10u);
+  EXPECT_LT(combines, 8191u * 2u);
+
+  op.Close();
+  g_cancel_target.store(nullptr, std::memory_order_release);
+  activity.EndStatementExecution();
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

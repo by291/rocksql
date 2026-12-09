@@ -2108,10 +2108,12 @@ Status PhysicalIndexScan::AdvanceToNextValidRange() {
     read_opts_ = kOlapScanReadOptions;
   }
 
+  const SessionActivity* activity =
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   while (range_cursor_ < scan_ranges_.size()) {
     const ScanRange& rng = scan_ranges_[range_cursor_++];
     iter_ = txn_->ScanRange(rng.start_key, rng.end_key, spec_.scan_direction,
-                            read_opts_);
+                            read_opts_, activity);
     if (!iter_) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -2176,7 +2178,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       read_opts_ = kOlapScanReadOptions;
       iter_ = txn_->ScanRangeNoSsi(resume_key,
                                    scan_ranges_[range_cursor_ - 1].end_key,
-                                   ScanDirection::FORWARD, read_opts_);
+                                   ScanDirection::FORWARD, read_opts_,
+                                   exec_ctx_->services.activity);
       if (!iter_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -2478,9 +2481,12 @@ class IndexScanWorkerSource final : public PhysicalSource {
       local_end_ = rng.end_key;
       rows_in_range_ = 0;
 
+      const SessionActivity* activity =
+          (global_->exec_ctx != nullptr) ? global_->exec_ctx->services.activity
+                                         : nullptr;
       iter_ = global_->txn->ScanRangeNoSsi(rng.start_key, rng.end_key,
                                            global_->scan_direction,
-                                           global_->read_opts);
+                                           global_->read_opts, activity);
       if (!iter_) {
         ReleaseRangeSlot();
         return Status::Error(

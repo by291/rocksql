@@ -3514,3 +3514,94 @@ TEST(TxnMvccTest,
 
   std::filesystem::remove_all(tmp);
 }
+
+TEST(TxnMvccTest, TombstoneHeavyTxnIteratorAndPrefixScanHonorCancellation) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_iter_tombstone_cancel_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+
+  // Seed 3,000 live rows into table 1.
+  constexpr int kRows = 3000;
+  {
+    auto seed = mgr.Begin();
+    for (int i = 1; i <= kRows; ++i) {
+      ASSERT_TRUE(
+          seed->BufferPut(MakeRowKey(1, i), MakeRowValue(i), WriteIntent::INSERT)
+              .ok());
+    }
+    ASSERT_TRUE(seed->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(seed.get()).ok());
+  }
+
+  const std::string pfx = KeyCodec::EncodeTablePrefix(1);
+  const std::string end = KeyCodec::PrefixUpperBound(pfx);
+
+  // 1. Tombstone-heavy `TxnIterator`: delete all 3,000 keys in the active
+  //    transaction's write buffer, request cancellation, and verify that
+  //    `ScanRange` cancels cleanly inside the 1,024-tombstone skip loop with
+  //    `SqlState::QUERY_CANCELED`.
+  {
+    auto txn = mgr.Begin();
+    for (int i = 1; i <= kRows; ++i) {
+      ASSERT_TRUE(txn->BufferDelete(MakeRowKey(1, i)).ok());
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    SessionActivity activity(/*pid=*/42);
+    activity.BeginStatementExecution(/*statement_timeout_ms=*/0);
+    activity.RequestCancel();
+
+    auto iter = txn->ScanRange(pfx, end, ScanDirection::FORWARD,
+                               kOltpScanReadOptions, &activity);
+    ASSERT_NE(iter, nullptr);
+    EXPECT_FALSE(iter->Valid());
+    EXPECT_EQ(iter->status().sql_state(), SqlState::QUERY_CANCELED);
+
+    // `ForEachPrefixIncludingLatest` also aborts cleanly while skipping local
+    // tombstones without invoking the callback.
+    int cb_calls = 0;
+    Status st = txn->ForEachPrefixIncludingLatest(
+        pfx,
+        [&](const Transaction::LatestMergedEntryView&) -> Result<bool> {
+          ++cb_calls;
+          return true;
+        },
+        kOltpScanReadOptions, &activity);
+    EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
+    EXPECT_EQ(cb_calls, 0);
+
+    activity.EndStatementExecution();
+    mgr.Abort(txn.get());
+  }
+
+  // 2. Mid-scan cancellation over live storage entries via `Next()` stops
+  //    well before scanning all 3,000 rows.
+  {
+    auto txn = mgr.Begin();
+    SessionActivity activity(/*pid=*/43);
+    activity.BeginStatementExecution(/*statement_timeout_ms=*/0);
+
+    auto iter = txn->ScanRange(pfx, end, ScanDirection::FORWARD,
+                               kOltpScanReadOptions, &activity);
+    ASSERT_NE(iter, nullptr);
+    ASSERT_TRUE(iter->Valid());
+
+    int seen = 0;
+    for (; iter->Valid(); iter->Next()) {
+      ++seen;
+      if (seen == 50) {
+        activity.RequestCancel();
+      }
+    }
+    EXPECT_EQ(iter->status().sql_state(), SqlState::QUERY_CANCELED);
+    EXPECT_GE(seen, 50);
+    EXPECT_LT(seen, kRows);
+
+    activity.EndStatementExecution();
+    mgr.Abort(txn.get());
+  }
+
+  std::filesystem::remove_all(tmp);
+}

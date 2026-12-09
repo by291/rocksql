@@ -7,6 +7,7 @@
 #include <cassert>
 #include <utility>
 
+#include "common/session_activity.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -14,11 +15,13 @@ namespace rocksql {
 TxnIterator::TxnIterator(const RocksEngine* engine,
                          TxnWriteBuffer::Iterator mem_iter, uint64_t read_ts,
                          std::string_view start_key, std::string_view end_key,
-                         ScanDirection dir, ScanReadOptions scan_read_opts)
+                         ScanDirection dir, ScanReadOptions scan_read_opts,
+                         const SessionActivity* activity)
     : mem_iter_(std::move(mem_iter)),
       dir_(dir),
       start_key_(start_key),
-      end_key_(end_key) {
+      end_key_(end_key),
+      activity_(activity) {
   if (engine == nullptr) {
     mem_iter_ = TxnWriteBuffer::Iterator{};
     status_ = Status::Error(SqlState::INTERNAL_ERROR,
@@ -42,6 +45,9 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
   // end_key_)` by advancing past out-of-range entries at the leading edge.
   if (dir_ == ScanDirection::FORWARD) {
     while (mem_iter_.Valid() && mem_iter_.Key() < start_key_) {
+      if (CheckCancelledOnSkip()) {
+        return;
+      }
       mem_iter_.Next();
       if (!mem_iter_.status().ok()) {
         status_ = mem_iter_.status();
@@ -50,6 +56,9 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
     }
   } else if (!end_key_.empty()) {
     while (mem_iter_.Valid() && mem_iter_.Key() >= end_key_) {
+      if (CheckCancelledOnSkip()) {
+        return;
+      }
       mem_iter_.Next();
       if (!mem_iter_.status().ok()) {
         status_ = mem_iter_.status();
@@ -114,7 +123,22 @@ bool TxnIterator::Valid() const noexcept {
   return status_.ok() && active_source_ != Source::NONE;
 }
 
+bool TxnIterator::CheckCancelledOnSkip() {
+  if (activity_ != nullptr && (++skipped_entries_ & 1023u) == 0u) {
+    if (Status cancel_st = activity_->CheckCancelled(); !cancel_st.ok()) {
+      status_ = std::move(cancel_st);
+      active_source_ = Source::NONE;
+      return true;
+    }
+  }
+  return false;
+}
+
 void TxnIterator::StepDbIterator() {
+  if (CheckCancelledOnSkip()) {
+    return;
+  }
+
   if (dir_ == ScanDirection::FORWARD) {
     db_iter_->Next();
   } else {
@@ -217,6 +241,9 @@ void TxnIterator::PositionToNextLiveEntry() {
       if (mem_iter_.Entry().is_delete) {
         // Tombstone for a key with no visible storage version: suppress and
         // advance past it immediately.
+        if (CheckCancelledOnSkip()) {
+          return;
+        }
         mem_iter_.Next();
         if (!mem_iter_.status().ok()) {
           status_ = mem_iter_.status();
@@ -235,6 +262,9 @@ void TxnIterator::PositionToNextLiveEntry() {
       if (mem_iter_.Entry().is_delete) {
         // In-transaction delete masks the live storage entry below it; advance
         // both streams before continuing.
+        if (CheckCancelledOnSkip()) {
+          return;
+        }
         mem_iter_.Next();
         if (!mem_iter_.status().ok()) {
           status_ = mem_iter_.status();

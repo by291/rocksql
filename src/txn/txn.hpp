@@ -392,7 +392,8 @@ class Transaction {
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanRange(
       std::string_view start_key, std::string_view end_key,
       ScanDirection dir = ScanDirection::FORWARD,
-      ScanReadOptions read_opts = kOltpScanReadOptions) const;
+      ScanReadOptions read_opts = kOltpScanReadOptions,
+      const SessionActivity* activity = nullptr) const;
 
   // Registers a single half-open `[start_key, end_key)` SIRead range lock for
   // `SERIALIZABLE` transactions (`!safe_snapshot_exempt_`) without opening an
@@ -407,14 +408,16 @@ class Transaction {
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanRangeNoSsi(
       std::string_view start_key, std::string_view end_key,
       ScanDirection dir = ScanDirection::FORWARD,
-      ScanReadOptions read_opts = kOltpScanReadOptions) const;
+      ScanReadOptions read_opts = kOltpScanReadOptions,
+      const SessionActivity* activity = nullptr) const;
 
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
   // write_buffer_` for all logical keys beginning with `prefix`, delegating
   // to `ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix))`.
   [[nodiscard]] std::unique_ptr<TxnIterator> ScanPrefix(
       std::string_view prefix,
-      ScanReadOptions read_opts = kOltpScanReadOptions) const;
+      ScanReadOptions read_opts = kOltpScanReadOptions,
+      const SessionActivity* activity = nullptr) const;
 
   // --- Foreign-Key Enforcement Reads (Statement-Inclusive / Latest MVCC) ---
 
@@ -448,7 +451,8 @@ class Transaction {
   [[nodiscard]] Status ForEachPrefixIncludingLatest(
       std::string_view prefix,
       const std::function<Result<bool>(const LatestMergedEntryView&)>& callback,
-      ScanReadOptions read_opts = kOltpScanReadOptions) const;
+      ScanReadOptions read_opts = kOltpScanReadOptions,
+      const SessionActivity* activity = nullptr) const;
 
   // Returns true iff any transaction committed a table row write, `TRUNCATE`,
   // or destructive table rewrite on `table_id` with `commit_ts > read_ts_`.

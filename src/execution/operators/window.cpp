@@ -626,8 +626,8 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
     }
 
     if (page_seg_trees_[wi] != nullptr) {
-      auto build_res = page_seg_trees_[wi]->Build(&shared_summary_used,
-                                                  total_summary_budget);
+      auto build_res = page_seg_trees_[wi]->Build(
+          &shared_summary_used, total_summary_budget, exec_ctx_);
       if (!build_res.ok()) {
         return build_res.status();
       }

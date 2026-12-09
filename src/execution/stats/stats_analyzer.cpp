@@ -1132,9 +1132,12 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
 
   // Unified single-path scan loop across all planned ranges (`1` full range
   // for small tables; `K` disjoint byte-weighted buckets for sampled tables).
+  const SessionActivity* activity =
+      (exec_ctx != nullptr) ? exec_ctx->services.activity : nullptr;
   for (const auto& [range_lo, range_hi] : plan.ranges) {
     std::unique_ptr<TxnIterator> iter = txn.ScanRange(
-        range_lo, range_hi, ScanDirection::FORWARD, kOlapScanReadOptions);
+        range_lo, range_hi, ScanDirection::FORWARD, kOlapScanReadOptions,
+        activity);
     if (!iter) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,

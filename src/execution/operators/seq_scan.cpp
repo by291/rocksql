@@ -445,10 +445,11 @@ void ComputeNarrowedTableRange(const TableCatalogEntry& table,
 // visible row exists in the range.
 [[nodiscard]] Result<bool> ProbeRangeFirstLastKeys(
     const Transaction* txn, const std::string& narrowed_start,
-    const std::string& narrowed_end, std::string* out_first,
-    std::string* out_last) {
+    const std::string& narrowed_end, const SessionActivity* activity,
+    std::string* out_first, std::string* out_last) {
   auto fwd = txn->ScanRangeNoSsi(narrowed_start, narrowed_end,
-                                 ScanDirection::FORWARD, kOlapScanReadOptions);
+                                 ScanDirection::FORWARD, kOlapScanReadOptions,
+                                 activity);
   if (!fwd) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -464,7 +465,8 @@ void ComputeNarrowedTableRange(const TableCatalogEntry& table,
   fwd.reset();
 
   auto bwd = txn->ScanRangeNoSsi(narrowed_start, narrowed_end,
-                                 ScanDirection::BACKWARD, kOlapScanReadOptions);
+                                 ScanDirection::BACKWARD, kOlapScanReadOptions,
+                                 activity);
   if (!bwd) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -1094,8 +1096,10 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
         read_opts_ = kOlapScanReadOptions;
       }
 
+      const SessionActivity* activity =
+          (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
       iter_ = txn_->ScanRange(narrowed_start, narrowed_end,
-                              ScanDirection::FORWARD, read_opts_);
+                              ScanDirection::FORWARD, read_opts_, activity);
       if (!iter_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1125,7 +1129,8 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
       std::string resume_key(iter_->LogicalKey());
       read_opts_ = kOlapScanReadOptions;
       iter_ = txn_->ScanRangeNoSsi(resume_key, narrowed_end_,
-                                   ScanDirection::FORWARD, read_opts_);
+                                   ScanDirection::FORWARD, read_opts_,
+                                   exec_ctx_->services.activity);
       if (!iter_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1339,8 +1344,12 @@ class SeqScanWorkerSource final : public PhysicalSource {
       }
       range_iter_fill_cache_ = range_opts.fill_cache;
 
+      const SessionActivity* activity =
+          (global_->exec_ctx != nullptr) ? global_->exec_ctx->services.activity
+                                         : nullptr;
       range_iter_ = global_->txn->ScanRangeNoSsi(
-          rng.start_key, rng.end_key, ScanDirection::FORWARD, range_opts);
+          rng.start_key, rng.end_key, ScanDirection::FORWARD, range_opts,
+          activity);
       if (!range_iter_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1369,7 +1378,8 @@ class SeqScanWorkerSource final : public PhysicalSource {
       std::string resume_key(range_iter_->LogicalKey());
       range_iter_fill_cache_ = false;
       range_iter_ = global_->txn->ScanRangeNoSsi(
-          resume_key, local_end_, ScanDirection::FORWARD, kOlapScanReadOptions);
+          resume_key, local_end_, ScanDirection::FORWARD, kOlapScanReadOptions,
+          global_->exec_ctx->services.activity);
       if (!range_iter_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1479,7 +1489,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
         global_->read_opts = kOlapScanReadOptions;
         global_->shared_iter = global_->txn->ScanRangeNoSsi(
             resume_key, global_->narrowed_end, ScanDirection::FORWARD,
-            global_->read_opts);
+            global_->read_opts, global_->exec_ctx->services.activity);
         if (!global_->shared_iter) {
           global_->iter_exhausted = true;
           return Status::Error(
@@ -1668,12 +1678,14 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
       (!multi_sst_mode_a && num_workers > 1 &&
        est_rows >= static_cast<double>(single_sst_mode_a_threshold));
 
+  const SessionActivity* activity =
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   std::vector<std::string> mode_a_splits;
   if (multi_sst_mode_a || single_sst_mode_a) {
     std::string first_key;
     std::string last_key;
     auto probe_res = ProbeRangeFirstLastKeys(txn_, narrowed_start, narrowed_end,
-                                             &first_key, &last_key);
+                                             activity, &first_key, &last_key);
     if (!probe_res.ok()) {
       return probe_res.status();
     }
@@ -1717,7 +1729,7 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
       ScopedRocksPerfGuard init_guard(telemetry_ != nullptr, &init_perf);
       global->shared_iter = txn_->ScanRangeNoSsi(
           narrowed_start, narrowed_end, ScanDirection::FORWARD,
-          global->read_opts);
+          global->read_opts, activity);
     }
     if (telemetry_ != nullptr && plan_node_ != nullptr && init_perf.HasAny()) {
       telemetry_->AddProfileStats(
