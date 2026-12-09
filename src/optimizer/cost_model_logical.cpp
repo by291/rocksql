@@ -224,8 +224,9 @@ CostEstimate EstimateLimitCostT(const CostEstimate& child_est,
   // Fetch proration: exact `(offset + limit) / child_rows` when constant, or
   // PostgreSQL's `10%` default fetch fraction (`max(10, child_rows * 0.10)`)
   // for parameterized `LIMIT $n` so paginated Generic Plans win over Custom
-  // Plans instead of pricing a full scan.
-  double fetch_frac = 1.0;
+  // Plans instead of pricing a full scan. Both branches yield `0.0` when
+  // `child_est.rows <= 0.0`.
+  double fetch_frac = 0.0;
   if (const_limit.has_value()) {
     const double fetch_d =
         std::min(std::max(0.0, child_est.rows),

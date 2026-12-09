@@ -453,6 +453,32 @@ class AstDependencyCollector {
     }
   }
 
+  // Marks exact `ddl_epoch` validation when any collected table has a column
+  // referencing a sequence in its `DEFAULT` expression (such as an unowned
+  // `DEFAULT nextval('seq'::regclass)`). Dropping and recreating an unowned
+  // sequence bumps global `Catalog::ddl_epoch()` without bumping the table's
+  // `schema_epoch`, so requiring exact `ddl_epoch` keeps `CachedParseBind`,
+  // `PointPlan`, `Generic`, `PSP`, and `warmup_tracked` invalidation
+  // consistent across all DML tables (including FK `SET DEFAULT` children).
+  void MarkExactDdlEpochIfAnyTableHasDefaultSeqRefs() {
+    if (require_exact_ddl_epoch_ || !cat_) {
+      return;
+    }
+
+    for (uint32_t tid : table_ids_) {
+      auto tbl_res = cat_.GetTableById(tid);
+      if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+        continue;
+      }
+      for (const ColumnDef& col : tbl_res.value()->columns) {
+        if (!col.default_seq_refs.empty()) {
+          require_exact_ddl_epoch_ = true;
+          return;
+        }
+      }
+    }
+  }
+
   PlanDependencySet Finish() {
     // Expand transitive view dependencies so DDL on any nested view or
     // underlying base table invalidates cleanly.
@@ -929,6 +955,9 @@ PlanDependencySet PlanCacheManager::BuildPlanDependencySet(
       }
     }
 
+    const bool is_dml = (bound->kind == BoundStmtKind::INSERT ||
+                         bound->kind == BoundStmtKind::UPDATE ||
+                         bound->kind == BoundStmtKind::DELETE);
     if (bound->kind == BoundStmtKind::INSERT) {
       const auto& ins = static_cast<const BoundInsert&>(*bound);
       if (ins.table != nullptr) {
@@ -944,6 +973,10 @@ PlanDependencySet PlanCacheManager::BuildPlanDependencySet(
       if (del.table != nullptr) {
         collector.ExpandDmlFkClosure(del.table->table_id);
       }
+    }
+
+    if (is_dml) {
+      collector.MarkExactDdlEpochIfAnyTableHasDefaultSeqRefs();
     }
   }
 

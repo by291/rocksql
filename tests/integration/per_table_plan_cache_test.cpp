@@ -11,13 +11,16 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "catalog/catalog.hpp"
@@ -678,6 +681,244 @@ TEST_F(PerTablePlanCacheTest,
   EXPECT_EQ(ins3.rows[0][0].GetInt8(), 500);
   EXPECT_EQ(sess->GetPreparedStatementStats("ins_seq")->cache_invalidations,
             1u);
+}
+
+// =============================================================================
+// 10. Concurrency: Rapid `CREATE/DROP TABLE s1.items` Never Poisons Cached MDL
+// =============================================================================
+
+TEST_F(PerTablePlanCacheTest,
+       ConcurrentShadowTableCreateDropNeverPoisonsCachedMdl) {
+  auto setup = MakeSession();
+  ExecOk(*setup, "CREATE SCHEMA s1");
+  ExecOk(*setup,
+         "CREATE TABLE public.items (id INT PRIMARY KEY, src TEXT NOT NULL)");
+  ExecOk(*setup, "INSERT INTO public.items VALUES (1, 'from_public')");
+
+  constexpr int kNumReaders = 2;
+  constexpr int kDdlCycles = 40;
+
+  std::vector<std::unique_ptr<Session>> readers;
+  readers.reserve(kNumReaders);
+  for (int i = 0; i < kNumReaders; ++i) {
+    auto sess = MakeSession();
+    ExecOk(*sess, "SET search_path = s1, public");
+    ASSERT_TRUE(
+        sess->Parse("q_shadow", "SELECT src FROM items WHERE id = $1", {})
+            .ok());
+
+    // Warm up each reader so both `cached_stmt_mdl` and `generic_plan` start
+    // populated pointing at `public.items`.
+    auto warm = RunPrepared(*sess, "q_shadow", {"1"});
+    ASSERT_EQ(warm.rows.size(), 1u);
+    EXPECT_EQ(warm.rows[0][0].GetText(), "from_public");
+    readers.push_back(std::move(sess));
+  }
+
+  auto ddl_sess = MakeSession();
+
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> total_reads{0};
+  std::atomic<uint64_t> reader_errors{0};
+  std::atomic<uint64_t> ddl_errors{0};
+  std::mutex err_mu;
+  std::string first_error;
+  auto record_error = [&](const std::string& msg) {
+    std::lock_guard<std::mutex> lk(err_mu);
+    if (first_error.empty()) {
+      first_error = msg;
+    }
+  };
+
+  std::vector<std::thread> reader_threads;
+  reader_threads.reserve(kNumReaders);
+  for (int i = 0; i < kNumReaders; ++i) {
+    reader_threads.emplace_back([&, i]() {
+      Session& sess = *readers[static_cast<size_t>(i)];
+      while (!stop.load(std::memory_order_acquire)) {
+        Status bind_st = sess.BindText("", "q_shadow", {"1"});
+        if (!bind_st.ok()) {
+          reader_errors.fetch_add(1, std::memory_order_relaxed);
+          record_error("Bind failed: " + bind_st.message());
+          break;
+        }
+
+        auto exec_res = sess.ExecutePortal("", /*max_rows=*/0);
+        if (!exec_res.ok()) {
+          reader_errors.fetch_add(1, std::memory_order_relaxed);
+          record_error("ExecutePortal failed: " + exec_res.status().message());
+          break;
+        }
+
+        // When `s1.items` commits right after this reader's autocommit snapshot
+        // `read_ts` was taken (while this reader held MDL on `public.items`),
+        // `s1.items` is legitimately visible with 0 rows at `read_ts`. Any
+        // visible row must belong strictly to either `public.items` or
+        // `s1.items`.
+        const auto& rows = exec_res.value().rows;
+        if (rows.size() > 1u) {
+          reader_errors.fetch_add(1, std::memory_order_relaxed);
+          record_error("Unexpected row count: " + std::to_string(rows.size()));
+          break;
+        }
+        if (rows.size() == 1u) {
+          if (rows[0].empty() || rows[0][0].IsNull()) {
+            reader_errors.fetch_add(1, std::memory_order_relaxed);
+            record_error("Unexpected null src value");
+            break;
+          }
+          const std::string& src = rows[0][0].GetText();
+          if (src != "from_public" && src != "from_s1") {
+            reader_errors.fetch_add(1, std::memory_order_relaxed);
+            record_error("Unexpected src value: " + src);
+            break;
+          }
+        }
+        total_reads.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  std::thread ddl_thread([&]() {
+    auto run_ddl = [&](std::string_view sql) -> bool {
+      auto res = ddl_sess->Execute(sql);
+      if (!res.ok()) {
+        ddl_errors.fetch_add(1, std::memory_order_relaxed);
+        record_error("DDL failed (" + std::string(sql) + "): " +
+                     res.status().message());
+        return false;
+      }
+      return true;
+    };
+
+    for (int cycle = 0; cycle < kDdlCycles; ++cycle) {
+      if (!run_ddl("BEGIN; "
+                   "CREATE TABLE s1.items ("
+                   "  id INT PRIMARY KEY, src TEXT NOT NULL"
+                   "); "
+                   "INSERT INTO s1.items VALUES (1, 'from_s1'); "
+                   "COMMIT;")) {
+        break;
+      }
+      std::this_thread::yield();
+
+      if (!run_ddl("DROP TABLE s1.items")) {
+        break;
+      }
+      std::this_thread::yield();
+    }
+
+    // Leave `s1.items` present in a deterministic settled state so post-join
+    // verification catches any reader holding a stale `public.items` cache.
+    (void)run_ddl("BEGIN; "
+                  "CREATE TABLE s1.items ("
+                  "  id INT PRIMARY KEY, src TEXT NOT NULL"
+                  "); "
+                  "INSERT INTO s1.items VALUES (1, 'from_s1'); "
+                  "COMMIT;");
+    stop.store(true, std::memory_order_release);
+  });
+
+  ddl_thread.join();
+  for (std::thread& t : reader_threads) {
+    t.join();
+  }
+
+  EXPECT_EQ(ddl_errors.load(), 0u) << first_error;
+  EXPECT_EQ(reader_errors.load(), 0u) << first_error;
+  EXPECT_GT(total_reads.load(), 0u);
+
+  // Settled check 1: `s1.items` exists -> every reader must resolve `s1.items`
+  // AND actually lock `s1.items` (blocking `DROP TABLE s1.items` with `55P03`)
+  // even when hitting `cached_stmt_mdl`.
+  ExecOk(*ddl_sess, "SET lock_timeout = '40ms'");
+  for (auto& sess : readers) {
+    for (int run = 0; run < 2; ++run) {
+      auto res = RunPrepared(*sess, "q_shadow", {"1"});
+      ASSERT_EQ(res.rows.size(), 1u);
+      EXPECT_EQ(res.rows[0][0].GetText(), "from_s1");
+    }
+
+    ExecOk(*sess, "BEGIN");
+    auto locked_res = RunPrepared(*sess, "q_shadow", {"1"});
+    ASSERT_EQ(locked_res.rows.size(), 1u);
+    EXPECT_EQ(locked_res.rows[0][0].GetText(), "from_s1");
+
+    auto drop_blocked = ddl_sess->Execute("DROP TABLE s1.items");
+    ASSERT_FALSE(drop_blocked.ok());
+    EXPECT_EQ(drop_blocked.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
+
+    ExecOk(*sess, "COMMIT");
+  }
+
+  // Settled check 2: drop `s1.items` -> every reader must resolve
+  // `public.items` and hold `ACCESS SHARE` on `public.items`.
+  ExecOk(*ddl_sess, "RESET lock_timeout");
+  ExecOk(*ddl_sess, "DROP TABLE s1.items");
+  for (auto& sess : readers) {
+    for (int run = 0; run < 2; ++run) {
+      auto res = RunPrepared(*sess, "q_shadow", {"1"});
+      ASSERT_EQ(res.rows.size(), 1u);
+      EXPECT_EQ(res.rows[0][0].GetText(), "from_public");
+    }
+  }
+
+  ExecOk(*ddl_sess, "SET lock_timeout = '40ms'");
+  ExecOk(*readers[0], "BEGIN");
+  auto pub_locked = RunPrepared(*readers[0], "q_shadow", {"1"});
+  ASSERT_EQ(pub_locked.rows.size(), 1u);
+  EXPECT_EQ(pub_locked.rows[0][0].GetText(), "from_public");
+
+  auto drop_pub_blocked = ddl_sess->Execute("DROP TABLE public.items");
+  ASSERT_FALSE(drop_pub_blocked.ok());
+  EXPECT_EQ(drop_pub_blocked.status().sql_state(),
+            SqlState::LOCK_NOT_AVAILABLE);
+
+  ExecOk(*readers[0], "COMMIT");
+}
+
+// =============================================================================
+// 11. `CachedParseBind` Invalidates on Recreated Unowned `::regclass` Sequence
+// =============================================================================
+
+TEST_F(PerTablePlanCacheTest,
+       ParseBindInvalidatesOnRecreatedUnownedRegclassDefaultSequence) {
+  auto sess = MakeSession();
+
+  ExecOk(*sess, "CREATE SEQUENCE unowned_regclass_seq START 100");
+  ExecOk(*sess,
+         "CREATE TABLE t_regclass_seq ("
+         "  id BIGINT PRIMARY KEY DEFAULT "
+         "    nextval('unowned_regclass_seq'::regclass),"
+         "  v INT NOT NULL"
+         ")");
+
+  ASSERT_TRUE(
+      sess->Parse("ins_regclass_seq",
+                  "INSERT INTO t_regclass_seq (v) VALUES ($1) RETURNING id", {})
+          .ok());
+
+  // Drop and recreate the unowned sequence strictly between `Parse()` and
+  // execution #1. `Session::Parse()` cached a `CachedParseBind` containing the
+  // old sequence OID; `BuildPlanDependencySet` must mark
+  // `require_exact_ddl_epoch = true` via `default_seq_refs` so execution #1
+  // discards the stale `CachedParseBind`, re-binds cleanly, and returns `500`
+  // instead of failing with `42P01`.
+  ExecOk(*sess, "DROP SEQUENCE unowned_regclass_seq");
+  ExecOk(*sess, "CREATE SEQUENCE unowned_regclass_seq START 500");
+
+  auto ins1 = RunPrepared(*sess, "ins_regclass_seq", {"10"});
+  ASSERT_EQ(ins1.rows.size(), 1u);
+  EXPECT_EQ(ins1.rows[0][0].GetInt8(), 500);
+
+  auto st1 = sess->GetPreparedStatementStats("ins_regclass_seq");
+  ASSERT_TRUE(st1.has_value());
+  EXPECT_EQ(st1->parse_bind_reuses, 0u);
+
+  // Subsequent execution continues seamlessly on the recreated sequence.
+  auto ins2 = RunPrepared(*sess, "ins_regclass_seq", {"20"});
+  ASSERT_EQ(ins2.rows.size(), 1u);
+  EXPECT_EQ(ins2.rows[0][0].GetInt8(), 501);
 }
 
 }  // namespace

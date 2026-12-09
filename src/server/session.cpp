@@ -1951,13 +1951,7 @@ Result<QueryResult> Session::ExecutePlanInTxn(
     auto found_res =
         ExecutePointSelect(*prepared.point_plan, txn, effective_ctx, &row);
     if (!found_res.ok()) {
-      txn->RollbackStatement();
       return found_res.status();
-    }
-
-    if (Status st = txn->CommitStatement(); !st.ok()) {
-      txn->RollbackStatement();
-      return st;
     }
 
     QueryResult result;

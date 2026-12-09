@@ -130,14 +130,17 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     }
 
     // Only populate `cached_stmt_mdl` when no concurrent DDL committed while
-    // acquiring statement MDL. This closes the TOCTOU window where an
-    // unqualified table/view could become shadowed in an earlier `search_path`
-    // schema between `AcquireStatementMdl` returning and
-    // `TryBuildMdlDependencySet` resolving names against live `cat_view`.
+    // acquiring statement MDL or while building the MDL dependency fingerprint.
+    // Checking `deps->validated_ddl_epoch == pre_lock_ddl_epoch` AND
+    // `cat_view.ddl_epoch() == pre_lock_ddl_epoch` closes the pre-walk,
+    // mid-walk, and post-walk TOCTOU windows where an unqualified table/view
+    // could become shadowed in an earlier `search_path` schema between
+    // `AcquireStatementMdl` and `TryBuildMdlDependencySet`.
     if (cat_view.ddl_epoch() == pre_lock_ddl_epoch) {
       if (auto deps = PlanCacheManager::TryBuildMdlDependencySet(
               stmt, locked_targets, cat_view);
-          deps.has_value()) {
+          deps.has_value() && deps->validated_ddl_epoch == pre_lock_ddl_epoch &&
+          cat_view.ddl_epoch() == pre_lock_ddl_epoch) {
         opts.plan_cache->cached_stmt_mdl = CachedStmtMdl{
             std::move(locked_targets),
             std::move(*deps),

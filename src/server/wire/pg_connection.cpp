@@ -1284,18 +1284,17 @@ asio::awaitable<bool> PgConnection::Handle(const BindMsg& msg) {
   // for the two canonical pipelined Extended Query sequences:
   //   Pattern A: `Bind + Execute(portal, max_rows=0) + Sync`
   //   Pattern B: `Bind + Describe('P', portal) + Execute(portal, max_rows=0) + Sync`
-  // Any non-matching peeked messages stay untouched in `lookahead_` for normal
-  // FIFO dispatch on subsequent loop iterations.
-  while (lookahead_.size() < 3u) {
+  // Stop peeking as soon as an error entry is buffered at `lookahead_.back()`
+  // so malformed framing is never read past. Any non-matching peeked messages
+  // stay untouched in `lookahead_` for normal FIFO dispatch on subsequent loop
+  // iterations.
+  while (lookahead_.size() < 3u &&
+         (lookahead_.empty() || lookahead_.back().ok())) {
     auto next = stream_->TryReadBufferedMessage();
     if (!next.has_value()) {
       break;
     }
-    const bool is_err = !next->ok();
     lookahead_.push_back(std::move(*next));
-    if (is_err) {
-      break;
-    }
   }
 
   auto matches_exec0 = [&](const Result<FrontendMessage>& entry) -> bool {
