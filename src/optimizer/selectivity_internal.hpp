@@ -272,10 +272,26 @@ struct LogicalColLookup {
                                                        const Value& constant,
                                                        double table_rows);
 
+// Optional online post-`ANALYZE` overlay context passed to
+// `EstimateColumnRangeSelectivity` to price ranges extending past
+// `histogram_bounds.back()` or below `histogram_bounds.front()`.
+struct LiveColumnRangeContext {
+  // Persisted `TableStats::row_count` at last `ANALYZE` (`0.0` falls back to
+  // `table_rows`).
+  double base_table_rows = 0.0;
+  // Signed post-`ANALYZE` incremental row delta from `LiveTableStatsView`.
+  int64_t live_row_delta = 0;
+  // Encoded ascending primary-key suffix watermarks when the column is the
+  // table's leading non-hidden primary-key column (`nullptr` otherwise).
+  const std::string* live_min_pk_key = nullptr;
+  const std::string* live_max_pk_key = nullptr;
+};
+
 [[nodiscard]] double EstimateColumnRangeSelectivity(
     const ColumnStats& cs, LogicalType col_type,
     const std::optional<Value>& low, bool low_inc,
-    const std::optional<Value>& high, bool high_inc, double table_rows);
+    const std::optional<Value>& high, bool high_inc, double table_rows,
+    const LiveColumnRangeContext& live_ctx = {});
 
 [[nodiscard]] bool AccumulateRangeBound(const ColumnStatSource& src,
                                         BinaryOp op, const Value& constant,

@@ -607,7 +607,10 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
     EXPECT_GT(sel_low, 0.0);
     EXPECT_LT(sel_low, sel_mid);
     EXPECT_LT(sel_mid, 1.0);
-    EXPECT_DOUBLE_EQ(sel_out, 0.0);
+    // Unchanged table (`live_row_delta <= 0`) preserves a tiny non-zero floor
+    // for strictly out-of-bounds ranges rather than collapsing to 0.0.
+    EXPECT_GT(sel_out, 0.0);
+    EXPECT_LE(sel_out, 0.001 + 1e-12);
   }
 
   // 2. BYTEA, UUID, JSONB, INT8, DATE min/max-only stats all interpolate cleanly.
@@ -644,7 +647,8 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
         j_cs, LogicalType{TypeId::JSONB},
         Value::ParseFromText(TypeId::JSONB, "{\"zz\": 99}").value(), true,
         std::nullopt, false);
-    EXPECT_DOUBLE_EQ(j_out, 0.0);
+    EXPECT_GT(j_out, 0.0);
+    EXPECT_LE(j_out, 0.001 + 1e-12);
 
     ColumnStats i8_cs;
     i8_cs.ndv = 1000;
@@ -673,9 +677,11 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
     EXPECT_NEAR(range_sel(single_cs, LogicalType{TypeId::INT4},
                           Value::MakeInt4(42), true, std::nullopt, false),
                 0.8, 1e-6);
-    EXPECT_DOUBLE_EQ(range_sel(single_cs, LogicalType{TypeId::INT4},
-                               Value::MakeInt4(42), false, std::nullopt, false),
-                     0.0);
+    const double single_oob = range_sel(
+        single_cs, LogicalType{TypeId::INT4}, Value::MakeInt4(42), false,
+        std::nullopt, false);
+    EXPECT_GT(single_oob, 0.0);
+    EXPECT_LE(single_oob, 0.001 + 1e-12);
 
     // Inverted manual stats (`min > max`) fall back cleanly without crashing.
     ColumnStats inv_cs;
@@ -850,6 +856,127 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
   EXPECT_EQ(row_rf_explain.find("[columnar]"), std::string::npos);
   EXPECT_NE(col_rf_explain.find("rf=[rf#1(c0)]) [columnar]"), std::string::npos)
       << col_rf_explain;
+}
+
+TEST(StatsCostUnitTest, PreEncodedCachesParityAndOutOfBoundsLiveSelectivity) {
+  // 1. Verify pre-encoded summary caches (`BuildEncodedCaches()`) produce
+  //    bit-identical selectivity to uncached `ColumnStats` while keeping
+  //    `operator==` independent of derived caches and accelerating
+  //    `TableStats::FindColumnStats()`.
+  TableStats raw_ts;
+  raw_ts.table_id = 10;
+  raw_ts.row_count = 1000;
+
+  ColumnStats cs;
+  cs.col_id = 7;
+  cs.null_frac = 0.0;
+  cs.ndv = 1000;
+  cs.min_val = Value::MakeInt4(1);
+  cs.max_val = Value::MakeInt4(1000);
+  cs.histogram_bounds = {Value::MakeInt4(1), Value::MakeInt4(250),
+                         Value::MakeInt4(500), Value::MakeInt4(750),
+                         Value::MakeInt4(1000)};
+  raw_ts.column_stats = {cs};
+
+  TableStats cached_ts = raw_ts;
+  cached_ts.BuildEncodedCaches();
+
+  EXPECT_EQ(raw_ts, cached_ts);
+  ASSERT_NE(cached_ts.FindColumnStats(7), nullptr);
+  EXPECT_EQ(cached_ts.FindColumnStats(999), nullptr);
+  ASSERT_EQ(cached_ts.column_stats[0].encoded_histogram_bounds.size(), 5u);
+  ASSERT_TRUE(cached_ts.column_stats[0].encoded_min_key.has_value());
+  ASSERT_TRUE(cached_ts.column_stats[0].encoded_max_key.has_value());
+
+  auto cached_ptr = std::make_shared<const TableStats>(cached_ts);
+  auto raw_ptr = std::make_shared<const TableStats>(raw_ts);
+
+  auto eval_pred = [&](const ColumnStatSource& src, const BoundExpr* pred) {
+    return CostModel::EstimateSelectivity(pred, std::vector<ColumnStatSource>{src});
+  };
+
+  ColumnStatSource raw_src;
+  raw_src.col_type = LogicalType{TypeId::INT4};
+  raw_src.table_stats = raw_ptr;
+  raw_src.col_stats =
+      std::shared_ptr<const ColumnStats>(raw_ptr, &raw_ptr->column_stats[0]);
+
+  ColumnStatSource cached_src;
+  cached_src.col_type = LogicalType{TypeId::INT4};
+  cached_src.table_stats = cached_ptr;
+  cached_src.col_stats = std::shared_ptr<const ColumnStats>(
+      cached_ptr, &cached_ptr->column_stats[0]);
+
+  auto in_bounds = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::LTE,
+                                   Value::MakeInt4(375));
+  EXPECT_DOUBLE_EQ(eval_pred(raw_src, in_bounds.get()),
+                   eval_pred(cached_src, in_bounds.get()));
+
+  // 2. Contradiction pruning (`x < 5 AND x > 10`) MUST still return exact 0.0
+  //    regardless of live_row_delta or live PK watermarks.
+  std::string enc_2000;
+  KeyCodec::EncodeValueAsc(Value::MakeInt4(2000), &enc_2000);
+  std::string enc_neg500;
+  KeyCodec::EncodeValueAsc(Value::MakeInt4(-500), &enc_neg500);
+
+  ColumnStatSource live_pk_src = cached_src;
+  live_pk_src.live_row_delta = 1000;  // base=1000, eff=2000, delta_frac=0.5
+  live_pk_src.live_max_pk_key = enc_2000;
+
+  auto lt5 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::LT,
+                             Value::MakeInt4(5));
+  auto gt10 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::GT,
+                              Value::MakeInt4(10));
+  EXPECT_DOUBLE_EQ(
+      CostModel::EstimateAndConjunctsSelectivity(
+          {lt5.get(), gt10.get()}, std::vector<ColumnStatSource>{live_pk_src}),
+      0.0);
+
+  // 3. Leading-PK live upper bound interpolation: base `[1..1000]` + 1000 new
+  //    rows up to `2000` (`delta_frac = 0.5`).
+  auto gt1000 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::GT,
+                                Value::MakeInt4(1000));
+  auto gt1500 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::GT,
+                                Value::MakeInt4(1500));
+  auto gte1200 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::GTE,
+                                 Value::MakeInt4(1200));
+  auto lte1600 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::LTE,
+                                 Value::MakeInt4(1600));
+  auto gt800 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::GT,
+                               Value::MakeInt4(800));
+
+  EXPECT_NEAR(eval_pred(live_pk_src, gt1000.get()), 0.50, 0.02);
+  EXPECT_NEAR(eval_pred(live_pk_src, gt1500.get()), 0.25, 0.02);
+  EXPECT_NEAR(CostModel::EstimateAndConjunctsSelectivity(
+                  {gte1200.get(), lte1600.get()},
+                  std::vector<ColumnStatSource>{live_pk_src}),
+              0.20, 0.02);
+  EXPECT_NEAR(eval_pred(live_pk_src, gt800.get()), 0.60, 0.02);
+
+  // Symmetrical lower-bound live PK interpolation below `bounds.front()`.
+  ColumnStatSource live_lo_pk_src = cached_src;
+  live_lo_pk_src.live_row_delta = 1000;
+  live_lo_pk_src.live_min_pk_key = enc_neg500;
+  auto lt_neg250 = MakeColConstCmp(0, LogicalType{TypeId::INT4}, BinaryOp::LT,
+                                   Value::MakeInt4(-250));
+  EXPECT_NEAR(eval_pred(live_lo_pk_src, lt_neg250.get()), 0.25, 0.03);
+
+  // 4. Non-PK column with `live_row_delta > 0` (no live PK bound): open-ended
+  //    `col > 1000` allocates ~`delta_frac * 0.5` = 0.25; bounded `[1200, 1600]`
+  //    allocates ~`delta_frac * 0.25` = 0.125 (never collapsing to 0.0).
+  ColumnStatSource live_nonpk_src = cached_src;
+  live_nonpk_src.live_row_delta = 1000;
+  EXPECT_NEAR(eval_pred(live_nonpk_src, gt1000.get()), 0.25, 0.02);
+  EXPECT_NEAR(CostModel::EstimateAndConjunctsSelectivity(
+                  {gte1200.get(), lte1600.get()},
+                  std::vector<ColumnStatSource>{live_nonpk_src}),
+              0.125, 0.02);
+
+  // 5. Unchanged table (`live_row_delta <= 0`): strictly out-of-bounds range
+  //    keeps tiny positive floor `min(0.001, 1 / max(100, base_rows))`.
+  const double static_oob = eval_pred(cached_src, gt1000.get());
+  EXPECT_GT(static_oob, 0.0);
+  EXPECT_LE(static_oob, 0.001 + 1e-12);
 }
 
 }  // namespace

@@ -117,10 +117,14 @@ TEST(AqePspIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
   ExecOk(sess, "ANALYZE int_dim");
   ExecOk(sess, "ANALYZE int_cte_data");
 
-  // Inflate `int_stale` to 800 rows without re-analyzing.
+  // Inflate `int_stale` to 800 rows without re-analyzing, and clear the online
+  // mutation delta to simulate stale post-crash statistics so runtime AQE
+  // fallback paths are exercised deterministically.
   ExecOk(sess,
          "INSERT INTO int_stale "
          "SELECT g, (g % 150) + 1, g % 30 FROM generate_series(3, 800) AS g");
+  db->catalog()->ResetTableMutations(
+      db->catalog()->GetTable("public", "int_stale").value()->table_id);
 
   auto check_parity = [&](std::string_view label, std::string_view sql,
                           std::string_view expected_tag) {

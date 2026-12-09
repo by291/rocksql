@@ -2055,6 +2055,8 @@ TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
                       "SELECT g, ((g - 1) % 2000) + 1 "
                       "FROM generate_series(2, 2500) AS g")
                   .ok());
+  db->catalog()->ResetTableMutations(
+      db->catalog()->GetTable("public", "aqe_outer").value()->table_id);
 
   // Flush all CFs to SSTs so reads exercise RocksDB BlockCache.
   rocksdb::FlushOptions flush_opts;

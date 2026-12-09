@@ -853,19 +853,17 @@ PhysicalSeqScan::PhysicalSeqScan(
           exec_ctx_->services.catalog->GetTableStatsVersion(table_->table_id) >
               0u) {
         has_table_stats_ = true;
-        if (plan_node_ != nullptr && plan_node_->estimated_rows > 0.0) {
+        // Consult `LiveTableStatsView::EffectiveRowCount()` so both bulk loads
+        // and bulk deletes committed since the last `ANALYZE` drive accurate
+        // parallel scan gating immediately without waiting for `AUTO-ANALYZE`.
+        const LiveTableStatsView live =
+            exec_ctx_->services.catalog->GetLiveTableStats(
+                table_->table_id, exec_ctx_->config.txn);
+        if (live.base != nullptr) {
+          estimated_rows_ = static_cast<double>(live.EffectiveRowCount());
+        } else if (plan_node_ != nullptr && plan_node_->estimated_rows > 0.0) {
           estimated_rows_ = plan_node_->estimated_rows;
-        } else if (auto stats = exec_ctx_->services.catalog->GetTableStats(
-                       table_->table_id, exec_ctx_->config.txn);
-                   stats != nullptr) {
-          estimated_rows_ = static_cast<double>(stats->row_count);
         }
-        // Account for committed post-ANALYZE mutations so a table analyzed
-        // when tiny and subsequently bulk-loaded past `min_parallel_rows`
-        // still enters parallel scan before background AUTO-ANALYZE runs.
-        estimated_rows_ += static_cast<double>(
-            exec_ctx_->services.catalog->GetTablePendingModifications(
-                table_->table_id));
       }
     }
   }

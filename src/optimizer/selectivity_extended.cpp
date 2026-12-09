@@ -71,6 +71,21 @@ std::shared_ptr<const TableStats> FilterExtendedStatsForTable(
 
 namespace {
 
+LiveColumnRangeContext BuildLiveRangeCtx(const ColumnStatSource& src) noexcept {
+  LiveColumnRangeContext ctx;
+  if (src.table_stats != nullptr && src.table_stats->row_count > 0) {
+    ctx.base_table_rows = static_cast<double>(src.table_stats->row_count);
+  }
+  ctx.live_row_delta = src.live_row_delta;
+  if (src.live_min_pk_key.has_value()) {
+    ctx.live_min_pk_key = &(*src.live_min_pk_key);
+  }
+  if (src.live_max_pk_key.has_value()) {
+    ctx.live_max_pk_key = &(*src.live_max_pk_key);
+  }
+  return ctx;
+}
+
 template <typename Traits>
 struct ColComparisonT {
   typename Traits::Key key{};
@@ -212,7 +227,8 @@ double EstimateSingleComparisonSelectivityT(
       }
       return EstimateColumnRangeSelectivity(
           *cs, InferStatColumnType(*src), acc.low_val(), acc.low_inc(),
-          acc.high_val(), acc.high_inc(), InferTableRows(*src));
+          acc.high_val(), acc.high_inc(), InferTableRows(*src),
+          BuildLiveRangeCtx(*src));
     }
 
     case BinaryOp::LIKE:
@@ -1241,7 +1257,8 @@ double EstimateAndConjunctsSelectivityT(
     const double r_sel = EstimateColumnRangeSelectivity(
         *src->col_stats, InferStatColumnType(*src), grp.interval.low_val(),
         grp.interval.low_inc(), grp.interval.high_val(),
-        grp.interval.high_inc(), InferTableRows(*src));
+        grp.interval.high_inc(), InferTableRows(*src),
+        BuildLiveRangeCtx(*src));
 
     if (src->scan_instance_id != 0 && src->table_id != 0) {
       const TableStats* ts = src->table_stats.get();
@@ -1353,7 +1370,7 @@ double EstimateSingleRangeSelectivityT(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const IndexScanRangeT<ExprT>& rng,
     const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
-    SelectivityConfig sel_cfg) {
+    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats) {
   // Unbounded full-index scan (`ORDER BY` / `MergeJoin` index scan) always
   // covers 100% of the index regardless of whether table stats exist yet.
   if (!rng.is_point_lookup && rng.eq_prefix_exprs.empty() &&
@@ -1380,7 +1397,11 @@ double EstimateSingleRangeSelectivityT(
     return 0.0;
   }
 
-  if (!tbl_stats || tbl_stats->row_count == 0) {
+  const uint64_t eff_rows_u64 =
+      (live_stats != nullptr && live_stats->base != nullptr)
+          ? live_stats->EffectiveRowCount()
+          : (tbl_stats != nullptr ? tbl_stats->row_count : uint64_t{0});
+  if (!tbl_stats || eff_rows_u64 == 0) {
     if (rng.is_point_lookup) {
       return 0.01;
     }
@@ -1549,9 +1570,28 @@ double EstimateSingleRangeSelectivityT(
               non_null * CostModel::kDefaultRangeSelectivity, 0.0, 1.0);
           rng_item.mcv_clauses.clear();
         } else {
+          LiveColumnRangeContext live_ctx;
+          if (filtered_stats != nullptr && filtered_stats->row_count > 0) {
+            live_ctx.base_table_rows =
+                static_cast<double>(filtered_stats->row_count);
+          }
+          if (live_stats != nullptr) {
+            live_ctx.live_row_delta = live_stats->live_row_delta;
+            const bool is_leading_pk =
+                !table.has_hidden_rowid && !table.pk_col_indices.empty() &&
+                table.pk_col_indices[0] == col_idx;
+            if (is_leading_pk) {
+              if (live_stats->live_min_pk_key.has_value()) {
+                live_ctx.live_min_pk_key = &(*live_stats->live_min_pk_key);
+              }
+              if (live_stats->live_max_pk_key.has_value()) {
+                live_ctx.live_max_pk_key = &(*live_stats->live_max_pk_key);
+              }
+            }
+          }
           rng_item.single_sel = EstimateColumnRangeSelectivity(
               *cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
-              acc.high_inc(), base_rows);
+              acc.high_inc(), base_rows, live_ctx);
         }
       } else {
         rng_item.single_sel = CostModel::kDefaultRangeSelectivity;
@@ -1598,20 +1638,18 @@ double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const IndexScanRange& rng,
     const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
-    SelectivityConfig sel_cfg) {
-  return EstimateSingleRangeSelectivityT<BoundExpr>(table, key_cols, rng,
-                                                    tbl_stats, base_rows,
-                                                    sel_cfg);
+    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats) {
+  return EstimateSingleRangeSelectivityT<BoundExpr>(
+      table, key_cols, rng, tbl_stats, base_rows, sel_cfg, live_stats);
 }
 
 double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const PhysicalIndexScanRange& rng,
     const std::shared_ptr<const TableStats>& tbl_stats, double base_rows,
-    SelectivityConfig sel_cfg) {
-  return EstimateSingleRangeSelectivityT<PhysicalExpr>(table, key_cols, rng,
-                                                       tbl_stats, base_rows,
-                                                       sel_cfg);
+    SelectivityConfig sel_cfg, const LiveTableStatsView* live_stats) {
+  return EstimateSingleRangeSelectivityT<PhysicalExpr>(
+      table, key_cols, rng, tbl_stats, base_rows, sel_cfg, live_stats);
 }
 
 double EstimateSelectivityPhysical(

@@ -62,6 +62,14 @@ struct ColumnStatSource {
   uint64_t scan_instance_id = 0;
   uint32_t table_id = 0;
   uint32_t col_id = 0;
+
+  // Post-`ANALYZE` online incremental overlay propagated from
+  // `LiveTableStatsView`. `live_min_pk_key` and `live_max_pk_key` are
+  // populated strictly when this column is the table's leading primary-key
+  // column.
+  int64_t live_row_delta = 0;
+  std::optional<std::string> live_min_pk_key = std::nullopt;
+  std::optional<std::string> live_max_pk_key = std::nullopt;
 };
 
 // Position-independent logical column statistics lookup keyed by

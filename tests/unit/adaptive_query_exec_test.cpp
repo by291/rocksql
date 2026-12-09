@@ -327,10 +327,14 @@ TEST(AdaptiveQueryExecTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs
   ExecOk(sess, "ANALYZE aqe2_inner");
 
   // Grow outer table to 600 rows WITHOUT re-running ANALYZE (includes keys >
-  // 150 that have no match in `aqe2_inner` to exercise LEFT/SEMI/ANTI!).
+  // 150 that have no match in `aqe2_inner` to exercise LEFT/SEMI/ANTI!), and
+  // reset online row delta so the optimizer sees stale `est=1` stats and picks
+  // INLJ at compile time.
   ExecOk(sess,
          "INSERT INTO aqe2_outer "
          "SELECT g, (g % 200) + 1, g % 40 FROM generate_series(2, 600) AS g");
+  db->catalog()->ResetTableMutations(
+      db->catalog()->GetTable("public", "aqe2_outer").value()->table_id);
   ExecOk(sess, "SET enable_mergejoin = off");
 
   auto verify_switch_and_parity = [&](std::string_view label,
@@ -486,10 +490,13 @@ TEST(AdaptiveQueryExecTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) 
   ExecOk(sess, "ANALYZE aqe3_probe");
 
   // Inflate `aqe3_build` to 1000 rows WITHOUT re-running ANALYZE (keys span
-  // 1..120 so both sides have matched AND unmatched rows!).
+  // 1..120 so both sides have matched AND unmatched rows!), and clear online
+  // row delta to simulate stale statistics.
   ExecOk(sess,
          "INSERT INTO aqe3_build "
          "SELECT g, (g % 120) + 1, g % 40 FROM generate_series(6, 1000) AS g");
+  db->catalog()->ResetTableMutations(
+      db->catalog()->GetTable("public", "aqe3_build").value()->table_id);
 
   ExecOk(sess, "SET enable_inlj = off");
   ExecOk(sess, "SET enable_mergejoin = off");

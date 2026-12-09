@@ -661,7 +661,7 @@ void FinalizeCandidateEval(
 
   const double est_table_rows =
       (tbl_stats != nullptr)
-          ? std::max(1.0, static_cast<double>(tbl_stats->row_count))
+          ? std::max(1.0, CostModel::EstimateSeqScanRows(table, catalog))
           : CostModel::kDefaultTableRows;
   const double sel = CostModel::EstimateIndexSpecSelectivity(
       table, eval->spec, catalog, sel_cfg);
@@ -1115,8 +1115,9 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
   auto& best_multi = core.best_multi;
 
   core.table_rows =
-      has_stats ? std::max(1.0, static_cast<double>(tbl_stats->row_count))
-                : CostModel::kDefaultTableRows;
+      has_stats
+          ? std::max(1.0, CostModel::EstimateSeqScanRows(*get.table, catalog))
+          : CostModel::kDefaultTableRows;
   const double table_rows = core.table_rows;
   const double table_width =
       CostModel::EstimateTableRowWidthBytes(*get.table, tbl_stats);
@@ -1169,7 +1170,14 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
 
     // Build full base-table `LogicalColumnStatMap` so `EstimateLogicalSelectivity`
     // and `EstimateLogicalAndConjunctsSelectivity` leverage extended
-    // stats (`mcv`, `dependencies`) and exponential backoff.
+    // stats (`mcv`, `dependencies`) and online incremental deltas/bounds.
+    const LiveTableStatsView live_stats =
+        catalog ? catalog.GetLiveTableStats(get.table->table_id)
+                : LiveTableStatsView{};
+    const std::optional<uint32_t> leading_pk_col_idx =
+        (!get.table->has_hidden_rowid && !get.table->pk_col_indices.empty())
+            ? std::optional<uint32_t>{get.table->pk_col_indices[0]}
+            : std::nullopt;
     LogicalColumnStatMap full_logical_stats;
     full_logical_stats.reserve(get.table->columns.size());
     for (uint32_t c = 0; c < static_cast<uint32_t>(get.table->columns.size());
@@ -1177,6 +1185,11 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
       ColumnStatSource src;
       src.col_type = get.table->columns[c].type;
       src.table_stats = tbl_stats;
+      src.live_row_delta = live_stats.live_row_delta;
+      if (leading_pk_col_idx.has_value() && c == *leading_pk_col_idx) {
+        src.live_min_pk_key = live_stats.live_min_pk_key;
+        src.live_max_pk_key = live_stats.live_max_pk_key;
+      }
       if (tbl_stats != nullptr) {
         if (const ColumnStats* cs =
                 tbl_stats->FindColumnStats(get.table->columns[c].col_id);

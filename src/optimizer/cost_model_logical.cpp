@@ -390,8 +390,9 @@ double CostModel::EstimateAndConjunctsSelectivity(
 double CostModel::EstimateSeqScanRows(const TableCatalogEntry& table,
                                       const CatalogView& catalog) {
   if (catalog) {
-    if (auto stats = catalog.GetTableStats(table.table_id); stats != nullptr) {
-      return static_cast<double>(stats->row_count);
+    if (const LiveTableStatsView live = catalog.GetLiveTableStats(table.table_id);
+        live.base != nullptr) {
+      return static_cast<double>(live.EffectiveRowCount());
     }
   }
   return kDefaultTableRows;
@@ -693,13 +694,14 @@ double EstimateIndexSpecSelectivityT(const TableCatalogEntry& table,
     return 0.0;
   }
 
-  std::shared_ptr<const TableStats> tbl_stats;
+  LiveTableStatsView live_stats;
   if (catalog) {
-    tbl_stats = catalog.GetTableStats(table.table_id);
+    live_stats = catalog.GetLiveTableStats(table.table_id);
   }
+  const uint64_t eff_rows = live_stats.EffectiveRowCount();
   const double base_rows =
-      (tbl_stats != nullptr && tbl_stats->row_count > 0)
-          ? static_cast<double>(tbl_stats->row_count)
+      (live_stats.base != nullptr && eff_rows > 0)
+          ? static_cast<double>(eff_rows)
           : CostModel::kDefaultTableRows;
 
   std::vector<uint32_t> key_cols;
@@ -715,7 +717,8 @@ double EstimateIndexSpecSelectivityT(const TableCatalogEntry& table,
   double fail_prob = 1.0;
   for (const IndexScanRangeT<ExprT>& rng : spec.ranges) {
     const double rng_sel = optimizer_detail::EstimateSingleRangeSelectivity(
-        table, key_cols, rng, tbl_stats, base_rows, sel_cfg);
+        table, key_cols, rng, live_stats.base, base_rows, sel_cfg,
+        live_stats.base != nullptr ? &live_stats : nullptr);
     fail_prob *= (1.0 - rng_sel);
   }
   return std::clamp(1.0 - fail_prob, 0.0, 1.0);

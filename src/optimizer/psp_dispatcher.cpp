@@ -231,12 +231,13 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
       continue;
     }
 
-    const auto tbl_stats = catalog.GetTableStats(table.table_id);
-    if (!tbl_stats || tbl_stats->row_count < PspStatementProfile::kMinTableRows) {
+    const LiveTableStatsView live = catalog.GetLiveTableStats(table.table_id);
+    if (!live.base || std::max(live.base->row_count, live.EffectiveRowCount()) <
+                          PspStatementProfile::kMinTableRows) {
       continue;
     }
     const ColumnDef& col_def = table.columns[col_idx];
-    const ColumnStats* cs = FindColumnStats(*tbl_stats, col_def.col_id);
+    const ColumnStats* cs = FindColumnStats(*live.base, col_def.col_id);
     if (cs == nullptr) {
       continue;
     }
@@ -565,14 +566,14 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
     const PspTrackedSpec& sp = profile.specs[i];
     PspSelectivityBucket bucket = PspSelectivityBucket::MEDIUM;
 
-    const auto tbl_stats = catalog.GetTableStats(sp.table_id);
+    const LiveTableStatsView live = catalog.GetLiveTableStats(sp.table_id);
     const ColumnStats* cs =
-        (tbl_stats != nullptr) ? FindColumnStats(*tbl_stats, sp.col_id)
+        (live.base != nullptr) ? FindColumnStats(*live.base, sp.col_id)
                                : nullptr;
 
     if (cs != nullptr) {
       const double table_rows =
-          std::max(1.0, static_cast<double>(tbl_stats->row_count));
+          std::max(1.0, static_cast<double>(live.EffectiveRowCount()));
       if (sp.kind == PspSpecKind::SINGLE) {
         auto val_opt = ReadAndCastParam(bound_params, sp.param_idx, sp.cmp_type);
         if (!val_opt.has_value()) {

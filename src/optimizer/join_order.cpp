@@ -985,11 +985,16 @@ struct HypergraphDpSolver {
             // (avoiding per-candidate scan node + `LogicalPropertyDeriver`
             // allocations while matching `PhysicalOptimizer`'s
             // `preserve_order = (sat_mask != 0)` cost).
-            const std::shared_ptr<const TableStats> tbl_stats =
-                ctx.catalog ? ctx.catalog.GetTableStats(tbl.table_id) : nullptr;
+            const LiveTableStatsView live_stats =
+                ctx.catalog ? ctx.catalog.GetLiveTableStats(tbl.table_id)
+                            : LiveTableStatsView{};
+            const std::shared_ptr<const TableStats>& tbl_stats =
+                live_stats.base;
             const double base_rows =
                 (tbl_stats != nullptr)
-                    ? std::max(1.0, static_cast<double>(tbl_stats->row_count))
+                    ? std::max(1.0,
+                               static_cast<double>(
+                                   live_stats.EffectiveRowCount()))
                     : CostModel::kDefaultTableRows;
             double scan_rows = 0.0;
             if (cand_opt->residual_predicate == nullptr &&

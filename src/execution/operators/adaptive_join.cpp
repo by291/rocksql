@@ -147,17 +147,19 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
       const double actual_outer = static_cast<double>(*actual_outer_opt);
       const double est_outer = std::max(1.0, estimated_outer_rows_);
       if (actual_outer >= est_outer * kAqeInljUnderestimateRatio) {
-        std::shared_ptr<const TableStats> inner_stats;
+        LiveTableStatsView inner_live;
         if (exec_ctx_ != nullptr && exec_ctx_->services.catalog != nullptr) {
-          inner_stats =
-              exec_ctx_->CatalogView().GetTableStats(inner_table_->table_id);
+          inner_live = exec_ctx_->CatalogView().GetLiveTableStats(
+              inner_table_->table_id);
         }
         const double inner_rows =
-            (inner_stats != nullptr)
-                ? std::max(1.0, static_cast<double>(inner_stats->row_count))
+            (inner_live.base != nullptr)
+                ? std::max(1.0,
+                           static_cast<double>(inner_live.EffectiveRowCount()))
                 : cost_spec_.default_table_rows;
         const double inner_row_width =
-            ::rocksql::EstimateTableRowWidthBytes(*inner_table_, inner_stats);
+            ::rocksql::EstimateTableRowWidthBytes(*inner_table_,
+                                                  inner_live.base);
 
         const AdaptiveJoinCostSpec& cp = cost_spec_;
         const bool is_unique_point =

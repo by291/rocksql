@@ -267,6 +267,8 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
   ExecOk(sess,
          "INSERT INTO aqe3_small "
          "SELECT g, g % 60 FROM generate_series(3, 600) AS g");
+  db->catalog()->ResetTableMutations(
+      db->catalog()->GetTable("public", "aqe3_small").value()->table_id);
 
   const std::string aqe3_sql =
       "WITH s AS MATERIALIZED (SELECT id, k FROM aqe3_small) "

@@ -436,8 +436,17 @@ LogicalType InferStatColumnType(const ColumnStatSource& src) noexcept {
 }
 
 double InferTableRows(const ColumnStatSource& src) noexcept {
-  if (src.table_stats != nullptr && src.table_stats->row_count > 0) {
-    return static_cast<double>(src.table_stats->row_count);
+  if (src.table_stats != nullptr) {
+    LiveTableStatsView view;
+    view.base = src.table_stats;
+    view.live_row_delta = src.live_row_delta;
+    const uint64_t eff = view.EffectiveRowCount();
+    if (eff > 0) {
+      return static_cast<double>(eff);
+    }
+    if (src.table_stats->row_count > 0) {
+      return 1.0;
+    }
   }
   return CostModel::kDefaultTableRows;
 }
@@ -691,12 +700,24 @@ double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
 // Unified MCV + Equi-Depth Histogram range selectivity for `[low, high]` over
 // any of RockSQL's 13 ordered SQL types. `low` and `high` must already be
 // coerced to `col_type`.
+//
+// Accounts for post-`ANALYZE` out-of-bounds growth via `live_ctx`:
+//   1. Leading-PK columns with live watermarks beyond `bounds.back()` / below
+//      `bounds.front()` linearly interpolate the out-of-bounds tail weighted
+//      by `max(delta_frac, 1 / max(2, rem_ndv))`.
+//   2. Non-PK columns (or tables with `live_row_delta > 0`) allocate tail
+//      probability from `delta_frac` blended smoothly with in-histogram mass.
+//   3. Unchanged tables (`live_row_delta <= 0`) preserve a tiny non-zero floor
+//      for strictly out-of-bounds ranges (when `mcv_match == 0`), while
+//      statically contradictory intervals (`x < 5 AND x > 10`) still prune to
+//      exact `0.0`.
 double EstimateColumnRangeSelectivity(const ColumnStats& cs,
                                       LogicalType col_type,
                                       const std::optional<Value>& low,
                                       bool low_inc,
                                       const std::optional<Value>& high,
-                                      bool high_inc, double table_rows) {
+                                      bool high_inc, double table_rows,
+                                      const LiveColumnRangeContext& live_ctx) {
   const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
   if (non_null <= 0.0) {
     return 0.0;
@@ -757,6 +778,209 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
   const double rem_mass = std::max(0.0, non_null - sum_mcv);
   double hist_sel = 0.0;
 
+  const double base_rows =
+      std::max(1.0, (live_ctx.base_table_rows > 0.0) ? live_ctx.base_table_rows
+                                                     : table_rows);
+  const double positive_delta =
+      (live_ctx.live_row_delta > 0)
+          ? static_cast<double>(live_ctx.live_row_delta)
+          : 0.0;
+  const double eff_rows = std::max(base_rows, base_rows + positive_delta);
+  const double delta_frac =
+      (eff_rows > base_rows)
+          ? std::clamp((eff_rows - base_rows) / eff_rows, 0.0, 0.999999)
+          : 0.0;
+  const double rem_ndv = std::max(
+      1.0, static_cast<double>(cs.ndv) - static_cast<double>(cs.mcv.size()));
+  const double oob_static_floor =
+      std::min(0.001, 1.0 / std::max(100.0, base_rows));
+
+  // Extracts the leading primary-key column `Value` and its exact encoded
+  // byte prefix from a live PK suffix watermark (handling both single-column
+  // and composite PKs because `KeyCodec::EncodeValueAsc` is prefix-free).
+  auto decode_live_pk = [&](const std::string* pk_key, Value* out_val,
+                            std::string_view* out_enc) -> bool {
+    if (pk_key == nullptr || pk_key->empty()) {
+      return false;
+    }
+    std::string_view cursor(*pk_key);
+    auto decoded = KeyCodec::DecodeValueAsc(col_type, &cursor);
+    if (!decoded.ok() || decoded.value().IsNull()) {
+      return false;
+    }
+    const size_t lead_len = pk_key->size() - cursor.size();
+    if (lead_len == 0) {
+      return false;
+    }
+    *out_val = std::move(decoded).value();
+    *out_enc = std::string_view(pk_key->data(), lead_len);
+    return true;
+  };
+
+  // Applies out-of-bounds tail selectivity past `[enc_first, enc_last]` given
+  // the in-domain fraction `hist_frac`, domain endpoint values `(first_val,
+  // last_val)`, and their canonical encodings `(enc_first, enc_last)`.
+  auto apply_oob_tail_adjustment = [&](double hist_frac,
+                                       const Value& first_val,
+                                       const Value& last_val,
+                                       std::string_view enc_first,
+                                       std::string_view enc_last) -> double {
+    if (!enc_lo.has_value() && !enc_hi.has_value()) {
+      return hist_frac;
+    }
+
+    const bool extends_above = !enc_hi.has_value() || (*enc_hi > enc_last);
+    const bool extends_below = !enc_lo.has_value() || (*enc_lo < enc_first);
+    const bool strictly_above =
+        enc_lo.has_value() &&
+        (*enc_lo > enc_last || (!low_inc && *enc_lo == enc_last));
+    const bool strictly_below =
+        enc_hi.has_value() &&
+        (*enc_hi < enc_first || (!high_inc && *enc_hi == enc_first));
+
+    Value live_max_val;
+    std::string_view enc_live_max;
+    const bool has_live_max_pk =
+        decode_live_pk(live_ctx.live_max_pk_key, &live_max_val, &enc_live_max);
+    const bool has_live_above =
+        extends_above && has_live_max_pk && (enc_live_max > enc_last);
+
+    Value live_min_val;
+    std::string_view enc_live_min;
+    const bool has_live_min_pk =
+        decode_live_pk(live_ctx.live_min_pk_key, &live_min_val, &enc_live_min);
+    const bool has_live_below =
+        extends_below && has_live_min_pk && (enc_live_min < enc_first);
+
+    double oob_above = 0.0;
+    if (extends_above) {
+      if (has_live_above) {
+        const double tail_weight =
+            std::max(delta_frac, 1.0 / std::max(2.0, rem_ndv));
+        const double tail_point_step = std::min(
+            0.5, 1.0 / std::max(2.0, positive_delta > 0.0 ? positive_delta
+                                                          : rem_ndv));
+
+        double lo_pos = 0.0;
+        if (enc_lo.has_value() && *enc_lo > enc_last) {
+          if (*enc_lo > enc_live_max ||
+              (!low_inc && *enc_lo == enc_live_max)) {
+            lo_pos = 1.0;
+          } else if (*enc_lo == enc_live_max) {
+            lo_pos = 1.0 - tail_point_step;
+          } else {
+            lo_pos = InterpolateInsideBucket(last_val, live_max_val, *low,
+                                             enc_last, enc_live_max, *enc_lo);
+          }
+        }
+
+        double hi_pos = 1.0;
+        if (enc_hi.has_value()) {
+          if (*enc_hi > enc_live_max ||
+              (high_inc && *enc_hi == enc_live_max)) {
+            hi_pos = 1.0;
+          } else if (*enc_hi == enc_live_max) {
+            hi_pos = 1.0 - tail_point_step;
+          } else {
+            hi_pos = InterpolateInsideBucket(last_val, live_max_val, *high,
+                                             enc_last, enc_live_max, *enc_hi);
+          }
+        }
+
+        const double tail_span = std::clamp(hi_pos - lo_pos, 0.0, 1.0);
+        if (tail_span > 0.0) {
+          oob_above = tail_weight * tail_span;
+        } else if (strictly_above && mcv_match == 0.0) {
+          oob_above = std::min(0.001, 1.0 / std::max(100.0, eff_rows));
+        }
+      } else if (!has_live_max_pk && delta_frac > 0.0) {
+        // Non-PK column (no exact live upper watermark): allocate heuristic
+        // tail probability from `delta_frac`. When `has_live_max_pk` is true
+        // with `enc_live_max <= enc_last`, we know zero post-`ANALYZE` rows
+        // exceeded `enc_last`, so `oob_above` remains 0.0.
+        const double scale = !enc_hi.has_value() ? 0.5 : 0.25;
+        oob_above = strictly_above
+                        ? std::max(delta_frac * scale,
+                                   1.0 / std::max(2.0, rem_ndv))
+                        : (delta_frac * scale);
+      } else if (strictly_above && mcv_match == 0.0) {
+        oob_above = std::min(0.001, 1.0 / std::max(100.0, eff_rows));
+      }
+    }
+
+    double oob_below = 0.0;
+    if (extends_below) {
+      if (has_live_below) {
+        const double tail_weight =
+            std::max(delta_frac, 1.0 / std::max(2.0, rem_ndv));
+        const double tail_point_step = std::min(
+            0.5, 1.0 / std::max(2.0, positive_delta > 0.0 ? positive_delta
+                                                          : rem_ndv));
+
+        double lo_pos = 0.0;
+        if (enc_lo.has_value()) {
+          if (*enc_lo < enc_live_min ||
+              (low_inc && *enc_lo == enc_live_min)) {
+            lo_pos = 0.0;
+          } else if (*enc_lo == enc_live_min) {
+            lo_pos = tail_point_step;
+          } else {
+            lo_pos = InterpolateInsideBucket(live_min_val, first_val, *low,
+                                             enc_live_min, enc_first, *enc_lo);
+          }
+        }
+
+        double hi_pos = 1.0;
+        if (enc_hi.has_value() && *enc_hi < enc_first) {
+          if (*enc_hi < enc_live_min ||
+              (!high_inc && *enc_hi == enc_live_min)) {
+            hi_pos = 0.0;
+          } else if (*enc_hi == enc_live_min) {
+            hi_pos = tail_point_step;
+          } else {
+            hi_pos = InterpolateInsideBucket(live_min_val, first_val, *high,
+                                             enc_live_min, enc_first, *enc_hi);
+          }
+        }
+
+        const double tail_span = std::clamp(hi_pos - lo_pos, 0.0, 1.0);
+        if (tail_span > 0.0) {
+          oob_below = tail_weight * tail_span;
+        } else if (strictly_below && mcv_match == 0.0) {
+          oob_below = std::min(0.001, 1.0 / std::max(100.0, eff_rows));
+        }
+      } else if (!has_live_min_pk && delta_frac > 0.0) {
+        // Non-PK column (no exact live lower watermark): allocate heuristic
+        // tail probability from `delta_frac`. When `has_live_min_pk` is true
+        // with `enc_live_min >= enc_first`, we know zero post-`ANALYZE` rows
+        // fell below `enc_first`, so `oob_below` remains 0.0.
+        const double scale = !enc_lo.has_value() ? 0.5 : 0.25;
+        oob_below = strictly_below
+                        ? std::max(delta_frac * scale,
+                                   1.0 / std::max(2.0, rem_ndv))
+                        : (delta_frac * scale);
+      } else if (strictly_below && mcv_match == 0.0) {
+        oob_below = std::min(0.001, 1.0 / std::max(100.0, eff_rows));
+      }
+    }
+
+    if ((extends_above || extends_below) &&
+        (delta_frac > 0.0 || has_live_above || has_live_below)) {
+      return std::clamp(hist_frac * (1.0 - delta_frac) + oob_above + oob_below,
+                        0.0, 1.0);
+    }
+
+    // Table has not grown since `ANALYZE` (`live_row_delta <= 0`) and query is
+    // strictly outside the histogram domain with no MCV match: preserve a tiny
+    // non-zero floor without breaking contradiction pruning (`x < 5 AND x > 10`).
+    if ((strictly_above || strictly_below) && hist_frac == 0.0 &&
+        mcv_match == 0.0) {
+      return oob_static_floor;
+    }
+
+    return hist_frac;
+  };
+
   auto estimate_hist_range_fraction =
       [&](std::span<const Value> bounds,
           std::span<const std::string> encoded_bounds) {
@@ -770,22 +994,23 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
                 : 1.0;
         double hist_frac = std::clamp(cdf_hi - cdf_lo, 0.0, 1.0);
 
+        const bool has_enc = (encoded_bounds.size() == bounds.size());
+        std::string first_fallback;
+        std::string last_fallback;
+        const std::string_view enc_first =
+            has_enc ? std::string_view(encoded_bounds.front())
+                    : std::string_view(first_fallback =
+                                           EncodeCanonicalAsc(bounds.front()));
+        const std::string_view enc_last =
+            has_enc ? std::string_view(encoded_bounds.back())
+                    : std::string_view(last_fallback =
+                                           EncodeCanonicalAsc(bounds.back()));
+
         // Apply closed-endpoint floor strictly OUTSIDE `HistCdf` when an
         // inclusive endpoint touches `[bounds.front(), bounds.back()]` so
         // `col <= bounds.front()` or `col >= bounds.back()` never degenerates
         // to 0.0 while preserving strict `HistCdf` monotonicity everywhere.
         if (hist_frac == 0.0) {
-          const bool has_enc = (encoded_bounds.size() == bounds.size());
-          std::string first_fallback;
-          std::string last_fallback;
-          const std::string_view enc_first =
-              has_enc ? std::string_view(encoded_bounds.front())
-                      : std::string_view(first_fallback =
-                                             EncodeCanonicalAsc(bounds.front()));
-          const std::string_view enc_last =
-              has_enc ? std::string_view(encoded_bounds.back())
-                      : std::string_view(last_fallback =
-                                             EncodeCanonicalAsc(bounds.back()));
           const bool lo_hits = enc_lo.has_value() && low_inc &&
                                *enc_lo >= enc_first && *enc_lo <= enc_last &&
                                (!enc_hi.has_value() || *enc_lo <= *enc_hi);
@@ -793,13 +1018,12 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
                                *enc_hi >= enc_first && *enc_hi <= enc_last &&
                                (!enc_lo.has_value() || *enc_lo <= *enc_hi);
           if (lo_hits || hi_hits) {
-            const double rem_ndv = std::max(
-                1.0, static_cast<double>(cs.ndv) -
-                         static_cast<double>(cs.mcv.size()));
             hist_frac = std::min(1.0, 1.0 / rem_ndv);
           }
         }
-        return hist_frac;
+
+        return apply_oob_tail_adjustment(hist_frac, bounds.front(),
+                                         bounds.back(), enc_first, enc_last);
       };
 
   auto default_range_fallback = [&]() noexcept {
@@ -833,12 +1057,16 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
         hist_sel = default_range_fallback();
       } else if (enc_min == enc_max) {
         // Degenerate single-point domain `[v, v]`: check interval membership
-        // directly using canonical byte order.
+        // directly using canonical byte order, then apply out-of-bounds tail
+        // adjustment when post-`ANALYZE` rows arrived beyond `v`.
         const bool lo_ok = !enc_lo.has_value() || enc_min > *enc_lo ||
                            (low_inc && enc_min == *enc_lo);
         const bool hi_ok = !enc_hi.has_value() || enc_min < *enc_hi ||
                            (high_inc && enc_min == *enc_hi);
-        hist_sel = (lo_ok && hi_ok) ? rem_mass : 0.0;
+        const double base_frac = (lo_ok && hi_ok) ? 1.0 : 0.0;
+        hist_sel = rem_mass * apply_oob_tail_adjustment(
+                                  base_frac, *cs.min_val, *cs.max_val, enc_min,
+                                  enc_max);
       } else {
         const std::array<Value, 2> synth_bounds{*cs.min_val, *cs.max_val};
         const std::array<std::string, 2> synth_enc{enc_min, enc_max};

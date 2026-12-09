@@ -16,10 +16,12 @@
 #include <rocksdb/write_batch.h>
 
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_codec.hpp"
+#include "catalog/stats_manager.hpp"
+#include "catalog_test_helpers.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -669,6 +671,414 @@ TEST(StatsAnalyzeTest,
     EXPECT_EQ(sta->column_stats[1].max_val->GetInt4(), 140);
     EXPECT_EQ(stb->column_stats[1].min_val->GetInt4(), 41);
     EXPECT_EQ(stb->column_stats[1].max_val->GetInt4(), 140);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest,
+     ZeroCopyPointerIdentityPreEncodedCachesAndPgClassReltuples) {
+  auto tmp = FreshTestDir("rocksql_stats_zerocopy_identity_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE items (id INT PRIMARY KEY, grp INT, tag TEXT)")
+            .ok());
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    for (int i = 1; i <= 200; ++i) {
+      const int grp = (i <= 120) ? 1 : (i % 20);
+      ASSERT_TRUE(s->Execute("INSERT INTO items VALUES (" + std::to_string(i) +
+                             ", " + std::to_string(grp) + ", 'tag_" +
+                             std::to_string(i) + "')")
+                      .ok());
+    }
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+    ASSERT_TRUE(s->Execute("ANALYZE items").ok());
+
+    const uint32_t tid =
+        db->catalog()->GetTable("public", "items").value()->table_id;
+    auto p1 = db->catalog()->GetTableStats(tid);
+    auto p2 = db->catalog()->GetTableStats(tid);
+    ASSERT_NE(p1, nullptr);
+    ASSERT_NE(p2, nullptr);
+    // Repeated lookups MUST share the exact immutable `TableStats` instance.
+    EXPECT_EQ(p1.get(), p2.get());
+
+    // O(1) lookup index and pre-encoded canonical byte caches are populated.
+    EXPECT_EQ(p1->col_id_to_idx.size(), p1->column_stats.size());
+    for (const ColumnStats& cs : p1->column_stats) {
+      EXPECT_EQ(p1->FindColumnStats(cs.col_id), &cs);
+      ASSERT_EQ(cs.encoded_mcv_keys.size(), cs.mcv.size());
+      for (size_t i = 0; i < cs.mcv.size(); ++i) {
+        std::string expected;
+        KeyCodec::EncodeValueAsc(cs.mcv[i].value, &expected);
+        EXPECT_EQ(cs.encoded_mcv_keys[i], expected);
+      }
+      ASSERT_EQ(cs.encoded_histogram_bounds.size(), cs.histogram_bounds.size());
+      for (size_t i = 0; i < cs.histogram_bounds.size(); ++i) {
+        std::string expected;
+        KeyCodec::EncodeValueAsc(cs.histogram_bounds[i], &expected);
+        EXPECT_EQ(cs.encoded_histogram_bounds[i], expected);
+      }
+      if (cs.min_val.has_value()) {
+        std::string expected;
+        KeyCodec::EncodeValueAsc(*cs.min_val, &expected);
+        ASSERT_TRUE(cs.encoded_min_key.has_value());
+        EXPECT_EQ(*cs.encoded_min_key, expected);
+      }
+      if (cs.max_val.has_value()) {
+        std::string expected;
+        KeyCodec::EncodeValueAsc(*cs.max_val, &expected);
+        ASSERT_TRUE(cs.encoded_max_key.has_value());
+        EXPECT_EQ(*cs.encoded_max_key, expected);
+      }
+    }
+
+    // Insert 50 more rows post-`ANALYZE`: `LiveTableStatsView` reflects 250
+    // effective rows immediately while `pg_class.reltuples` retains base 200.
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    for (int i = 201; i <= 250; ++i) {
+      ASSERT_TRUE(s->Execute("INSERT INTO items VALUES (" + std::to_string(i) +
+                             ", 2, 'tag_" + std::to_string(i) + "')")
+                      .ok());
+    }
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+
+    const LiveTableStatsView live = db->catalog()->GetLiveTableStats(tid);
+    ASSERT_NE(live.base, nullptr);
+    EXPECT_EQ(live.base.get(), p1.get());
+    EXPECT_EQ(live.base->row_count, 200u);
+    EXPECT_EQ(live.live_row_delta, 50);
+    EXPECT_EQ(live.EffectiveRowCount(), 250u);
+
+    auto rel_res = s->Execute(
+        "SELECT reltuples FROM pg_catalog.pg_class WHERE relname = 'items'");
+    ASSERT_TRUE(rel_res.ok()) << rel_res.status().message();
+    ASSERT_EQ(rel_res.value().size(), 1u);
+    ASSERT_EQ(rel_res.value()[0].rows.size(), 1u);
+    EXPECT_DOUBLE_EQ(rel_res.value()[0].rows[0][0].GetFloat8(), 200.0);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest,
+     ShardedMutationCountersPersistAcrossRestartAndCleanupOnDdl) {
+  auto tmp = FreshTestDir("rocksql_stats_mut_persist_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  uint32_t keep_tid = 0;
+  uint32_t drop_tid = 0;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE keep_t (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE drop_t (id INT PRIMARY KEY, v INT)").ok());
+    keep_tid = db->catalog()->GetTable("public", "keep_t").value()->table_id;
+    drop_tid = db->catalog()->GetTable("public", "drop_t").value()->table_id;
+
+    ASSERT_TRUE(s->Execute("INSERT INTO keep_t VALUES (1, 10), (2, 20)").ok());
+    ASSERT_TRUE(s->Execute("ANALYZE keep_t").ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO keep_t VALUES (3, 30), (4, 40), (5, 50)")
+                    .ok());
+    ASSERT_TRUE(s->Execute("UPDATE keep_t SET v = 99 WHERE id = 1").ok());
+
+    ASSERT_TRUE(s->Execute("INSERT INTO drop_t VALUES (1, 1), (2, 2)").ok());
+    ASSERT_TRUE(db->catalog()->FlushDirtyMutationCounters().ok());
+    ASSERT_TRUE(
+        db->engine()->GetSys(StatsManager::StatsMutKey(drop_tid)).value().has_value());
+
+    // Dropping `drop_t` removes both `stats:<tid>` and `stats_mut:<tid>`.
+    ASSERT_TRUE(s->Execute("DROP TABLE drop_t").ok());
+    EXPECT_FALSE(
+        db->engine()->GetSys(StatsManager::StatsMutKey(drop_tid)).value().has_value());
+
+    // Inject orphaned and corrupt `stats_mut:*` keys to verify startup
+    // tolerance.
+    ASSERT_TRUE(
+        db->engine()->PutSys("stats_mut:99999", std::string(24, '\0'), false).ok());
+    ASSERT_TRUE(db->engine()->PutSys("stats_mut:bad_id", "corrupt", false).ok());
+
+    // Destructor flushes remaining dirty counters unconditionally.
+  }
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    // Persisted modification counts & online `live_row_delta` survive reopen.
+    EXPECT_EQ(db->catalog()->SnapshotTableModificationCount(keep_tid), 6u);
+    EXPECT_EQ(db->catalog()->GetTablePendingModifications(keep_tid), 4u);
+
+    const LiveTableStatsView live = db->catalog()->GetLiveTableStats(keep_tid);
+    ASSERT_NE(live.base, nullptr);
+    EXPECT_EQ(live.base->row_count, 2u);
+    EXPECT_EQ(live.live_row_delta, 3);
+    EXPECT_EQ(live.EffectiveRowCount(), 5u);
+
+    // `TRUNCATE` resets live delta and clears live bounds cleanly.
+    ASSERT_TRUE(s->Execute("TRUNCATE TABLE keep_t").ok());
+    EXPECT_EQ(db->catalog()->GetTableStats(keep_tid), nullptr);
+    EXPECT_EQ(db->catalog()->GetTablePendingModifications(keep_tid), 0u);
+    ASSERT_TRUE(s->Execute("INSERT INTO keep_t VALUES (10, 100)").ok());
+    ASSERT_TRUE(s->Execute("ANALYZE keep_t").ok());
+    const LiveTableStatsView post_trunc =
+        db->catalog()->GetLiveTableStats(keep_tid);
+    ASSERT_NE(post_trunc.base, nullptr);
+    EXPECT_EQ(post_trunc.base->row_count, 1u);
+    EXPECT_EQ(post_trunc.live_row_delta, 0);
+    EXPECT_EQ(post_trunc.EffectiveRowCount(), 1u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest,
+     SameTxnInsertDeleteNetZeroAndLinearizableAnalyzeHandoff) {
+  auto tmp = FreshTestDir("rocksql_stats_linearizable_handoff_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE ledger (id INT PRIMARY KEY, amt INT)").ok());
+    const uint32_t tid =
+        db->catalog()->GetTable("public", "ledger").value()->table_id;
+
+    // Seed 10 rows and ANALYZE -> base=10, delta=0.
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    for (int i = 1; i <= 10; ++i) {
+      ASSERT_TRUE(s->Execute("INSERT INTO ledger VALUES (" + std::to_string(i) +
+                             ", 100)")
+                      .ok());
+    }
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+    ASSERT_TRUE(s->Execute("ANALYZE ledger").ok());
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(tid).live_row_delta, 0);
+
+    // 1. Same-txn INSERT -> DELETE on a brand-new key MUST net 0 row delta.
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO ledger VALUES (999, 1)").ok());
+    ASSERT_TRUE(s->Execute("DELETE FROM ledger WHERE id = 999").ok());
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(tid).live_row_delta, 0);
+
+    // 2. Same-txn INSERT -> UPDATE on a new key nets +1; in-place UPDATE on
+    //    existing row nets 0; DELETE on existing row nets -1; rolled-back
+    //    INSERT nets 0.
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO ledger VALUES (11, 50)").ok());
+    ASSERT_TRUE(s->Execute("UPDATE ledger SET amt = 60 WHERE id = 11").ok());
+    ASSERT_TRUE(s->Execute("UPDATE ledger SET amt = 200 WHERE id = 1").ok());
+    ASSERT_TRUE(s->Execute("DELETE FROM ledger WHERE id = 2").ok());
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+    // +1 (id=11) + 0 (id=1) - 1 (id=2) = net 0.
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(tid).live_row_delta, 0);
+
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO ledger VALUES (12, 1), (13, 1)").ok());
+    ASSERT_TRUE(s->Execute("ROLLBACK").ok());
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(tid).live_row_delta, 0);
+
+    // 3. Deterministic linearizable `ANALYZE` handoff test:
+    //    - Start `AnalyzeStatsScope` BEFORE capturing `analyzed_read_ts = 100`.
+    //    - A delayed callback with `commit_ts = 95 <= 100` arrives during
+    //      ANALYZE (already included in `base = 10`).
+    //    - A concurrent commit with `commit_ts = 105 > 100` inserts +7 rows
+    //      with PK `500` during ANALYZE.
+    //    - `UpdateTableStats(..., analyzed_read_ts = 100)` publishes `base = 10`
+    //      and MUST retain strictly `+7` (NOT `12` and NOT `0`) and PK bound
+    //      `500`.
+    //    - A subsequent delayed callback with `commit_ts = 98 <= 100` arriving
+    //      AFTER `UpdateTableStats` MUST be ignored for `live_row_delta` and
+    //      live bounds (zero double-counting).
+    std::string enc_500;
+    KeyCodec::EncodeValueAsc(Value::MakeInt4(500), &enc_500);
+    std::string enc_9999;
+    KeyCodec::EncodeValueAsc(Value::MakeInt4(9999), &enc_9999);
+
+    {
+      AnalyzeStatsScope scope(db->catalog()->stats_manager(), tid);
+      const uint64_t analyzed_read_ts = 100;
+
+      TableCommitStatsDelta pre_snap_delayed;
+      pre_snap_delayed.commit_ts = 95;
+      pre_snap_delayed.total_modifications = 5;
+      pre_snap_delayed.net_row_delta = 5;
+      pre_snap_delayed.max_pk_prefix = enc_9999;
+      db->catalog()->RecordCommittedTableMutations({{tid, pre_snap_delayed}});
+
+      TableCommitStatsDelta concurrent_after;
+      concurrent_after.commit_ts = 105;
+      concurrent_after.total_modifications = 7;
+      concurrent_after.net_row_delta = 7;
+      concurrent_after.min_pk_prefix = enc_500;
+      concurrent_after.max_pk_prefix = enc_500;
+      db->catalog()->RecordCommittedTableMutations({{tid, concurrent_after}});
+
+      TableStats fresh_stats = *db->catalog()->GetTableStats(tid);
+      fresh_stats.row_count = 10;
+      ASSERT_TRUE(db->catalog()
+                      ->UpdateTableStats(fresh_stats, std::nullopt,
+                                         /*force_bump_version=*/true,
+                                         /*txn=*/nullptr, analyzed_read_ts)
+                      .ok());
+      scope.Disarm();
+    }
+
+    {
+      const LiveTableStatsView live = db->catalog()->GetLiveTableStats(tid);
+      ASSERT_NE(live.base, nullptr);
+      EXPECT_EQ(live.base->row_count, 10u);
+      EXPECT_EQ(live.live_row_delta, 7);
+      EXPECT_EQ(live.EffectiveRowCount(), 17u);
+      ASSERT_TRUE(live.live_max_pk_key.has_value());
+      EXPECT_EQ(*live.live_max_pk_key, enc_500);
+    }
+
+    // Delayed callback with `commit_ts <= 100` arriving AFTER ANALYZE finishes
+    // still increments `total_modifications` but MUST NOT touch `live_row_delta`
+    // or live PK watermarks.
+    const uint64_t mods_before =
+        db->catalog()->SnapshotTableModificationCount(tid);
+    TableCommitStatsDelta post_delayed;
+    post_delayed.commit_ts = 98;
+    post_delayed.total_modifications = 4;
+    post_delayed.net_row_delta = 4;
+    post_delayed.max_pk_prefix = enc_9999;
+    db->catalog()->RecordCommittedTableMutations({{tid, post_delayed}});
+
+    EXPECT_EQ(db->catalog()->SnapshotTableModificationCount(tid),
+              mods_before + 4u);
+    {
+      const LiveTableStatsView live = db->catalog()->GetLiveTableStats(tid);
+      EXPECT_EQ(live.live_row_delta, 7);
+      ASSERT_TRUE(live.live_max_pk_key.has_value());
+      EXPECT_EQ(*live.live_max_pk_key, enc_500);
+    }
+
+    // 4. Aborted `AnalyzeStatsScope` preserves `live_row_delta` intact and
+    //    clears `pending_analyze_deltas` cleanly.
+    {
+      AnalyzeStatsScope aborted_scope(db->catalog()->stats_manager(), tid);
+      TableCommitStatsDelta during_abort;
+      during_abort.commit_ts = 110;
+      during_abort.total_modifications = 3;
+      during_abort.net_row_delta = 3;
+      db->catalog()->RecordCommittedTableMutations({{tid, during_abort}});
+      // Let `aborted_scope` destruct without `Disarm()`.
+    }
+    EXPECT_EQ(db->catalog()->GetLiveTableStats(tid).live_row_delta, 10);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest,
+     PostAnalyzeMonotonicInsertsAvoidCatastrophicInljPlanFlip) {
+  auto tmp = FreshTestDir("rocksql_stats_oob_plan_stability_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    ASSERT_TRUE(
+        s->Execute(
+             "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute(
+             "CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT, amt INT)")
+            .ok());
+
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    for (int i = 1; i <= 2000; ++i) {
+      ASSERT_TRUE(s->Execute("INSERT INTO customers VALUES (" +
+                             std::to_string(i) + ", 'cust_" +
+                             std::to_string(i) + "')")
+                      .ok());
+    }
+    for (int i = 1; i <= 1000; ++i) {
+      ASSERT_TRUE(s->Execute("INSERT INTO orders VALUES (" + std::to_string(i) +
+                             ", " + std::to_string((i % 2000) + 1) + ", 10)")
+                      .ok());
+    }
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+    ASSERT_TRUE(s->Execute("ANALYZE customers").ok());
+    ASSERT_TRUE(s->Execute("ANALYZE orders").ok());
+
+    // Insert 1,500 fresh monotonic PK rows strictly beyond the analyzed max PK
+    // (`1000`) WITHOUT running `ANALYZE`.
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    for (int i = 1001; i <= 2500; ++i) {
+      ASSERT_TRUE(s->Execute("INSERT INTO orders VALUES (" + std::to_string(i) +
+                             ", " + std::to_string((i % 2000) + 1) + ", 20)")
+                      .ok());
+    }
+    ASSERT_TRUE(s->Execute("COMMIT").ok());
+
+    const uint32_t orders_tid =
+        db->catalog()->GetTable("public", "orders").value()->table_id;
+    const LiveTableStatsView live =
+        db->catalog()->GetLiveTableStats(orders_tid);
+    ASSERT_NE(live.base, nullptr);
+    EXPECT_EQ(live.EffectiveRowCount(), 2500u);
+    ASSERT_TRUE(live.live_max_pk_key.has_value());
+
+    // Querying strictly past `histogram_bounds.back()` (`o.id > 1000`) MUST
+    // recognize the ~1,500 newly inserted rows and choose `HashJoin` instead
+    // of flipping to `IndexNestedLoopJoin` on a false 1-row estimate.
+    auto explain_res = s->Execute(
+        "EXPLAIN SELECT count(*) FROM orders o JOIN customers c "
+        "ON o.cust_id = c.id WHERE o.id > 1000");
+    ASSERT_TRUE(explain_res.ok()) << explain_res.status().message();
+    ASSERT_EQ(explain_res.value().size(), 1u);
+
+    std::string plan_text;
+    for (const auto& row : explain_res.value()[0].rows) {
+      if (!row.empty() && !row[0].IsNull()) {
+        plan_text += row[0].GetText() + "\n";
+      }
+    }
+    EXPECT_NE(plan_text.find("HashJoin"), std::string::npos) << plan_text;
+    EXPECT_EQ(plan_text.find("IndexNestedLoopJoin"), std::string::npos)
+        << plan_text;
+
+    // Verify exact query result as well.
+    auto cnt_res = s->Execute(
+        "SELECT count(*) FROM orders o JOIN customers c "
+        "ON o.cust_id = c.id WHERE o.id > 1000");
+    ASSERT_TRUE(cnt_res.ok()) << cnt_res.status().message();
+    ASSERT_EQ(cnt_res.value().size(), 1u);
+    ASSERT_EQ(cnt_res.value()[0].rows.size(), 1u);
+    EXPECT_EQ(cnt_res.value()[0].rows[0][0].GetInt8(), 1500);
   }
 
   std::filesystem::remove_all(tmp);

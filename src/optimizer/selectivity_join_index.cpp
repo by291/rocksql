@@ -467,11 +467,17 @@ std::vector<ColumnStatSource> BuildScanColumnSources(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
     const CatalogView& catalog) {
+  LiveTableStatsView live_stats;
   std::shared_ptr<const TableStats> tbl_stats;
   if (catalog) {
-    tbl_stats = FilterExtendedStatsForTable(
-        table, catalog.GetTableStats(table.table_id));
+    live_stats = catalog.GetLiveTableStats(table.table_id);
+    tbl_stats = FilterExtendedStatsForTable(table, live_stats.base);
   }
+
+  const std::optional<uint32_t> leading_pk_col_idx =
+      (!table.has_hidden_rowid && !table.pk_col_indices.empty())
+          ? std::optional<uint32_t>{table.pk_col_indices[0]}
+          : std::nullopt;
 
   std::vector<ColumnStatSource> sources;
   sources.reserve(projected_col_indices.size());
@@ -483,6 +489,11 @@ std::vector<ColumnStatSource> BuildScanColumnSources(
       src.col_id = table.columns[col_idx].col_id;
     }
     src.table_stats = tbl_stats;
+    src.live_row_delta = live_stats.live_row_delta;
+    if (leading_pk_col_idx.has_value() && col_idx == *leading_pk_col_idx) {
+      src.live_min_pk_key = live_stats.live_min_pk_key;
+      src.live_max_pk_key = live_stats.live_max_pk_key;
+    }
     if (tbl_stats != nullptr && col_idx < table.columns.size()) {
       const ColumnStats* cs =
           FindColumnStats(*tbl_stats, table.columns[col_idx].col_id);
