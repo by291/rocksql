@@ -42,22 +42,22 @@
   - `GroupCommitStats::wal_sync_calls` and `GroupCommitStats::coalesced_wal_syncs`.
   - `TxnManager` 3-stage pipeline (`Stage 1 Write(sync=false) + handoff` -> `Stage 2 coalesced SyncWAL` -> `Stage 3 ordered publish`), `wal_sync_poisoned_` fail-stop, `SetBeforeWalSyncHookForTest` (for testing Stage 2 `SyncWAL` fail-stop cleanly), and deduplicated `TableWriteTsTracker` updates.
 
-- [ ] **Step 1: Add `RocksEngine::SyncWAL()` and `RocksEngine::BatchHasPutInTimestampRange()`**
+- [x] **Step 1: Add `RocksEngine::SyncWAL()` and `RocksEngine::BatchHasPutInTimestampRange()`**
   - Implement `SyncWAL()` calling `impl_->db->SyncWAL()`.
   - Implement `BatchHasPutInTimestampRange()` partitioning sorted keys into contiguous same-CF runs, opening at most one `rocksdb::Iterator` per CF with `iter_start_ts = max(min_start_ts, FullHistoryTsLow())` and `timestamp = end_ts`, seeking each key, and verifying `entry_ts >= start_ts_per_key[i]`.
-- [ ] **Step 2: Implement `src/txn/change_stream.{hpp,cpp}` and register in `CMakeLists.txt`**
+- [x] **Step 2: Implement `src/txn/change_stream.{hpp,cpp}` and register in `CMakeLists.txt`**
   - Implement zero-overhead atomic subscriber mask (`HasAnySubscriber`, `IsTableSubscribed`), RAII `Subscription`, bounded ring eviction (`max_ring_bytes = 64 MiB`, `max_ring_batches = 65536`), `Poll` (`OK`, `TIMEOUT`, `RESYNC_REQUIRED`, `CLOSED`), `Publish`, `PublishOversized`, `ResetCursorToLatest`, and `Close`.
   - Wire `Database::change_stream()` and call `change_stream_->Close()` during `Database::~Database()` teardown before `txn_manager_` destruction.
-- [ ] **Step 3: Upgrade `TxnManager` to 3-Stage Pipelined Commit**
+- [x] **Step 3: Upgrade `TxnManager` to 3-Stage Pipelined Commit**
   - Refactor `StageAndValidateTxnWrites` NotFound conflict path: batch `MultiGetAtTimestamp(conflict_ts)` grouped by `conflict_ts`, O(1) skip via `max(TableWriteTsTracker::MaxWriteTs(tid), in_flight_table_write_ts_[tid]) <= conflict_ts`, and `BatchHasPutInTimestampRange(..., /*end_ts=*/base_ts)` for remaining keys.
   - Capture `ChangeEvent`s in Stage 1 ONLY when `change_stream_->HasAnySubscriber()` and `IsTableSubscribed(logical_tid)`.
   - Implement Stage 1 (`Write(sync=false)` + `written_to_wal_ts_` release + immediate `ReleaseOrHandoffLeader()`), Stage 2 (`wal_sync_mu_` coalesced `SyncWAL()` + `synced_ts_` + `wal_sync_calls`/`coalesced_wal_syncs`), and Stage 3 (`publish_mu_` strictly ascending `next_publish_ts_`, deduplicated `TableWriteTsTracker`, `watermark_->Complete()`, `FinalizeCommitBatch()`, `ChangeStream::Publish()`).
   - Enforce SSI exclusion gate (`in_flight_ssi_batches_ == 0` before `ValidateCommit` for `SERIALIZABLE` txns), barrier drain (`next_publish_ts_ == AllocatedTs() + 1` before `ExecuteBarrierDdlCommit`), and `wal_sync_poisoned_` fail-stop (waking all in-flight batches & Stage 1 barriers cleanly without advancing `VisibleTs()`).
-- [ ] **Step 4: Write unit tests and verify across `build`, `build-asan`, `build-tsan`**
+- [x] **Step 4: Write unit tests and verify across `build`, `build-asan`, `build-tsan`**
   - Add `tests/unit/change_stream_test.cpp` (register in `CMakeLists.txt`) testing zero-subscriber fast path, table filtering, multi-subscriber ordering, ring eviction -> `RESYNC_REQUIRED` -> `ResetCursorToLatest`, `PublishOversized`, and `Close`.
   - Extend `tests/unit/txn_mvcc_test.cpp` testing 3-stage pipelined commit throughput & `coalesced_wal_syncs`, Stage 1/2 conflict accuracy against in-flight MemTable batches, Stage 2 `SyncWAL` fail-stop poisoning (verifying `VisibleTs()` freeze and barrier wakeup), and `BatchHasPutInTimestampRange` parity.
   - Run `cmake --build build --target change_stream_test txn_mvcc_test`, execute them on `build`, `build-asan`, `build-tsan`, and run `python3 scripts/check_layer_deps.py`.
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
   - Stage and commit in logical groups (e.g., storage WAL sync & batch probe + `ChangeStream` + 3-stage pipelined `TxnManager`).
 
 ---
@@ -76,22 +76,22 @@
   - `TxnManager::SetLargeTxnChunkHook` and `TxnManager::SetRecoveryChunkHook` (for deterministic mid-chunk & mid-recovery crash/error testing).
   - `TxnManager::RecoverPendingLargeTxns()` & `RollbackPendingLargeTxn(pending_ts, restore_ts)` handling both `PutUdt` and `DeleteUdt` manifests in `cf_sys["pending_large_txn:<ts>:<chunk>"]`.
 
-- [ ] **Step 1: Update config defaults & add `CommitWatermarkTracker::CompleteContiguous`**
+- [x] **Step 1: Update config defaults & add `CommitWatermarkTracker::CompleteContiguous`**
   - Update `TxnBufferConfig` (`max_write_bytes = 0`, `commit_chunk_bytes = 16 MiB`), `DbConfig`, `cli_config.cpp`, and `tests/unit/logging_cli_test.cpp` default expectations.
   - Add `CompleteContiguous(first_ts, count1, count2)` to `CommitWatermarkTracker` removing both adjacent spans under one `mu_` lock and advancing `visible_ts_` atomically.
-- [ ] **Step 2: Add Pass 1 O(1)-RAM SSI write-set escalation**
+- [x] **Step 2: Add Pass 1 O(1)-RAM SSI write-set escalation**
   - Extend `SsiManager::ValidateCommit`, `FinalizeCommit`, and `SsiBatchCommitItem` to accept `std::unordered_set<uint32_t> escalated_write_tables` (marking table-level write locks in `SsiManager` without storing every individual key).
   - Update `StageAndValidateTxnWrites` to cap `out->written_keys_by_table[tid]` at `ssi_manager_->max_write_locks_per_table()`, moving overflowing tables into `out->escalated_write_tables`, and support `batch == nullptr` validate-only mode cleanly.
-- [ ] **Step 3: Implement unified `CommitChunkedWriteStream` (DML & DDL) + `RollbackPendingLargeTxn` + Startup Recovery**
+- [x] **Step 3: Implement unified `CommitChunkedWriteStream` (DML & DDL) + `RollbackPendingLargeTxn` + Startup Recovery**
   - Implement `PendingLargeTxnChunkKey(ts, chunk_idx)` and packed key-manifest codec (`uint32_t len` + raw logical key bytes).
   - Implement `CommitChunkedWriteStream` shared by `ExecuteLargeTxnChunkedCommit` (DML when `EstimatedWriteBytes() > commit_chunk_bytes`) and `ExecuteBarrierDdlCommit` (DDL when `EstimatedWriteBytes() > commit_chunk_bytes`), placing ALL `cf_meta` (`0x03`) + DDL `cf_sys` writes + `meta:last_commit_ts` + `DeleteSys(pending_large_txn:*)` atomically in the final chunk.
   - Stream `ChangeEvent`s into `ChangeStream::Publish` when subscribed size `<= max_ring_bytes`, else invoke `ChangeStream::PublishOversized(commit_ts, commit_ts)`.
   - Implement `RollbackPendingLargeTxn(pending_ts, restore_ts)` (256-key batched `MultiGetAtTimestamp(pending_ts - 1)` -> bounded `commit_chunk_bytes` restore batches -> final atomic `meta:last_commit_ts = restore_ts` + `DeleteSys(pending_large_txn:*)` with `sync_wal = true`).
   - Wire runtime mid-chunk rollback via `CompleteContiguous(commit_ts, 1, 1)` (or fail-stop `wal_sync_poisoned_` if rollback itself fails) and wire `RecoverPendingLargeTxns()` into `TxnManager` constructor.
-- [ ] **Step 4: Write tests and verify across `build`, `build-asan`, `build-tsan`**
+- [x] **Step 4: Write tests and verify across `build`, `build-asan`, `build-tsan`**
   - Add unit & integration tests covering: multi-chunk DML commit (`> commit_chunk_bytes`), multi-chunk DDL (`CTAS` / `CREATE INDEX`) commit, runtime mid-chunk I/O failure restoring BOTH `Put` and `Delete` mutations cleanly without exposing `commit_ts`, simulated crash recovery + double-crash recovery idempotence, `ChangeStream::PublishOversized`, Pass 1 SSI escalation on `SERIALIZABLE` bulk writes, and explicit `txn_max_write_bytes` (`53400`) enforcement.
   - Build and run `logging_cli_test`, `txn_mvcc_test`, `large_txn_spill_test` on `build`, `build-asan`, `build-tsan`.
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
   - Commit config/watermark/SSI escalation and chunked pre-write + recovery in clean grouped commits.
 
 ---
@@ -111,22 +111,22 @@
   - `SsiManager::OnReadPoint` / `OnReadPoints` / `OnReadRange` logical `table_id` parameter (defaulting to `0` -> `DecodeKeyTableId` for unit tests) + whole-table SSI write propagation for truncated tables.
   - `CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn)` and `Catalog::TruncateTableInTxn(...)`.
 
-- [ ] **Step 1: Add `storage_id` + `storage_history` to catalog model, proto, and codec**
+- [x] **Step 1: Add `storage_id` + `storage_history` to catalog model, proto, and codec**
   - Add `StorageGenerationEntry`, `storage_id`, `storage_history`, `effective_storage_id()`, and `effective_storage_id_for_read_ts(read_ts)` to `TableCatalogEntry`.
   - Add fields `19` (`storage_id`) and `20` (`storage_history`) to `TableCatalogEntryPb` in `catalog.proto` and wire serialization/deserialization + commit-time `pending_commit_ts_stamp` stamping in `catalog_codec.cpp` and `catalog_store.cpp`.
-- [ ] **Step 2: Wire logical `table_id` mapping across `Transaction`, `TxnDdlJournal`, `SsiManager`, and `TxnManager`**
+- [x] **Step 2: Wire logical `table_id` mapping across `Transaction`, `TxnDdlJournal`, `SsiManager`, and `TxnManager`**
   - Add `RecordTruncatedTable` (savepoint-rollbackable) to `TxnDdlJournal` and `RecordStorageTableMapping` / `ResolveLogicalTableId` to `Transaction`.
   - Update `SsiManager` read methods and `Transaction::OnReadPoint`/`OnReadPoints`/`OnReadRange` to key by logical `table_id`, and propagate `journal.truncated_table_ids()` into `SsiManager::ValidateCommit`/`FinalizeCommit` as whole-table writes AND emit `ChangeEvent{tid, commit_ts, ChangeOp::TRUNCATE, "", ""}` on `ChangeStream` in `ExecuteBarrierDdlCommit`.
-- [ ] **Step 3: Implement `CatalogStore::TruncateTableInTxn`, switch `DdlExecutor::ExecuteTruncate`, and audit ALL `KeyCodec` call sites**
+- [x] **Step 3: Implement `CatalogStore::TruncateTableInTxn`, switch `DdlExecutor::ExecuteTruncate`, and audit ALL `KeyCodec` call sites**
   - Implement O(1) `TruncateTableInTxn`: allocate fresh `new_storage_id` via `AllocateTableId()`, prune obsolete `storage_history` (`replaced_commit_ts <= FullHistoryTsLow()`), append `{old_storage_id, 0, pending=true}`, enqueue `DeferredDrop` for `old_storage_id` data+index ranges when committed, record `DroppedTableDataPrefix(old_storage_id)`, `TableWriteEffect(table_id, clear_stats=true, mark_rewritten=false)`, and `TruncatedTable(table_id)`.
   - Replace the O(N) row/index `BufferDelete()` loop in `DdlExecutor::ExecuteTruncate` with `Catalog::TruncateTableInTxn` (preserving MDL, FK `RESTRICT`/`CASCADE`, `RESTART IDENTITY`, and cooperative cancellation check).
   - Audit every `EncodeTable*` / `EncodeIndex*` / `WriteTablePrefix` / `WriteIndexPrefix` call site in `src/` (including `PointPlanner`/`PointExecutor`, `SeqScan`, `IndexScan`, `DmlOperators`, `DropTableInTxn`, `DropIndexInTxn`, `CreateIndexInTxn`, `AlterTable`, `Analyze`) so reads use `effective_storage_id_for_read_ts(txn->read_ts())` (recording `RecordStorageTableMapping` when `sid != table_id`) and writes/DDL use `effective_storage_id()` (recording `RecordStorageTableMapping` when `sid != table_id`).
-- [ ] **Step 4: Replace `CreateIndexInTxn` unique backfill `stmt_spill_.Contains()` with streaming sorted merge-dedup**
+- [x] **Step 4: Replace `CreateIndexInTxn` unique backfill `stmt_spill_.Contains()` with streaming sorted merge-dedup**
   - Buffer non-NULL unique `(idx_key, idx_val)` pairs up to `spill_bytes` budget, sort + adjacent-dedup (`23505`) in RAM, flush sorted runs to a local `SortedSpillFile` backed by `SpillEngine`, and K-way merge via `SpillMergeCursor` checking `cur_key == prev_key` before emitting sorted `txn->BufferPut(...)` calls.
-- [ ] **Step 5: Write tests and verify across `build`, `build-asan`, `build-tsan`**
+- [x] **Step 5: Write tests and verify across `build`, `build-asan`, `build-tsan`**
   - Verify existing `alter_truncate_ctas_fk_test` (including line 250 `REPEATABLE READ` pre-truncate visibility!), plus add new tests for: O(1) `TRUNCATE` on large table (0 `BufferDelete` tombstones), `BEGIN; INSERT; SAVEPOINT; TRUNCATE; INSERT; ROLLBACK TO SAVEPOINT;`, `SERIALIZABLE` write skew across `TRUNCATE` -> `40001`, `PointPlan`/`PlanCache` post-`TRUNCATE` invalidation, `ChangeOp::TRUNCATE` event delivery, `VACUUM` deferred-drop reclamation, and spilled unique `CREATE INDEX` merge-dedup (`23505` + success).
   - Build and run `alter_truncate_ctas_fk_test`, `catalog_test`, `ssi_manager_test`, `point_plan_test` on `build`, `build-asan`, `build-tsan`.
-- [ ] **Step 6: Commit Task 3**
+- [x] **Step 6: Commit Task 3**
   - Commit in logical groups (`storage_id` catalog/SSI/KeyCodec + O(1) `TRUNCATE`, and `CreateIndexInTxn` sorted merge-dedup).
 
 ---
@@ -142,21 +142,21 @@
   - `LockManagerStats { fast_path_acquires, fast_path_transfers, row_lock_count, row_lock_memory_bytes, row_lock_escalations, row_lock_escalation_skips }` and `LockManager::GetStats() const`.
   - `LockManager::EncodeTableDataLockKey(uint32_t table_id)`.
 
-- [ ] **Step 1: Add `LockManagerConfig`, `LockManagerStats`, and CLI/DB wiring**
+- [x] **Step 1: Add `LockManagerConfig`, `LockManagerStats`, and CLI/DB wiring**
   - Wire `lock_escalation_threshold` from `DbConfig` / `cli_config.cpp` -> `Database::Open` -> `TxnManager` -> `LockManager`.
-- [ ] **Step 2: Implement `FastPathStrongRelationLocks` (`strong_lock_counts_[1024]`, `fp_slots_[16]`, `TransferFastPathLocksForKey`)**
+- [x] **Step 2: Implement `FastPathStrongRelationLocks` (`strong_lock_counts_[1024]`, `fp_slots_[16]`, `TransferFastPathLocksForKey`)**
   - Support fast-path acquire & release for weak `RELATION` and `EncodeTableDataLockKey` locks (`ACCESS_SHARE`, `ROW_EXCLUSIVE`) under `txn_shards[ts].mu` (L1 only) when `strong_lock_counts_[b] == 0`.
   - On strong lock acquire (`SHARE_LOCK`, `SHARE_ROW_EXCLUSIVE`, `ACCESS_EXCLUSIVE`), increment `strong_lock_counts_[b]` (`seq_cst`), sweep `txn_shards[0..63]` ascending -> `key_shards[ks]` transferring matching fast-path slots, and track per-txn `strong_bucket_counts` for exact decrement on release/failure.
   - Include live fast-path relation locks in `Snapshot()` while omitting un-escalated granted `EncodeTableDataLockKey` intent locks.
-- [ ] **Step 3: Implement Non-Blocking Row-to-Table Lock Escalation with Non-Destructive Undo**
+- [x] **Step 3: Implement Non-Blocking Row-to-Table Lock Escalation with Non-Destructive Undo**
   - Extend `LockUndoEntry` with `bool skipped = false; uint32_t intent_table_id = 0; uint8_t prev_intent_mask = 0;` and `TxnLockState` with `row_locks_by_table`.
   - Acquire matching intent (`ROW_EXCLUSIVE` / `ACCESS_SHARE`) on `EncodeTableDataLockKey(table_id)` before `TUPLE` lock (unwinding on Step-3 failure/`NOWAIT`/`SKIP LOCKED`/`RollbackUncommittedLock`).
   - Implement multi-pass `TryEscalateTableDataLock` strictly obeying `L0 -> L1(asc) -> L2(asc)` (unlock L1 -> `TransferFastPathLocksForKey` -> lock `L1 -> L2(tbl_ks)` check/grant -> mark `undo_log` `skipped = true` in-place + record `retain_escalated_for_txn` + unlock L2 & L1 -> sweep freed tuple keys in ascending L2 order + refresh WFG/wake waiters).
-- [ ] **Step 4: Write tests and verify across `build`, `build-asan`, `build-tsan`**
+- [x] **Step 4: Write tests and verify across `build`, `build-asan`, `build-tsan`**
   - Verify all existing `lock_manager_test` & `table_mdl_deferred_drop_test` assertions pass untouched (`Snapshot()` counts preserved!).
   - Add new tests for: fast-path weak MDL acquires & lazy strong transfer, `pg_locks` visibility, row-lock memory accounting, uncontended escalation + memory drop + O(1) subsequent locks, contended escalation skip (zero deadlock), WFG deadlock against escalated table holder, `SAVEPOINT` / `RollbackStatement` / `RollbackUncommittedLock` intent unwind and conservative retention.
   - Build and run `lock_manager_test`, `table_mdl_deferred_drop_test`, `logging_cli_test` on `build`, `build-asan`, `build-tsan`.
-- [ ] **Step 5: Commit Task 4**
+- [x] **Step 5: Commit Task 4**
   - Commit config + `LockManager` fast-path & escalation changes cleanly.
 
 ---
@@ -171,20 +171,20 @@
   - `SsiManager::IsReadOnlySafe(uint64_t txn_id) const` and `SsiManager::ro_safe_promotions() const`.
   - `SequenceManager` 64-shard slot lookup, `AtomicSeqSlot` single-word 64-bit packed `lease_state_` CAS (`[version:32 | remaining:31 | active:1]`), `_rowid` lease batch `1024`, user sequence default lease batch `256`, and `Catalog::NextVal` / `AllocateRowId` fast path bypassing `CatalogStore::snapshot_mu_` when `!txn->HasMetaWrites()`.
 
-- [ ] **Step 1: Upgrade `SsiManager` deferrable pruning & `RO_SAFE` fast path**
+- [x] **Step 1: Upgrade `SsiManager` deferrable pruning & `RO_SAFE` fast path**
   - Replace `active_deferrable_waiters` counter with `deferrable_waiter_read_ts_counts` + `deferrable_wait_pinned_txns` (RAII pin guard in `AcquireSafeSnapshot`), updating `CleanupCommittedLocked()` to prune unpinned entries `< min(min_active_read_ts, min_deferrable_waiter_read_ts)`.
   - Implement `RO_SAFE` (`ro_safe`, `ro_safe_eligible`, `pinned_in_active_read_ts`, `possible_unsafe_rw_txns`, `ro_dependents`), handling `W.commit_ts <= R.read_ts` unconditionally as harmless, full `UpdateTxnModes` safety (`READ_ONLY <-> READ_WRITE` + guarding `UntrackActiveReadTsLocked`), immediate `ReleasePredLocksForTxnLocked(R)` + `active_read_ts_counts` unpinning + `CleanupCommittedLocked()` upon promotion.
-- [ ] **Step 2: Upgrade `SequenceManager` to 64-shard lock-free packed-CAS atomic lease**
+- [x] **Step 2: Upgrade `SequenceManager` to 64-shard lock-free packed-CAS atomic lease**
   - Shard `seq_slots_` and `rowid_slots_` across 64 cache-line-aligned shards (`std::shared_mutex`).
   - Implement `AtomicSeqSlot` with `std::atomic<uint64_t> lease_state_` (`[version:32 | remaining:31 | active:1]`), `std::atomic<int64_t> lease_base_`, `std::atomic<int64_t> lease_increment_`, `std::atomic<uint32_t> lease_total_`, and `std::mutex refill_mu_`.
   - Update `AcquireCommitLocks` (`CommitLockGuard`), `SetVal`, `AlterSequence`, `DropSequence`, and `DropTable` to acquire `refill_mu_` and invalidate `lease_state_` (`active = 0, ver + 1`) atomically before mutating state.
   - Raise `_rowid` durable lease batch to `1024` and user sequence default durable lease batch to `256` (clamped cleanly to `[min_value, max_value]` without `int64_t` overflow or crossing `CYCLE` boundaries).
   - Update `Catalog::NextVal` / `Catalog::AllocateRowId` to bypass `CatalogStore::VisibleAndCommittedSnapshots()` (`snapshot_mu_`) when `txn == nullptr || !txn->HasMetaWrites()` (falling back to overlay path only for uncommitted DDL transactions).
-- [ ] **Step 3: Write tests and verify across `build`, `build-asan`, `build-tsan`**
+- [x] **Step 3: Write tests and verify across `build`, `build-asan`, `build-tsan`**
   - Extend `tests/unit/ssi_manager_test.cpp`: scoped deferrable pruning while waiter sleeps, Stage-3 `wait_set` pinning prevents unsafe snapshot, non-deferrable `SERIALIZABLE READ ONLY` `RO_SAFE` promotion + `SIRead` release + `committed_txns` unpinning, `UpdateTxnModes` (`READ_ONLY -> READ_WRITE` and `READ_WRITE -> READ_ONLY`) safety, and `SERIALIZABLE` anomaly parity.
   - Extend `tests/unit/sequence_test.cpp`: multi-thread high-concurrency lock-free `NextVal` / `AllocateRowId` uniqueness & monotonicity, concurrent `SetVal` / `AlterSequence` / `DropSequence` / `CYCLE` linearizability under TSan.
   - Build and run `ssi_manager_test` and `sequence_test` on `build`, `build-asan`, `build-tsan`.
-- [ ] **Step 4: Commit Task 5**
+- [x] **Step 4: Commit Task 5**
   - Commit `SsiManager` and `SequenceManager` upgrades as two clean semantic commits.
 
 ---
@@ -198,7 +198,7 @@
 **Interfaces:**
 - Consumes: All deliverables from Tasks 1–5 (`SyncWAL` pipelined commits, `SetLargeTxnChunkHook` / `SetRecoveryChunkHook`, O(1) `TRUNCATE` + `DeferredDropQueue`, `RocksEngine::Open` 3-CF `full_history_ts_low` harmonization, `SequenceManager` atomic leases, `CleanupStaleSpillFiles`).
 
-- [ ] **Step 1: Implement `tests/integration/sigkill_crash_recovery_test.cpp` and register in `CMakeLists.txt`**
+- [x] **Step 1: Implement `tests/integration/sigkill_crash_recovery_test.cpp` and register in `CMakeLists.txt`**
   - Implement all 6 real `fork() + kill(pid, SIGKILL) + waitpid()` subprocess scenarios using POSIX pipes for exact acknowledged-commit reporting:
     1. Mid-group-commit `SIGKILL` (`sync_wal=true`, 8 concurrent writers, balance conservation + 100% durability of acknowledged commits + PK/index parity);
     2. Mid-large-txn chunked pre-write `SIGKILL` (both `Put` and `Delete` mutations across chunks) + Sub-scenario 2b double-`SIGKILL` during recovery verifying 100% idempotent restoration;
@@ -207,10 +207,10 @@
     5. Mid-sequence lease rollover `SIGKILL` (`nextval()` + `_rowid` strict monotonicity, zero duplicate IDs);
     6. Orphaned `.spill` cleanup after `SIGKILL` mid-spilled-txn (`<data_dir>/tmp` empty after reopen).
   - Ensure child process uses `_exit()` / `raise(SIGKILL)` cleanly and runs cleanly across builds (note: `fork()` under TSan is unsupported by TSan runtime on macOS/Linux — mark/guard TSan appropriately if needed while running full suite in `build` and `build-asan`).
-- [ ] **Step 2: Run full verification gate**
+- [x] **Step 2: Run full verification gate**
   - Run `python3 scripts/check_layer_deps.py` (`0` SCCs).
   - Build `build`, `build-asan`, `build-tsan` with `0` compiler warnings.
   - Run full non-E2E CTest suite on `build`, targeted Stage 8.4 suites on `build-asan` and `build-tsan`, and full E2E pytest suite (`.venv/bin/pytest tests/e2e/ -v`).
-- [ ] **Step 3: Final whole-branch review, update spec/plan/roadmap status, and commit**
+- [x] **Step 3: Final whole-branch review, update spec/plan/roadmap status, and commit**
   - Mark spec `Status: Completed`, plan checkboxes `[x]`, and roadmap Stage `8.4` `[x] Complete`.
   - Commit cleanly on `main`.

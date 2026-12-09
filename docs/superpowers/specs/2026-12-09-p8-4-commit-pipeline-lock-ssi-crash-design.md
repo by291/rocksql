@@ -1,6 +1,6 @@
 # Stage 8.4: Pipelined Commit Engine, Async `ChangeStream`, Large-Txn Streaming Pre-Write, O(1) `TRUNCATE`, Lock/SSI/Sequence Scalability & Real `SIGKILL` Crash-Recovery Suite
 
-**Status:** Approved — Ready for Implementation  
+**Status:** Completed  
 **Date:** 2026-12-09  
 **Roadmap Reference:** [Phase 8 HTAP Dual-Engine Roadmap](2026-12-08-phase8-htap-dual-engine-roadmap.md) (Stage 8.4)  
 **Design Selection:** Approach `1A` (3-Stage Pipelined Group Commit + Coalesced `SyncWAL` + Async `ChangeStream`) + Approach `2A` (Streaming Chunked Pre-Write with `pending_large_txn` Idempotent Crash Rollback + PostgreSQL-Style `storage_id` Swap O(1) `TRUNCATE`) + Unified In-Place Upgrades for `LockManager`, `SsiManager`, `SequenceManager`, `CreateIndexInTxn`, and Real `SIGKILL` Crash-Recovery Harness.
