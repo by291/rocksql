@@ -94,13 +94,22 @@ TEST(OltpFastPathIntegrationTest,
   const uint64_t ver_after_analyze =
       db->catalog()->GetTableStatsVersion(tbl->table_id);
 
-  // Prepare unique-PK SELECT and UPDATE statements.
+  // Prepare unique-PK SELECT, UPDATE, and a stats-sensitive range SELECT.
   ASSERT_TRUE(
       sess->Parse("pk_sel", "SELECT bal, note FROM acct WHERE id = $1", {})
           .ok());
   ASSERT_TRUE(
       sess->Parse("pk_upd", "UPDATE acct SET bal = bal + $2 WHERE id = $1", {})
           .ok());
+  ASSERT_TRUE(
+      sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
+  ASSERT_TRUE(
+      sess->Parse("range_sel", "SELECT COUNT(*) FROM acct WHERE bal > $1", {})
+          .ok());
+  ASSERT_TRUE(sess->BindText("", "range_sel", {"1200"}).ok());
+  auto rng1 = sess->ExecutePortal("", 0);
+  ASSERT_TRUE(rng1.ok()) << rng1.status().message();
+  ASSERT_TRUE(sess->Execute("RESET plan_cache_mode").ok());
 
   // Run #1 adopts Generic Plan immediately (`0` custom warmups) and reuses the
   // `Parse`-time `CachedParseBind` (`parse_bind_reuses == 1`).
@@ -136,7 +145,7 @@ TEST(OltpFastPathIntegrationTest,
   EXPECT_EQ(db->catalog()->GetTableStatsVersion(tbl->table_id),
             ver_after_analyze);
 
-  // Subsequent `pk_sel` hits the cached Generic Plan with ZERO invalidations.
+  // Subsequent `pk_sel` and `range_sel` hit cached plans with ZERO invalidations.
   ASSERT_TRUE(sess->BindText("", "pk_sel", {"42"}).ok());
   auto r2 = sess->ExecutePortal("", 0);
   ASSERT_TRUE(r2.ok()) << r2.status().message();
@@ -147,8 +156,18 @@ TEST(OltpFastPathIntegrationTest,
   EXPECT_EQ(st2->cache_invalidations, 0u);
   EXPECT_EQ(st2->generic_plan_executions, 2u);
 
+  ASSERT_TRUE(
+      sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
+  ASSERT_TRUE(sess->BindText("", "range_sel", {"1200"}).ok());
+  auto rng2 = sess->ExecutePortal("", 0);
+  ASSERT_TRUE(rng2.ok()) << rng2.status().message();
+  EXPECT_EQ(sess->GetPreparedStatementStats("range_sel")->cache_invalidations,
+            0u);
+  ASSERT_TRUE(sess->Execute("RESET plan_cache_mode").ok());
+
   // Now grow the table by +40% (+200 rows >= 20% threshold) and run
-  // AUTO-ANALYZE: `stats_version` MUST bump so stale plans recompile.
+  // AUTO-ANALYZE: `stats_version` MUST bump so stats-sensitive plans recompile
+  // while stats-immune PK `PointPlan` entries remain cached (`0` invalidations).
   ASSERT_TRUE(
       sess->Execute("INSERT INTO acct "
                     "SELECT 500 + g, 1000, 'new_' || g::TEXT "
@@ -167,7 +186,17 @@ TEST(OltpFastPathIntegrationTest,
 
   auto st3 = sess->GetPreparedStatementStats("pk_sel");
   ASSERT_TRUE(st3.has_value());
-  EXPECT_EQ(st3->cache_invalidations, 1u);
+  EXPECT_EQ(st3->cache_invalidations, 0u);
+  EXPECT_EQ(st3->point_plan_executions, 3u);
+
+  ASSERT_TRUE(
+      sess->Execute("SET plan_cache_mode = force_generic_plan").ok());
+  ASSERT_TRUE(sess->BindText("", "range_sel", {"1200"}).ok());
+  auto rng3 = sess->ExecutePortal("", 0);
+  ASSERT_TRUE(rng3.ok()) << rng3.status().message();
+  EXPECT_EQ(sess->GetPreparedStatementStats("range_sel")->cache_invalidations,
+            1u);
+  ASSERT_TRUE(sess->Execute("RESET plan_cache_mode").ok());
 }
 
 TEST(OltpFastPathIntegrationTest,

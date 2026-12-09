@@ -1,11 +1,19 @@
 // =============================================================================
-// server/plan_cache_manager.cpp — Prepared Plan Cache & PSP Dispatch
+// server/plan_cache_manager.cpp — Per-Table Versioned Plan Cache & PSP Dispatch
 // =============================================================================
 //
-// Implements `PlanCacheManager::PreparePlan` and `BuildOptimizerContext`,
-// including Generic vs Custom plan caching, Parameter-Sensitive
-// Plan (PSP) sensitivity analysis & bucketed LRU variant caching, and
-// MVCC/stats/GUC invalidation using `ankerl::unordered_dense`.
+// Implements `PlanCacheManager`:
+//   - Per-table / per-view `schema_epoch` + unqualified-name `PlanDependencySet`
+//     collection and O(1) fast-path validation (`ValidateDependencies`),
+//   - Zero-warmup, stats-immune `PointPlan` & `PointDML` dispatch via
+//     `PointPlanner` ahead of `PspDispatcher` and `kCustomPlanWarmupCount`,
+//   - Parameter-Sensitive Plan (PSP) sensitivity profiling & bucketed LRU
+//     multi-variant caching,
+//   - Bounded per-session LRU payload estimation & eviction helpers on
+//     `PlanCacheState`, and
+//   - MVCC metadata-creation timestamp gating (`max_meta_created_commit_ts`)
+//     preventing older `REPEATABLE READ` snapshots from reusing or poisoning
+//     plans built over newer indexes or constraints.
 // =============================================================================
 
 #include "server/plan_cache_manager.hpp"
@@ -18,15 +26,19 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "binder/binder.hpp"
-#include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer.hpp"
+#include "optimizer/point_planner.hpp"
+#include "parser/ast.hpp"
+#include "parser/ast_visitor.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "planner/physical_plan.hpp"
 #include "server/session_internal.hpp"
@@ -34,6 +46,130 @@
 
 namespace rocksql {
 namespace {
+
+using CteNameSet = ankerl::unordered_dense::set<std::string_view>;
+
+// Mixes a 64-bit value into a running FNV-1a hash.
+inline void HashMix(uint64_t& h, uint64_t v) noexcept {
+  h ^= v;
+  h *= 1099511628211ULL;
+}
+
+// Computes a deterministic structural hash of a compiled physical plan tree
+// (operator kinds, table IDs, index IDs, covering/direction/range-bound
+// structure, join types, runtime-filter probes, VALUES row counts, child
+// topology, and compiled subquery subplans). When every custom warmup run and
+// the candidate Generic Plan share the exact same physical operator shape,
+// adopting the Generic Plan executes the identical runtime pipeline while
+// eliminating per-execution Bind + Optimizer overhead (notably for
+// parameterized `LIMIT $1` queries where the generic 10% fetch estimate
+// exceeds a small constant custom limit).
+uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
+  uint64_t h = 14695981039346656037ULL;
+  HashMix(h, static_cast<uint64_t>(node.kind));
+  HashMix(h, static_cast<uint64_t>(node.schema.size()));
+  HashMix(h, static_cast<uint64_t>(node.children.size()));
+
+  switch (node.kind) {
+    case PhysicalPlanKind::SEQ_SCAN: {
+      const auto& s = static_cast<const PhysicalSeqScanNode&>(node);
+      HashMix(h, (s.table != nullptr) ? s.table->table_id : 0u);
+      HashMix(h, s.preserve_order ? 1u : 0u);
+      HashMix(h, static_cast<uint64_t>(s.projected_col_indices.size()));
+      HashMix(h, static_cast<uint64_t>(s.rf_probes.size()));
+      break;
+    }
+
+    case PhysicalPlanKind::INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalIndexScanNode&>(node);
+      HashMix(h, (s.table != nullptr) ? s.table->table_id : 0u);
+      HashMix(h, s.spec.index.has_value() ? s.spec.index->index_id : 0u);
+      HashMix(h, s.spec.is_covering ? 1u : 0u);
+      HashMix(h, static_cast<uint64_t>(s.spec.scan_direction));
+      HashMix(h, s.preserve_order ? 1u : 0u);
+      HashMix(h, static_cast<uint64_t>(s.projected_col_indices.size()));
+      HashMix(h, static_cast<uint64_t>(s.rf_probes.size()));
+      HashMix(h, static_cast<uint64_t>(s.spec.ranges.size()));
+      for (const auto& r : s.spec.ranges) {
+        HashMix(h, r.is_point_lookup ? 1u : 0u);
+        HashMix(h, static_cast<uint64_t>(r.eq_prefix_exprs.size()));
+        HashMix(h, r.range_low.has_value() ? 1u : 0u);
+        HashMix(h, r.range_high.has_value() ? 1u : 0u);
+        HashMix(h, r.exclude_range_col_nulls ? 1u : 0u);
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      HashMix(h, (s.table != nullptr) ? s.table->table_id : 0u);
+      HashMix(h, static_cast<uint64_t>(s.combine_op));
+      HashMix(h, static_cast<uint64_t>(s.branches.size()));
+      for (const PhysicalIndexScanSpec& br : s.branches) {
+        HashMix(h, br.index.has_value() ? br.index->index_id : 0u);
+        HashMix(h, br.is_covering ? 1u : 0u);
+        HashMix(h, static_cast<uint64_t>(br.scan_direction));
+        HashMix(h, static_cast<uint64_t>(br.ranges.size()));
+      }
+      break;
+    }
+
+    case PhysicalPlanKind::VALUES: {
+      const auto& v = static_cast<const PhysicalValuesNode&>(node);
+      HashMix(h, static_cast<uint64_t>(v.rows.size()));
+      break;
+    }
+
+    case PhysicalPlanKind::HASH_JOIN: {
+      const auto& j = static_cast<const PhysicalHashJoinNode&>(node);
+      HashMix(h, static_cast<uint64_t>(j.join_type));
+      HashMix(h, static_cast<uint64_t>(j.rf_builds.size()));
+      break;
+    }
+
+    case PhysicalPlanKind::MERGE_JOIN: {
+      const auto& j = static_cast<const PhysicalMergeJoinNode&>(node);
+      HashMix(h, static_cast<uint64_t>(j.join_type));
+      break;
+    }
+
+    case PhysicalPlanKind::NESTED_LOOP_JOIN: {
+      const auto& j = static_cast<const PhysicalNestedLoopJoinNode&>(node);
+      HashMix(h, static_cast<uint64_t>(j.join_type));
+      break;
+    }
+
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      const auto& j = static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
+      HashMix(h, static_cast<uint64_t>(j.join_type));
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  for (const auto& child : node.children) {
+    HashMix(h, (child != nullptr) ? ComputePhysicalPlanShapeHash(*child) : 0u);
+  }
+
+  ForEachPhysicalNodeExpr(
+      node,
+      [&](const PhysicalExpr& root_expr) {
+        VisitPhysicalExpr(root_expr, [&](const PhysicalExpr& expr) {
+          if (expr.kind == PhysicalExprKind::SUBQUERY) {
+            const auto& sub = static_cast<const PhysicalSubqueryExpr&>(expr);
+            HashMix(h, 0x53554251ULL);
+            HashMix(h, (sub.compiled_plan != nullptr)
+                           ? ComputePhysicalPlanShapeHash(*sub.compiled_plan)
+                           : 0u);
+          }
+        });
+      },
+      /*include_epq_predicates=*/false);
+
+  return (h == 0u) ? 1u : h;
+}
 
 // Recursively scans `node` (including INLJ inner index scans and precompiled
 // `PhysicalSubqueryExpr::compiled_plan` subplans) to find the maximum
@@ -80,180 +216,6 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
       /*include_epq_predicates=*/true);
 
   return max_ts;
-}
-
-// Returns true iff `expr` (or any descendant) contains a `BoundSubqueryExpr`.
-bool ExprContainsSubquery(const BoundExpr* expr) noexcept {
-  if (expr == nullptr) {
-    return false;
-  }
-
-  bool found = false;
-  VisitBoundExpr(*expr, [&](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SUBQUERY) {
-      found = true;
-    }
-  });
-  return found;
-}
-
-// Returns true iff `stmt` is a single-table `SELECT` / `UPDATE` (no `FROM`) /
-// `DELETE` (no `USING`) with zero joins, CTEs, aggregates, windows, or
-// subqueries whose top-level `WHERE` `AND`-conjuncts specify an exact
-// type-matched equality (`pk_col = $p` or `pk_col = const`, with at least one
-// `$p` binding a PK column) covering EVERY column of the table's explicit
-// PRIMARY KEY.
-//
-// Why this matters:
-//   Unique PK columns have empty MCV lists (`any_duplicate == false` in
-//   `stats_analyzer.cpp`), so `PspDispatcher` marks `WHERE pk = $1`
-//   non-sensitive. Without this fast path, every new prepared PK lookup/DML
-//   would suffer 5 redundant custom-plan compilations (`kCustomPlanWarmupCount`)
-//   even though the optimal plan (clustered PK point `IndexScan`) is strictly
-//   invariant to the parameter value.
-bool IsGuaranteedUniquePkPointLookup(const BoundStatement& stmt) {
-  const TableCatalogEntry* table = nullptr;
-  uint64_t target_table_index = ColumnBinding::kInvalidTableIndex;
-  const BoundExpr* where_expr = nullptr;
-
-  if (stmt.kind == BoundStmtKind::SELECT) {
-    const auto& sel = static_cast<const BoundSelect&>(stmt);
-    if (!sel.ctes.empty() || sel.set_op != ast::SetOpKind::NONE ||
-        !sel.values_rows.empty() || sel.from_ref == nullptr ||
-        sel.from_ref->kind != BoundTableRefKind::BASE_TABLE ||
-        sel.table == nullptr || sel.is_distinct || !sel.group_by.empty() ||
-        !sel.aggregates.empty() || !sel.windows.empty() ||
-        sel.having_expr != nullptr || !sel.order_by.empty()) {
-      return false;
-    }
-
-    for (const BoundSelectItem& item : sel.select_list) {
-      if (ExprContainsSubquery(item.expr.get())) {
-        return false;
-      }
-    }
-    if (ExprContainsSubquery(sel.limit.get()) ||
-        ExprContainsSubquery(sel.offset.get())) {
-      return false;
-    }
-
-    const auto& base = static_cast<const BoundBaseTableRef&>(*sel.from_ref);
-    table = sel.table.get();
-    target_table_index = base.table_index;
-    where_expr = sel.where_expr.get();
-  } else if (stmt.kind == BoundStmtKind::UPDATE) {
-    const auto& upd = static_cast<const BoundUpdate&>(stmt);
-    if (!upd.ctes.empty() || upd.from_ref != nullptr || upd.table == nullptr) {
-      return false;
-    }
-
-    for (const BoundUpdateAssignment& a : upd.assignments) {
-      if (ExprContainsSubquery(a.value.get())) {
-        return false;
-      }
-    }
-    for (const BoundSelectItem& item : upd.returning_list) {
-      if (ExprContainsSubquery(item.expr.get())) {
-        return false;
-      }
-    }
-
-    table = upd.table.get();
-    target_table_index = upd.table_index;
-    where_expr = upd.where_expr.get();
-  } else if (stmt.kind == BoundStmtKind::DELETE) {
-    const auto& del = static_cast<const BoundDelete&>(stmt);
-    if (!del.ctes.empty() || del.using_ref != nullptr || del.table == nullptr) {
-      return false;
-    }
-
-    for (const BoundSelectItem& item : del.returning_list) {
-      if (ExprContainsSubquery(item.expr.get())) {
-        return false;
-      }
-    }
-
-    table = del.table.get();
-    target_table_index = del.table_index;
-    where_expr = del.where_expr.get();
-  } else {
-    return false;
-  }
-
-  if (table == nullptr || table->has_hidden_rowid ||
-      table->pk_col_indices.empty() || where_expr == nullptr) {
-    return false;
-  }
-
-  // Flatten top-level `AND` conjuncts and verify no subquery or parameter-only
-  // constant-foldable predicate (such as `$1 = 1`) is present.
-  std::vector<const BoundExpr*> stack{where_expr};
-  std::unordered_set<uint32_t> matched_pk_cols;
-  bool any_pk_param = false;
-
-  std::unordered_set<uint32_t> pk_set(table->pk_col_indices.begin(),
-                                      table->pk_col_indices.end());
-
-  while (!stack.empty()) {
-    const BoundExpr* cur = stack.back();
-    stack.pop_back();
-    if (cur == nullptr) {
-      continue;
-    }
-
-    if (cur->kind == BoundExprKind::BOOL) {
-      const auto& b = static_cast<const BoundBoolExpr&>(*cur);
-      if (b.op == BoolOp::AND) {
-        for (const auto& arg : b.args) {
-          stack.push_back(arg.get());
-        }
-        continue;
-      }
-      return false;
-    }
-
-    if (ExprContainsSubquery(cur)) {
-      return false;
-    }
-
-    if (cur->kind != BoundExprKind::BINARY) {
-      return false;
-    }
-    const auto& bin = static_cast<const BoundBinaryExpr&>(*cur);
-    if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr) {
-      return false;
-    }
-
-    const BoundColumnRefExpr* col = nullptr;
-    const BoundExpr* rhs = nullptr;
-    if (bin.left->kind == BoundExprKind::COLUMN_REF &&
-        (bin.right->kind == BoundExprKind::PARAM ||
-         bin.right->kind == BoundExprKind::CONSTANT)) {
-      col = static_cast<const BoundColumnRefExpr*>(bin.left.get());
-      rhs = bin.right.get();
-    } else if (bin.right->kind == BoundExprKind::COLUMN_REF &&
-               (bin.left->kind == BoundExprKind::PARAM ||
-                bin.left->kind == BoundExprKind::CONSTANT)) {
-      col = static_cast<const BoundColumnRefExpr*>(bin.right.get());
-      rhs = bin.left.get();
-    } else {
-      return false;
-    }
-
-    if (col->binding.table_index != target_table_index ||
-        col->return_type != rhs->return_type) {
-      return false;
-    }
-
-    if (pk_set.contains(col->binding.column_index)) {
-      matched_pk_cols.insert(col->binding.column_index);
-      if (rhs->kind == BoundExprKind::PARAM) {
-        any_pk_param = true;
-      }
-    }
-  }
-
-  return any_pk_param && matched_pk_cols.size() == pk_set.size();
 }
 
 // Captures the current monotonic optimizer statistics version for each
@@ -305,20 +267,577 @@ uint64_t CollectTablesMaxMetaCommitTs(
 
 // Returns true if any referenced table has a secondary/unique index, CHECK
 // constraint, FOREIGN KEY, SET NOT NULL column, or `min_compatible_read_ts`
-// newer than `snapshot_read_ts`. When true, a newly compiled Generic Plan is
-// NOT persisted into `PlanCacheState::generic_plan` so an older `REPEATABLE
-// READ` snapshot can never poison future transactions with a degraded plan.
+// newer than `snapshot_read_ts`. When true, a newly compiled plan or warmup
+// sample is NOT persisted into `PlanCacheState` so an older `REPEATABLE READ`
+// snapshot can never poison future transactions with a degraded plan.
 bool AnyMetadataHiddenBySnapshot(
     const std::vector<std::shared_ptr<const TableCatalogEntry>>& tables,
     uint64_t snapshot_read_ts) noexcept {
   return CollectTablesMaxMetaCommitTs(tables) > snapshot_read_ts;
 }
 
+// -----------------------------------------------------------------------------
+// AST & Catalog Dependency Collector for `PlanDependencySet`
+// -----------------------------------------------------------------------------
+
+class AstDependencyCollector {
+ public:
+  explicit AstDependencyCollector(const CatalogView& cat) noexcept
+      : cat_(cat) {}
+
+  void WalkStatement(const ast::Statement& stmt) {
+    switch (stmt.kind) {
+      case ast::StmtKind::SELECT:
+        WalkSelect(static_cast<const ast::SelectStmt&>(stmt), CteNameSet{});
+        return;
+
+      case ast::StmtKind::INSERT: {
+        const auto& s = static_cast<const ast::InsertStmt&>(stmt);
+        RecordTableRef(s.schema_name, s.table_name, /*active_ctes=*/{});
+
+        CteNameSet ctes;
+        if (s.with_recursive) {
+          for (const ast::CteDef& cte : s.ctes) {
+            if (!cte.name.empty()) {
+              ctes.insert(cte.name);
+            }
+          }
+        }
+        for (const ast::CteDef& cte : s.ctes) {
+          if (cte.query != nullptr) {
+            WalkSelect(*cte.query, ctes);
+          }
+          if (!cte.name.empty()) {
+            ctes.insert(cte.name);
+          }
+        }
+        if (s.query != nullptr) {
+          WalkSelect(*s.query, ctes);
+        }
+        for (const auto& row : s.values_rows) {
+          for (const auto& cell : row) {
+            WalkExpr(cell.get(), ctes);
+          }
+        }
+        if (s.on_conflict.has_value()) {
+          for (const ast::UpdateAssignment& assign :
+               s.on_conflict->assignments) {
+            WalkExpr(assign.value.get(), ctes);
+          }
+          WalkExpr(s.on_conflict->where_clause.get(), ctes);
+        }
+        for (const ast::TargetEntry& ret : s.returning) {
+          WalkExpr(ret.expr.get(), ctes);
+        }
+        return;
+      }
+
+      case ast::StmtKind::UPDATE: {
+        const auto& s = static_cast<const ast::UpdateStmt&>(stmt);
+        RecordTableRef(s.target.schema_name, s.target.table_name,
+                       /*active_ctes=*/{});
+
+        CteNameSet ctes;
+        if (s.with_recursive) {
+          for (const ast::CteDef& cte : s.ctes) {
+            if (!cte.name.empty()) {
+              ctes.insert(cte.name);
+            }
+          }
+        }
+        for (const ast::CteDef& cte : s.ctes) {
+          if (cte.query != nullptr) {
+            WalkSelect(*cte.query, ctes);
+          }
+          if (!cte.name.empty()) {
+            ctes.insert(cte.name);
+          }
+        }
+        if (s.from_expr != nullptr) {
+          WalkTableExpr(*s.from_expr, ctes);
+        }
+        for (const ast::UpdateAssignment& assign : s.assignments) {
+          WalkExpr(assign.value.get(), ctes);
+        }
+        WalkExpr(s.where_clause.get(), ctes);
+        for (const ast::TargetEntry& ret : s.returning) {
+          WalkExpr(ret.expr.get(), ctes);
+        }
+        return;
+      }
+
+      case ast::StmtKind::DELETE: {
+        const auto& s = static_cast<const ast::DeleteStmt&>(stmt);
+        RecordTableRef(s.target.schema_name, s.target.table_name,
+                       /*active_ctes=*/{});
+
+        CteNameSet ctes;
+        if (s.with_recursive) {
+          for (const ast::CteDef& cte : s.ctes) {
+            if (!cte.name.empty()) {
+              ctes.insert(cte.name);
+            }
+          }
+        }
+        for (const ast::CteDef& cte : s.ctes) {
+          if (cte.query != nullptr) {
+            WalkSelect(*cte.query, ctes);
+          }
+          if (!cte.name.empty()) {
+            ctes.insert(cte.name);
+          }
+        }
+        if (s.using_expr != nullptr) {
+          WalkTableExpr(*s.using_expr, ctes);
+        }
+        WalkExpr(s.where_clause.get(), ctes);
+        for (const ast::TargetEntry& ret : s.returning) {
+          WalkExpr(ret.expr.get(), ctes);
+        }
+        return;
+      }
+
+      default:
+        require_exact_ddl_epoch_ = true;
+        return;
+    }
+  }
+
+  void AddTableId(uint32_t table_id) {
+    if (table_id != 0) {
+      table_ids_.insert(table_id);
+    }
+  }
+
+  void AddViewId(uint32_t view_id) {
+    if (view_id != 0) {
+      view_ids_.insert(view_id);
+    }
+  }
+
+  void SetRequireExactDdlEpoch() noexcept { require_exact_ddl_epoch_ = true; }
+
+  // Expands transitive FK parents and children for a DML target table so
+  // concurrent FK target/child DDL invalidates cached DML plans and MDL.
+  void ExpandDmlFkClosure(uint32_t root_table_id) {
+    if (root_table_id == 0 || !cat_) {
+      return;
+    }
+    std::vector<uint32_t> queue;
+    ankerl::unordered_dense::set<uint32_t> visited;
+    visited.insert(root_table_id);
+    queue.push_back(root_table_id);
+    table_ids_.insert(root_table_id);
+
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+      auto tbl_res = cat_.GetTableById(queue[qi]);
+      if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+        continue;
+      }
+      const TableCatalogEntry& tbl = *tbl_res.value();
+      for (const ForeignKeyConstraintDef& fk : tbl.foreign_keys) {
+        if (visited.insert(fk.ref_table_id).second) {
+          table_ids_.insert(fk.ref_table_id);
+          queue.push_back(fk.ref_table_id);
+        }
+      }
+      for (const auto& [child_tbl, fk] :
+           cat_.ListReferencingForeignKeys(tbl.table_id)) {
+        (void)fk;
+        if (child_tbl != nullptr &&
+            visited.insert(child_tbl->table_id).second) {
+          table_ids_.insert(child_tbl->table_id);
+          queue.push_back(child_tbl->table_id);
+        }
+      }
+    }
+  }
+
+  PlanDependencySet Finish() {
+    // Expand transitive view dependencies so DDL on any nested view or
+    // underlying base table invalidates cleanly.
+    std::vector<uint32_t> view_queue(view_ids_.begin(), view_ids_.end());
+    for (size_t qi = 0; qi < view_queue.size(); ++qi) {
+      auto vres = cat_.GetViewById(view_queue[qi]);
+      if (!vres.ok() || vres.value() == nullptr) {
+        continue;
+      }
+      const ViewCatalogEntry& v = *vres.value();
+      for (uint32_t dep_tid : v.dep_table_ids) {
+        table_ids_.insert(dep_tid);
+      }
+      for (uint32_t dep_vid : v.dep_view_ids) {
+        if (view_ids_.insert(dep_vid).second) {
+          view_queue.push_back(dep_vid);
+        }
+      }
+      if (!v.dep_type_ids.empty()) {
+        require_exact_ddl_epoch_ = true;
+      }
+    }
+
+    PlanDependencySet deps;
+    deps.validated_ddl_epoch = cat_.ddl_epoch();
+    deps.schema_ddl_epoch = cat_.schema_ddl_epoch();
+    deps.require_exact_ddl_epoch = require_exact_ddl_epoch_;
+
+    deps.tables.reserve(table_ids_.size());
+    for (uint32_t tid : table_ids_) {
+      // Skip built-in virtual `pg_catalog` tables that have no entry in
+      // `CatalogSnapshot::table_schema_epochs` (`epoch == 0`).
+      const uint64_t epoch = cat_.GetTableSchemaEpoch(tid);
+      if (epoch != 0) {
+        deps.tables.push_back(TableEpochDep{tid, epoch});
+      }
+    }
+    std::sort(deps.tables.begin(), deps.tables.end(),
+              [](const TableEpochDep& a, const TableEpochDep& b) {
+                return a.table_id < b.table_id;
+              });
+
+    deps.views.reserve(view_ids_.size());
+    for (uint32_t vid : view_ids_) {
+      const uint64_t epoch = cat_.GetViewSchemaEpoch(vid);
+      if (epoch != 0) {
+        deps.views.push_back(ViewEpochDep{vid, epoch});
+      }
+    }
+    std::sort(deps.views.begin(), deps.views.end(),
+              [](const ViewEpochDep& a, const ViewEpochDep& b) {
+                return a.view_id < b.view_id;
+              });
+
+    deps.unqualified_names = std::move(unqualified_names_);
+    std::sort(deps.unqualified_names.begin(), deps.unqualified_names.end(),
+              [](const UnqualifiedNameDep& a, const UnqualifiedNameDep& b) {
+                return a.rel_name < b.rel_name;
+              });
+    return deps;
+  }
+
+ private:
+  void RecordTableRef(std::string_view schema_name, std::string_view rel_name,
+                      const CteNameSet& active_ctes) {
+    if (rel_name.empty()) {
+      return;
+    }
+    if (schema_name.empty() && active_ctes.contains(rel_name)) {
+      return;
+    }
+
+    if (schema_name.empty()) {
+      if (seen_unqualified_.insert(std::string(rel_name)).second) {
+        UnqualifiedNameDep udep;
+        udep.rel_name = std::string(rel_name);
+        if (auto rel_res = cat_.ResolveRelation("", rel_name); rel_res.ok()) {
+          const ResolvedRelation& rel = rel_res.value();
+          udep.kind = rel.kind;
+          udep.resolved_schema = rel.schema_name;
+          if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr) {
+            udep.resolved_id = rel.table->table_id;
+            if (rel.schema_name != Catalog::kPgCatalogSchema) {
+              table_ids_.insert(rel.table->table_id);
+            }
+          } else if (rel.kind == ResolvedRelationKind::VIEW &&
+                     rel.view != nullptr) {
+            udep.resolved_id = rel.view->view_id;
+            view_ids_.insert(rel.view->view_id);
+          } else if (rel.kind == ResolvedRelationKind::SEQUENCE &&
+                     rel.sequence.has_value()) {
+            udep.resolved_id = rel.sequence->seq_id;
+            require_exact_ddl_epoch_ = true;
+          }
+        }
+        unqualified_names_.push_back(std::move(udep));
+      }
+      return;
+    }
+
+    if (schema_name == Catalog::kPgCatalogSchema) {
+      return;
+    }
+
+    if (auto tbl_res = cat_.GetTable(schema_name, rel_name);
+        tbl_res.ok() && tbl_res.value() != nullptr) {
+      table_ids_.insert(tbl_res.value()->table_id);
+    } else if (auto v_res = cat_.GetView(schema_name, rel_name);
+               v_res.ok() && v_res.value() != nullptr) {
+      view_ids_.insert(v_res.value()->view_id);
+    }
+  }
+
+  void WalkTableExpr(const ast::TableExpr& node,
+                     const CteNameSet& active_ctes) {
+    switch (node.kind) {
+      case ast::TableExprKind::TABLE_REF: {
+        const auto& tr = static_cast<const ast::TableRefExpr&>(node).ref;
+        RecordTableRef(tr.schema_name, tr.table_name, active_ctes);
+        return;
+      }
+      case ast::TableExprKind::SUBQUERY: {
+        const auto& sub = static_cast<const ast::SubqueryTableExpr&>(node);
+        if (sub.query != nullptr) {
+          WalkSelect(*sub.query, active_ctes);
+        }
+        return;
+      }
+      case ast::TableExprKind::JOIN: {
+        const auto& join = static_cast<const ast::JoinTableExpr&>(node);
+        if (join.left != nullptr) {
+          WalkTableExpr(*join.left, active_ctes);
+        }
+        if (join.right != nullptr) {
+          WalkTableExpr(*join.right, active_ctes);
+        }
+        WalkExpr(join.condition.get(), active_ctes);
+        return;
+      }
+      case ast::TableExprKind::TABLE_FUNC: {
+        const auto& tf = static_cast<const ast::TableFuncExpr&>(node);
+        for (const auto& arg : tf.args) {
+          WalkExpr(arg.get(), active_ctes);
+        }
+        return;
+      }
+    }
+  }
+
+  void WalkOrderAndLimit(const ast::SelectStmt& sel,
+                         const CteNameSet& active_ctes) {
+    for (const ast::OrderByItem& ob : sel.order_by) {
+      WalkExpr(ob.expr.get(), active_ctes);
+    }
+    WalkExpr(sel.limit.get(), active_ctes);
+    WalkExpr(sel.offset.get(), active_ctes);
+  }
+
+  void WalkGroupingSetItem(const ast::GroupingSetItem& item,
+                           const CteNameSet& active_ctes) {
+    for (const auto& e : item.exprs) {
+      WalkExpr(e.get(), active_ctes);
+    }
+    for (const ast::GroupingSetItem& child : item.children) {
+      WalkGroupingSetItem(child, active_ctes);
+    }
+  }
+
+  void WalkWindowDef(const ast::WindowDef& wd, const CteNameSet& active_ctes) {
+    for (const auto& p : wd.partition_by) {
+      WalkExpr(p.get(), active_ctes);
+    }
+    for (const ast::OrderByItem& ob : wd.order_by) {
+      WalkExpr(ob.expr.get(), active_ctes);
+    }
+    if (wd.frame.has_value()) {
+      WalkExpr(wd.frame->start.offset.get(), active_ctes);
+      WalkExpr(wd.frame->end.offset.get(), active_ctes);
+    }
+  }
+
+  void WalkSelect(const ast::SelectStmt& sel, const CteNameSet& outer_ctes) {
+    CteNameSet local_ctes = outer_ctes;
+    if (sel.with_recursive) {
+      for (const ast::CteDef& cte : sel.ctes) {
+        if (!cte.name.empty()) {
+          local_ctes.insert(cte.name);
+        }
+      }
+    }
+    for (const ast::CteDef& cte : sel.ctes) {
+      if (cte.query != nullptr) {
+        WalkSelect(*cte.query, local_ctes);
+      }
+      if (!cte.name.empty()) {
+        local_ctes.insert(cte.name);
+      }
+    }
+
+    if (sel.set_op != ast::SetOpKind::NONE) {
+      if (sel.set_left != nullptr) {
+        WalkSelect(*sel.set_left, local_ctes);
+      }
+      if (sel.set_right != nullptr) {
+        WalkSelect(*sel.set_right, local_ctes);
+      }
+      WalkOrderAndLimit(sel, local_ctes);
+      return;
+    }
+
+    if (!sel.values_rows.empty()) {
+      for (const auto& row : sel.values_rows) {
+        for (const auto& cell : row) {
+          WalkExpr(cell.get(), local_ctes);
+        }
+      }
+      WalkOrderAndLimit(sel, local_ctes);
+      return;
+    }
+
+    if (sel.from_expr != nullptr) {
+      WalkTableExpr(*sel.from_expr, local_ctes);
+    } else if (sel.from_table.has_value()) {
+      RecordTableRef(sel.from_table->schema_name, sel.from_table->table_name,
+                     local_ctes);
+    }
+
+    WalkExpr(sel.where_clause.get(), local_ctes);
+    for (const ast::TargetEntry& target : sel.targets) {
+      WalkExpr(target.expr.get(), local_ctes);
+    }
+    for (const auto& gb : sel.group_by) {
+      WalkExpr(gb.get(), local_ctes);
+    }
+    for (const ast::GroupingSetItem& gs : sel.grouping_sets) {
+      WalkGroupingSetItem(gs, local_ctes);
+    }
+    WalkExpr(sel.having.get(), local_ctes);
+    for (const ast::WindowDef& wd : sel.window_clause) {
+      WalkWindowDef(wd, local_ctes);
+    }
+    WalkOrderAndLimit(sel, local_ctes);
+  }
+
+  void WalkExpr(const ast::Expr* expr, const CteNameSet& active_ctes) {
+    ast::WalkExprPreOrder(expr, [&](const ast::Expr& node) {
+      if (node.kind == ast::ExprKind::TYPE_CAST) {
+        const auto& tc = static_cast<const ast::TypeCastExpr&>(node);
+        if (tc.is_regclass ||
+            (!tc.type_ref.IsResolved() && !tc.type_ref.type_name.empty())) {
+          require_exact_ddl_epoch_ = true;
+        }
+      } else if (node.kind == ast::ExprKind::FUNC_CALL) {
+        const auto& f = static_cast<const ast::FuncCallExpr&>(node);
+        if (f.func_name == "nextval" || f.func_name == "currval" ||
+            f.func_name == "setval" || f.func_name == "lastval") {
+          require_exact_ddl_epoch_ = true;
+        }
+      } else if (node.kind == ast::ExprKind::SUBQUERY) {
+        const auto& s = static_cast<const ast::SubqueryExpr&>(node);
+        if (s.subquery != nullptr) {
+          WalkSelect(*s.subquery, active_ctes);
+        }
+      }
+    });
+  }
+
+  CatalogView cat_;
+  ankerl::unordered_dense::set<uint32_t> table_ids_;
+  ankerl::unordered_dense::set<uint32_t> view_ids_;
+  ankerl::unordered_dense::set<std::string> seen_unqualified_;
+  std::vector<UnqualifiedNameDep> unqualified_names_;
+  bool require_exact_ddl_epoch_ = false;
+};
+
+// -----------------------------------------------------------------------------
+// Heap Byte Estimation Helpers for Bounded Per-Session LRU Eviction
+// -----------------------------------------------------------------------------
+
+uint64_t EstimateDepsBytes(const PlanDependencySet& deps) noexcept {
+  uint64_t bytes = sizeof(PlanDependencySet);
+  bytes += deps.tables.size() * sizeof(TableEpochDep);
+  bytes += deps.views.size() * sizeof(ViewEpochDep);
+  for (const UnqualifiedNameDep& u : deps.unqualified_names) {
+    bytes += sizeof(UnqualifiedNameDep) + u.rel_name.size() +
+             u.resolved_schema.size();
+  }
+  return bytes;
+}
+
+uint64_t EstimatePhysicalPlanBytes(const PhysicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return 0;
+  }
+  uint64_t bytes = 512u + node->schema.size() * 64u;
+  for (const auto& child : node->children) {
+    bytes += EstimatePhysicalPlanBytes(child.get());
+  }
+  return bytes;
+}
+
+uint64_t EstimatePointPlanBytes(const PointPlan* plan) noexcept {
+  if (plan == nullptr) {
+    return 0;
+  }
+  uint64_t bytes = 512u;
+  bytes += plan->key_exprs.size() * 128u;
+  bytes += plan->select_exprs.size() * 128u;
+  bytes += plan->output_schema.size() * 64u;
+  if (plan->residual_filter != nullptr) {
+    bytes += 256u;
+  }
+  if (plan->limit_expr != nullptr) {
+    bytes += 128u;
+  }
+  if (plan->offset_expr != nullptr) {
+    bytes += 128u;
+  }
+  return bytes;
+}
+
+uint64_t EstimateCachedGenericPlanBytes(const CachedGenericPlan& gp) noexcept {
+  uint64_t bytes = 512u;
+  bytes += EstimatePhysicalPlanBytes(gp.physical_plan.get());
+  bytes += EstimatePointPlanBytes(gp.point_plan.get());
+  bytes += gp.output_schema.size() * 64u;
+  bytes += gp.post_bind_seq_mdl_targets.size() * 64u;
+  bytes += EstimateDepsBytes(gp.deps);
+  bytes += gp.table_stats_versions.size() * sizeof(std::pair<uint32_t, uint64_t>);
+  return bytes;
+}
 
 }  // namespace
 
 PlanCacheState::PlanCacheState() = default;
 PlanCacheState::~PlanCacheState() = default;
+
+bool PlanCacheState::HasCachedPayloads() const noexcept {
+  return generic_plan.has_value() || !psp_variants.empty() ||
+         cached_parse_bind.has_value() || cached_stmt_mdl.has_value();
+}
+
+uint64_t PlanCacheState::EstimatedBytes() const noexcept {
+  if (!HasCachedPayloads()) {
+    return 0;
+  }
+
+  uint64_t bytes = 0;
+  if (generic_plan.has_value()) {
+    bytes += EstimateCachedGenericPlanBytes(*generic_plan);
+  }
+  for (const PspVariantEntry& v : psp_variants) {
+    bytes += EstimateCachedGenericPlanBytes(v.plan);
+  }
+  if (cached_parse_bind.has_value()) {
+    bytes += 2048u + EstimateDepsBytes(cached_parse_bind->deps);
+  }
+  if (cached_stmt_mdl.has_value()) {
+    bytes += 128u + cached_stmt_mdl->targets.size() * 64u +
+             EstimateDepsBytes(cached_stmt_mdl->deps);
+  }
+  return bytes;
+}
+
+void PlanCacheState::EvictCachedPlans() noexcept {
+  cached_parse_bind.reset();
+  generic_plan.reset();
+  cached_stmt_mdl.reset();
+
+  warmup_tracked = false;
+  tracked_deps = PlanDependencySet{};
+  tracked_search_path.clear();
+  tracked_timezone.clear();
+  tracked_param_types.clear();
+  tracked_stats_versions.clear();
+  tracked_optimizer_config = OptimizerConfig{};
+  custom_plan_count = 0;
+  total_custom_cost = 0.0;
+  custom_shape_uniform = false;
+  custom_shape_hash = 0;
+
+  psp_profile_computed = false;
+  psp_profile = PspStatementProfile{};
+  psp_variants.clear();
+}
 
 OptimizerContext PlanCacheManager::BuildOptimizerContext(
     const CatalogView& catalog, const SessionConfig& config,
@@ -330,6 +849,148 @@ OptimizerContext PlanCacheManager::BuildOptimizerContext(
   return ctx;
 }
 
+bool PlanCacheManager::ValidateDependencies(const CatalogView& cat,
+                                            PlanDependencySet* deps) {
+  if (deps == nullptr || !cat) {
+    return false;
+  }
+
+  // Fast path: 1 atomic load when no DDL has committed anywhere in the
+  // database since this dependency fingerprint was last verified.
+  const uint64_t cur_ddl_epoch = cat.ddl_epoch();
+  if (cur_ddl_epoch == deps->validated_ddl_epoch) {
+    return true;
+  }
+
+  if (deps->require_exact_ddl_epoch) {
+    return false;
+  }
+
+  if (cat.schema_ddl_epoch() != deps->schema_ddl_epoch) {
+    return false;
+  }
+
+  for (const TableEpochDep& dep : deps->tables) {
+    if (dep.schema_epoch == 0 ||
+        cat.GetTableSchemaEpoch(dep.table_id) != dep.schema_epoch) {
+      return false;
+    }
+  }
+
+  for (const ViewEpochDep& dep : deps->views) {
+    if (dep.schema_epoch == 0 ||
+        cat.GetViewSchemaEpoch(dep.view_id) != dep.schema_epoch) {
+      return false;
+    }
+  }
+
+  for (const UnqualifiedNameDep& dep : deps->unqualified_names) {
+    auto rel_res = cat.ResolveRelation("", dep.rel_name);
+    if (!rel_res.ok()) {
+      return false;
+    }
+    const ResolvedRelation& rel = rel_res.value();
+    if (rel.kind != dep.kind || rel.schema_name != dep.resolved_schema) {
+      return false;
+    }
+
+    uint32_t cur_id = 0;
+    if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr) {
+      cur_id = rel.table->table_id;
+    } else if (rel.kind == ResolvedRelationKind::VIEW && rel.view != nullptr) {
+      cur_id = rel.view->view_id;
+    } else if (rel.kind == ResolvedRelationKind::SEQUENCE &&
+               rel.sequence.has_value()) {
+      cur_id = rel.sequence->seq_id;
+    }
+    if (cur_id != dep.resolved_id) {
+      return false;
+    }
+  }
+
+  // All referenced tables, views, schemas, and unqualified names still match:
+  // advance `validated_ddl_epoch` so subsequent calls resume the 1-atomic-load
+  // fast path with zero invalidation.
+  deps->validated_ddl_epoch = cur_ddl_epoch;
+  return true;
+}
+
+PlanDependencySet PlanCacheManager::BuildPlanDependencySet(
+    const ast::Statement& stmt, const BoundStatement* bound,
+    const CatalogView& cat) {
+  AstDependencyCollector collector(cat);
+  collector.WalkStatement(stmt);
+
+  if (bound != nullptr) {
+    const auto bound_tables = CollectBoundStatementTables(*bound);
+    for (const auto& tbl : bound_tables) {
+      if (tbl != nullptr && tbl->schema_name != Catalog::kPgCatalogSchema) {
+        collector.AddTableId(tbl->table_id);
+      }
+    }
+
+    if (bound->kind == BoundStmtKind::INSERT) {
+      const auto& ins = static_cast<const BoundInsert&>(*bound);
+      if (ins.table != nullptr) {
+        collector.ExpandDmlFkClosure(ins.table->table_id);
+      }
+    } else if (bound->kind == BoundStmtKind::UPDATE) {
+      const auto& upd = static_cast<const BoundUpdate&>(*bound);
+      if (upd.table != nullptr) {
+        collector.ExpandDmlFkClosure(upd.table->table_id);
+      }
+    } else if (bound->kind == BoundStmtKind::DELETE) {
+      const auto& del = static_cast<const BoundDelete&>(*bound);
+      if (del.table != nullptr) {
+        collector.ExpandDmlFkClosure(del.table->table_id);
+      }
+    }
+  }
+
+  return collector.Finish();
+}
+
+std::optional<PlanDependencySet> PlanCacheManager::TryBuildMdlDependencySet(
+    const ast::Statement& stmt,
+    const std::vector<MdlLockTarget>& locked_targets, const CatalogView& cat) {
+  if (!cat) {
+    return std::nullopt;
+  }
+
+  AstDependencyCollector collector(cat);
+  collector.WalkStatement(stmt);
+
+  for (const MdlLockTarget& t : locked_targets) {
+    if (t.domain == MdlObjectDomain::SCHEMA) {
+      continue;
+    }
+    if (t.domain != MdlObjectDomain::TABLE) {
+      collector.SetRequireExactDdlEpoch();
+      continue;
+    }
+    if (t.schema == Catalog::kPgCatalogSchema) {
+      continue;
+    }
+
+    const std::string_view sch = t.schema.empty()
+                                     ? std::string_view{Catalog::kDefaultSchema}
+                                     : std::string_view{t.schema};
+    if (auto tbl_res = cat.GetTable(sch, t.name);
+        tbl_res.ok() && tbl_res.value() != nullptr) {
+      collector.AddTableId(tbl_res.value()->table_id);
+    } else if (auto v_res = cat.GetView(sch, t.name);
+               v_res.ok() && v_res.value() != nullptr) {
+      collector.AddViewId(v_res.value()->view_id);
+    } else {
+      // Locked relation does not currently exist (e.g., dropped table error
+      // path): do not cache MDL targets for missing relations.
+      return std::nullopt;
+    }
+  }
+
+  return collector.Finish();
+}
+
 Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     Catalog* catalog, const MetadataLockPlanner& mdl_planner,
     const MdlExecContext& mdl_ctx, const SessionConfig& config,
@@ -339,9 +1000,13 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   const CatalogView cat_view =
       catalog->View(txn, config.effective().search_path);
 
-  auto make_prepared = [](std::shared_ptr<const PhysicalPlanNode> plan,
+  auto make_physical = [](std::shared_ptr<const PhysicalPlanNode> plan,
                           BoundStmtKind kind) {
-    return PreparedExecutionPlan{std::move(plan), kind};
+    return PreparedExecutionPlan{std::move(plan), /*point_plan=*/nullptr, kind};
+  };
+  auto make_point = [](std::shared_ptr<const PointPlan> plan) {
+    return PreparedExecutionPlan{/*physical_plan=*/nullptr, std::move(plan),
+                                 BoundStmtKind::SELECT};
   };
 
   // Bypass persistent plan caching for Simple Query statements, non-DML/SELECT
@@ -386,21 +1051,46 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       }
     }
 
-    auto physical_res = session_detail::BuildPhysicalPlan(
-        *bound, BuildOptimizerContext(cat_view, config, txn->read_ts()));
+    const OptimizerContext opt_ctx =
+        BuildOptimizerContext(cat_view, config, txn->read_ts());
+
+    if (bound->kind == BoundStmtKind::SELECT) {
+      auto pt_res = PointPlanner::TryBuildPointSelectPlan(*bound, opt_ctx);
+      if (!pt_res.ok()) {
+        return pt_res.status();
+      }
+      if (pt_res.value() != nullptr) {
+        return make_point(
+            std::shared_ptr<const PointPlan>(std::move(pt_res).value()));
+      }
+    } else if (bound->kind == BoundStmtKind::INSERT ||
+               bound->kind == BoundStmtKind::UPDATE ||
+               bound->kind == BoundStmtKind::DELETE) {
+      auto dml_res =
+          PointPlanner::TryBuildPointDmlPhysicalPlan(*bound, opt_ctx);
+      if (!dml_res.ok()) {
+        return dml_res.status();
+      }
+      if (dml_res.value() != nullptr) {
+        return make_physical(
+            std::shared_ptr<const PhysicalPlanNode>(std::move(dml_res).value()),
+            bound->kind);
+      }
+    }
+
+    auto physical_res = session_detail::BuildPhysicalPlan(*bound, opt_ctx);
     if (!physical_res.ok()) {
       return physical_res.status();
     }
-    return make_prepared(
+    return make_physical(
         std::shared_ptr<const PhysicalPlanNode>(std::move(physical_res).value()),
         bound->kind);
   }
 
   // ---------------------------------------------------------------------------
-  // PreparedStatement Plan Cache Validation (DDL Epoch, search_path, Stats,
-  // OptimizerConfig)
+  // Per-Table Versioned Plan Cache Validation (Schema Epochs, Unqualified Name
+  // Resolution, `search_path`, `timezone`, Stats, `OptimizerConfig`)
   // ---------------------------------------------------------------------------
-  const uint64_t cur_ddl_epoch = catalog->ddl_epoch();
   const std::vector<std::string>& cur_search_path =
       config.effective().search_path;
   const std::string& cur_timezone = config.effective().timezone;
@@ -433,35 +1123,46 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   if (has_tracked_state) {
     bool fingerprint_valid = true;
     if (plan_cache->generic_plan.has_value()) {
-      const CachedGenericPlan& gp = *plan_cache->generic_plan;
+      CachedGenericPlan& gp = *plan_cache->generic_plan;
       fingerprint_valid =
-          gp.ddl_epoch == cur_ddl_epoch && gp.search_path == cur_search_path &&
-          gp.timezone == cur_timezone && gp.param_types == cur_param_types &&
+          gp.search_path == cur_search_path && gp.timezone == cur_timezone &&
+          gp.param_types == cur_param_types &&
           gp.optimizer_config == cur_opt_config &&
-          stats_versions_match(gp.table_stats_versions);
+          stats_versions_match(gp.table_stats_versions) &&
+          ValidateDependencies(cat_view, &gp.deps);
     }
     if (fingerprint_valid && plan_cache->warmup_tracked) {
       fingerprint_valid =
-          plan_cache->tracked_ddl_epoch == cur_ddl_epoch &&
           plan_cache->tracked_search_path == cur_search_path &&
           plan_cache->tracked_timezone == cur_timezone &&
           plan_cache->tracked_param_types == cur_param_types &&
           plan_cache->tracked_optimizer_config == cur_opt_config &&
-          stats_versions_match(plan_cache->tracked_stats_versions);
+          stats_versions_match(plan_cache->tracked_stats_versions) &&
+          ValidateDependencies(cat_view, &plan_cache->tracked_deps);
     }
     if (fingerprint_valid && !plan_cache->psp_variants.empty()) {
-      const CachedGenericPlan& vp = plan_cache->psp_variants.front().plan;
+      CachedGenericPlan& vp = plan_cache->psp_variants.front().plan;
       fingerprint_valid =
-          vp.ddl_epoch == cur_ddl_epoch && vp.search_path == cur_search_path &&
-          vp.timezone == cur_timezone && vp.param_types == cur_param_types &&
+          vp.search_path == cur_search_path && vp.timezone == cur_timezone &&
+          vp.param_types == cur_param_types &&
           vp.optimizer_config == cur_opt_config &&
-          stats_versions_match(vp.table_stats_versions);
+          stats_versions_match(vp.table_stats_versions) &&
+          ValidateDependencies(cat_view, &vp.deps);
+      if (fingerprint_valid) {
+        // Keep all peer variants' `validated_ddl_epoch` synchronized so every
+        // variant stays on the 1-atomic-load fast path after unrelated DDL.
+        const uint64_t validated_ep = vp.deps.validated_ddl_epoch;
+        for (size_t i = 1; i < plan_cache->psp_variants.size(); ++i) {
+          plan_cache->psp_variants[i].plan.deps.validated_ddl_epoch =
+              validated_ep;
+        }
+      }
     }
 
     if (!fingerprint_valid) {
       plan_cache->generic_plan.reset();
       plan_cache->warmup_tracked = false;
-      plan_cache->tracked_ddl_epoch = 0;
+      plan_cache->tracked_deps = PlanDependencySet{};
       plan_cache->tracked_search_path.clear();
       plan_cache->tracked_timezone.clear();
       plan_cache->tracked_param_types.clear();
@@ -469,6 +1170,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       plan_cache->tracked_optimizer_config = OptimizerConfig{};
       plan_cache->custom_plan_count = 0;
       plan_cache->total_custom_cost = 0.0;
+      plan_cache->custom_shape_uniform = false;
+      plan_cache->custom_shape_hash = 0;
       plan_cache->psp_profile_computed = false;
       plan_cache->psp_profile = PspStatementProfile{};
       plan_cache->psp_variants.clear();
@@ -478,18 +1181,18 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   }
 
   // Single-use consumer for `Session::Parse()`'s cached `BoundStatement`.
-  // Validates `(ddl_epoch, search_path, timezone,
-  // param_types)` and always clears `cached_parse_bind` on consumption or
-  // staleness so no moved-out or outdated `BoundStatement` can ever be reused.
+  // Validates `(deps, search_path, timezone, param_types)` and always clears
+  // `cached_parse_bind` on consumption or staleness so no moved-out or
+  // outdated `BoundStatement` can ever be reused.
   auto take_cached_parse_bind = [&]() -> std::unique_ptr<BoundStatement> {
     if (!plan_cache->cached_parse_bind.has_value()) {
       return nullptr;
     }
     auto& cpb = *plan_cache->cached_parse_bind;
     const bool valid =
-        cpb.bound != nullptr && cpb.ddl_epoch == cur_ddl_epoch &&
-        cpb.search_path == cur_search_path && cpb.timezone == cur_timezone &&
-        cpb.param_types == cur_param_types;
+        cpb.bound != nullptr && cpb.search_path == cur_search_path &&
+        cpb.timezone == cur_timezone && cpb.param_types == cur_param_types &&
+        ValidateDependencies(cat_view, &cpb.deps);
     std::unique_ptr<BoundStatement> taken;
     if (valid) {
       taken = std::move(cpb.bound);
@@ -499,14 +1202,48 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     return taken;
   };
 
+  // Helper returning a freshly bound (or `CachedParseBind`-reused) statement.
+  auto bind_once = [&]() -> Result<std::unique_ptr<BoundStatement>> {
+    if (auto reused = take_cached_parse_bind(); reused != nullptr) {
+      return reused;
+    }
+    return (param_type_hints != nullptr)
+               ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
+                                        nullptr)
+               : Binder::Bind(stmt, cat_view);
+  };
+
+  // Helper returning a cached plan hit (acquiring any cached post-bind
+  // sequence MDL and incrementing observability counters).
+  auto return_cached_generic_hit =
+      [&](const CachedGenericPlan& cached) -> Result<PreparedExecutionPlan> {
+    if (!cached.post_bind_seq_mdl_targets.empty()) {
+      if (Status seq_st = mdl_planner.AcquireMdlTargets(
+              txn->txn_id(), cached.post_bind_seq_mdl_targets, mdl_ctx);
+          !seq_st.ok()) {
+        return seq_st;
+      }
+    }
+    ++plan_cache->total_generic_executions;
+    if (cached.point_plan != nullptr) {
+      ++plan_cache->total_point_plan_executions;
+      return make_point(cached.point_plan);
+    }
+    return make_physical(cached.physical_plan, cached.bound_kind);
+  };
+
   // ---------------------------------------------------------------------------
-  // Plan Builders (Custom Plan vs Generic Plan)
+  // Plan Builders (Point Fast Path, Custom Plan, and Generic Plan)
   // ---------------------------------------------------------------------------
   struct BuiltCustomPlan {
     std::unique_ptr<PhysicalPlanNode> physical_plan;
+    std::unique_ptr<PointPlan> point_plan;
     BoundStmtKind bound_kind = BoundStmtKind::SELECT;
     double estimated_cost = 0.0;
+    uint64_t plan_shape_hash = 0;
     std::vector<std::pair<uint32_t, uint64_t>> stats_versions;
+    PlanDependencySet deps;
+    bool any_metadata_hidden_by_snapshot = false;
   };
 
   struct BuiltGenericPlan {
@@ -514,19 +1251,94 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     bool any_index_hidden_by_snapshot = false;
   };
 
+  // Attempts `PointPlanner` (`TryBuildPointSelectPlan` /
+  // `TryBuildPointDmlPhysicalPlan`) on an already-bound statement. Returns
+  // `std::nullopt` (with `Status::Ok`) when `bound` is not eligible.
+  auto try_build_point_generic =
+      [&](const BoundStatement& bound)
+      -> Result<std::optional<BuiltGenericPlan>> {
+    const OptimizerContext opt_ctx =
+        BuildOptimizerContext(cat_view, config, txn->read_ts());
+
+    std::unique_ptr<PointPlan> point_plan;
+    std::unique_ptr<PhysicalPlanNode> dml_plan;
+    if (bound.kind == BoundStmtKind::SELECT) {
+      auto pt_res = PointPlanner::TryBuildPointSelectPlan(bound, opt_ctx);
+      if (!pt_res.ok()) {
+        return pt_res.status();
+      }
+      point_plan = std::move(pt_res).value();
+      if (point_plan == nullptr) {
+        return std::optional<BuiltGenericPlan>{std::nullopt};
+      }
+    } else if (bound.kind == BoundStmtKind::INSERT ||
+               bound.kind == BoundStmtKind::UPDATE ||
+               bound.kind == BoundStmtKind::DELETE) {
+      auto dml_res =
+          PointPlanner::TryBuildPointDmlPhysicalPlan(bound, opt_ctx);
+      if (!dml_res.ok()) {
+        return dml_res.status();
+      }
+      dml_plan = std::move(dml_res).value();
+      if (dml_plan == nullptr) {
+        return std::optional<BuiltGenericPlan>{std::nullopt};
+      }
+    } else {
+      return std::optional<BuiltGenericPlan>{std::nullopt};
+    }
+
+    std::vector<MdlLockTarget> seq_targets;
+    if (Status seq_mdl_st = mdl_planner.AcquirePostBindDmlSequenceMdl(
+            txn->txn_id(), bound, mdl_ctx, &seq_targets);
+        !seq_mdl_st.ok()) {
+      return seq_mdl_st;
+    }
+
+    const auto bound_tables = CollectBoundStatementTables(bound);
+    const bool any_hidden =
+        AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
+
+    CachedGenericPlan entry;
+    entry.bound_kind = bound.kind;
+    entry.post_bind_seq_mdl_targets = std::move(seq_targets);
+    entry.is_point_fast_path = true;
+    entry.deps = BuildPlanDependencySet(stmt, &bound, cat_view);
+    entry.search_path = cur_search_path;
+    entry.timezone = cur_timezone;
+    entry.param_types = cur_param_types;
+    // Intentionally leave `table_stats_versions` empty: point lookups and
+    // literal `INSERT VALUES` have optimal plan shapes strictly invariant to
+    // table statistics, so `ANALYZE` / `AUTO-ANALYZE` never invalidates them.
+    entry.optimizer_config = cur_opt_config;
+
+    if (point_plan != nullptr) {
+      const uint64_t pt_idx_ts = point_plan->max_index_created_commit_ts;
+      entry.output_schema = point_plan->output_schema;
+      entry.estimated_cost =
+          static_cast<double>(point_plan->estimated_cost_micros);
+      entry.point_plan = std::shared_ptr<const PointPlan>(std::move(point_plan));
+      entry.max_meta_created_commit_ts =
+          std::max(pt_idx_ts, CollectTablesMaxMetaCommitTs(bound_tables));
+    } else {
+      entry.output_schema = dml_plan->schema;
+      entry.estimated_cost = dml_plan->estimated_cost;
+      entry.physical_plan =
+          std::shared_ptr<const PhysicalPlanNode>(std::move(dml_plan));
+      entry.max_meta_created_commit_ts =
+          std::max(CollectPlanMaxIndexCreatedCommitTs(*entry.physical_plan),
+                   CollectTablesMaxMetaCommitTs(bound_tables));
+    }
+
+    return std::optional<BuiltGenericPlan>(
+        BuiltGenericPlan{std::move(entry), any_hidden});
+  };
+
   auto build_custom_plan =
-      [&](std::unique_ptr<BoundStatement> prebound = nullptr)
-      -> Result<BuiltCustomPlan> {
+      [&](std::unique_ptr<BoundStatement> prebound = nullptr,
+          bool allow_point_planner = false) -> Result<BuiltCustomPlan> {
     std::unique_ptr<BoundStatement> bound = std::move(prebound);
     if (bound == nullptr) {
-      bound = take_cached_parse_bind();
-    }
-    if (bound == nullptr) {
-      auto bound_res =
-          (param_type_hints != nullptr)
-              ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
-                                       nullptr)
-              : Binder::Bind(stmt, cat_view);
+      auto bound_res = bind_once();
       if (!bound_res.ok()) {
         return bound_res.status();
       }
@@ -539,11 +1351,15 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       return seq_mdl_st;
     }
 
-    // Collect referenced base tables BEFORE parameter substitution & constant
-    // folding so tables eliminated by dead-branch folding during warmup still
-    // trigger cache invalidation when `ANALYZE` runs on them.
+    // Collect referenced base tables and dependency fingerprint BEFORE
+    // parameter substitution & constant folding so tables eliminated by
+    // dead-branch folding during warmup still trigger invalidation on DDL or
+    // `ANALYZE`.
     const auto bound_tables = CollectBoundStatementTables(*bound);
     auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
+    PlanDependencySet deps = BuildPlanDependencySet(stmt, bound.get(), cat_view);
+    const bool any_hidden =
+        AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
 
     if (exec_ctx != nullptr && exec_ctx->config.params != nullptr &&
         !exec_ctx->config.params->empty()) {
@@ -554,8 +1370,48 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       }
     }
 
-    auto physical_res = session_detail::BuildPhysicalPlan(
-        *bound, BuildOptimizerContext(cat_view, config, txn->read_ts()));
+    const OptimizerContext opt_ctx =
+        BuildOptimizerContext(cat_view, config, txn->read_ts());
+
+    if (allow_point_planner) {
+      if (bound->kind == BoundStmtKind::SELECT) {
+        auto pt_res = PointPlanner::TryBuildPointSelectPlan(*bound, opt_ctx);
+        if (!pt_res.ok()) {
+          return pt_res.status();
+        }
+        if (pt_res.value() != nullptr) {
+          BuiltCustomPlan out;
+          out.bound_kind = BoundStmtKind::SELECT;
+          out.estimated_cost =
+              static_cast<double>(pt_res.value()->estimated_cost_micros);
+          out.point_plan = std::move(pt_res).value();
+          out.stats_versions = std::move(stats_versions);
+          out.deps = std::move(deps);
+          out.any_metadata_hidden_by_snapshot = any_hidden;
+          return out;
+        }
+      } else if (bound->kind == BoundStmtKind::INSERT ||
+                 bound->kind == BoundStmtKind::UPDATE ||
+                 bound->kind == BoundStmtKind::DELETE) {
+        auto dml_res =
+            PointPlanner::TryBuildPointDmlPhysicalPlan(*bound, opt_ctx);
+        if (!dml_res.ok()) {
+          return dml_res.status();
+        }
+        if (dml_res.value() != nullptr) {
+          BuiltCustomPlan out;
+          out.bound_kind = bound->kind;
+          out.estimated_cost = dml_res.value()->estimated_cost;
+          out.physical_plan = std::move(dml_res).value();
+          out.stats_versions = std::move(stats_versions);
+          out.deps = std::move(deps);
+          out.any_metadata_hidden_by_snapshot = any_hidden;
+          return out;
+        }
+      }
+    }
+
+    auto physical_res = session_detail::BuildPhysicalPlan(*bound, opt_ctx);
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -563,29 +1419,35 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     BuiltCustomPlan out;
     out.bound_kind = bound->kind;
     out.estimated_cost = physical_res.value()->estimated_cost;
+    out.plan_shape_hash = ComputePhysicalPlanShapeHash(*physical_res.value());
     out.physical_plan = std::move(physical_res).value();
     out.stats_versions = std::move(stats_versions);
+    out.deps = std::move(deps);
+    out.any_metadata_hidden_by_snapshot = any_hidden;
     return out;
   };
 
   auto build_generic_plan =
       [&](const std::vector<Value>* psp_sample_params = nullptr,
-          std::unique_ptr<BoundStatement> prebound = nullptr)
-      -> Result<BuiltGenericPlan> {
+          std::unique_ptr<BoundStatement> prebound = nullptr,
+          bool try_point_planner = false) -> Result<BuiltGenericPlan> {
     std::unique_ptr<BoundStatement> bound = std::move(prebound);
     if (bound == nullptr) {
-      bound = take_cached_parse_bind();
-    }
-    if (bound == nullptr) {
-      auto bound_res =
-          (param_type_hints != nullptr)
-              ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
-                                       nullptr)
-              : Binder::Bind(stmt, cat_view);
+      auto bound_res = bind_once();
       if (!bound_res.ok()) {
         return bound_res.status();
       }
       bound = std::move(bound_res).value();
+    }
+
+    if (try_point_planner && psp_sample_params == nullptr) {
+      auto pt_res = try_build_point_generic(*bound);
+      if (!pt_res.ok()) {
+        return pt_res.status();
+      }
+      if (pt_res.value().has_value()) {
+        return std::move(*pt_res.value());
+      }
     }
 
     std::vector<MdlLockTarget> seq_targets;
@@ -615,7 +1477,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     entry.output_schema = entry.physical_plan->schema;
     entry.post_bind_seq_mdl_targets = std::move(seq_targets);
     entry.estimated_cost = entry.physical_plan->estimated_cost;
-    entry.ddl_epoch = cur_ddl_epoch;
+    entry.plan_shape_hash = ComputePhysicalPlanShapeHash(*entry.physical_plan);
+    entry.deps = BuildPlanDependencySet(stmt, bound.get(), cat_view);
     entry.search_path = cur_search_path;
     entry.timezone = cur_timezone;
     entry.param_types = cur_param_types;
@@ -633,89 +1496,130 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   // ---------------------------------------------------------------------------
   const PlanCacheMode mode = config.effective().plan_cache_mode;
 
-  // 1. `force_custom_plan`: always bind + substitute params + replan fresh.
+  // 1. `force_custom_plan`: always bind fresh, substitute params, never write
+  //    `generic_plan`, while allowing `PointPlanner` to compile the substituted
+  //    `BoundStatement` ahead of the full OLAP optimizer.
   if (mode == PlanCacheMode::FORCE_CUSTOM_PLAN) {
-    auto custom_res = build_custom_plan();
+    auto custom_res =
+        build_custom_plan(/*prebound=*/nullptr, /*allow_point_planner=*/true);
     if (!custom_res.ok()) {
       return custom_res.status();
     }
     BuiltCustomPlan custom = std::move(custom_res).value();
     ++plan_cache->total_custom_executions;
-    return make_prepared(
+    if (custom.point_plan != nullptr) {
+      ++plan_cache->total_point_plan_executions;
+      return make_point(
+          std::shared_ptr<const PointPlan>(std::move(custom.point_plan)));
+    }
+    return make_physical(
         std::shared_ptr<const PhysicalPlanNode>(std::move(custom.physical_plan)),
         custom.bound_kind);
   }
 
   // 2. `force_generic_plan` OR `auto` with 0 parameters:
-  //    Cache and reuse a Generic Plan starting from execution #1.
+  //    Cache and reuse a Generic (or Point) Plan starting from execution #1.
   if (mode == PlanCacheMode::FORCE_GENERIC_PLAN || cur_param_types.empty()) {
     if (plan_cache->generic_plan.has_value() &&
         txn->read_ts() >=
             plan_cache->generic_plan->max_meta_created_commit_ts) {
-      const CachedGenericPlan& cached = *plan_cache->generic_plan;
-      if (!cached.post_bind_seq_mdl_targets.empty()) {
-        if (Status seq_st = mdl_planner.AcquireMdlTargets(
-                txn->txn_id(), cached.post_bind_seq_mdl_targets, mdl_ctx);
-            !seq_st.ok()) {
-          return seq_st;
-        }
-      }
-      ++plan_cache->total_generic_executions;
-      return make_prepared(cached.physical_plan, cached.bound_kind);
+      return return_cached_generic_hit(*plan_cache->generic_plan);
     }
 
-    auto generic_res = build_generic_plan();
+    auto generic_res =
+        build_generic_plan(/*psp_sample_params=*/nullptr, /*prebound=*/nullptr,
+                           /*try_point_planner=*/true);
     if (!generic_res.ok()) {
       return generic_res.status();
     }
     BuiltGenericPlan local_generic = std::move(generic_res).value();
 
     // Persist into the session cache strictly when this snapshot saw every
-    // committed index on referenced tables, preventing an older REPEATABLE
-    // READ snapshot from poisoning future transactions with a degraded SeqScan.
+    // committed index & constraint on referenced tables, preventing an older
+    // `REPEATABLE READ` snapshot from poisoning future transactions.
     if (!local_generic.any_index_hidden_by_snapshot &&
         !plan_cache->generic_plan.has_value()) {
       plan_cache->generic_plan = local_generic.entry;
     }
 
     ++plan_cache->total_generic_executions;
-    return make_prepared(local_generic.entry.physical_plan,
+    if (local_generic.entry.point_plan != nullptr) {
+      ++plan_cache->total_point_plan_executions;
+      return make_point(local_generic.entry.point_plan);
+    }
+    return make_physical(local_generic.entry.physical_plan,
                          local_generic.entry.bound_kind);
   }
 
   // 3. `auto` with parameters:
-  //    - Fast path A: If a unique-PK point lookup already
-  //      adopted `generic_plan` directly (`custom_plan_count == 0`), reuse it
-  //      immediately without re-binding or checking PSP.
+  //    - Fast path A: Reuse a cached zero-warmup PointPlan / PointDML generic
+  //      entry immediately when snapshot-safe (`custom_plan_count == 0`).
   if (plan_cache->generic_plan.has_value() &&
-      plan_cache->custom_plan_count == 0 &&
-      txn->read_ts() >=
-          plan_cache->generic_plan->max_meta_created_commit_ts) {
-    if (!plan_cache->generic_plan->post_bind_seq_mdl_targets.empty()) {
-      if (Status seq_st = mdl_planner.AcquireMdlTargets(
-              txn->txn_id(),
-              plan_cache->generic_plan->post_bind_seq_mdl_targets, mdl_ctx);
-          !seq_st.ok()) {
-        return seq_st;
-      }
+      plan_cache->custom_plan_count == 0) {
+    if (txn->read_ts() >=
+        plan_cache->generic_plan->max_meta_created_commit_ts) {
+      return return_cached_generic_hit(*plan_cache->generic_plan);
     }
+
+    // Older `REPEATABLE READ` snapshot cannot reuse the newer cached point
+    // plan: compile and run locally without mutating or poisoning the cache.
+    auto local_res =
+        build_generic_plan(/*psp_sample_params=*/nullptr, /*prebound=*/nullptr,
+                           /*try_point_planner=*/true);
+    if (!local_res.ok()) {
+      return local_res.status();
+    }
+    BuiltGenericPlan local_plan = std::move(local_res).value();
     ++plan_cache->total_generic_executions;
-    return make_prepared(plan_cache->generic_plan->physical_plan,
-                         plan_cache->generic_plan->bound_kind);
+    if (local_plan.entry.point_plan != nullptr) {
+      ++plan_cache->total_point_plan_executions;
+      return make_point(local_plan.entry.point_plan);
+    }
+    return make_physical(local_plan.entry.physical_plan,
+                         local_plan.entry.bound_kind);
   }
 
-  //    - PSP path (when `enable_psp_cache = on`): lazily analyze
-  //      parameter sensitivity once per valid cache epoch. Sensitive statements
-  //      route to a bounded multi-variant LRU cache (`kMaxPspVariants = 8`)
-  //      keyed by 2-bit-per-parameter selectivity buckets, compiling reusable
-  //      `$n`-parameterized variant plans via selectivity-only
-  //      `psp_sample_params`.
-  //    - Non-sensitive statements (or `enable_psp_cache = off`): if the bound
-  //      statement is a guaranteed single-table unique-PK point lookup, adopt
-  //      the Generic Plan immediately on run #1 (`0` custom warmups); otherwise
-  //      fall through to the 5-run Custom Plan warmup + single Generic Plan
-  //      heuristic.
+  //    - Fast path B: On execution #1 (before `PspDispatcher` and
+  //      `kCustomPlanWarmupCount`), bind once and try `PointPlanner`.
+  //      Eligible single-table PK / unique-index `SELECT` and point DML
+  //      (`INSERT VALUES`, PK / unique-index `UPDATE` / `DELETE`) cache
+  //      immediately with 0 custom warmups, `psp_enabled_for_stmt = false`,
+  //      and empty `table_stats_versions` (immune to `AUTO-ANALYZE`).
   std::unique_ptr<BoundStatement> first_bound;
+  if (plan_cache->custom_plan_count == 0 && !plan_cache->psp_profile_computed &&
+      !plan_cache->generic_plan.has_value()) {
+    auto bound_res = bind_once();
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    first_bound = std::move(bound_res).value();
+
+    auto pt_res = try_build_point_generic(*first_bound);
+    if (!pt_res.ok()) {
+      return pt_res.status();
+    }
+    if (pt_res.value().has_value()) {
+      BuiltGenericPlan built = std::move(*pt_res.value());
+      std::shared_ptr<const PointPlan> pt_ptr = built.entry.point_plan;
+      std::shared_ptr<const PhysicalPlanNode> phys_ptr =
+          built.entry.physical_plan;
+      const BoundStmtKind kind = built.entry.bound_kind;
+      if (!built.any_index_hidden_by_snapshot) {
+        plan_cache->generic_plan = std::move(built.entry);
+      }
+      ++plan_cache->total_generic_executions;
+      if (pt_ptr != nullptr) {
+        ++plan_cache->total_point_plan_executions;
+        return make_point(std::move(pt_ptr));
+      }
+      return make_physical(std::move(phys_ptr), kind);
+    }
+  }
+
+  //    - PSP path (when `enable_psp_cache = on`): lazily analyze parameter
+  //      sensitivity once per valid cache epoch. Sensitive statements route to
+  //      a bounded multi-variant LRU cache (`kMaxPspVariants = 8`) keyed by
+  //      2-bit-per-parameter selectivity buckets.
   if (config.effective().enable_psp_cache && exec_ctx != nullptr &&
       exec_ctx->config.params != nullptr && !exec_ctx->config.params->empty()) {
     PspStatementProfile local_profile;
@@ -723,13 +1627,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     if (plan_cache->psp_profile_computed) {
       active_profile = &plan_cache->psp_profile;
     } else {
-      first_bound = take_cached_parse_bind();
       if (first_bound == nullptr) {
-        auto bound_res =
-            (param_type_hints != nullptr)
-                ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
-                                         nullptr)
-                : Binder::Bind(stmt, cat_view);
+        auto bound_res = bind_once();
         if (!bound_res.ok()) {
           return bound_res.status();
         }
@@ -745,7 +1644,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
         plan_cache->psp_profile_computed = true;
         plan_cache->psp_profile = local_profile;
         plan_cache->warmup_tracked = true;
-        plan_cache->tracked_ddl_epoch = cur_ddl_epoch;
+        plan_cache->tracked_deps =
+            BuildPlanDependencySet(stmt, first_bound.get(), cat_view);
         plan_cache->tracked_search_path = cur_search_path;
         plan_cache->tracked_timezone = cur_timezone;
         plan_cache->tracked_param_types = cur_param_types;
@@ -782,12 +1682,13 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
         }
         ++plan_cache->total_psp_hits;
         ++plan_cache->total_generic_executions;
-        return make_prepared(variants.back().plan.physical_plan,
+        return make_physical(variants.back().plan.physical_plan,
                              variants.back().plan.bound_kind);
       }
 
       auto variant_res =
-          build_generic_plan(exec_ctx->config.params, std::move(first_bound));
+          build_generic_plan(exec_ctx->config.params, std::move(first_bound),
+                             /*try_point_planner=*/false);
       if (!variant_res.ok()) {
         return variant_res.status();
       }
@@ -808,46 +1709,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       }
       ++plan_cache->total_psp_misses;
       ++plan_cache->total_generic_executions;
-      return make_prepared(built.entry.physical_plan, built.entry.bound_kind);
-    }
-  }
-
-  //    - Fast path B: On run #1 of a non-PSP-sensitive
-  //      parameterized statement, immediately adopt a cached Generic Plan when
-  //      the statement is a guaranteed single-table full-PK equality lookup /
-  //      DML (`WHERE pk = $1`), skipping the 5-run custom-plan warmup tax.
-  if (plan_cache->custom_plan_count == 0 &&
-      !plan_cache->generic_plan.has_value()) {
-    if (first_bound == nullptr) {
-      first_bound = take_cached_parse_bind();
-    }
-    if (first_bound == nullptr) {
-      auto bound_res =
-          (param_type_hints != nullptr)
-              ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
-                                       nullptr)
-              : Binder::Bind(stmt, cat_view);
-      if (!bound_res.ok()) {
-        return bound_res.status();
-      }
-      first_bound = std::move(bound_res).value();
-    }
-
-    if (IsGuaranteedUniquePkPointLookup(*first_bound)) {
-      auto generic_res = build_generic_plan(/*psp_sample_params=*/nullptr,
-                                            std::move(first_bound));
-      if (!generic_res.ok()) {
-        return generic_res.status();
-      }
-      BuiltGenericPlan built = std::move(generic_res).value();
-      std::shared_ptr<const PhysicalPlanNode> plan_ptr =
-          built.entry.physical_plan;
-      const BoundStmtKind kind = built.entry.bound_kind;
-      if (!built.any_index_hidden_by_snapshot) {
-        plan_cache->generic_plan = std::move(built.entry);
-      }
-      ++plan_cache->total_generic_executions;
-      return make_prepared(std::move(plan_ptr), kind);
+      return make_physical(built.entry.physical_plan, built.entry.bound_kind);
     }
   }
 
@@ -855,24 +1717,38 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   //    - Runs 6+: evaluate Generic Plan cost vs `avg_custom_cost`; adopt the
   //      Generic Plan iff `generic_cost <= avg_custom_cost + 1e-9`.
   if (plan_cache->custom_plan_count < PlanCacheState::kCustomPlanWarmupCount) {
-    auto custom_res = build_custom_plan(std::move(first_bound));
+    auto custom_res =
+        build_custom_plan(std::move(first_bound), /*allow_point_planner=*/false);
     if (!custom_res.ok()) {
       return custom_res.status();
     }
     BuiltCustomPlan custom = std::move(custom_res).value();
 
-    plan_cache->warmup_tracked = true;
-    plan_cache->tracked_ddl_epoch = cur_ddl_epoch;
-    plan_cache->tracked_search_path = cur_search_path;
-    plan_cache->tracked_timezone = cur_timezone;
-    plan_cache->tracked_param_types = cur_param_types;
-    plan_cache->tracked_stats_versions = std::move(custom.stats_versions);
-    plan_cache->tracked_optimizer_config = cur_opt_config;
-    ++plan_cache->custom_plan_count;
-    plan_cache->total_custom_cost += custom.estimated_cost;
+    // Only advance the persistent warmup tracker when this snapshot observes
+    // all committed metadata on referenced tables (so an older `REPEATABLE
+    // READ` snapshot hiding a newly created unique index cannot advance
+    // `custom_plan_count` and suppress zero-warmup `PointPlan` adoption for
+    // subsequent transactions).
+    if (!custom.any_metadata_hidden_by_snapshot) {
+      plan_cache->warmup_tracked = true;
+      plan_cache->tracked_deps = std::move(custom.deps);
+      plan_cache->tracked_search_path = cur_search_path;
+      plan_cache->tracked_timezone = cur_timezone;
+      plan_cache->tracked_param_types = cur_param_types;
+      plan_cache->tracked_stats_versions = std::move(custom.stats_versions);
+      plan_cache->tracked_optimizer_config = cur_opt_config;
+      if (plan_cache->custom_plan_count == 0) {
+        plan_cache->custom_shape_uniform = (custom.plan_shape_hash != 0);
+        plan_cache->custom_shape_hash = custom.plan_shape_hash;
+      } else if (plan_cache->custom_shape_hash != custom.plan_shape_hash) {
+        plan_cache->custom_shape_uniform = false;
+      }
+      ++plan_cache->custom_plan_count;
+      plan_cache->total_custom_cost += custom.estimated_cost;
+    }
     ++plan_cache->total_custom_executions;
 
-    return make_prepared(
+    return make_physical(
         std::shared_ptr<const PhysicalPlanNode>(std::move(custom.physical_plan)),
         custom.bound_kind);
   }
@@ -889,7 +1765,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     candidate = &(*plan_cache->generic_plan);
     candidate_from_cache = true;
   } else {
-    auto generic_res = build_generic_plan();
+    auto generic_res =
+        build_generic_plan(/*psp_sample_params=*/nullptr, /*prebound=*/nullptr,
+                           /*try_point_planner=*/false);
     if (!generic_res.ok()) {
       return generic_res.status();
     }
@@ -908,8 +1786,11 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   const double avg_custom_cost =
       plan_cache->total_custom_cost /
       static_cast<double>(plan_cache->custom_plan_count);
+  const bool same_plan_shape =
+      plan_cache->custom_shape_uniform && candidate->plan_shape_hash != 0 &&
+      candidate->plan_shape_hash == plan_cache->custom_shape_hash;
 
-  if (candidate->estimated_cost <= avg_custom_cost + 1e-9) {
+  if (candidate->estimated_cost <= avg_custom_cost + 1e-9 || same_plan_shape) {
     if (candidate_from_cache && !candidate->post_bind_seq_mdl_targets.empty()) {
       if (Status seq_st = mdl_planner.AcquireMdlTargets(
               txn->txn_id(), candidate->post_bind_seq_mdl_targets, mdl_ctx);
@@ -918,25 +1799,27 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       }
     }
     ++plan_cache->total_generic_executions;
-    return make_prepared(candidate->physical_plan, candidate->bound_kind);
+    return make_physical(candidate->physical_plan, candidate->bound_kind);
   }
 
   // Generic Plan is strictly more expensive than `avg_custom_cost` (e.g.,
   // `WHERE name LIKE $1` where custom plans use prefix `IndexScan` while the
   // generic plan falls back to `SeqScan`): stay on a fresh Custom Plan.
-  auto custom_res = build_custom_plan();
+  auto custom_res =
+      build_custom_plan(/*prebound=*/nullptr, /*allow_point_planner=*/false);
   if (!custom_res.ok()) {
     return custom_res.status();
   }
   BuiltCustomPlan custom = std::move(custom_res).value();
 
-  ++plan_cache->custom_plan_count;
-  plan_cache->total_custom_cost += custom.estimated_cost;
+  if (!custom.any_metadata_hidden_by_snapshot) {
+    ++plan_cache->custom_plan_count;
+    plan_cache->total_custom_cost += custom.estimated_cost;
+  }
   ++plan_cache->total_custom_executions;
-  return make_prepared(
+  return make_physical(
       std::shared_ptr<const PhysicalPlanNode>(std::move(custom.physical_plan)),
       custom.bound_kind);
 }
-
 
 }  // namespace rocksql

@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -271,6 +272,8 @@ struct PreparedStatementStats {
   uint64_t psp_cache_hits = 0;
   uint64_t psp_cache_misses = 0;
   uint64_t parse_bind_reuses = 0;
+  uint64_t point_plan_executions = 0;
+  uint64_t mdl_cache_hits = 0;
 };
 
 class Session {
@@ -366,6 +369,15 @@ class Session {
   // prepared in this session).
   [[nodiscard]] std::optional<PreparedStatementStats> GetPreparedStatementStats(
       const std::string& stmt_name) const;
+
+  // Returns the current number of prepared statements in this session holding
+  // resident compiled plan payloads and their estimated aggregate heap bytes.
+  [[nodiscard]] size_t CachedPlanCount() const noexcept {
+    return plan_cache_lru_.size();
+  }
+  [[nodiscard]] uint64_t CachedPlanBytes() const noexcept {
+    return plan_cache_bytes_;
+  }
 
   void Sync();
 
@@ -491,8 +503,15 @@ class Session {
     bool returns_rows = false;
     bool is_txn_end = false;
     bool is_rollback_to_savepoint = false;
+
+    // Intrusive tracking into `Session::plan_cache_lru_` for O(1) MRU refresh
+    // and bounded per-session compiled plan-payload eviction.
+    bool in_plan_cache_lru = false;
+    std::list<std::string>::iterator plan_cache_lru_it{};
+    uint64_t cached_plan_bytes = 0;
   };
 
+  struct PointDirectSink;
   struct StreamingQueryState;
   struct SimpleQueryStream;
 
@@ -623,7 +642,11 @@ class Session {
       const ast::Statement& stmt, std::string_view sql,
       const std::vector<LogicalType>* param_type_hints,
       const std::vector<Value>* bound_params, PlanCacheState* plan_cache,
-      bool* out_streamable, QueryResult* out_non_streaming);
+      bool* out_streamable, QueryResult* out_non_streaming,
+      PointDirectSink* point_direct = nullptr);
+  [[nodiscard]] Result<SimpleStatementStart> StartNextSimpleStatementInternal(
+      ResultBatchSink* direct_point_sink,
+      StreamBatchStatus* direct_point_status);
   enum class StreamPullOutcome {
     YIELD_BATCH,
     PORTAL_SUSPENDED,
@@ -697,8 +720,16 @@ class Session {
   // transaction boundaries for the lifetime of this connection).
   SessionSequenceState seq_state_;
 
+  void RemovePreparedFromPlanCacheLru(PreparedStatement* entry) noexcept;
+  void ErasePreparedStatement(const std::string& stmt_name) noexcept;
+  void SyncPreparedPlanCacheLru(const std::string& stmt_name,
+                                bool move_to_front);
+  void EvictPlanCacheLruIfNeeded(std::string_view protect_stmt_name) noexcept;
+
   ankerl::unordered_dense::map<std::string, PreparedStatement>
       prepared_statements_;
+  std::list<std::string> plan_cache_lru_;
+  uint64_t plan_cache_bytes_ = 0;
   ankerl::unordered_dense::map<std::string, Portal> portals_;
   std::unique_ptr<SimpleQueryStream> simple_stream_;
   std::chrono::steady_clock::time_point active_portal_exec_started_at_{};

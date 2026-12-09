@@ -42,6 +42,7 @@
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/point_executor.hpp"
 #include "function/function_registry.hpp"
 #include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"
@@ -1600,6 +1601,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
           .is_ddl = false,
           .allow_lock_free_admin = true,
           .check_read_only = true,
+          .plan_cache = plan_cache,
       });
   if (!scope_res.ok()) {
     return scope_res.status();
@@ -1898,6 +1900,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
           .is_ddl = false,
           .allow_lock_free_admin = false,
           .check_read_only = true,
+          .plan_cache = plan_cache,
       });
   if (!scope_res.ok()) {
     return scope_res.status();
@@ -1927,6 +1930,46 @@ Result<QueryResult> Session::ExecutePlanInTxn(
     return prepared_res.status();
   }
   PreparedExecutionPlan prepared = std::move(prepared_res).value();
+
+  if (prepared.point_plan != nullptr) {
+    ExecContext effective_ctx =
+        BuildExecContext(exec_ctx, /*allow_parallel=*/false);
+    const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
+    if (effective_ctx.config.txn_start_pg_usecs == 0) {
+      effective_ctx.config.txn_start_pg_usecs =
+          (txn != nullptr) ? txn->start_pg_usecs() : now_usecs;
+    }
+    if (effective_ctx.config.stmt_start_pg_usecs == 0) {
+      effective_ctx.config.stmt_start_pg_usecs = now_usecs;
+    }
+
+    if (activity_ != nullptr) {
+      activity_->SetWorkloadTier("L0_OLTP");
+    }
+
+    std::vector<Value> row;
+    auto found_res =
+        ExecutePointSelect(*prepared.point_plan, txn, effective_ctx, &row);
+    if (!found_res.ok()) {
+      txn->RollbackStatement();
+      return found_res.status();
+    }
+
+    if (Status st = txn->CommitStatement(); !st.ok()) {
+      txn->RollbackStatement();
+      return st;
+    }
+
+    QueryResult result;
+    result.columns = prepared.point_plan->output_schema;
+    if (found_res.value()) {
+      result.rows.push_back(std::move(row));
+    }
+    result.command_tag = session_detail::FormatPlanCommandTag(
+        /*root=*/nullptr, BoundStmtKind::SELECT, /*rows_affected=*/0,
+        result.rows.size());
+    return result;
+  }
 
   Catalog* catalog = db_->catalog();
   ExecContext effective_ctx = BuildExecContext(exec_ctx);

@@ -258,6 +258,14 @@ struct DbConfig {
   uint64_t total_memory_budget_bytes = 0;
   bool block_cache_bytes_explicit = false;
   bool rocksdb_write_buffer_bytes_explicit = false;
+
+  // Bounded per-session compiled plan-cache LRU caps (`0` disables the
+  // corresponding cap). Evicting an entry frees its compiled plan payloads
+  // (`generic_plan`, `point_plan`, `psp_variants`, `cached_parse_bind`, and
+  // `cached_stmt_mdl`) while retaining named `PreparedStatement` metadata so
+  // `EXECUTE <name>` never fails with SQLSTATE `26000`.
+  uint32_t max_cached_plans_per_session = 256;
+  uint64_t max_plan_cache_bytes_per_session = 8ULL * 1024ULL * 1024ULL;
 };
 
 }  // namespace rocksql

@@ -37,6 +37,7 @@
 
 namespace rocksql {
 
+struct PlanCacheState;
 class Session;
 class Transaction;
 
@@ -57,6 +58,10 @@ struct TxnScopeOptions {
   // When true, validates `Session::CheckReadOnlyReject` upfront before
   // acquiring any MDL locks or safe snapshots.
   bool check_read_only = true;
+
+  // Optional prepared-statement `PlanCacheState` enabling per-table validated
+  // reuse of canonicalized statement MDL targets (`cached_stmt_mdl`).
+  PlanCacheState* plan_cache = nullptr;
 };
 
 // Move-only RAII scope managing a single statement's transaction/MDL lifecycle.

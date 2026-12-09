@@ -79,6 +79,89 @@ void Session::OnProtocolError() noexcept {
   }
 }
 
+void Session::RemovePreparedFromPlanCacheLru(PreparedStatement* entry) noexcept {
+  if (entry == nullptr || !entry->in_plan_cache_lru) {
+    return;
+  }
+  plan_cache_bytes_ -= std::min(plan_cache_bytes_, entry->cached_plan_bytes);
+  plan_cache_lru_.erase(entry->plan_cache_lru_it);
+  entry->in_plan_cache_lru = false;
+  entry->cached_plan_bytes = 0;
+}
+
+void Session::ErasePreparedStatement(const std::string& stmt_name) noexcept {
+  if (auto it = prepared_statements_.find(stmt_name);
+      it != prepared_statements_.end()) {
+    RemovePreparedFromPlanCacheLru(&it->second);
+    prepared_statements_.erase(it);
+  }
+}
+
+void Session::EvictPlanCacheLruIfNeeded(
+    std::string_view protect_stmt_name) noexcept {
+  const uint32_t max_plans =
+      (db_ != nullptr) ? db_->config().max_cached_plans_per_session : 256u;
+  const uint64_t max_bytes =
+      (db_ != nullptr) ? db_->config().max_plan_cache_bytes_per_session
+                       : (8ULL * 1024ULL * 1024ULL);
+
+  while (!plan_cache_lru_.empty()) {
+    const bool over_count = (max_plans > 0 && plan_cache_lru_.size() > max_plans);
+    const bool over_bytes = (max_bytes > 0 && plan_cache_bytes_ > max_bytes);
+    if (!over_count && !over_bytes) {
+      break;
+    }
+
+    const std::string victim_name = plan_cache_lru_.back();
+    if (victim_name == protect_stmt_name && plan_cache_lru_.size() == 1) {
+      break;
+    }
+
+    if (auto it = prepared_statements_.find(victim_name);
+        it != prepared_statements_.end()) {
+      RemovePreparedFromPlanCacheLru(&it->second);
+      if (it->second.plan_cache != nullptr) {
+        it->second.plan_cache->EvictCachedPlans();
+      }
+    } else {
+      plan_cache_lru_.pop_back();
+    }
+  }
+}
+
+void Session::SyncPreparedPlanCacheLru(const std::string& stmt_name,
+                                       bool move_to_front) {
+  auto it = prepared_statements_.find(stmt_name);
+  if (it == prepared_statements_.end()) {
+    return;
+  }
+
+  PreparedStatement& entry = it->second;
+  if (entry.plan_cache == nullptr || !entry.plan_cache->HasCachedPayloads()) {
+    RemovePreparedFromPlanCacheLru(&entry);
+    return;
+  }
+
+  const uint64_t new_bytes = entry.plan_cache->EstimatedBytes();
+  if (entry.in_plan_cache_lru) {
+    plan_cache_bytes_ -= std::min(plan_cache_bytes_, entry.cached_plan_bytes);
+    entry.cached_plan_bytes = new_bytes;
+    plan_cache_bytes_ += new_bytes;
+    if (move_to_front) {
+      plan_cache_lru_.splice(plan_cache_lru_.begin(), plan_cache_lru_,
+                             entry.plan_cache_lru_it);
+    }
+  } else {
+    plan_cache_lru_.push_front(stmt_name);
+    entry.plan_cache_lru_it = plan_cache_lru_.begin();
+    entry.in_plan_cache_lru = true;
+    entry.cached_plan_bytes = new_bytes;
+    plan_cache_bytes_ += new_bytes;
+  }
+
+  EvictPlanCacheLruIfNeeded(stmt_name);
+}
+
 Status Session::Parse(const std::string& stmt_name, std::string_view sql,
                       const std::vector<uint32_t>& param_oids) {
   const auto started_at = std::chrono::steady_clock::now();
@@ -113,7 +196,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     // rejects a command in an already-aborted transaction block.
     if (stmt_name.empty() &&
         err.sql_state() != SqlState::IN_FAILED_SQL_TRANSACTION) {
-      prepared_statements_.erase("");
+      ErasePreparedStatement("");
     }
     return fail(std::move(err));
   }
@@ -121,7 +204,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   auto& stmts = parsed_res.value();
   if (stmts.size() > 1) {
     if (stmt_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
-      prepared_statements_.erase("");
+      ErasePreparedStatement("");
     }
     return fail(FailInTxn(Status::Error(
         SqlState::SYNTAX_ERROR,
@@ -140,7 +223,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   // Unnamed prepared statement is replaced even if subsequent binding fails,
   // deferred until after the `FAILED_TXN` guard so `25P02` cannot clobber it.
   if (stmt_name.empty()) {
-    prepared_statements_.erase("");
+    ErasePreparedStatement("");
   }
 
   // Named statements cannot be silently overwritten without Close ('C').
@@ -219,7 +302,6 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return Status::Ok();
   }
 
-  Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
 
   // `Parse` only validates/binds metadata and `ExecutePortal` re-parses and
@@ -258,7 +340,6 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return fail(FailInTxn(std::move(mdl_st)));
   }
 
-  const uint64_t parse_ddl_epoch = catalog->ddl_epoch();
   std::vector<LogicalType> resolved_params;
   auto bound_res = Binder::BindWithParams(*entry.parsed_ast, parse_cat_view,
                                           param_hints, &resolved_params);
@@ -293,8 +374,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   // Retain the validated `BoundStatement` inside `PlanCacheState` for single-use
-  // reuse on run #1 / one-shot unnamed statements, skipping
-  // redundant `Binder::BindWithParams` when DDL epoch / `search_path` /
+  // reuse on run #1 / one-shot unnamed statements, skipping redundant
+  // `Binder::BindWithParams` when per-table dependencies / `search_path` /
   // `timezone` / `param_types` remain unchanged and no overlay is active.
   const bool bind_cacheable =
       (bound.kind == BoundStmtKind::SELECT ||
@@ -303,13 +384,17 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
        bound.kind == BoundStmtKind::DELETE) &&
       (active_txn_ == nullptr || !active_txn_->HasMetaWrites());
   if (bind_cacheable && entry.plan_cache != nullptr) {
+    PlanDependencySet bind_deps = PlanCacheManager::BuildPlanDependencySet(
+        *entry.parsed_ast, bound_res.value().get(), parse_cat_view);
     entry.plan_cache->cached_parse_bind = PlanCacheState::CachedParseBind{
-        std::move(bound_res).value(), parse_ddl_epoch,
+        std::move(bound_res).value(), std::move(bind_deps),
         config_.effective().search_path, config_.effective().timezone,
         entry.param_types};
   }
 
+  ErasePreparedStatement(stmt_name);
   prepared_statements_.insert_or_assign(stmt_name, std::move(entry));
+  SyncPreparedPlanCacheLru(stmt_name, /*move_to_front=*/true);
   return Status::Ok();
 }
 
@@ -741,12 +826,28 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     // portal if bound after the target savepoint — touching `portal` afterwards
     // would be UAF.
     const std::string& sql = portal_sql;
+    const std::string stmt_name_snapshot = portal.stmt_name;
     const std::shared_ptr<const ast::Statement> parsed_ast = portal.parsed_ast;
     const std::shared_ptr<PlanCacheState> plan_cache = portal.plan_cache;
     const std::vector<LogicalType> param_types = portal.param_types;
     const std::vector<Value> bound_params = portal.bound_params;
     const bool is_txn_end = portal.is_txn_end;
     const bool is_rollback_to_savepoint = portal.is_rollback_to_savepoint;
+
+    // Keep per-session plan-cache LRU accounting synchronized after execution
+    // (checking `PlanCacheState` pointer identity so a closed-and-reprepared
+    // statement sharing `stmt_name_snapshot` is never confused with an older
+    // portal).
+    ScopeExit sync_lru_guard{[this, &stmt_name_snapshot, &plan_cache]() {
+      if (plan_cache == nullptr) {
+        return;
+      }
+      auto stmt_it = prepared_statements_.find(stmt_name_snapshot);
+      if (stmt_it != prepared_statements_.end() &&
+          stmt_it->second.plan_cache == plan_cache) {
+        SyncPreparedPlanCacheLru(stmt_name_snapshot, /*move_to_front=*/true);
+      }
+    }};
 
     if (parsed_ast == nullptr) {
       Status err = FailInTxn(Status::Error(
@@ -770,14 +871,50 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
 
     bool is_streamable = false;
     QueryResult non_streaming;
+    uint64_t point_rows = 0;
+    std::vector<ColumnSchema> point_cols;
+    std::string point_tag;
+    PointDirectSink point_direct{
+        .sink = &sink,
+        .rows_fetched_out = &point_rows,
+        .columns_out = &point_cols,
+        .command_tag_out = &point_tag,
+        .executed = false,
+    };
     auto open_res = OpenStreamingQuery(*parsed_ast, sql, &param_types,
                                        &bound_params, plan_cache.get(),
-                                       &is_streamable, &non_streaming);
+                                       &is_streamable, &non_streaming,
+                                       &point_direct);
     if (!open_res.ok()) {
       disarm_activity();
       LogQueryError("extended", sql, last_txn_id_, open_res.status(),
                     elapsed_ms());
       return open_res.status();
+    }
+
+    // Zero-pipeline `PointPlan` fast path already committed its transaction
+    // scope and emitted directly into `sink` (0 or 1 rows + `CommandComplete`),
+    // finishing in 1 step for any `max_rows >= 0` with zero `StreamingQueryState`
+    // or `DataChunk` allocation.
+    if (point_direct.executed) {
+      if (rows_fetched_this_execute != nullptr) {
+        *rows_fetched_this_execute = point_rows;
+      }
+      if (out_columns != nullptr) {
+        *out_columns = point_cols;
+      }
+      if (auto live = portals_.find(portal_name); live != portals_.end()) {
+        live->second.ResetMaterializedState();
+        live->second.columns = point_cols;
+        live->second.materialized_columns = std::move(point_cols);
+        live->second.materialized_command_tag = point_tag;
+        live->second.executed = true;
+        live->second.failed_status.reset();
+      }
+      LogQueryComplete("extended", sql, last_txn_id_, point_tag, point_rows,
+                       elapsed_ms());
+      disarm_activity();
+      return StreamBatchStatus{.finished = true, .suspended = false};
     }
 
     if (!is_streamable) {
@@ -1033,7 +1170,7 @@ Status Session::CloseStatement(const std::string& stmt_name) {
     return alive_st;
   }
   ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
-  prepared_statements_.erase(stmt_name);
+  ErasePreparedStatement(stmt_name);
   return Status::Ok();
 }
 
@@ -1085,6 +1222,8 @@ std::optional<PreparedStatementStats> Session::GetPreparedStatementStats(
     stats.psp_cache_hits = cache->total_psp_hits;
     stats.psp_cache_misses = cache->total_psp_misses;
     stats.parse_bind_reuses = cache->total_parse_bind_reuses;
+    stats.point_plan_executions = cache->total_point_plan_executions;
+    stats.mdl_cache_hits = cache->total_mdl_cache_hits;
   }
   return stats;
 }

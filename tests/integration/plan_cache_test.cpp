@@ -352,10 +352,12 @@ TEST_F(PlanCacheTest, InvalidationOnDdlAnalyzeSearchPathAndOverlayBypass) {
 
   ExecOk(*sess, "SET plan_cache_mode = force_generic_plan");
 
+  // Use non-PK predicates (`v = $1`) so these Generic Plans are stats-sensitive
+  // (unlike PK `PointPlan` lookups, which are intentionally stats-immune).
   ASSERT_TRUE(
-      sess->Parse("q_main", "SELECT v FROM t_main WHERE id = $1", {}).ok());
+      sess->Parse("q_main", "SELECT id FROM t_main WHERE v = $1", {}).ok());
   ASSERT_TRUE(
-      sess->Parse("q_other", "SELECT v FROM t_other WHERE id = $1", {}).ok());
+      sess->Parse("q_other", "SELECT id FROM t_other WHERE v = $1", {}).ok());
 
   EXPECT_EQ(RunPrepared(*sess, "q_main", {"5"}).rows[0][0].GetInt4(), 5);
   EXPECT_EQ(RunPrepared(*sess, "q_other", {"5"}).rows[0][0].GetInt4(), 5);
@@ -375,7 +377,7 @@ TEST_F(PlanCacheTest, InvalidationOnDdlAnalyzeSearchPathAndOverlayBypass) {
   ExecOk(*sess, "SET plan_cache_mode = auto");
   ASSERT_TRUE(
       sess->Parse("q_fold",
-                  "SELECT v FROM t_main WHERE ($1 = 1 AND id = 1)", {})
+                  "SELECT id FROM t_main WHERE ($1 = 1 AND v = 1)", {})
           .ok());
 
   // Warm up with `$1 = 0` so constant folding collapses `WHERE FALSE`.

@@ -40,6 +40,7 @@
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/point_executor.hpp"
 #include "execution/tuple_utils.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
@@ -59,7 +60,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                             const std::vector<LogicalType>* param_type_hints,
                             const std::vector<Value>* bound_params,
                             PlanCacheState* plan_cache, bool* out_streamable,
-                            QueryResult* out_non_streaming) {
+                            QueryResult* out_non_streaming,
+                            PointDirectSink* point_direct) {
   *out_streamable = false;
 
   const bool candidate_kind = (stmt.kind == ast::StmtKind::SELECT ||
@@ -108,6 +110,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
           .is_ddl = false,
           .allow_lock_free_admin = is_idle,
           .check_read_only = true,
+          .plan_cache = plan_cache,
       });
   if (!scope_res.ok()) {
     return scope_res.status();
@@ -124,6 +127,76 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     return scope.Fail(prepared_res.status());
   }
   PreparedExecutionPlan prepared = std::move(prepared_res).value();
+
+  // Zero-pipeline point `SELECT` fast path: execute directly against
+  // `Transaction::Get`, commit the statement/autocommit scope BEFORE emitting
+  // wire frames (preserving atomic error deferral on `40001` commit failures),
+  // and emit directly via `ConsumeSingleRow` + `OnCommandComplete` with zero
+  // `PipelineExecutor`, `StreamingQueryState`, or `DataChunk` allocation.
+  if (prepared.point_plan != nullptr) {
+    const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
+    temp_ctx.config.txn_start_pg_usecs =
+        (scope.txn() != nullptr) ? scope.txn()->start_pg_usecs() : now_usecs;
+    temp_ctx.config.stmt_start_pg_usecs = now_usecs;
+    temp_ctx.config.max_parallel_workers = 0;
+
+    if (activity_ != nullptr) {
+      activity_->SetWorkloadTier("L0_OLTP");
+    }
+
+    std::vector<Value> row;
+    auto found_res = ExecutePointSelect(*prepared.point_plan, scope.txn(),
+                                        temp_ctx, &row);
+    if (!found_res.ok()) {
+      return scope.Fail(found_res.status());
+    }
+
+    if (Status commit_st = scope.Commit(); !commit_st.ok()) {
+      return commit_st;
+    }
+
+    const bool found = found_res.value();
+    const std::string tag = found ? "SELECT 1" : "SELECT 0";
+
+    if (point_direct != nullptr && point_direct->sink != nullptr) {
+      if (found) {
+        point_direct->sink->ConsumeSingleRow(
+            row, config_.effective().timezone_spec.get());
+      }
+      point_direct->sink->OnCommandComplete(tag);
+      if (point_direct->rows_fetched_out != nullptr) {
+        *point_direct->rows_fetched_out = found ? 1u : 0u;
+      }
+      if (point_direct->columns_out != nullptr) {
+        *point_direct->columns_out = prepared.point_plan->output_schema;
+      }
+      if (point_direct->command_tag_out != nullptr) {
+        *point_direct->command_tag_out = tag;
+      }
+      point_direct->executed = true;
+      *out_streamable = false;
+      return std::unique_ptr<StreamingQueryState>{};
+    }
+
+    // Fallback for standalone `StartNextSimpleStatement()` (statements 2..N of
+    // a multi-statement Simple Query script) where the caller supplies a
+    // `ResultBatchSink` on the subsequent `FetchNextSimpleBatch()` call.
+    auto state = std::make_unique<StreamingQueryState>();
+    state->bound_kind = BoundStmtKind::SELECT;
+    state->columns = prepared.point_plan->output_schema;
+    state->is_point_result = true;
+    state->stream_exhausted = true;
+    state->finalized = true;
+    state->total_rows_emitted = found ? 1u : 0u;
+    if (found) {
+      state->point_row = std::move(row);
+    }
+    state->point_command_tag = tag;
+    state->sql = std::string(sql);
+    state->started_at = std::chrono::steady_clock::now();
+    *out_streamable = true;
+    return state;
+  }
 
   // Plain non-`RETURNING` DML (`INSERT`, `UPDATE`, `DELETE`) — including DML
   // wrapped beneath one or more materialized `PhysicalCteAnchorNode`s —
@@ -695,7 +768,9 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
     return begin_st;
   }
 
-  auto start_res = StartNextSimpleStatement();
+  StreamBatchStatus direct_point_status;
+  auto start_res = StartNextSimpleStatementInternal(&first_batch_sink,
+                                                    &direct_point_status);
   if (!start_res.ok()) {
     return start_res.status();
   }
@@ -708,6 +783,11 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
   out.has_more_statements = start.has_more_statements;
   out.columns = std::move(start.columns);
   out.non_streaming_result = std::move(start.non_streaming_result);
+
+  if (direct_point_status.finished) {
+    out.first_batch = direct_point_status;
+    return out;
+  }
 
   // For streamable `SELECT` / `DML RETURNING`, pull and push the first bounded
   // batch into `first_batch_sink` inside the exact same `CooperativeScheduler` hop. Any
@@ -768,6 +848,13 @@ Status Session::BeginSimpleQueryStream(std::string_view sql) {
 }
 
 Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
+  return StartNextSimpleStatementInternal(/*direct_point_sink=*/nullptr,
+                                          /*direct_point_status=*/nullptr);
+}
+
+Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
+    ResultBatchSink* direct_point_sink,
+    StreamBatchStatus* direct_point_status) {
   if (simple_stream_ == nullptr) {
     return SimpleStatementStart{.done = true};
   }
@@ -832,12 +919,51 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
 
   bool is_streamable = false;
   QueryResult non_streaming;
+  uint64_t point_rows = 0;
+  std::vector<ColumnSchema> point_cols;
+  std::string point_tag;
+  PointDirectSink point_direct{
+      .sink = direct_point_sink,
+      .rows_fetched_out = &point_rows,
+      .columns_out = &point_cols,
+      .command_tag_out = &point_tag,
+      .executed = false,
+  };
   auto open_res = OpenStreamingQuery(
       *stmt_ptr, sql, /*param_type_hints=*/nullptr,
       /*bound_params=*/nullptr, /*plan_cache=*/nullptr, &is_streamable,
-      &non_streaming);
+      &non_streaming,
+      (direct_point_sink != nullptr) ? &point_direct : nullptr);
   if (!open_res.ok()) {
     return fail_stmt(open_res.status());
+  }
+
+  if (point_direct.executed) {
+    const double ms = elapsed_ms();
+    if (ShouldLogQueryComplete(ms)) {
+      LogQueryComplete("simple", sql, last_txn_id_, point_tag, point_rows, ms);
+    }
+    bool more_stmts = false;
+    if (simple_stream_ != nullptr) {
+      if (simple_stream_->stmt_activity_armed) {
+        EndStreamingStatementActivity();
+        simple_stream_->stmt_activity_armed = false;
+      }
+      more_stmts = (simple_stream_->next_idx < simple_stream_->stmts.size());
+      if (!more_stmts) {
+        simple_stream_.reset();
+      }
+    }
+
+    if (direct_point_status != nullptr) {
+      direct_point_status->finished = true;
+    }
+
+    SimpleStatementStart out;
+    out.is_streaming = true;
+    out.has_more_statements = more_stmts;
+    out.columns = std::move(point_cols);
+    return out;
   }
 
   if (!is_streamable) {
@@ -920,6 +1046,32 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
     }
     return err;
   };
+
+  if (st->is_point_result) {
+    const TimeZoneSpec* const tz = config_.effective().timezone_spec.get();
+    const uint64_t total_rows = st->total_rows_emitted;
+    const std::string tag = st->point_command_tag;
+    if (st->point_row.has_value()) {
+      sink.ConsumeSingleRow(*st->point_row, tz);
+    }
+    sq.active_stmt.reset();
+    sink.OnCommandComplete(tag);
+
+    const double ms = elapsed_ms();
+    if (ShouldLogQueryComplete(ms)) {
+      LogQueryComplete("simple", sql, last_txn_id_, tag, total_rows, ms);
+    }
+    if (simple_stream_ != nullptr) {
+      if (simple_stream_->stmt_activity_armed) {
+        EndStreamingStatementActivity();
+        simple_stream_->stmt_activity_armed = false;
+      }
+      if (simple_stream_->next_idx >= simple_stream_->stmts.size()) {
+        simple_stream_.reset();
+      }
+    }
+    return StreamBatchStatus{.finished = true};
+  }
 
   uint64_t batch_rows = 0;
   auto pull_res = PullStreamingBatch(st, /*max_rows=*/0, /*is_portal=*/false,

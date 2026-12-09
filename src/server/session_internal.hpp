@@ -105,6 +105,19 @@ namespace session_detail {
 //   Always heap-allocate via `std::make_unique` and populate
 //   `bound_params_keepalive` BEFORE taking `&bound_params_keepalive` for
 //   `ExecContext::params`.
+// Optional direct-emission target passed into `Session::OpenStreamingQuery`
+// from `ExecuteSimpleQueryFirstStep` and `ExecutePortalWithSink` so zero-
+// pipeline `PointPlan` queries execute directly against `Transaction::Get`
+// and emit into `sink` without allocating a `StreamingQueryState`,
+// `PipelineExecutor`, or `DataChunk`.
+struct Session::PointDirectSink {
+  ResultBatchSink* sink = nullptr;
+  uint64_t* rows_fetched_out = nullptr;
+  std::vector<ColumnSchema>* columns_out = nullptr;
+  std::string* command_tag_out = nullptr;
+  bool executed = false;
+};
+
 struct Session::StreamingQueryState {
   std::shared_ptr<const PhysicalPlanNode> plan_keepalive;
   std::vector<Value> bound_params_keepalive;
@@ -120,6 +133,9 @@ struct Session::StreamingQueryState {
   bool finalized = false;
 
   uint64_t total_rows_emitted = 0;
+  bool is_point_result = false;
+  std::optional<std::vector<Value>> point_row;
+  std::string point_command_tag;
   std::string sql;
   std::chrono::steady_clock::time_point started_at{};
 

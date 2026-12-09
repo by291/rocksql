@@ -699,6 +699,7 @@ if(BUILD_TESTING)
     tests/integration/alter_truncate_ctas_fk_test.cpp
     tests/integration/view_schema_search_path_test.cpp
     tests/integration/plan_cache_test.cpp
+    tests/integration/per_table_plan_cache_test.cpp
     tests/integration/streaming_portal_test.cpp
     tests/integration/extended_types_functions_test.cpp
     tests/integration/sort_distinct_spill_test.cpp

@@ -1374,7 +1374,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               AppendSchemaShareMdlForObjects(&targets);
               return targets;
             },
-            "DML", ctx);
+            "DML", ctx, out_locked);
       }
     }
 
