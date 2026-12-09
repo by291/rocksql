@@ -28,18 +28,40 @@
 //          or `ShareUpdateExclusiveLock` never stalls incoming `AccessShareLock`
 //          readers), while existing-holder upgrades take priority ahead of
 //          non-holder waiters to prevent false self-deadlocks.
-//   2. Striped 64-Shard Locking & Zero-Thundering-Herd Wakeups:
+//   2. Striped 64-Shard Locking, Fast-Path Weak Locks & Zero-Thundering-Herd:
 //        - Replaces single global `mu`/`cv` with 64 cache-line-aligned
 //          `TxnShard`s (L1) and 64 cache-line-aligned `KeyShard`s (L2, each with
 //          its own `mu` + `cv`), plus a cold-path `wfg_mu` (L0) touched ONLY
 //          during blocking contention, contended WFG refreshes, and
 //          `HasWaiterForHolder()`.
+//        - Unified PostgreSQL-style `FastPathStrongRelationLocks` (`1024`
+//          atomic strong-lock buckets + `16` per-transaction fast-path slots)
+//          serves weak `RELATION` locks (`ACCESS_SHARE`, `ROW_EXCLUSIVE`) and
+//          internal table data-lock intents strictly under `TxnShard::mu` (L1)
+//          with ZERO `KeyShard::mu` contention when no strong locker is active.
+//        - Strong `RELATION` lockers (`SHARE_LOCK`, `SHARE_ROW_EXCLUSIVE`,
+//          `ACCESS_EXCLUSIVE`) increment `strong_lock_counts_[b]` (`seq_cst`)
+//          and lazily transfer matching fast-path slots from `TxnShard[0..63]`
+//          (ascending L1) into `KeyShard[ks]` (L2) before entering the normal
+//          conflict/wait/WFG path.
 //        - Strict 3-level lock DAG (zero mutex cycles):
 //            `wfg_mu` (L0) -> `TxnShard[0..63]` (L1, asc) -> `KeyShard[0..63]` (L2, asc)
-//        - Uncontended `Acquire`, `CommitStatement`, `Savepoint`,
-//          `ReleaseSavepoint`, `CaptureUndoMark`, and uncontended `ReleaseAll` /
-//          `Rollback*` never touch `wfg_mu` or any global lock.
-//   3. Zero-Polling Interruptible Waits & Cross-Layer Deadlock Detection:
+//   3. Non-Blocking Row-to-Table Lock Escalation & Non-Destructive Undo:
+//        - `TUPLE` row locks (with `table_id != 0` when escalation is enabled)
+//          pair with an internal table data-lock intent on
+//          `EncodeTableDataLockKey(table_id)` (`"\x00row:tbl:" + 4B BE tid`),
+//          recorded via the fast path once per `(txn, table)`.
+//        - When a transaction's held tuple count on `table_id` reaches
+//          `row_lock_escalation_threshold`, `TryEscalateTableDataLock()`
+//          attempts a non-blocking upgrade (`ACCESS_EXCLUSIVE` for write
+//          intents, `SHARE_LOCK` for read-only intents) obeying strict multi-
+//          pass `L1(asc) -> L2(asc)` locking: if contended it skips without
+//          waiting (zero deadlock risk) and retries after the next threshold
+//          interval; if uncontended it grants the table data lock, marks
+//          replaced tuple undo entries `skipped = true` in-place (preserving
+//          all `stmt_undo_mark` / `savepoint_undo_marks` / `CaptureUndoMark`
+//          offsets), and releases all individual tuple locks to bound memory.
+//   4. Zero-Polling Interruptible Waits & Cross-Layer Deadlock Detection:
 //        - `ScopedWaitCancelCallback` is registered strictly outside all
 //          `LockManager` mutexes, capturing `std::weak_ptr<State>` and the
 //          target `key_shard_idx` so cancellation wakes only that shard's CV.
@@ -99,6 +121,8 @@ class LockManager {
  public:
   static constexpr size_t kNumKeyShards = 64;
   static constexpr size_t kNumTxnShards = 64;
+  static constexpr size_t kStrongLockBuckets = 1024;
+  static constexpr size_t kFastPathSlots = 16;
 
   explicit LockManager(LockManagerConfig config = {})
       : state_(std::make_shared<State>(config)) {}
@@ -240,16 +264,48 @@ class LockManager {
     std::vector<WaitEntry> waiters;
   };
 
+  struct FastPathSlot {
+    std::string key;
+    uint32_t table_id = 0;
+    LockResourceKind kind = LockResourceKind::RELATION;
+    uint8_t mode_mask = 0;
+  };
+
+  struct HeldLockEntry {
+    uint8_t mode_mask = 0;
+    LockResourceKind kind = LockResourceKind::TUPLE;
+    bool has_strong_ref = false;
+    uint32_t table_id = 0;
+  };
+
+  struct TableRowLockInfo {
+    uint32_t count = 0;
+    uint32_t committed_stmt_count = 0;
+    uint32_t next_retry_at = 0;
+    uint8_t intent_mask = 0;
+    uint8_t escalated_mode_mask = 0;
+    bool retain_escalated_for_txn = false;
+  };
+
   struct LockUndoEntry {
     std::string key;
     uint8_t prev_mask = 0;  // 0 => newly acquired lock; non-zero => downgrade
+    bool skipped = false;   // Marked in-place when replaced by escalation
+    bool is_escalation_entry = false;  // Unwinds single-stmt escalated lock
+    uint32_t tuple_table_id = 0;       // Non-zero for TUPLE row-lock entries
+    uint32_t intent_table_id = 0;      // Table whose intent changed on acquire
+    uint8_t prev_intent_mask = 0;      // Prior `TableRowLockInfo::intent_mask`
   };
 
   struct TxnLockState {
     uint32_t session_pid = 0;
-    ankerl::unordered_dense::map<std::string, uint8_t, TransparentStringHash,
-                                 std::equal_to<>>
+    ankerl::unordered_dense::map<std::string, HeldLockEntry,
+                                 TransparentStringHash, std::equal_to<>>
         held_locks;
+    std::array<FastPathSlot, kFastPathSlots> fp_slots_{};
+    uint8_t fp_count_ = 0;
+    ankerl::unordered_dense::map<size_t, uint32_t> strong_bucket_counts;
+    ankerl::unordered_dense::map<uint32_t, TableRowLockInfo> row_locks_by_table;
     std::vector<LockUndoEntry> undo_log;
     size_t stmt_undo_mark = 0;
     std::vector<size_t> savepoint_undo_marks;
@@ -259,6 +315,30 @@ class LockManager {
     // `KeyShard::table` buckets.
     std::string waiting_key;
     RowLockMode waiting_mode = RowLockMode::ACCESS_SHARE;
+
+    [[nodiscard]] std::optional<size_t> FindFastPathSlotIndex(
+        std::string_view key) const noexcept {
+      for (size_t i = 0; i < fp_count_; ++i) {
+        if (fp_slots_[i].key == key) {
+          return i;
+        }
+      }
+      return std::nullopt;
+    }
+
+    void EraseFastPathSlot(size_t idx) noexcept {
+      if (idx + 1 < fp_count_) {
+        fp_slots_[idx] = std::move(fp_slots_[fp_count_ - 1]);
+      }
+      fp_slots_[fp_count_ - 1] = FastPathSlot{};
+      --fp_count_;
+    }
+
+    [[nodiscard]] bool IsEmpty() const noexcept {
+      return held_locks.empty() && fp_count_ == 0 &&
+             savepoint_undo_marks.empty() && undo_log.empty() &&
+             waiting_key.empty();
+    }
   };
 
   struct ContendedKeyRef {
@@ -285,9 +365,15 @@ class LockManager {
   // Strict 3-Level Lock Hierarchy (NEVER invert):
   //   `wfg_mu` (L0) -> `txn_shards[0..63].mu` (L1, asc) -> `key_shards[0..63].mu` (L2, asc)
   struct State {
-    explicit State(LockManagerConfig cfg = {}) : config(cfg) {}
+    explicit State(LockManagerConfig cfg = {}) : config(cfg) {
+      for (auto& c : strong_lock_counts_) {
+        c.store(0, std::memory_order_relaxed);
+      }
+    }
 
     LockManagerConfig config;
+
+    std::array<std::atomic<uint32_t>, kStrongLockBuckets> strong_lock_counts_{};
 
     std::atomic<uint64_t> stat_fast_path_acquires{0};
     std::atomic<uint64_t> stat_fast_path_transfers{0};
@@ -303,12 +389,92 @@ class LockManager {
     std::array<KeyShard, kNumKeyShards> key_shards;
   };
 
+  // RAII guard holding one in-flight strong-lock reference in
+  // `State::strong_lock_counts_[bucket]` across fast-path transfer and lock
+  // acquisition. Ownership transfers to `HeldLockEntry::has_strong_ref` via
+  // `Disarm()` on grant; any error/timeout/skip path decrements automatically.
+  class ScopedStrongBucketGuard {
+   public:
+    ScopedStrongBucketGuard(State& state, size_t bucket) noexcept
+        : state_(&state), bucket_(bucket), armed_(true) {
+      state_->strong_lock_counts_[bucket_].fetch_add(1,
+                                                     std::memory_order_seq_cst);
+    }
+
+    ~ScopedStrongBucketGuard() {
+      if (armed_ && state_ != nullptr) {
+        state_->strong_lock_counts_[bucket_].fetch_sub(
+            1, std::memory_order_seq_cst);
+      }
+    }
+
+    ScopedStrongBucketGuard(const ScopedStrongBucketGuard&) = delete;
+    ScopedStrongBucketGuard& operator=(const ScopedStrongBucketGuard&) = delete;
+
+    [[nodiscard]] bool IsArmed() const noexcept { return armed_; }
+    [[nodiscard]] size_t bucket() const noexcept { return bucket_; }
+    void Disarm() noexcept { armed_ = false; }
+
+   private:
+    State* state_ = nullptr;
+    size_t bucket_ = 0;
+    bool armed_ = false;
+  };
+
+  struct GrantContext {
+    ScopedStrongBucketGuard* strong_guard = nullptr;
+    bool record_undo = true;
+    uint32_t intent_table_id = 0;
+    uint8_t prev_intent_mask = 0;
+    bool* should_escalate_out = nullptr;
+    RowLockMode* escalate_target_out = nullptr;
+  };
+
   [[nodiscard]] static size_t KeyShardIndex(std::string_view key) noexcept {
     return static_cast<size_t>(HashBytes64(key)) & (kNumKeyShards - 1);
   }
 
   [[nodiscard]] static size_t TxnShardIndex(uint64_t txn_id) noexcept {
     return static_cast<size_t>((txn_id ^ (txn_id >> 6)) & (kNumTxnShards - 1));
+  }
+
+  [[nodiscard]] static size_t StrongLockBucketIndex(
+      std::string_view key) noexcept {
+    return static_cast<size_t>(HashBytes64(key)) & (kStrongLockBuckets - 1);
+  }
+
+  [[nodiscard]] static constexpr bool IsWeakFastPathMode(
+      RowLockMode mode) noexcept {
+    return mode == RowLockMode::ACCESS_SHARE ||
+           mode == RowLockMode::ROW_EXCLUSIVE;
+  }
+
+  [[nodiscard]] static constexpr bool IsStrongRelationMode(
+      RowLockMode mode) noexcept {
+    return mode == RowLockMode::SHARE_LOCK ||
+           mode == RowLockMode::SHARE_ROW_EXCLUSIVE ||
+           mode == RowLockMode::ACCESS_EXCLUSIVE;
+  }
+
+  [[nodiscard]] static constexpr uint8_t StrongRelationModeMask() noexcept {
+    return static_cast<uint8_t>(LockModeBit(RowLockMode::SHARE_LOCK) |
+                                LockModeBit(RowLockMode::SHARE_ROW_EXCLUSIVE) |
+                                LockModeBit(RowLockMode::ACCESS_EXCLUSIVE));
+  }
+
+  [[nodiscard]] static constexpr bool IsEscalatedTableMode(
+      RowLockMode mode) noexcept {
+    return mode == RowLockMode::SHARE_LOCK ||
+           mode == RowLockMode::ACCESS_EXCLUSIVE;
+  }
+
+  // Deterministic memory-footprint estimate for a single held `TUPLE` row lock
+  // based purely on `key_len` so increments and decrements cancel out to exact
+  // zero regardless of `std::string::capacity()` reallocations.
+  [[nodiscard]] static constexpr uint64_t EstimateRowLockBytes(
+      size_t key_len) noexcept {
+    constexpr uint64_t kFixedOverheadBytes = 128;
+    return kFixedOverheadBytes + 2u * static_cast<uint64_t>(key_len);
   }
 
   [[nodiscard]] static bool CanGrantLocked(const LockBucket& bucket,
@@ -326,14 +492,60 @@ class LockManager {
                                            uint64_t start_waiter,
                                            const TxnIdSet& direct_blockers);
 
+  // Moves one fast-path slot belonging to `txn` into `txn.held_locks` and
+  // `key_shard.table` (caller holds `TxnShard::mu` L1 and `KeyShard::mu` L2).
+  static void TransferSingleFastPathSlotLocked(State& state, TxnLockState& txn,
+                                               uint64_t txn_id, size_t fp_idx,
+                                               KeyShard& key_shard);
+
+  // Sweeps `txn_shards[0..63]` in strictly ascending L1 order, transferring
+  // every fast-path slot matching `key` into `key_shards[KeyShardIndex(key)]`
+  // (caller holds NO internal mutexes).
+  static void TransferFastPathLocksForKey(State& state, std::string_view key);
+
+  // Decrements `txn.strong_bucket_counts[bucket]` and appends `bucket` to
+  // `*strong_decrements` so `strong_lock_counts_[bucket]` is decremented
+  // strictly AFTER releasing `KeyShard::mu` and `TxnShard::mu`.
+  static void RecordStrongBucketDecrementLocked(
+      TxnLockState& txn, size_t bucket,
+      std::vector<size_t>* strong_decrements);
+
+  static void ApplyStrongBucketDecrements(
+      State& state, const std::vector<size_t>& strong_decrements) noexcept;
+
+  // Restores `EncodeTableDataLockKey(table_id)` back to
+  // `prev_intent_mask | info.escalated_mode_mask` while caller holds
+  // `TxnShard::mu` (L1). Acquires `KeyShard::mu` (L2) only if the intent key
+  // was already materialized in `held_locks`.
+  static void RestoreTableDataIntentLocked(
+      State& state, TxnLockState& txn, uint64_t txn_id, uint32_t table_id,
+      uint8_t prev_intent_mask, std::vector<ContendedKeyRef>* contended_keys,
+      std::vector<size_t>* strong_decrements);
+
   // Grants `mode` into `bucket` and `txn_state` (caller holds `TxnShard::mu`
   // and `KeyShard::mu`). Returns `true` iff an existing holder expanded its
   // held `mode_mask` while `bucket.waiters` was non-empty (requiring a WFG
   // refresh and shard CV wakeup so queued waiters observe any new conflict).
   [[nodiscard]] static bool GrantLockLocked(
-      TxnShard& txn_shard, LockBucket& bucket, uint64_t txn_id,
+      State& state, TxnShard& txn_shard, LockBucket& bucket, uint64_t txn_id,
       uint32_t session_pid, uint32_t table_id, LockResourceKind kind,
-      std::string_view logical_key, RowLockMode mode);
+      std::string_view logical_key, RowLockMode mode, const GrantContext& ctx);
+
+  // Core lock acquisition path supporting fast-path weak `RELATION` locks,
+  // strong `RELATION` lazy transfers, and full L0 -> L1 -> L2 blocking waits.
+  [[nodiscard]] Result<LockAcquireOutcome> AcquireInternal(
+      uint64_t txn_id, uint32_t session_pid, uint32_t table_id,
+      std::string_view logical_key, RowLockMode mode,
+      LockWaitPolicy wait_policy, SessionActivity* activity,
+      uint64_t lock_timeout_ms, LockResourceKind kind, bool record_undo,
+      uint32_t intent_table_id, uint8_t prev_intent_mask,
+      bool* should_escalate_out, RowLockMode* escalate_target_out);
+
+  // Attempts a non-blocking row-to-table data-lock escalation for
+  // `(txn_id, table_id)` strictly obeying multi-pass `L1(asc) -> L2(asc)`
+  // ordering (caller holds NO internal mutexes).
+  void TryEscalateTableDataLock(uint64_t txn_id, uint32_t session_pid,
+                                uint32_t table_id, RowLockMode target_mode);
 
   // Refreshes `state.wait_for[w.txn_id]` for every waiter currently queued on
   // `bucket` (caller holds `wfg_mu` and `KeyShard::mu`).
@@ -347,16 +559,18 @@ class LockManager {
       std::vector<ContendedKeyRef> contended_keys) const;
 
   // Undoes a single `LockUndoEntry` while caller holds `TxnShard::mu` (acquires
-  // and releases the entry's `KeyShard::mu` internally). Appends to
-  // `*contended_keys` iff the bucket has waiting transactions that may be
-  // unblocked or whose WFG blockers changed.
+  // and releases the entry's `KeyShard::mu` internally when not on the fast
+  // path). Appends to `*contended_keys` iff the bucket has waiting transactions
+  // that may be unblocked or whose WFG blockers changed.
   static void UndoEntryLocked(State& state, TxnLockState& txn, uint64_t txn_id,
                               const LockUndoEntry& entry,
-                              std::vector<ContendedKeyRef>* contended_keys);
+                              std::vector<ContendedKeyRef>* contended_keys,
+                              std::vector<size_t>* strong_decrements);
 
   static void RollbackToUndoMarkLocked(
       State& state, TxnShard& txn_shard, uint64_t txn_id, size_t mark,
-      std::vector<ContendedKeyRef>* contended_keys);
+      std::vector<ContendedKeyRef>* contended_keys,
+      std::vector<size_t>* strong_decrements);
 
   std::shared_ptr<State> state_;
 };

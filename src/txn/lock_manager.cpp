@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include "common/blocking_wait_scope.hpp"
@@ -344,11 +345,179 @@ bool LockManager::HasCycleLocked(const State& state, uint64_t start_waiter,
   return false;
 }
 
-bool LockManager::GrantLockLocked(TxnShard& txn_shard, LockBucket& bucket,
-                                  uint64_t txn_id, uint32_t session_pid,
-                                  uint32_t table_id, LockResourceKind kind,
+void LockManager::TransferSingleFastPathSlotLocked(State& state,
+                                                   TxnLockState& txn,
+                                                   uint64_t txn_id,
+                                                   size_t fp_idx,
+                                                   KeyShard& key_shard) {
+  FastPathSlot slot = std::move(txn.fp_slots_[fp_idx]);
+  txn.EraseFastPathSlot(fp_idx);
+
+  auto [bucket_it, inserted] = key_shard.table.try_emplace(
+      slot.key, LockBucket{slot.table_id, slot.kind, {}, {}});
+  (void)inserted;
+  if (bucket_it->second.table_id == 0 && slot.table_id != 0) {
+    bucket_it->second.table_id = slot.table_id;
+  }
+
+  auto& holder = bucket_it->second.holders[txn_id];
+  holder.mode_mask = static_cast<uint8_t>(holder.mode_mask | slot.mode_mask);
+  if (holder.session_pid == 0 && txn.session_pid != 0) {
+    holder.session_pid = txn.session_pid;
+  }
+
+  auto& held = txn.held_locks[slot.key];
+  held.mode_mask = static_cast<uint8_t>(held.mode_mask | slot.mode_mask);
+  held.kind = slot.kind;
+  if (held.table_id == 0 && slot.table_id != 0) {
+    held.table_id = slot.table_id;
+  }
+
+  state.stat_fast_path_transfers.fetch_add(1, std::memory_order_relaxed);
+}
+
+void LockManager::TransferFastPathLocksForKey(State& state,
+                                              std::string_view key) {
+  const size_t ks_idx = KeyShardIndex(key);
+  KeyShard& key_shard = state.key_shards[ks_idx];
+
+  // Sweep `txn_shards[0..63]` strictly in ascending L1 order -> `key_shards[ks]`
+  // (L2), obeying the strict 3-level DAG (`L0 -> L1 asc -> L2 asc`). Acquires
+  // `key_shard.mu` ONLY for txn shards that actually hold a matching fast-path
+  // slot so idle/unrelated shards pay zero L2 contention.
+  for (size_t ts_idx = 0; ts_idx < kNumTxnShards; ++ts_idx) {
+    TxnShard& txn_shard = state.txn_shards[ts_idx];
+    std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
+
+    bool shard_has_match = false;
+    for (const auto& [tid, txn_state] : txn_shard.txns) {
+      (void)tid;
+      if (txn_state.FindFastPathSlotIndex(key).has_value()) {
+        shard_has_match = true;
+        break;
+      }
+    }
+    if (!shard_has_match) {
+      continue;
+    }
+
+    std::lock_guard<std::mutex> key_lock(key_shard.mu);
+    for (auto& [tid, txn_state] : txn_shard.txns) {
+      if (auto fp_idx = txn_state.FindFastPathSlotIndex(key);
+          fp_idx.has_value()) {
+        TransferSingleFastPathSlotLocked(state, txn_state, tid, *fp_idx,
+                                         key_shard);
+      }
+    }
+  }
+}
+
+void LockManager::RecordStrongBucketDecrementLocked(
+    TxnLockState& txn, size_t bucket, std::vector<size_t>* strong_decrements) {
+  if (const auto it = txn.strong_bucket_counts.find(bucket);
+      it != txn.strong_bucket_counts.end()) {
+    if (it->second > 1) {
+      --it->second;
+    } else {
+      txn.strong_bucket_counts.erase(it);
+    }
+  }
+  strong_decrements->push_back(bucket);
+}
+
+void LockManager::ApplyStrongBucketDecrements(
+    State& state, const std::vector<size_t>& strong_decrements) noexcept {
+  for (size_t bucket : strong_decrements) {
+    state.strong_lock_counts_[bucket].fetch_sub(1, std::memory_order_seq_cst);
+  }
+}
+
+void LockManager::RestoreTableDataIntentLocked(
+    State& state, TxnLockState& txn, uint64_t txn_id, uint32_t table_id,
+    uint8_t prev_intent_mask, std::vector<ContendedKeyRef>* contended_keys,
+    std::vector<size_t>* strong_decrements) {
+  const auto info_it = txn.row_locks_by_table.find(table_id);
+  uint8_t escalated_mask = 0;
+  if (info_it != txn.row_locks_by_table.end()) {
+    info_it->second.intent_mask = prev_intent_mask;
+    escalated_mask = info_it->second.escalated_mode_mask;
+  }
+
+  const uint8_t target_mask =
+      static_cast<uint8_t>(prev_intent_mask | escalated_mask);
+  const std::string table_data_key = EncodeTableDataLockKey(table_id);
+
+  // Fast path: intent still resides in `txn.fp_slots_` (zero `KeyShard` lock).
+  if (auto fp_idx = txn.FindFastPathSlotIndex(table_data_key);
+      fp_idx.has_value()) {
+    if (target_mask == 0) {
+      txn.EraseFastPathSlot(*fp_idx);
+    } else {
+      txn.fp_slots_[*fp_idx].mode_mask = target_mask;
+    }
+  } else if (const auto held_it = txn.held_locks.find(table_data_key);
+             held_it != txn.held_locks.end()) {
+    // Slow path: intent was materialized in `KeyShard` (e.g., concurrent
+    // escalation transfer or prior escalation on this table).
+    const size_t shard_idx = KeyShardIndex(table_data_key);
+    KeyShard& key_shard = state.key_shards[shard_idx];
+    const uint8_t old_mask = held_it->second.mode_mask;
+
+    if (target_mask == 0) {
+      if (held_it->second.has_strong_ref) {
+        RecordStrongBucketDecrementLocked(
+            txn, StrongLockBucketIndex(table_data_key), strong_decrements);
+      }
+      txn.held_locks.erase(held_it);
+
+      std::lock_guard<std::mutex> key_lock(key_shard.mu);
+      if (const auto bucket_it = key_shard.table.find(table_data_key);
+          bucket_it != key_shard.table.end()) {
+        bucket_it->second.holders.erase(txn_id);
+        if (!bucket_it->second.waiters.empty()) {
+          contended_keys->push_back(ContendedKeyRef{table_data_key, shard_idx});
+        } else if (bucket_it->second.holders.empty()) {
+          key_shard.table.erase(bucket_it);
+        }
+      }
+    } else {
+      held_it->second.mode_mask = target_mask;
+      if (held_it->second.has_strong_ref &&
+          (target_mask & StrongRelationModeMask()) == 0) {
+        held_it->second.has_strong_ref = false;
+        RecordStrongBucketDecrementLocked(
+            txn, StrongLockBucketIndex(table_data_key), strong_decrements);
+      }
+
+      std::lock_guard<std::mutex> key_lock(key_shard.mu);
+      if (const auto bucket_it = key_shard.table.find(table_data_key);
+          bucket_it != key_shard.table.end()) {
+        if (const auto h_it = bucket_it->second.holders.find(txn_id);
+            h_it != bucket_it->second.holders.end()) {
+          h_it->second.mode_mask = target_mask;
+        }
+        if ((old_mask & static_cast<uint8_t>(~target_mask)) != 0 &&
+            !bucket_it->second.waiters.empty()) {
+          contended_keys->push_back(ContendedKeyRef{table_data_key, shard_idx});
+        }
+      }
+    }
+  }
+
+  if (info_it != txn.row_locks_by_table.end() && info_it->second.count == 0 &&
+      info_it->second.intent_mask == 0 &&
+      info_it->second.escalated_mode_mask == 0 &&
+      !info_it->second.retain_escalated_for_txn) {
+    txn.row_locks_by_table.erase(info_it);
+  }
+}
+
+bool LockManager::GrantLockLocked(State& state, TxnShard& txn_shard,
+                                  LockBucket& bucket, uint64_t txn_id,
+                                  uint32_t session_pid, uint32_t table_id,
+                                  LockResourceKind kind,
                                   std::string_view logical_key,
-                                  RowLockMode mode) {
+                                  RowLockMode mode, const GrantContext& ctx) {
   if (bucket.holders.empty() && bucket.waiters.empty()) {
     bucket.kind = kind;
     bucket.table_id = table_id;
@@ -395,15 +564,71 @@ bool LockManager::GrantLockLocked(TxnShard& txn_shard, LockBucket& bucket,
     txn_state.session_pid = session_pid;
   }
 
-  const auto held_it = txn_state.held_locks.find(logical_key);
-  if (held_it != txn_state.held_locks.end()) {
-    held_it->second = new_mask;
+  auto held_it = txn_state.held_locks.find(logical_key);
+  const bool newly_held_key = (held_it == txn_state.held_locks.end());
+  if (!newly_held_key) {
+    held_it->second.mode_mask = new_mask;
+    if (held_it->second.table_id == 0 && table_id != 0) {
+      held_it->second.table_id = table_id;
+    }
   } else {
-    txn_state.held_locks.emplace(std::string(logical_key), new_mask);
+    auto [ins_it, inserted] = txn_state.held_locks.emplace(
+        std::string(logical_key),
+        HeldLockEntry{new_mask, kind, /*has_strong_ref=*/false, table_id});
+    (void)inserted;
+    held_it = ins_it;
   }
 
-  txn_state.undo_log.push_back(
-      LockUndoEntry{std::string(logical_key), prev_mask});
+  // Transfer ownership of the in-flight strong-lock bucket reference into
+  // `HeldLockEntry` iff this transaction did not already hold a strong lock
+  // reference on `logical_key`.
+  if (ctx.strong_guard != nullptr && ctx.strong_guard->IsArmed() &&
+      !held_it->second.has_strong_ref) {
+    held_it->second.has_strong_ref = true;
+    txn_state.strong_bucket_counts[ctx.strong_guard->bucket()] += 1;
+    ctx.strong_guard->Disarm();
+  }
+
+  // Account live row-lock count, memory footprint, and per-table escalation
+  // counters strictly when a brand-new `TUPLE` key enters `held_locks` (never
+  // double-counted on re-entrant `SHARE -> EXCLUSIVE` upgrades).
+  if (newly_held_key && kind == LockResourceKind::TUPLE) {
+    state.stat_row_lock_count.fetch_add(1, std::memory_order_relaxed);
+    state.stat_row_lock_memory_bytes.fetch_add(
+        EstimateRowLockBytes(logical_key.size()), std::memory_order_relaxed);
+
+    if (table_id != 0) {
+      TableRowLockInfo& info = txn_state.row_locks_by_table[table_id];
+      info.count += 1;
+      const size_t threshold = state.config.row_lock_escalation_threshold;
+      if (threshold > 0) {
+        if (info.next_retry_at == 0) {
+          info.next_retry_at = static_cast<uint32_t>(std::min<size_t>(
+              threshold, std::numeric_limits<uint32_t>::max()));
+        }
+        if (info.count >= info.next_retry_at &&
+            ctx.should_escalate_out != nullptr &&
+            ctx.escalate_target_out != nullptr) {
+          *ctx.should_escalate_out = true;
+          *ctx.escalate_target_out =
+              ((info.intent_mask & LockModeBit(RowLockMode::ROW_EXCLUSIVE)) !=
+               0)
+                  ? RowLockMode::ACCESS_EXCLUSIVE
+                  : RowLockMode::SHARE_LOCK;
+        }
+      }
+    }
+  }
+
+  if (ctx.record_undo) {
+    LockUndoEntry undo;
+    undo.key.assign(logical_key);
+    undo.prev_mask = prev_mask;
+    undo.tuple_table_id = (kind == LockResourceKind::TUPLE) ? table_id : 0;
+    undo.intent_table_id = ctx.intent_table_id;
+    undo.prev_intent_mask = ctx.prev_intent_mask;
+    txn_state.undo_log.push_back(std::move(undo));
+  }
 
   // Return `true` iff an existing holder expanded its mode bitmask while other
   // transactions are queued on this bucket (e.g. `ACCESS_SHARE -> ROW_EXCLUSIVE`
@@ -468,48 +693,368 @@ void LockManager::RefreshWfgAndNotifyContended(
 
 void LockManager::UndoEntryLocked(
     State& state, TxnLockState& txn, uint64_t txn_id,
-    const LockUndoEntry& entry, std::vector<ContendedKeyRef>* contended_keys) {
-  const size_t shard_idx = KeyShardIndex(entry.key);
-  KeyShard& key_shard = state.key_shards[shard_idx];
+    const LockUndoEntry& entry, std::vector<ContendedKeyRef>* contended_keys,
+    std::vector<size_t>* strong_decrements) {
+  // Tuple undo entries superseded by a row-to-table escalation are marked
+  // `skipped = true` in-place so all raw undo marks remain exact.
+  if (entry.skipped) {
+    return;
+  }
 
-  if (entry.prev_mask != 0) {
-    // Downgrade an upgraded lock back to `entry.prev_mask` (e.g.,
-    // `ACCESS_EXCLUSIVE -> ACCESS_SHARE` or `SHARE_ROW_EXCLUSIVE ->
-    // ROW_EXCLUSIVE`), notifying queued waiters iff at least one mode bit was
-    // actually dropped.
-    const auto held_it = txn.held_locks.find(entry.key);
-    const uint8_t old_mask =
-        (held_it != txn.held_locks.end()) ? held_it->second : 0;
-    txn.held_locks[entry.key] = entry.prev_mask;
+  // Single-statement escalation undo entry: release the escalated table data
+  // lock ONLY when no committed statements or savepoints depend on it.
+  if (entry.is_escalation_entry) {
+    const auto info_it = txn.row_locks_by_table.find(entry.intent_table_id);
+    if (info_it == txn.row_locks_by_table.end() ||
+        info_it->second.retain_escalated_for_txn) {
+      return;
+    }
 
-    std::lock_guard<std::mutex> key_lock(key_shard.mu);
-    if (const auto bucket_it = key_shard.table.find(entry.key);
-        bucket_it != key_shard.table.end()) {
-      if (const auto h_it = bucket_it->second.holders.find(txn_id);
-          h_it != bucket_it->second.holders.end()) {
-        h_it->second.mode_mask = entry.prev_mask;
+    const size_t shard_idx = KeyShardIndex(entry.key);
+    KeyShard& key_shard = state.key_shards[shard_idx];
+    if (const auto held_it = txn.held_locks.find(entry.key);
+        held_it != txn.held_locks.end()) {
+      if (held_it->second.has_strong_ref) {
+        RecordStrongBucketDecrementLocked(
+            txn, StrongLockBucketIndex(entry.key), strong_decrements);
       }
-      if ((old_mask & static_cast<uint8_t>(~entry.prev_mask)) != 0 &&
-          !bucket_it->second.waiters.empty()) {
-        contended_keys->push_back(ContendedKeyRef{entry.key, shard_idx});
+      txn.held_locks.erase(held_it);
+    }
+
+    {
+      std::lock_guard<std::mutex> key_lock(key_shard.mu);
+      if (const auto bucket_it = key_shard.table.find(entry.key);
+          bucket_it != key_shard.table.end()) {
+        bucket_it->second.holders.erase(txn_id);
+        if (!bucket_it->second.waiters.empty()) {
+          contended_keys->push_back(ContendedKeyRef{entry.key, shard_idx});
+        } else if (bucket_it->second.holders.empty()) {
+          key_shard.table.erase(bucket_it);
+        }
       }
+    }
+
+    info_it->second.escalated_mode_mask = 0;
+    info_it->second.intent_mask = 0;
+    info_it->second.next_retry_at = 0;
+    if (info_it->second.count == 0) {
+      txn.row_locks_by_table.erase(info_it);
     }
     return;
   }
 
-  // Newly acquired lock: release completely and prune empty bucket.
-  txn.held_locks.erase(entry.key);
+  // Fast-path weak lock unwind: still lives in `txn.fp_slots_` (never
+  // transferred to `KeyShard`), so unwind directly under `TxnShard::mu` with
+  // ZERO `KeyShard::mu` locks!
+  if (auto fp_idx = txn.FindFastPathSlotIndex(entry.key); fp_idx.has_value()) {
+    if (entry.prev_mask != 0) {
+      txn.fp_slots_[*fp_idx].mode_mask = entry.prev_mask;
+    } else {
+      txn.EraseFastPathSlot(*fp_idx);
+    }
+  } else {
+    const size_t shard_idx = KeyShardIndex(entry.key);
+    KeyShard& key_shard = state.key_shards[shard_idx];
 
-  std::lock_guard<std::mutex> key_lock(key_shard.mu);
-  if (const auto bucket_it = key_shard.table.find(entry.key);
-      bucket_it != key_shard.table.end()) {
-    bucket_it->second.holders.erase(txn_id);
-    if (!bucket_it->second.waiters.empty()) {
-      contended_keys->push_back(ContendedKeyRef{entry.key, shard_idx});
-    } else if (bucket_it->second.holders.empty()) {
-      key_shard.table.erase(bucket_it);
+    if (entry.prev_mask != 0) {
+      // Downgrade an upgraded lock back to `entry.prev_mask` (e.g.,
+      // `ACCESS_EXCLUSIVE -> ACCESS_SHARE` or `SHARE_ROW_EXCLUSIVE ->
+      // ROW_EXCLUSIVE`), notifying queued waiters iff at least one mode bit was
+      // actually dropped.
+      uint8_t old_mask = 0;
+      if (const auto held_it = txn.held_locks.find(entry.key);
+          held_it != txn.held_locks.end()) {
+        old_mask = held_it->second.mode_mask;
+        held_it->second.mode_mask = entry.prev_mask;
+        if (held_it->second.has_strong_ref &&
+            (entry.prev_mask & StrongRelationModeMask()) == 0) {
+          held_it->second.has_strong_ref = false;
+          RecordStrongBucketDecrementLocked(
+              txn, StrongLockBucketIndex(entry.key), strong_decrements);
+        }
+      }
+
+      std::lock_guard<std::mutex> key_lock(key_shard.mu);
+      if (const auto bucket_it = key_shard.table.find(entry.key);
+          bucket_it != key_shard.table.end()) {
+        if (const auto h_it = bucket_it->second.holders.find(txn_id);
+            h_it != bucket_it->second.holders.end()) {
+          h_it->second.mode_mask = entry.prev_mask;
+        }
+        if ((old_mask & static_cast<uint8_t>(~entry.prev_mask)) != 0 &&
+            !bucket_it->second.waiters.empty()) {
+          contended_keys->push_back(ContendedKeyRef{entry.key, shard_idx});
+        }
+      }
+    } else {
+      // Newly acquired lock: release completely, update row-lock accounting and
+      // strong bucket refcounts, and prune empty bucket.
+      if (const auto held_it = txn.held_locks.find(entry.key);
+          held_it != txn.held_locks.end()) {
+        if (held_it->second.kind == LockResourceKind::TUPLE) {
+          state.stat_row_lock_count.fetch_sub(1, std::memory_order_relaxed);
+          state.stat_row_lock_memory_bytes.fetch_sub(
+              EstimateRowLockBytes(entry.key.size()),
+              std::memory_order_relaxed);
+          if (held_it->second.table_id != 0) {
+            if (const auto info_it =
+                    txn.row_locks_by_table.find(held_it->second.table_id);
+                info_it != txn.row_locks_by_table.end()) {
+              if (info_it->second.count > 0) {
+                --info_it->second.count;
+              }
+              if (info_it->second.committed_stmt_count >
+                  info_it->second.count) {
+                info_it->second.committed_stmt_count = info_it->second.count;
+              }
+            }
+          }
+        }
+        if (held_it->second.has_strong_ref) {
+          RecordStrongBucketDecrementLocked(
+              txn, StrongLockBucketIndex(entry.key), strong_decrements);
+        }
+        txn.held_locks.erase(held_it);
+      }
+
+      std::lock_guard<std::mutex> key_lock(key_shard.mu);
+      if (const auto bucket_it = key_shard.table.find(entry.key);
+          bucket_it != key_shard.table.end()) {
+        bucket_it->second.holders.erase(txn_id);
+        if (!bucket_it->second.waiters.empty()) {
+          contended_keys->push_back(ContendedKeyRef{entry.key, shard_idx});
+        } else if (bucket_it->second.holders.empty()) {
+          key_shard.table.erase(bucket_it);
+        }
+      }
     }
   }
+
+  // Unwind any table data-lock intent acquired or upgraded alongside this tuple
+  // lock (restoring `prev_intent_mask` cleanly without separate undo entries).
+  if (entry.intent_table_id != 0) {
+    RestoreTableDataIntentLocked(state, txn, txn_id, entry.intent_table_id,
+                                 entry.prev_intent_mask, contended_keys,
+                                 strong_decrements);
+  }
+}
+
+void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
+                                           uint32_t session_pid,
+                                           uint32_t table_id,
+                                           RowLockMode target_mode) {
+  const size_t threshold = state_->config.row_lock_escalation_threshold;
+  if (threshold == 0 || table_id == 0) {
+    return;
+  }
+
+  const std::string table_data_key = EncodeTableDataLockKey(table_id);
+  const size_t strong_bucket = StrongLockBucketIndex(table_data_key);
+  const size_t ts_idx = TxnShardIndex(txn_id);
+  const size_t tbl_ks_idx = KeyShardIndex(table_data_key);
+
+  // Pass (a): Block any new weak fast-path intent lockers on `strong_bucket`
+  // before transferring existing fast-path intents into `key_shards[tbl_ks]`.
+  ScopedStrongBucketGuard strong_guard(*state_, strong_bucket);
+
+  // Pass (b): Sweep `txn_shards[0..63]` in strictly ascending L1 order ->
+  // `key_shards[tbl_ks]` (L2), then release all locks.
+  TransferFastPathLocksForKey(*state_, table_data_key);
+
+  struct FreedTupleKey {
+    std::string key;
+    size_t shard_idx = 0;
+  };
+  std::vector<FreedTupleKey> freed_keys;
+  std::vector<ContendedKeyRef> contended_keys;
+
+  // Pass (c): Lock `txn_shards[ts]` (L1) -> `key_shards[tbl_ks]` (L2) to check
+  // non-blocking availability of `target_mode` and atomically swap held tuple
+  // locks for the escalated table data lock.
+  {
+    TxnShard& txn_shard = state_->txn_shards[ts_idx];
+    KeyShard& tbl_key_shard = state_->key_shards[tbl_ks_idx];
+
+    std::unique_lock<std::mutex> txn_lock(txn_shard.mu);
+    const auto txn_it = txn_shard.txns.find(txn_id);
+    if (txn_it == txn_shard.txns.end()) {
+      return;
+    }
+
+    TxnLockState& txn = txn_it->second;
+    const auto info_it = txn.row_locks_by_table.find(table_id);
+    if (info_it == txn.row_locks_by_table.end()) {
+      return;
+    }
+
+    TableRowLockInfo& info = info_it->second;
+    if (info.count < info.next_retry_at) {
+      return;
+    }
+
+    // Re-evaluate `target_mode` from the live intent mask in case a write lock
+    // upgraded `intent_mask` after escalation was triggered.
+    target_mode =
+        ((info.intent_mask & LockModeBit(RowLockMode::ROW_EXCLUSIVE)) != 0)
+            ? RowLockMode::ACCESS_EXCLUSIVE
+            : RowLockMode::SHARE_LOCK;
+    if ((info.escalated_mode_mask & LockDominatedByMask(target_mode)) != 0) {
+      return;
+    }
+
+    std::unique_lock<std::mutex> tbl_key_lock(tbl_key_shard.mu);
+
+    // Defensive: ensure this transaction's own intent is materialized in L2.
+    if (auto fp_idx = txn.FindFastPathSlotIndex(table_data_key);
+        fp_idx.has_value()) {
+      TransferSingleFastPathSlotLocked(*state_, txn, txn_id, *fp_idx,
+                                       tbl_key_shard);
+    }
+
+    auto [bucket_it, inserted] = tbl_key_shard.table.try_emplace(
+        table_data_key,
+        LockBucket{table_id, LockResourceKind::RELATION, {}, {}});
+    (void)inserted;
+    LockBucket& bucket = bucket_it->second;
+
+    if (!CanGrantLocked(bucket, txn_id, target_mode)) {
+      // Contended by another transaction's intent or escalated lock: skip
+      // cleanly with ZERO waiting / ZERO deadlock risk and back off by another
+      // full `threshold` interval.
+      tbl_key_lock.unlock();
+      const uint32_t stride = static_cast<uint32_t>(
+          std::min<size_t>(threshold, std::numeric_limits<uint32_t>::max() -
+                                          static_cast<size_t>(info.count)));
+      info.next_retry_at = info.count + stride;
+      txn_lock.unlock();
+
+      state_->stat_row_lock_escalation_skips.fetch_add(
+          1, std::memory_order_relaxed);
+      return;
+    }
+
+    // Uncontended: grant `target_mode` on `table_data_key`.
+    const uint8_t target_bit = LockModeBit(target_mode);
+    bucket.table_id = table_id;
+    bucket.kind = LockResourceKind::RELATION;
+
+    auto& holder = bucket.holders[txn_id];
+    const uint8_t prev_tbl_mask = holder.mode_mask;
+    holder.mode_mask = static_cast<uint8_t>(holder.mode_mask | target_bit);
+    if (session_pid != 0) {
+      holder.session_pid = session_pid;
+    } else if (holder.session_pid == 0 && txn.session_pid != 0) {
+      holder.session_pid = txn.session_pid;
+    }
+
+    auto& held = txn.held_locks[table_data_key];
+    held.mode_mask = holder.mode_mask;
+    held.table_id = table_id;
+    held.kind = LockResourceKind::RELATION;
+    if (!held.has_strong_ref) {
+      held.has_strong_ref = true;
+      txn.strong_bucket_counts[strong_bucket] += 1;
+      strong_guard.Disarm();
+    }
+
+    if (prev_tbl_mask != 0 && holder.mode_mask != prev_tbl_mask &&
+        !bucket.waiters.empty()) {
+      contended_keys.push_back(ContendedKeyRef{table_data_key, tbl_ks_idx});
+    }
+
+    info.escalated_mode_mask =
+        static_cast<uint8_t>(info.escalated_mode_mask | target_bit);
+    info.retain_escalated_for_txn = info.retain_escalated_for_txn ||
+                                    (info.committed_stmt_count > 0) ||
+                                    !txn.savepoint_undo_marks.empty();
+
+    // Non-destructive undo: mark all superseded tuple undo entries for
+    // `table_id` as `skipped = true` in-place so raw offsets in
+    // `stmt_undo_mark`, `savepoint_undo_marks`, and `CaptureUndoMark()` never
+    // shift.
+    for (LockUndoEntry& ue : txn.undo_log) {
+      if (!ue.skipped && !ue.is_escalation_entry &&
+          ue.tuple_table_id == table_id) {
+        ue.skipped = true;
+      }
+    }
+
+    // When escalation occurred strictly inside a single uncommitted statement
+    // with zero prior committed/savepointed locks on `table_id`, record an
+    // escalation undo entry so `RollbackStatement()` can release it cleanly.
+    if (!info.retain_escalated_for_txn) {
+      LockUndoEntry esc_undo;
+      esc_undo.key = table_data_key;
+      esc_undo.prev_mask = 0;
+      esc_undo.is_escalation_entry = true;
+      esc_undo.intent_table_id = table_id;
+      esc_undo.prev_intent_mask = 0;
+      txn.undo_log.push_back(std::move(esc_undo));
+    }
+
+    // Collect every held `TUPLE` lock belonging to `table_id` and remove them
+    // from `txn.held_locks` before releasing L2 & L1.
+    freed_keys.reserve(info.count);
+    uint64_t freed_count = 0;
+    uint64_t freed_bytes = 0;
+    for (const auto& [k, entry] : txn.held_locks) {
+      if (entry.kind == LockResourceKind::TUPLE && entry.table_id == table_id) {
+        freed_bytes += EstimateRowLockBytes(k.size());
+        ++freed_count;
+        freed_keys.push_back(FreedTupleKey{k, KeyShardIndex(k)});
+      }
+    }
+    for (const FreedTupleKey& fk : freed_keys) {
+      txn.held_locks.erase(fk.key);
+    }
+
+    info.count = 0;
+    info.committed_stmt_count = 0;
+    info.next_retry_at = static_cast<uint32_t>(
+        std::min<size_t>(threshold, std::numeric_limits<uint32_t>::max()));
+
+    if (freed_count > 0) {
+      state_->stat_row_lock_count.fetch_sub(freed_count,
+                                            std::memory_order_relaxed);
+      state_->stat_row_lock_memory_bytes.fetch_sub(freed_bytes,
+                                                   std::memory_order_relaxed);
+    }
+  }
+
+  // Pass (d): Sweep freed tuple keys grouped by strictly ascending L2 shard
+  // index (zero L1 lock held!). Incoming conflicting transactions are already
+  // serialized behind our granted `target_mode` on `table_data_key`.
+  std::sort(freed_keys.begin(), freed_keys.end(),
+            [](const FreedTupleKey& a, const FreedTupleKey& b) {
+              if (a.shard_idx != b.shard_idx) {
+                return a.shard_idx < b.shard_idx;
+              }
+              return a.key < b.key;
+            });
+
+  size_t i = 0;
+  while (i < freed_keys.size()) {
+    const size_t shard_idx = freed_keys[i].shard_idx;
+    KeyShard& key_shard = state_->key_shards[shard_idx];
+    std::lock_guard<std::mutex> key_lock(key_shard.mu);
+
+    while (i < freed_keys.size() && freed_keys[i].shard_idx == shard_idx) {
+      if (const auto bucket_it = key_shard.table.find(freed_keys[i].key);
+          bucket_it != key_shard.table.end()) {
+        bucket_it->second.holders.erase(txn_id);
+        if (!bucket_it->second.waiters.empty()) {
+          contended_keys.push_back(
+              ContendedKeyRef{freed_keys[i].key, shard_idx});
+        } else if (bucket_it->second.holders.empty()) {
+          key_shard.table.erase(bucket_it);
+        }
+      }
+      ++i;
+    }
+  }
+
+  RefreshWfgAndNotifyContended(std::move(contended_keys));
+  state_->stat_row_lock_escalations.fetch_add(1, std::memory_order_relaxed);
 }
 
 Result<LockAcquireOutcome> LockManager::Acquire(
@@ -517,10 +1062,288 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     std::string_view logical_key, RowLockMode mode, LockWaitPolicy wait_policy,
     SessionActivity* activity, uint64_t lock_timeout_ms,
     LockResourceKind kind) {
+  const size_t threshold = state_->config.row_lock_escalation_threshold;
+
+  // Non-TUPLE locks (MDL / OBJECT / RELATION) or TUPLE locks without escalation
+  // enabled proceed straight through `AcquireInternal()`.
+  if (kind != LockResourceKind::TUPLE || table_id == 0 || threshold == 0) {
+    return AcquireInternal(txn_id, session_pid, table_id, logical_key, mode,
+                           wait_policy, activity, lock_timeout_ms, kind,
+                           /*record_undo=*/true, /*intent_table_id=*/0,
+                           /*prev_intent_mask=*/0,
+                           /*should_escalate_out=*/nullptr,
+                           /*escalate_target_out=*/nullptr);
+  }
+
+  // ---------------------------------------------------------------------------
+  // TUPLE Acquire Flow with Unified Table Data-Lock Intent & Escalation
+  // ---------------------------------------------------------------------------
+  const size_t txn_shard_idx = TxnShardIndex(txn_id);
+  TxnShard& txn_shard = state_->txn_shards[txn_shard_idx];
+  const RowLockMode intent_mode = (mode == RowLockMode::ACCESS_SHARE)
+                                      ? RowLockMode::ACCESS_SHARE
+                                      : RowLockMode::ROW_EXCLUSIVE;
+  const uint8_t intent_bit = LockModeBit(intent_mode);
+
+  bool intent_acquired_here = false;
+  bool need_slow_intent = false;
+  uint8_t prev_intent_mask = 0;
+  std::string table_data_key;
+
+  // Step 1 & Step 2A: Under `TxnShard::mu` (L1), check O(1) escalated-lock
+  // fast path and, if needed, record the matching table data-lock intent in
+  // `fp_slots_` with ZERO `KeyShard::mu` contention when uncontended.
+  {
+    std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
+    if (activity != nullptr) {
+      if (Status st = activity->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    auto txn_it = txn_shard.txns.find(txn_id);
+    if (txn_it != txn_shard.txns.end()) {
+      if (const auto info_it = txn_it->second.row_locks_by_table.find(table_id);
+          info_it != txn_it->second.row_locks_by_table.end()) {
+        if ((info_it->second.escalated_mode_mask & LockDominatedByMask(mode)) !=
+            0) {
+          // Already hold a dominating escalated table data lock: O(1) grant!
+          return LockAcquireOutcome::ACQUIRED;
+        }
+        prev_intent_mask = info_it->second.intent_mask;
+      }
+    }
+
+    if ((prev_intent_mask & LockDominatedByMask(intent_mode)) == 0) {
+      table_data_key = EncodeTableDataLockKey(table_id);
+      const size_t strong_bucket = StrongLockBucketIndex(table_data_key);
+      const bool strong_idle =
+          (state_->strong_lock_counts_[strong_bucket].load(
+               std::memory_order_seq_cst) == 0);
+
+      if (strong_idle) {
+        TxnLockState& txn = (txn_it != txn_shard.txns.end())
+                                ? txn_it->second
+                                : txn_shard.txns[txn_id];
+        if (session_pid != 0) {
+          txn.session_pid = session_pid;
+        }
+
+        if (!txn.held_locks.contains(table_data_key)) {
+          if (auto fp_idx = txn.FindFastPathSlotIndex(table_data_key);
+              fp_idx.has_value()) {
+            txn.fp_slots_[*fp_idx].mode_mask =
+                static_cast<uint8_t>(txn.fp_slots_[*fp_idx].mode_mask |
+                                     intent_bit);
+            txn.row_locks_by_table[table_id].intent_mask =
+                static_cast<uint8_t>(prev_intent_mask | intent_bit);
+            state_->stat_fast_path_acquires.fetch_add(
+                1, std::memory_order_relaxed);
+            intent_acquired_here = true;
+          } else if (txn.fp_count_ < kFastPathSlots) {
+            txn.fp_slots_[txn.fp_count_++] = FastPathSlot{
+                table_data_key, table_id, LockResourceKind::RELATION,
+                intent_bit};
+            txn.row_locks_by_table[table_id].intent_mask =
+                static_cast<uint8_t>(prev_intent_mask | intent_bit);
+            state_->stat_fast_path_acquires.fetch_add(
+                1, std::memory_order_relaxed);
+            intent_acquired_here = true;
+          } else {
+            need_slow_intent = true;
+          }
+        } else {
+          need_slow_intent = true;
+        }
+      } else {
+        need_slow_intent = true;
+      }
+    }
+  }
+
+  // Step 2B: Slow-path table data-lock intent acquisition when another
+  // transaction holds/attempts an escalated lock (or all 16 fast-path slots
+  // are occupied), providing full WFG deadlock detection and timeout handling.
+  if (need_slow_intent) {
+    auto intent_res = AcquireInternal(
+        txn_id, session_pid, table_id, table_data_key, intent_mode, wait_policy,
+        activity, lock_timeout_ms, LockResourceKind::RELATION,
+        /*record_undo=*/false, /*intent_table_id=*/0, /*prev_intent_mask=*/0,
+        /*should_escalate_out=*/nullptr, /*escalate_target_out=*/nullptr);
+    if (!intent_res.ok() || intent_res.value() == LockAcquireOutcome::SKIPPED) {
+      return intent_res;
+    }
+
+    {
+      std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
+      txn_shard.txns[txn_id].row_locks_by_table[table_id].intent_mask =
+          static_cast<uint8_t>(prev_intent_mask | intent_bit);
+    }
+    intent_acquired_here = true;
+  }
+
+  // Step 3: Acquire the individual `TUPLE` lock, attaching any Step-2 intent
+  // delta directly to the tuple's `LockUndoEntry` so `undo_log.back().key`
+  // remains `logical_key` for `RollbackUncommittedLock()`.
+  bool should_escalate = false;
+  RowLockMode escalate_target_mode = RowLockMode::ACCESS_EXCLUSIVE;
+  auto tuple_res = AcquireInternal(
+      txn_id, session_pid, table_id, logical_key, mode, wait_policy, activity,
+      lock_timeout_ms, LockResourceKind::TUPLE, /*record_undo=*/true,
+      /*intent_table_id=*/intent_acquired_here ? table_id : 0,
+      /*prev_intent_mask=*/prev_intent_mask, &should_escalate,
+      &escalate_target_mode);
+
+  if (!tuple_res.ok() || tuple_res.value() == LockAcquireOutcome::SKIPPED) {
+    // Unwind any Step-2 intent acquired/upgraded for this failed or skipped
+    // tuple lock so no stale `ROW_EXCLUSIVE` intent leaks.
+    if (intent_acquired_here) {
+      std::vector<ContendedKeyRef> contended_keys;
+      std::vector<size_t> strong_decrements;
+      {
+        std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
+        if (const auto txn_it = txn_shard.txns.find(txn_id);
+            txn_it != txn_shard.txns.end()) {
+          RestoreTableDataIntentLocked(*state_, txn_it->second, txn_id,
+                                       table_id, prev_intent_mask,
+                                       &contended_keys, &strong_decrements);
+          if (txn_it->second.IsEmpty()) {
+            txn_shard.txns.erase(txn_it);
+          }
+        }
+      }
+      ApplyStrongBucketDecrements(*state_, strong_decrements);
+      RefreshWfgAndNotifyContended(std::move(contended_keys));
+    }
+    return tuple_res;
+  }
+
+  // Step 4: Non-blocking escalation trigger strictly outside all mutexes.
+  if (should_escalate) {
+    TryEscalateTableDataLock(txn_id, session_pid, table_id,
+                             escalate_target_mode);
+  }
+
+  return LockAcquireOutcome::ACQUIRED;
+}
+
+Result<LockAcquireOutcome> LockManager::AcquireInternal(
+    uint64_t txn_id, uint32_t session_pid, uint32_t table_id,
+    std::string_view logical_key, RowLockMode mode, LockWaitPolicy wait_policy,
+    SessionActivity* activity, uint64_t lock_timeout_ms, LockResourceKind kind,
+    bool record_undo, uint32_t intent_table_id, uint8_t prev_intent_mask,
+    bool* should_escalate_out, RowLockMode* escalate_target_out) {
   const size_t txn_shard_idx = TxnShardIndex(txn_id);
   const size_t key_shard_idx = KeyShardIndex(logical_key);
   TxnShard& txn_shard = state_->txn_shards[txn_shard_idx];
   KeyShard& key_shard = state_->key_shards[key_shard_idx];
+
+  const bool is_weak_relation =
+      (kind == LockResourceKind::RELATION && IsWeakFastPathMode(mode));
+  const bool is_strong_relation =
+      (kind == LockResourceKind::RELATION && IsStrongRelationMode(mode));
+
+  // ---------------------------------------------------------------------------
+  // Phase 0: Weak Relation Fast Path (`TxnShard::mu` L1 ONLY, ZERO L2 locking)
+  // ---------------------------------------------------------------------------
+  if (is_weak_relation) {
+    const size_t strong_bucket = StrongLockBucketIndex(logical_key);
+    std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
+
+    if (activity != nullptr) {
+      if (Status st = activity->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    if (state_->strong_lock_counts_[strong_bucket].load(
+            std::memory_order_seq_cst) == 0) {
+      auto txn_it = txn_shard.txns.find(txn_id);
+      const bool already_in_held =
+          (txn_it != txn_shard.txns.end() &&
+           txn_it->second.held_locks.contains(logical_key));
+
+      if (!already_in_held) {
+        TxnLockState& txn = (txn_it != txn_shard.txns.end())
+                                ? txn_it->second
+                                : txn_shard.txns[txn_id];
+        if (session_pid != 0) {
+          txn.session_pid = session_pid;
+        }
+
+        const uint8_t req_bit = LockModeBit(mode);
+        if (auto fp_idx = txn.FindFastPathSlotIndex(logical_key);
+            fp_idx.has_value()) {
+          FastPathSlot& slot = txn.fp_slots_[*fp_idx];
+          if (slot.table_id == 0 && table_id != 0) {
+            slot.table_id = table_id;
+          }
+          if ((slot.mode_mask & LockDominatedByMask(mode)) == 0) {
+            const uint8_t prev_mask = slot.mode_mask;
+            slot.mode_mask = static_cast<uint8_t>(prev_mask | req_bit);
+            if (record_undo) {
+              LockUndoEntry undo;
+              undo.key.assign(logical_key);
+              undo.prev_mask = prev_mask;
+              txn.undo_log.push_back(std::move(undo));
+            }
+          }
+          state_->stat_fast_path_acquires.fetch_add(1,
+                                                    std::memory_order_relaxed);
+          return LockAcquireOutcome::ACQUIRED;
+        }
+
+        if (txn.fp_count_ < kFastPathSlots) {
+          txn.fp_slots_[txn.fp_count_++] =
+              FastPathSlot{std::string(logical_key), table_id, kind, req_bit};
+          if (record_undo) {
+            LockUndoEntry undo;
+            undo.key.assign(logical_key);
+            undo.prev_mask = 0;
+            txn.undo_log.push_back(std::move(undo));
+          }
+          state_->stat_fast_path_acquires.fetch_add(1,
+                                                    std::memory_order_relaxed);
+          return LockAcquireOutcome::ACQUIRED;
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Strong Relation Lock Preparation: Pin `strong_lock_counts_[b]` & Transfer
+  // ---------------------------------------------------------------------------
+  // Declared strictly before any Phase 1 / Phase 2 mutexes so error exits
+  // always unlock `KeyShard::mu`, `TxnShard::mu`, and `wfg_mu` BEFORE
+  // decrementing `strong_lock_counts_[b]`.
+  std::optional<ScopedStrongBucketGuard> strong_guard;
+  if (is_strong_relation) {
+    strong_guard.emplace(*state_, StrongLockBucketIndex(logical_key));
+    TransferFastPathLocksForKey(*state_, logical_key);
+  }
+
+  const GrantContext grant_ctx{
+      .strong_guard = strong_guard.has_value() ? &(*strong_guard) : nullptr,
+      .record_undo = record_undo,
+      .intent_table_id = intent_table_id,
+      .prev_intent_mask = prev_intent_mask,
+      .should_escalate_out = should_escalate_out,
+      .escalate_target_out = escalate_target_out,
+  };
+
+  // Helper ensuring this transaction never holds `logical_key` simultaneously
+  // in `fp_slots_` and `held_locks` (caller holds L1 `txn_shard.mu` and L2
+  // `key_shard.mu`).
+  auto ensure_self_fp_transferred_locked = [&]() {
+    if (const auto t_it = txn_shard.txns.find(txn_id);
+        t_it != txn_shard.txns.end()) {
+      if (auto fp_idx = t_it->second.FindFastPathSlotIndex(logical_key);
+          fp_idx.has_value()) {
+        TransferSingleFastPathSlotLocked(*state_, t_it->second, txn_id, *fp_idx,
+                                         key_shard);
+      }
+    }
+  };
 
   // ---------------------------------------------------------------------------
   // Phase 1: Lock-Free-of-WFG Hot Path (`TxnShard` L1 -> `KeyShard` L2 ONLY)
@@ -536,20 +1359,24 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       }
     }
 
+    ensure_self_fp_transferred_locked();
+
     auto bucket_it = key_shard.table.find(logical_key);
     if (bucket_it == key_shard.table.end()) {
       auto [inserted_it, inserted] = key_shard.table.emplace(
           std::string(logical_key), LockBucket{table_id, kind, {}, {}});
       (void)inserted;
-      (void)GrantLockLocked(txn_shard, inserted_it->second, txn_id, session_pid,
-                            table_id, kind, logical_key, mode);
+      (void)GrantLockLocked(*state_, txn_shard, inserted_it->second, txn_id,
+                            session_pid, table_id, kind, logical_key, mode,
+                            grant_ctx);
       return LockAcquireOutcome::ACQUIRED;
     }
 
     if (CanGrantLocked(bucket_it->second, txn_id, mode)) {
       hot_upgrade_with_waiters =
-          GrantLockLocked(txn_shard, bucket_it->second, txn_id, session_pid,
-                          table_id, kind, logical_key, mode);
+          GrantLockLocked(*state_, txn_shard, bucket_it->second, txn_id,
+                          session_pid, table_id, kind, logical_key, mode,
+                          grant_ctx);
       if (!hot_upgrade_with_waiters) {
         return LockAcquireOutcome::ACQUIRED;
       }
@@ -613,6 +1440,8 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     }
   }
 
+  ensure_self_fp_transferred_locked();
+
   // Re-check availability after acquiring full L0 -> L1 -> L2 order (holder
   // may have released while `wait_guard` was installed).
   auto initial_it = key_shard.table.find(logical_key);
@@ -620,15 +1449,21 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     auto [inserted_it, inserted] = key_shard.table.emplace(
         std::string(logical_key), LockBucket{table_id, kind, {}, {}});
     (void)inserted;
-    (void)GrantLockLocked(txn_shard, inserted_it->second, txn_id, session_pid,
-                          table_id, kind, logical_key, mode);
+    (void)GrantLockLocked(*state_, txn_shard, inserted_it->second, txn_id,
+                          session_pid, table_id, kind, logical_key, mode,
+                          grant_ctx);
     return LockAcquireOutcome::ACQUIRED;
+  }
+
+  if (initial_it->second.table_id == 0 && table_id != 0) {
+    initial_it->second.table_id = table_id;
   }
 
   if (CanGrantLocked(initial_it->second, txn_id, mode)) {
     const bool expanded =
-        GrantLockLocked(txn_shard, initial_it->second, txn_id, session_pid,
-                        table_id, kind, logical_key, mode);
+        GrantLockLocked(*state_, txn_shard, initial_it->second, txn_id,
+                        session_pid, table_id, kind, logical_key, mode,
+                        grant_ctx);
     if (expanded) {
       RefreshBucketWaitersWfgLocked(*state_, initial_it->second);
     }
@@ -674,9 +1509,7 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     if (const auto txn_it = txn_shard.txns.find(txn_id);
         txn_it != txn_shard.txns.end()) {
       txn_it->second.waiting_key.clear();
-      if (txn_it->second.held_locks.empty() &&
-          txn_it->second.savepoint_undo_marks.empty() &&
-          txn_it->second.undo_log.empty()) {
+      if (txn_it->second.IsEmpty()) {
         txn_shard.txns.erase(txn_it);
       }
     }
@@ -782,8 +1615,9 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       auto [inserted_it, inserted] = key_shard.table.emplace(
           std::string(logical_key), LockBucket{table_id, kind, {}, {}});
       (void)inserted;
-      (void)GrantLockLocked(txn_shard, inserted_it->second, txn_id, session_pid,
-                            table_id, kind, logical_key, mode);
+      (void)GrantLockLocked(*state_, txn_shard, inserted_it->second, txn_id,
+                            session_pid, table_id, kind, logical_key, mode,
+                            grant_ctx);
       return LockAcquireOutcome::ACQUIRED;
     }
 
@@ -795,8 +1629,8 @@ Result<LockAcquireOutcome> LockManager::Acquire(
           txn_it != txn_shard.txns.end()) {
         txn_it->second.waiting_key.clear();
       }
-      (void)GrantLockLocked(txn_shard, it->second, txn_id, session_pid,
-                            table_id, kind, logical_key, mode);
+      (void)GrantLockLocked(*state_, txn_shard, it->second, txn_id, session_pid,
+                            table_id, kind, logical_key, mode, grant_ctx);
 
       const bool notify_others = !it->second.waiters.empty();
       if (notify_others) {
@@ -856,9 +1690,17 @@ void LockManager::CommitStatement(uint64_t txn_id) {
   }
 
   TxnLockState& txn = it->second;
+  for (auto& [table_id, info] : txn.row_locks_by_table) {
+    (void)table_id;
+    info.committed_stmt_count = info.count;
+    if (info.escalated_mode_mask != 0) {
+      info.retain_escalated_for_txn = true;
+    }
+  }
+
   if (txn.savepoint_undo_marks.empty()) {
     // Zero-growth fast path when no savepoints are active: earlier statement
-    // locks remain in `held_locks` until `ReleaseAll()`.
+    // locks remain in `held_locks` / `fp_slots_` until `ReleaseAll()`.
     txn.undo_log.clear();
     txn.stmt_undo_mark = 0;
   } else {
@@ -868,7 +1710,8 @@ void LockManager::CommitStatement(uint64_t txn_id) {
 
 void LockManager::RollbackToUndoMarkLocked(
     State& state, TxnShard& txn_shard, uint64_t txn_id, size_t mark,
-    std::vector<ContendedKeyRef>* contended_keys) {
+    std::vector<ContendedKeyRef>* contended_keys,
+    std::vector<size_t>* strong_decrements) {
   const auto it = txn_shard.txns.find(txn_id);
   if (it == txn_shard.txns.end()) {
     return;
@@ -881,24 +1724,25 @@ void LockManager::RollbackToUndoMarkLocked(
   while (txn.undo_log.size() > effective_mark) {
     LockUndoEntry rec = std::move(txn.undo_log.back());
     txn.undo_log.pop_back();
-    UndoEntryLocked(state, txn, txn_id, rec, contended_keys);
+    UndoEntryLocked(state, txn, txn_id, rec, contended_keys, strong_decrements);
   }
 
-  if (txn.held_locks.empty() && txn.savepoint_undo_marks.empty() &&
-      txn.undo_log.empty()) {
+  if (txn.IsEmpty()) {
     txn_shard.txns.erase(it);
   }
 }
 
 void LockManager::RollbackStatement(uint64_t txn_id) {
   std::vector<ContendedKeyRef> contended_keys;
+  std::vector<size_t> strong_decrements;
   {
     TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
     std::lock_guard<std::mutex> lk(txn_shard.mu);
     RollbackToUndoMarkLocked(*state_, txn_shard, txn_id, /*mark=*/0,
-                             &contended_keys);
+                             &contended_keys, &strong_decrements);
   }
 
+  ApplyStrongBucketDecrements(*state_, strong_decrements);
   RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
@@ -915,6 +1759,7 @@ void LockManager::Savepoint(uint64_t txn_id) {
 
 void LockManager::RollbackToSavepoint(uint64_t txn_id, size_t target_depth) {
   std::vector<ContendedKeyRef> contended_keys;
+  std::vector<size_t> strong_decrements;
   {
     TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
     std::lock_guard<std::mutex> lk(txn_shard.mu);
@@ -930,7 +1775,8 @@ void LockManager::RollbackToSavepoint(uint64_t txn_id, size_t target_depth) {
     while (txn.undo_log.size() > target_pos) {
       LockUndoEntry rec = std::move(txn.undo_log.back());
       txn.undo_log.pop_back();
-      UndoEntryLocked(*state_, txn, txn_id, rec, &contended_keys);
+      UndoEntryLocked(*state_, txn, txn_id, rec, &contended_keys,
+                      &strong_decrements);
     }
 
     // PostgreSQL semantics: keep the target savepoint active for subsequent
@@ -939,6 +1785,7 @@ void LockManager::RollbackToSavepoint(uint64_t txn_id, size_t target_depth) {
     txn.stmt_undo_mark = txn.undo_log.size();
   }
 
+  ApplyStrongBucketDecrements(*state_, strong_decrements);
   RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
@@ -959,8 +1806,7 @@ void LockManager::ReleaseSavepoint(uint64_t txn_id, size_t target_depth) {
     txn.undo_log.clear();
     txn.stmt_undo_mark = 0;
   }
-  if (txn.held_locks.empty() && txn.savepoint_undo_marks.empty() &&
-      txn.undo_log.empty()) {
+  if (txn.IsEmpty()) {
     txn_shard.txns.erase(it);
   }
 }
@@ -968,6 +1814,7 @@ void LockManager::ReleaseSavepoint(uint64_t txn_id, size_t target_depth) {
 void LockManager::RollbackUncommittedLock(uint64_t txn_id,
                                           std::string_view logical_key) {
   std::vector<ContendedKeyRef> contended_keys;
+  std::vector<size_t> strong_decrements;
   {
     TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
     std::lock_guard<std::mutex> lk(txn_shard.mu);
@@ -979,17 +1826,20 @@ void LockManager::RollbackUncommittedLock(uint64_t txn_id,
 
     TxnLockState& txn = it->second;
     if (!txn.undo_log.empty() && txn.undo_log.size() > txn.stmt_undo_mark &&
+        !txn.undo_log.back().skipped &&
+        !txn.undo_log.back().is_escalation_entry &&
         txn.undo_log.back().key == logical_key) {
       LockUndoEntry rec = std::move(txn.undo_log.back());
       txn.undo_log.pop_back();
-      UndoEntryLocked(*state_, txn, txn_id, rec, &contended_keys);
-      if (txn.held_locks.empty() && txn.savepoint_undo_marks.empty() &&
-          txn.undo_log.empty()) {
+      UndoEntryLocked(*state_, txn, txn_id, rec, &contended_keys,
+                      &strong_decrements);
+      if (txn.IsEmpty()) {
         txn_shard.txns.erase(it);
       }
     }
   }
 
+  ApplyStrongBucketDecrements(*state_, strong_decrements);
   RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
@@ -1006,17 +1856,21 @@ size_t LockManager::CaptureUndoMark(uint64_t txn_id) const {
 
 void LockManager::RollbackToUndoMark(uint64_t txn_id, size_t mark) {
   std::vector<ContendedKeyRef> contended_keys;
+  std::vector<size_t> strong_decrements;
   {
     TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
     std::lock_guard<std::mutex> lk(txn_shard.mu);
-    RollbackToUndoMarkLocked(*state_, txn_shard, txn_id, mark, &contended_keys);
+    RollbackToUndoMarkLocked(*state_, txn_shard, txn_id, mark, &contended_keys,
+                             &strong_decrements);
   }
 
+  ApplyStrongBucketDecrements(*state_, strong_decrements);
   RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
 void LockManager::ReleaseAll(uint64_t txn_id) {
   std::vector<ContendedKeyRef> contended_keys;
+  std::vector<std::pair<size_t, uint32_t>> strong_decrements;
   {
     TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
     std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
@@ -1026,11 +1880,25 @@ void LockManager::ReleaseAll(uint64_t txn_id) {
       return;
     }
 
-    // Release each held lock by acquiring its `KeyShard::mu` (L2) one shard at
-    // a time while holding `TxnShard::mu` (L1), strictly respecting L1 -> L2
-    // and never touching `wfg_mu` on the uncontended fast path.
-    for (const auto& [key, mode_mask] : txn_it->second.held_locks) {
-      (void)mode_mask;
+    TxnLockState& txn = txn_it->second;
+    strong_decrements.reserve(txn.strong_bucket_counts.size());
+    for (const auto& [bucket, cnt] : txn.strong_bucket_counts) {
+      strong_decrements.emplace_back(bucket, cnt);
+    }
+
+    uint64_t tuple_count = 0;
+    uint64_t tuple_bytes = 0;
+
+    // Release each materialized held lock by acquiring its `KeyShard::mu` (L2)
+    // one shard at a time while holding `TxnShard::mu` (L1), strictly
+    // respecting L1 -> L2 and never touching `wfg_mu` on the uncontended path.
+    // Remaining `fp_slots_` release with ZERO `KeyShard::mu` locks!
+    for (const auto& [key, held] : txn.held_locks) {
+      if (held.kind == LockResourceKind::TUPLE) {
+        ++tuple_count;
+        tuple_bytes += EstimateRowLockBytes(key.size());
+      }
+
       const size_t shard_idx = KeyShardIndex(key);
       KeyShard& key_shard = state_->key_shards[shard_idx];
 
@@ -1048,7 +1916,20 @@ void LockManager::ReleaseAll(uint64_t txn_id) {
       }
     }
 
+    if (tuple_count > 0) {
+      state_->stat_row_lock_count.fetch_sub(tuple_count,
+                                            std::memory_order_relaxed);
+      state_->stat_row_lock_memory_bytes.fetch_sub(tuple_bytes,
+                                                   std::memory_order_relaxed);
+    }
+
+    txn.fp_count_ = 0;
     txn_shard.txns.erase(txn_it);
+  }
+
+  for (const auto& [bucket, cnt] : strong_decrements) {
+    state_->strong_lock_counts_[bucket].fetch_sub(cnt,
+                                                  std::memory_order_seq_cst);
   }
 
   RefreshWfgAndNotifyContended(std::move(contended_keys));
@@ -1061,8 +1942,57 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
   };
 
   std::vector<SortableEntry> items;
+  ankerl::unordered_dense::set<std::string> seen_granted_txn_keys;
 
-  // Scan each `KeyShard` one at a time (L2 only — `HolderInfo` carries
+  auto make_seen_tag = [](uint64_t txn_id, std::string_view key) {
+    std::string tag;
+    tag.reserve(sizeof(uint64_t) + key.size());
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      tag.push_back(static_cast<char>((txn_id >> shift) & 0xFFu));
+    }
+    tag.append(key);
+    return tag;
+  };
+
+  auto append_granted_modes = [&](std::string_view key, uint32_t table_id,
+                                  uint64_t txn_id, uint32_t session_pid,
+                                  LockResourceKind kind, uint8_t mode_mask) {
+    const bool is_table_data_key = IsTableDataLockKey(key);
+    for (uint8_t m = 1; m <= 6; ++m) {
+      const auto mode = static_cast<RowLockMode>(m);
+      const uint8_t bit = LockModeBit(mode);
+      if ((mode_mask & bit) == 0) {
+        continue;
+      }
+      const uint8_t strictly_stronger = static_cast<uint8_t>(
+          LockDominatedByMask(mode) & static_cast<uint8_t>(~bit));
+      if ((mode_mask & strictly_stronger) != 0) {
+        continue;
+      }
+
+      // Hide un-escalated granted internal table data-lock intent locks so
+      // `pg_locks` / `Snapshot()` counts remain exact and noise-free; escalated
+      // table data locks (`SHARE_LOCK` / `ACCESS_EXCLUSIVE`) remain visible.
+      if (is_table_data_key && !IsEscalatedTableMode(mode)) {
+        continue;
+      }
+
+      items.push_back(SortableEntry{
+          std::string(key),
+          LockSnapshotEntry{
+              table_id,
+              txn_id,
+              session_pid,
+              mode,
+              /*granted=*/true,
+              /*wait_start_pg_usecs=*/std::nullopt,
+              kind,
+          },
+      });
+    }
+  };
+
+  // Pass 1: Scan each `KeyShard` one at a time (L2 only — `HolderInfo` carries
   // `session_pid`) to eliminate 64-shard stop-the-world stalls during
   // `SELECT * FROM pg_locks` under high OLTP concurrency.
   for (size_t i = 0; i < kNumKeyShards; ++i) {
@@ -1070,34 +2000,10 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
 
     for (const auto& [key, bucket] : state_->key_shards[i].table) {
       for (const auto& [txn_id, holder_info] : bucket.holders) {
-        // Emit every un-dominated mode bit in `holder_info.mode_mask` (any
-        // linear upgrade chain emits exactly 1 entry; incomparable pairs such
-        // as `{ROW_EXCLUSIVE, SHARE_LOCK}` emit both).
-        for (uint8_t m = 1; m <= 6; ++m) {
-          const auto mode = static_cast<RowLockMode>(m);
-          const uint8_t bit = LockModeBit(mode);
-          if ((holder_info.mode_mask & bit) == 0) {
-            continue;
-          }
-          const uint8_t strictly_stronger = static_cast<uint8_t>(
-              LockDominatedByMask(mode) & static_cast<uint8_t>(~bit));
-          if ((holder_info.mode_mask & strictly_stronger) != 0) {
-            continue;
-          }
-
-          items.push_back(SortableEntry{
-              key,
-              LockSnapshotEntry{
-                  bucket.table_id,
-                  txn_id,
-                  holder_info.session_pid,
-                  mode,
-                  /*granted=*/true,
-                  /*wait_start_pg_usecs=*/std::nullopt,
-                  bucket.kind,
-              },
-          });
-        }
+        seen_granted_txn_keys.insert(make_seen_tag(txn_id, key));
+        append_granted_modes(key, bucket.table_id, txn_id,
+                             holder_info.session_pid, bucket.kind,
+                             holder_info.mode_mask);
       }
 
       for (const WaitEntry& w : bucket.waiters) {
@@ -1113,6 +2019,47 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
                 bucket.kind,
             },
         });
+      }
+    }
+  }
+
+  // Pass 2: Scan each `TxnShard` one at a time (L1 only) to surface live
+  // fast-path weak `RELATION` locks that have never been transferred to a
+  // `KeyShard`, skipping internal table data-lock intents and any slot already
+  // seen in Pass 1 due to a concurrent transfer.
+  for (size_t i = 0; i < kNumTxnShards; ++i) {
+    std::lock_guard<std::mutex> txn_lock(state_->txn_shards[i].mu);
+
+    for (const auto& [txn_id, txn_state] : state_->txn_shards[i].txns) {
+      for (size_t slot_idx = 0; slot_idx < txn_state.fp_count_; ++slot_idx) {
+        const FastPathSlot& slot = txn_state.fp_slots_[slot_idx];
+        if (IsTableDataLockKey(slot.key)) {
+          continue;
+        }
+        if (seen_granted_txn_keys.contains(make_seen_tag(txn_id, slot.key))) {
+          continue;
+        }
+        append_granted_modes(slot.key, slot.table_id, txn_id,
+                             txn_state.session_pid, slot.kind, slot.mode_mask);
+      }
+    }
+  }
+
+  // Harmonize placeholder `table_id == 0` entries when another holder or waiter
+  // on the exact same lock key carries a resolved non-zero `table_id`.
+  ankerl::unordered_dense::map<std::string_view, uint32_t> resolved_table_ids;
+  for (const SortableEntry& item : items) {
+    if (item.entry.table_id != 0) {
+      resolved_table_ids.try_emplace(item.key, item.entry.table_id);
+    }
+  }
+  if (!resolved_table_ids.empty()) {
+    for (SortableEntry& item : items) {
+      if (item.entry.table_id == 0) {
+        if (const auto it = resolved_table_ids.find(item.key);
+            it != resolved_table_ids.end()) {
+          item.entry.table_id = it->second;
+        }
       }
     }
   }
