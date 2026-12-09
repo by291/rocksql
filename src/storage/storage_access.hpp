@@ -22,8 +22,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/status.hpp"
@@ -82,6 +84,30 @@ class StorageIterator {
   [[nodiscard]] virtual Status status() const = 0;
 };
 
+// Result of planning table-scoped scan ranges for `ANALYZE` statistics
+// collection (`StorageAccess::PlanTableSampleRanges`).
+struct TableSamplePlan {
+  // False => exact full-table scan over a single range `[prefix, prefix_end)`.
+  // True  => bounded random-range sampling across disjoint ascending buckets.
+  bool is_sampled = false;
+  uint64_t estimated_total_bytes = 0;
+  uint64_t estimated_total_entries = 0;
+  double estimated_sampling_fraction = 1.0;
+
+  // Disjoint, strictly ascending half-open `[start, end)` logical key ranges.
+  std::vector<std::pair<std::string, std::string>> ranges;
+};
+
+// Describes one logical key interval for approximate storage-size estimation
+// (`StorageAccess::EstimateRangesApproximateBytes`), supporting both half-open
+// `[start, end)` (`inclusive_end = false`) and closed `[start, end]`
+// (`inclusive_end = true`) ranges on UDT storage.
+struct KeyRangeSpec {
+  std::string start;
+  std::string end;
+  bool inclusive_end = false;
+};
+
 // Narrow, RocksDB-free interface exposing storage-level metadata and parallel
 // split-key discovery to upper layers (`execution/`, `server/`, `optimizer/`).
 class StorageAccess {
@@ -106,6 +132,28 @@ class StorageAccess {
   [[nodiscard]] virtual std::vector<std::string> CollectRangeSplitKeys(
       std::string_view start_key, std::string_view end_key,
       size_t max_splits) const = 0;
+
+  // Estimates total storage bytes (both SST files and unflushed MemTables)
+  // strictly scoped to the supplied logical key ranges. When
+  // `inclusive_end == false`, each range is interpreted as half-open
+  // `[start, end)`; when `inclusive_end == true`, as closed `[start, end]`.
+  [[nodiscard]] virtual uint64_t EstimateRangesApproximateBytes(
+      std::span<const std::pair<std::string, std::string>> ranges,
+      bool inclusive_end = false) const = 0;
+
+  // Mixed-boundary overload accepting per-range `inclusive_end` flags (used
+  // when combining exhausted `[lo, hi)` buckets and early-stopped
+  // `[lo, last_scanned_key]` buckets in a single batched storage query).
+  [[nodiscard]] virtual uint64_t EstimateRangesApproximateBytes(
+      std::span<const KeyRangeSpec> ranges) const = 0;
+
+  // Plans table-scoped scan ranges for `ANALYZE`: returns an exact single-range
+  // plan when the table's approximate byte footprint is below
+  // `min_bytes_for_sampling`, or up to `target_buckets` byte-weighted disjoint
+  // ascending `[lo, hi)` sub-ranges when sampling is triggered.
+  [[nodiscard]] virtual TableSamplePlan PlanTableSampleRanges(
+      uint32_t storage_id, size_t target_buckets,
+      uint64_t min_bytes_for_sampling) const = 0;
 
   // Signals that DDL committed range-delete tombstones so background GC wakes
   // on its next tick to reclaim dropped key ranges.

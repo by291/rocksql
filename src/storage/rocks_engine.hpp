@@ -332,7 +332,27 @@ class RocksEngine final : public StorageAccess {
       std::string_view start_key, std::string_view end_key,
       size_t max_splits) const override;
 
+  // Estimates total storage bytes (SST files + unflushed MemTables) strictly
+  // scoped to each UDT logical key range via `DB::GetApproximateSizes`.
+  [[nodiscard]] uint64_t EstimateRangesApproximateBytes(
+      std::span<const std::pair<std::string, std::string>> ranges,
+      bool inclusive_end = false) const override;
+
+  [[nodiscard]] uint64_t EstimateRangesApproximateBytes(
+      std::span<const KeyRangeSpec> ranges) const override;
+
+  // Plans table-scoped exact or byte-weighted random SST/MemTable sample ranges
+  // for `StatsAnalyzer::ScanAndSampleTable`.
+  [[nodiscard]] TableSamplePlan PlanTableSampleRanges(
+      uint32_t storage_id, size_t target_buckets,
+      uint64_t min_bytes_for_sampling) const override;
+
  private:
+  // Batched internal helper populating per-range approximate byte sizes
+  // (SST files + MemTables) aligned 1-to-1 with `ranges`.
+  void EstimateRangesApproximateBytesPerRange(
+      std::span<const KeyRangeSpec> ranges,
+      std::vector<uint64_t>* out_sizes) const;
   friend class StorageWriteBatch;
   friend class RocksEngineTestAccess;
 

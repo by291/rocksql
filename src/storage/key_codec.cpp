@@ -1068,6 +1068,145 @@ std::string KeyCodec::PrefixUpperBound(std::string_view prefix) {
   return {};
 }
 
+std::optional<std::string> KeyCodec::ComputeMidpointKey(std::string_view lo,
+                                                        std::string_view hi) {
+  if (lo >= hi || hi.empty()) {
+    return std::nullopt;
+  }
+
+  const size_t min_len = std::min(lo.size(), hi.size());
+  size_t diff_idx = 0;
+  while (diff_idx < min_len && lo[diff_idx] == hi[diff_idx]) {
+    ++diff_idx;
+  }
+
+  std::string mid;
+
+  if (diff_idx < min_len) {
+    // Case A: `lo` and `hi` diverge at `diff_idx` with `a < b`.
+    const uint32_t a = static_cast<uint8_t>(lo[diff_idx]);
+    const uint32_t b = static_cast<uint8_t>(hi[diff_idx]);
+    assert(a < b);
+
+    if (b - a >= 2u) {
+      // Interior single-byte midpoint: length `diff_idx + 1`; every proper
+      // prefix has length `<= diff_idx` and matches `lo[0 .. diff_idx)`.
+      mid.reserve(diff_idx + 1);
+      mid.append(lo.data(), diff_idx);
+      mid.push_back(static_cast<char>((a + b) / 2u));
+    } else {
+      // `b - a == 1`: NEVER append synthetic bytes beyond `lo.size()` /
+      // `hi.size()` (which could make a valid key a proper prefix of `mid`
+      // and violate `TxnIterator`'s `iterate_upper_bound` invariant).
+      bool found = false;
+
+      // Subcase A0: Both `lo` and `hi` carry trailing bytes past `diff_idx`.
+      // Average `width = min(4, min_len - diff_idx)` big-endian bytes as
+      // unsigned integers whenever `hi_val - lo_val >= 2`, yielding balanced
+      // splits on big-endian `INT4`/`INT8` keys instead of skewing to tails.
+      if (min_len > diff_idx + 1) {
+        const size_t width = std::min<size_t>(4u, min_len - diff_idx);
+        uint64_t lo_val = 0;
+        uint64_t hi_val = 0;
+        for (size_t k = 0; k < width; ++k) {
+          lo_val = (lo_val << 8) | static_cast<uint8_t>(lo[diff_idx + k]);
+          hi_val = (hi_val << 8) | static_cast<uint8_t>(hi[diff_idx + k]);
+        }
+
+        if (hi_val > lo_val && (hi_val - lo_val) >= 2u) {
+          const uint64_t mid_val = lo_val + (hi_val - lo_val) / 2u;
+          uint8_t mid_bytes[4]{};
+          for (size_t k = width; k > 0; --k) {
+            mid_bytes[k - 1] =
+                static_cast<uint8_t>((mid_val >> ((width - k) * 8u)) & 0xFFu);
+          }
+
+          // Because `lo_val < mid_val < hi_val` and `b == a + 1`,
+          // `mid_bytes[0]` equals either `a` (`lo[diff_idx]`) or `b`
+          // (`hi[diff_idx]`). Emit big-endian bytes from that matching bound
+          // up through the first index `j >= 1` where `mid_bytes[j]` diverges
+          // from the bound: every proper prefix of `mid` remains a proper
+          // prefix of `lo` or `hi` (`mid.size() <= min_len`).
+          const std::string_view anchor =
+              (mid_bytes[0] == static_cast<uint8_t>(a)) ? lo : hi;
+          for (size_t j = 1; j < width; ++j) {
+            if (mid_bytes[j] != static_cast<uint8_t>(anchor[diff_idx + j])) {
+              mid.reserve(diff_idx + j + 1);
+              mid.append(anchor.data(), diff_idx + j);
+              mid.push_back(static_cast<char>(mid_bytes[j]));
+              found = true;
+              break;
+            }
+          }
+        }
+      }
+
+      // Subcase A1: Fallback when `min_len == diff_idx + 1` (e.g. `hi` is a
+      // shorter `PrefixUpperBound`) or the leading `width` bytes differed by
+      // only 1 with remaining trailing bytes in `lo` strictly `< 0xFF`.
+      if (!found) {
+        for (size_t j = diff_idx + 1; j < lo.size(); ++j) {
+          const uint32_t v = static_cast<uint8_t>(lo[j]);
+          if (v < 0xFFu) {
+            mid.reserve(j + 1);
+            mid.append(lo.data(), j);
+            mid.push_back(static_cast<char>((v + 0x100u) / 2u));
+            found = true;
+            break;
+          }
+        }
+      }
+
+      // Subcase A2: All trailing bytes of `lo` are `0xFF` (or `lo` ended at
+      // `diff_idx + 1`). Search trailing bytes of `hi` for the first `> 0x00`.
+      if (!found) {
+        for (size_t j = diff_idx + 1; j < hi.size(); ++j) {
+          const uint32_t v = static_cast<uint8_t>(hi[j]);
+          if (v > 0x00u) {
+            mid.reserve(j + 1);
+            mid.append(hi.data(), j);
+            mid.push_back(static_cast<char>(v / 2u));
+            found = true;
+            break;
+          }
+        }
+      }
+
+      // Subcase A3: Adjacent fixed-width keys (e.g. `Key(id=1)` vs `Key(id=2)`)
+      // or `...[a][0xFF...]` vs `...[a+1][0x00...]`. No prefix-free separator.
+      if (!found) {
+        return std::nullopt;
+      }
+    }
+  } else {
+    // Case B: `lo` is a strict prefix of `hi` (`diff_idx == lo.size() <
+    // hi.size()`, e.g. `table_prefix` vs a full primary key). Find the first
+    // non-zero trailing byte in `hi[lo.size() ..)` and halve it.
+    bool found = false;
+    for (size_t j = lo.size(); j < hi.size(); ++j) {
+      const uint32_t v = static_cast<uint8_t>(hi[j]);
+      if (v > 0x00u) {
+        mid.reserve(j + 1);
+        mid.append(hi.data(), j);
+        mid.push_back(static_cast<char>(v / 2u));
+        found = true;
+        break;
+      }
+    }
+
+    if (!found) {
+      return std::nullopt;
+    }
+  }
+
+  // Final defensive postcondition check: guarantee strict ordering.
+  if (!(lo < mid && mid < hi)) {
+    return std::nullopt;
+  }
+
+  return mid;
+}
+
 // =============================================================================
 // KeyCodec::KeyBuilder — Unboxed MemComparable Key Construction
 // =============================================================================

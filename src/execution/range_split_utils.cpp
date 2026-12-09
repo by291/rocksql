@@ -5,107 +5,17 @@
 #include "execution/range_split_utils.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <chrono>
 #include <utility>
 
 #include "execution/exec_context.hpp"
+#include "storage/key_codec.hpp"
 
 namespace rocksql {
 
 std::optional<std::string> ComputeMidpointKey(std::string_view lo,
                                               std::string_view hi) {
-  if (lo >= hi || hi.empty()) {
-    return std::nullopt;
-  }
-
-  const size_t min_len = std::min(lo.size(), hi.size());
-  size_t diff_idx = 0;
-  while (diff_idx < min_len && lo[diff_idx] == hi[diff_idx]) {
-    ++diff_idx;
-  }
-
-  std::string mid;
-
-  if (diff_idx < min_len) {
-    // Case A: `lo` and `hi` diverge at `diff_idx` with `a < b`.
-    const uint32_t a = static_cast<uint8_t>(lo[diff_idx]);
-    const uint32_t b = static_cast<uint8_t>(hi[diff_idx]);
-    assert(a < b);
-
-    if (b - a >= 2) {
-      // Interior single-byte midpoint: length `diff_idx + 1`; every proper
-      // prefix has length `<= diff_idx` and matches `lo[0 .. diff_idx)`.
-      mid.reserve(diff_idx + 1);
-      mid.append(lo.data(), diff_idx);
-      mid.push_back(static_cast<char>((a + b) / 2));
-    } else {
-      // `b - a == 1`: NEVER append synthetic bytes beyond `lo.size()` (which
-      // could make a valid key `lo` a proper prefix of `mid` and violate
-      // `TxnIterator`'s `iterate_upper_bound` invariant). Search strictly
-      // inside existing trailing bytes of `lo` first, then `hi`.
-      bool found = false;
-
-      // Subcase A1: first trailing byte in `lo` strictly `< 0xFF`.
-      for (size_t j = diff_idx + 1; j < lo.size(); ++j) {
-        const uint32_t v = static_cast<uint8_t>(lo[j]);
-        if (v < 0xFFu) {
-          mid.reserve(j + 1);
-          mid.append(lo.data(), j);
-          mid.push_back(static_cast<char>((v + 0x100u) / 2));
-          found = true;
-          break;
-        }
-      }
-
-      // Subcase A2: all trailing bytes of `lo` are `0xFF` (or `lo` ended at
-      // `diff_idx + 1`). Search trailing bytes of `hi` for the first `> 0x00`.
-      if (!found) {
-        for (size_t j = diff_idx + 1; j < hi.size(); ++j) {
-          const uint32_t v = static_cast<uint8_t>(hi[j]);
-          if (v > 0x00u) {
-            mid.reserve(j + 1);
-            mid.append(hi.data(), j);
-            mid.push_back(static_cast<char>(v / 2));
-            found = true;
-            break;
-          }
-        }
-      }
-
-      // Subcase A3: adjacent fixed-width keys (e.g. `Key(id=1)` vs `Key(id=2)`)
-      // or `...[a][0xFF...]` vs `...[a+1][0x00...]`. No prefix-free separator.
-      if (!found) {
-        return std::nullopt;
-      }
-    }
-  } else {
-    // Case B: `lo` is a strict prefix of `hi` (`diff_idx == lo.size() <
-    // hi.size()`, e.g. `table_prefix` vs a full primary key). Find the first
-    // non-zero trailing byte in `hi[lo.size() ..)` and halve it.
-    bool found = false;
-    for (size_t j = lo.size(); j < hi.size(); ++j) {
-      const uint32_t v = static_cast<uint8_t>(hi[j]);
-      if (v > 0x00u) {
-        mid.reserve(j + 1);
-        mid.append(hi.data(), j);
-        mid.push_back(static_cast<char>(v / 2));
-        found = true;
-        break;
-      }
-    }
-
-    if (!found) {
-      return std::nullopt;
-    }
-  }
-
-  // Final defensive postcondition check: guarantee strict ordering.
-  if (!(lo < mid && mid < hi)) {
-    return std::nullopt;
-  }
-
-  return mid;
+  return KeyCodec::ComputeMidpointKey(lo, hi);
 }
 
 void DynamicRangeQueue::Init(std::vector<KeyRange> initial_ranges,

@@ -1337,3 +1337,386 @@ TEST(RocksEngineHtapTuningTest,
   eng.reset();
   std::filesystem::remove_all(tmp);
 }
+
+TEST(StorageCodecTest, ComputeMidpointKeyInt4Int8AdjacentAndPrefixFree) {
+  auto is_prefix_free = [](std::string_view lo, std::string_view hi,
+                           std::string_view mid) -> bool {
+    for (size_t len = 1; len < mid.size(); ++len) {
+      const std::string_view p = mid.substr(0, len);
+      const bool pref_lo = (len < lo.size() && lo.substr(0, len) == p);
+      const bool pref_hi = (len < hi.size() && hi.substr(0, len) == p);
+      if (!pref_lo && !pref_hi) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Equal, reversed, and empty upper bounds return std::nullopt.
+  EXPECT_FALSE(KeyCodec::ComputeMidpointKey("abc", "abc").has_value());
+  EXPECT_FALSE(KeyCodec::ComputeMidpointKey("abd", "abc").has_value());
+  EXPECT_FALSE(KeyCodec::ComputeMidpointKey("a", "").has_value());
+
+  // Adjacent INT4 and INT8 primary keys (`gap == 1`) return std::nullopt.
+  {
+    const std::string k1 = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt4(42)});
+    const std::string k2 = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt4(43)});
+    EXPECT_FALSE(KeyCodec::ComputeMidpointKey(k1, k2).has_value());
+
+    const std::string k255 = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt4(255)});
+    const std::string k256 = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt4(256)});
+    EXPECT_FALSE(KeyCodec::ComputeMidpointKey(k255, k256).has_value());
+
+    const std::string i8_lo = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt8(1000000000000LL)});
+    const std::string i8_hi = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt8(1000000000001LL)});
+    EXPECT_FALSE(KeyCodec::ComputeMidpointKey(i8_lo, i8_hi).has_value());
+  }
+
+  // Balanced multi-byte big-endian averaging on INT4 keys where leading
+  // differing byte has `b - a == 1`: `[65280, 130816]` must split near the
+  // true midpoint `98048` (NOT skewed to `65408`).
+  {
+    const std::string lo = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt4(65280)});
+    const std::string hi = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt4(130816)});
+    const auto mid = KeyCodec::ComputeMidpointKey(lo, hi);
+    ASSERT_TRUE(mid.has_value());
+    EXPECT_LE(mid->size(), std::min(lo.size(), hi.size()));
+    EXPECT_LT(lo, *mid);
+    EXPECT_LT(*mid, hi);
+    EXPECT_TRUE(is_prefix_free(lo, hi, *mid));
+
+    // Compare against the encoded key at 90,000 and 105,000 to verify balance.
+    const std::string k_low_check = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt4(90000)});
+    const std::string k_high_check = KeyCodec::EncodeTableLogicalKey(
+        7, std::vector<Value>{Value::MakeInt4(105000)});
+    EXPECT_GT(*mid, k_low_check);
+    EXPECT_LT(*mid, k_high_check);
+  }
+
+  // Balanced multi-byte big-endian averaging on INT8 keys across byte
+  // boundaries (`[0, 100000]` -> midpoint near `50000`, and `[0, 300]` -> exact
+  // `150`).
+  {
+    const std::string lo = KeyCodec::EncodeTableLogicalKey(
+        9, std::vector<Value>{Value::MakeInt8(0)});
+    const std::string hi = KeyCodec::EncodeTableLogicalKey(
+        9, std::vector<Value>{Value::MakeInt8(100000)});
+    const auto mid = KeyCodec::ComputeMidpointKey(lo, hi);
+    ASSERT_TRUE(mid.has_value());
+    EXPECT_LE(mid->size(), std::min(lo.size(), hi.size()));
+    EXPECT_LT(lo, *mid);
+    EXPECT_LT(*mid, hi);
+    EXPECT_TRUE(is_prefix_free(lo, hi, *mid));
+
+    const std::string k45k = KeyCodec::EncodeTableLogicalKey(
+        9, std::vector<Value>{Value::MakeInt8(45000)});
+    const std::string k55k = KeyCodec::EncodeTableLogicalKey(
+        9, std::vector<Value>{Value::MakeInt8(55000)});
+    EXPECT_GT(*mid, k45k);
+    EXPECT_LT(*mid, k55k);
+  }
+  {
+    const std::string lo = KeyCodec::EncodeTableLogicalKey(
+        9, std::vector<Value>{Value::MakeInt8(0)});
+    const std::string hi = KeyCodec::EncodeTableLogicalKey(
+        9, std::vector<Value>{Value::MakeInt8(300)});
+    const auto mid = KeyCodec::ComputeMidpointKey(lo, hi);
+    ASSERT_TRUE(mid.has_value());
+    EXPECT_LE(mid->size(), std::min(lo.size(), hi.size()));
+    const std::string k149 = KeyCodec::EncodeTableLogicalKey(
+        9, std::vector<Value>{Value::MakeInt8(149)});
+    const std::string k151 = KeyCodec::EncodeTableLogicalKey(
+        9, std::vector<Value>{Value::MakeInt8(151)});
+    EXPECT_GT(*mid, k149);
+    EXPECT_LT(*mid, k151);
+    EXPECT_TRUE(is_prefix_free(lo, hi, *mid));
+  }
+
+  // Table prefix lower bound and `PrefixUpperBound` upper bound remain
+  // prefix-free and strictly ordered.
+  {
+    const std::string prefix = KeyCodec::EncodeTablePrefix(12);
+    const std::string prefix_end = KeyCodec::PrefixUpperBound(prefix);
+    const std::string key = KeyCodec::EncodeTableLogicalKey(
+        12, std::vector<Value>{Value::MakeInt8(500000)});
+
+    const auto mid_lo = KeyCodec::ComputeMidpointKey(prefix, key);
+    ASSERT_TRUE(mid_lo.has_value());
+    EXPECT_LT(prefix, *mid_lo);
+    EXPECT_LT(*mid_lo, key);
+    EXPECT_TRUE(is_prefix_free(prefix, key, *mid_lo));
+
+    const auto mid_hi = KeyCodec::ComputeMidpointKey(key, prefix_end);
+    ASSERT_TRUE(mid_hi.has_value());
+    EXPECT_LT(key, *mid_hi);
+    EXPECT_LT(*mid_hi, prefix_end);
+    EXPECT_TRUE(is_prefix_free(key, prefix_end, *mid_hi));
+  }
+}
+
+TEST(StorageCodecTest,
+     EstimateRangesApproximateBytesIsolatedAcrossSharedSstsAndMemTables) {
+  const auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_approx_bytes_iso_test";
+  std::filesystem::remove_all(tmp);
+
+  auto eng_res = RocksEngine::Open(tmp.string());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto eng = std::move(eng_res).value();
+  rocksdb::DB* db = RocksEngineTestAccess::Db(eng.get());
+  ASSERT_NE(db, nullptr);
+
+  // Build pseudo-random payloads so compression does not collapse SST blocks.
+  auto make_payload = [](uint32_t seed, size_t len) -> std::string {
+    std::string s(len, '\0');
+    uint64_t x = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(seed);
+    for (size_t i = 0; i < len; ++i) {
+      x ^= x >> 12;
+      x ^= x << 25;
+      x ^= x >> 27;
+      s[i] = static_cast<char>((x * 0x2545F4914F6CDD1DULL) >> 56);
+    }
+    return s;
+  };
+
+  // Write small Table 1 (16 rows) and large Table 2 (2,000 rows x 512B) into
+  // the SAME flushed SST to verify strict table-scoped range isolation.
+  {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    for (int32_t i = 1; i <= 16; ++i) {
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          1, std::vector<Value>{Value::MakeInt4(i)});
+      std::string val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i),
+                                Value::MakeText(make_payload(i, 64))});
+      wb.PutUdt(lk, /*ts=*/1, val);
+    }
+    for (int32_t i = 1; i <= 2000; ++i) {
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          2, std::vector<Value>{Value::MakeInt4(i)});
+      std::string val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i),
+                                Value::MakeText(make_payload(10000 + i, 512))});
+      wb.PutUdt(lk, /*ts=*/1, val);
+    }
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+    rocksdb::FlushOptions fo;
+    fo.wait = true;
+    ASSERT_TRUE(
+        db->Flush(fo, RocksEngineTestAccess::CfData(eng.get())).ok());
+  }
+
+  // Write Table 3 (1,000 rows x 256B) strictly into an unflushed MemTable.
+  {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    for (int32_t i = 1; i <= 1000; ++i) {
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          3, std::vector<Value>{Value::MakeInt4(i)});
+      std::string val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i),
+                                Value::MakeText(make_payload(20000 + i, 256))});
+      wb.PutUdt(lk, /*ts=*/2, val);
+    }
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+  }
+
+  auto table_range = [](uint32_t tid) {
+    std::string lo = KeyCodec::EncodeTablePrefix(tid);
+    std::string hi = KeyCodec::PrefixUpperBound(lo);
+    return std::pair<std::string, std::string>{std::move(lo), std::move(hi)};
+  };
+
+  const auto r1 = table_range(1);
+  const auto r2 = table_range(2);
+  const auto r3 = table_range(3);
+  const auto r_empty = table_range(99);
+
+  const uint64_t b1 = eng->EstimateRangesApproximateBytes(std::span{&r1, 1});
+  const uint64_t b2 = eng->EstimateRangesApproximateBytes(std::span{&r2, 1});
+  const uint64_t b3 = eng->EstimateRangesApproximateBytes(std::span{&r3, 1});
+  const uint64_t b_empty =
+      eng->EstimateRangesApproximateBytes(std::span{&r_empty, 1});
+
+  // Table 2 (~1 MiB) must be vastly larger than Table 1 (~1 KiB) despite
+  // sharing the exact same SST file, and absent Table 99 must report 0 bytes.
+  EXPECT_GT(b2, 500u * 1024u);
+  EXPECT_LT(b1, 64u * 1024u);
+  EXPECT_GT(b2, b1 * 10u);
+  EXPECT_EQ(b_empty, 0u);
+
+  // Unflushed MemTable Table 3 (~256 KiB) must be reflected via
+  // `INCLUDE_MEMTABLES`.
+  EXPECT_GT(b3, 100u * 1024u);
+
+  // Mixed exclusive + inclusive `KeyRangeSpec` batch matches sum of parts and
+  // handles closed single-key `[k, k]` intervals safely.
+  const std::string t2_k1 = KeyCodec::EncodeTableLogicalKey(
+      2, std::vector<Value>{Value::MakeInt4(1)});
+  const std::string t2_k1000 = KeyCodec::EncodeTableLogicalKey(
+      2, std::vector<Value>{Value::MakeInt4(1000)});
+  const std::vector<KeyRangeSpec> mixed = {
+      KeyRangeSpec{t2_k1, t2_k1000, /*inclusive_end=*/true},
+      KeyRangeSpec{r3.first, r3.second, /*inclusive_end=*/false},
+      KeyRangeSpec{t2_k1, t2_k1, /*inclusive_end=*/true},
+  };
+  const uint64_t mixed_bytes = eng->EstimateRangesApproximateBytes(mixed);
+  EXPECT_GT(mixed_bytes, 300u * 1024u);
+
+  eng.reset();
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StorageCodecTest,
+     PlanTableSampleRangesExactMultiSstAndSingleSstMemTableFallback) {
+  const auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_plan_sample_ranges";
+  std::filesystem::remove_all(tmp);
+
+  auto eng_res = RocksEngine::Open(tmp.string());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto eng = std::move(eng_res).value();
+  rocksdb::DB* db = RocksEngineTestAccess::Db(eng.get());
+  ASSERT_NE(db, nullptr);
+  ASSERT_TRUE(db->SetOptions(RocksEngineTestAccess::CfData(eng.get()),
+                             {{"disable_auto_compactions", "true"}})
+                  .ok());
+
+  auto make_payload = [](uint32_t seed, size_t len) -> std::string {
+    std::string s(len, '\0');
+    uint64_t x = 0x517cc1b727220a95ULL ^ static_cast<uint64_t>(seed);
+    for (size_t i = 0; i < len; ++i) {
+      x ^= x >> 12;
+      x ^= x << 25;
+      x ^= x >> 27;
+      s[i] = static_cast<char>((x * 0x2545F4914F6CDD1DULL) >> 56);
+    }
+    return s;
+  };
+
+  rocksdb::FlushOptions fo;
+  fo.wait = true;
+
+  // Table 10: Multi-SST table (10 separate flushes, ~100 KiB each => ~1 MiB).
+  for (int batch = 0; batch < 10; ++batch) {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    for (int32_t i = 0; i < 200; ++i) {
+      const int32_t pk = batch * 200 + i + 1;
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          10, std::vector<Value>{Value::MakeInt4(pk)});
+      std::string val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(pk),
+                                Value::MakeText(make_payload(pk, 512))});
+      wb.PutUdt(lk, /*ts=*/static_cast<uint64_t>(batch + 1), val);
+    }
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+    ASSERT_TRUE(db->Flush(fo, RocksEngineTestAccess::CfData(eng.get())).ok());
+  }
+
+  // Table 11: Single flushed L0 SST (~500 KiB, 0 interior SST boundaries).
+  {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    for (int32_t pk = 1; pk <= 1000; ++pk) {
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          11, std::vector<Value>{Value::MakeInt4(pk)});
+      std::string val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(pk),
+                                Value::MakeText(make_payload(50000 + pk, 512))});
+      wb.PutUdt(lk, /*ts=*/20, val);
+    }
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+    ASSERT_TRUE(db->Flush(fo, RocksEngineTestAccess::CfData(eng.get())).ok());
+  }
+
+  // Table 12: Unflushed MemTable-only table (~500 KiB, 0 SSTs).
+  {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    for (int32_t pk = 1; pk <= 1000; ++pk) {
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          12, std::vector<Value>{Value::MakeInt4(pk)});
+      std::string val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(pk),
+                                Value::MakeText(make_payload(90000 + pk, 512))});
+      wb.PutUdt(lk, /*ts=*/21, val);
+    }
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+  }
+
+  auto verify_disjoint_ascending = [](const TableSamplePlan& plan,
+                                      uint32_t tid) {
+    const std::string pfx = KeyCodec::EncodeTablePrefix(tid);
+    const std::string pfx_end = KeyCodec::PrefixUpperBound(pfx);
+    ASSERT_FALSE(plan.ranges.empty());
+    for (size_t i = 0; i < plan.ranges.size(); ++i) {
+      EXPECT_GE(plan.ranges[i].first, pfx);
+      EXPECT_LE(plan.ranges[i].second, pfx_end);
+      EXPECT_LT(plan.ranges[i].first, plan.ranges[i].second);
+      if (i > 0) {
+        EXPECT_LE(plan.ranges[i - 1].second, plan.ranges[i].first);
+      }
+    }
+  };
+
+  // 1. Small-table / high-threshold exact single-range path.
+  {
+    const TableSamplePlan exact = eng->PlanTableSampleRanges(
+        /*storage_id=*/10, /*target_buckets=*/8,
+        /*min_bytes_for_sampling=*/64ULL * 1024ULL * 1024ULL);
+    EXPECT_FALSE(exact.is_sampled);
+    EXPECT_GT(exact.estimated_total_bytes, 500u * 1024u);
+    EXPECT_DOUBLE_EQ(exact.estimated_sampling_fraction, 1.0);
+    ASSERT_EQ(exact.ranges.size(), 1u);
+    EXPECT_EQ(exact.ranges[0].first, KeyCodec::EncodeTablePrefix(10));
+    EXPECT_EQ(exact.ranges[0].second,
+              KeyCodec::PrefixUpperBound(KeyCodec::EncodeTablePrefix(10)));
+  }
+
+  // 2. Multi-SST byte-weighted deterministic selection path.
+  {
+    const TableSamplePlan p1 = eng->PlanTableSampleRanges(
+        /*storage_id=*/10, /*target_buckets=*/4,
+        /*min_bytes_for_sampling=*/64ULL * 1024ULL);
+    const TableSamplePlan p2 = eng->PlanTableSampleRanges(
+        /*storage_id=*/10, /*target_buckets=*/4,
+        /*min_bytes_for_sampling=*/64ULL * 1024ULL);
+    EXPECT_TRUE(p1.is_sampled);
+    EXPECT_EQ(p1.ranges.size(), 4u);
+    EXPECT_EQ(p1.ranges, p2.ranges);  // Deterministic selection
+    EXPECT_GT(p1.estimated_sampling_fraction, 0.0);
+    EXPECT_LT(p1.estimated_sampling_fraction, 0.95);
+    verify_disjoint_ascending(p1, 10);
+  }
+
+  // 3. Single-L0 SST midpoint-bisection fallback path.
+  {
+    const TableSamplePlan single_sst = eng->PlanTableSampleRanges(
+        /*storage_id=*/11, /*target_buckets=*/8,
+        /*min_bytes_for_sampling=*/64ULL * 1024ULL);
+    EXPECT_TRUE(single_sst.is_sampled);
+    EXPECT_GE(single_sst.ranges.size(), 4u);
+    EXPECT_LE(single_sst.ranges.size(), 8u);
+    verify_disjoint_ascending(single_sst, 11);
+  }
+
+  // 4. Unflushed MemTable-only midpoint-bisection fallback path.
+  {
+    const TableSamplePlan mem_only = eng->PlanTableSampleRanges(
+        /*storage_id=*/12, /*target_buckets=*/8,
+        /*min_bytes_for_sampling=*/64ULL * 1024ULL);
+    EXPECT_TRUE(mem_only.is_sampled);
+    EXPECT_GE(mem_only.ranges.size(), 4u);
+    EXPECT_LE(mem_only.ranges.size(), 8u);
+    verify_disjoint_ascending(mem_only, 12);
+  }
+
+  eng.reset();
+  std::filesystem::remove_all(tmp);
+}

@@ -62,6 +62,7 @@
 #include <concepts>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -453,6 +454,22 @@ class KeyCodec {
   // increments it by 1). Returns an empty string when `prefix` is empty or
   // consists solely of 0xFF bytes (indicating no finite upper bound).
   [[nodiscard]] static std::string PrefixUpperBound(std::string_view prefix);
+
+  // Computes a prefix-free separator key `mid` strictly satisfying
+  // `lo < mid < hi` in unsigned lexicographical byte order such that every
+  // proper prefix of `mid` is already a proper prefix of either `lo` or `hi`
+  // (preserving `TxnIterator`'s `iterate_upper_bound` invariant), or
+  // `std::nullopt` when no such separator exists (e.g., `lo >= hi`, empty
+  // `hi`, or adjacent keys with integer gap <= 1).
+  //
+  // When `lo` and `hi` diverge by 1 at `diff_idx` and both share trailing
+  // bytes past `diff_idx`, uses multi-byte big-endian unsigned integer
+  // averaging over `width = min(4, min(lo.size(), hi.size()) - diff_idx)`
+  // bytes (truncated at the first byte where the averaged value differs from
+  // its matching bound) so big-endian `INT4`/`INT8` ranges split evenly
+  // without skewing to empty tails.
+  [[nodiscard]] static std::optional<std::string> ComputeMidpointKey(
+      std::string_view lo, std::string_view hi);
 
  private:
   template <typename Fn>
