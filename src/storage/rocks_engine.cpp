@@ -13,6 +13,7 @@
 #include <cassert>
 #include <charconv>
 #include <filesystem>
+#include <limits>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -1319,6 +1320,21 @@ Status RocksEngine::WriteBatch(StorageWriteBatch* batch, bool sync_wal) {
   return Status::Ok();
 }
 
+Status RocksEngine::SyncWAL() {
+  if (impl_ == nullptr || impl_->db == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksEngine::SyncWAL called on uninitialized engine");
+  }
+
+  const rocksdb::Status status = impl_->db->SyncWAL();
+  if (!status.ok()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksDB SyncWAL failed: " + status.ToString());
+  }
+
+  return Status::Ok();
+}
+
 // =============================================================================
 // Native RocksDB UDT Point, Batch & Range Reads
 // =============================================================================
@@ -1554,6 +1570,161 @@ Result<bool> RocksEngine::HasPutInTimestampRange(std::string_view logical_key,
     return true;
   }
   return false;
+}
+
+Status RocksEngine::BatchHasPutInTimestampRange(
+    std::span<const std::string_view> sorted_keys,
+    std::span<const uint64_t> start_ts_per_key, uint64_t end_ts,
+    std::vector<bool>* has_put_out) const {
+  if (has_put_out == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::BatchHasPutInTimestampRange called with null output");
+  }
+  if (sorted_keys.size() != start_ts_per_key.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::BatchHasPutInTimestampRange key/timestamp size mismatch");
+  }
+
+  const size_t n = sorted_keys.size();
+  has_put_out->assign(n, false);
+  if (n == 0) {
+    return Status::Ok();
+  }
+
+  constexpr size_t kInternalKeyTrailerBytes = 8u;
+  constexpr size_t kInternalUdtSuffixBytes =
+      kUdtTimestampBytes + kInternalKeyTrailerBytes;
+
+  const uint64_t ts_low = FullHistoryTsLow();
+
+  // Partition `sorted_keys` into contiguous same-CF runs (`cf_data` ->
+  // `cf_index` -> `cf_meta`) so we allocate at most ONE `rocksdb::Iterator`
+  // per touched UDT column family.
+  size_t run_start = 0;
+  while (run_start < n) {
+    rocksdb::ColumnFamilyHandle* cf =
+        impl_->DataCfForKey(sorted_keys[run_start]);
+    size_t run_end = run_start + 1;
+    while (run_end < n && impl_->DataCfForKey(sorted_keys[run_end]) == cf) {
+      ++run_end;
+    }
+
+    const size_t prefix_len = impl_->PrefixLenForCf(cf);
+    bool has_eligible = false;
+    uint64_t min_start_ts = std::numeric_limits<uint64_t>::max();
+    bool all_have_prefix = (prefix_len > 0u);
+
+    for (size_t i = run_start; i < run_end; ++i) {
+      if (start_ts_per_key[i] > end_ts) {
+        continue;
+      }
+      has_eligible = true;
+      min_start_ts = std::min(min_start_ts, start_ts_per_key[i]);
+      if (sorted_keys[i].size() < prefix_len) {
+        all_have_prefix = false;
+      }
+    }
+
+    if (!has_eligible) {
+      run_start = run_end;
+      continue;
+    }
+
+    // Clamp `iter_start_ts` against `FullHistoryTsLow()` so RocksDB never
+    // rejects the iterator with `InvalidArgument`.
+    const uint64_t eff_start_ts = std::max(min_start_ts, ts_low);
+    if (eff_start_ts > end_ts) {
+      run_start = run_end;
+      continue;
+    }
+
+    std::string start_ts_buf;
+    std::string end_ts_buf;
+    rocksdb::EncodeU64Ts(eff_start_ts, &start_ts_buf);
+    rocksdb::EncodeU64Ts(end_ts, &end_ts_buf);
+
+    const rocksdb::Slice start_ts_slice(start_ts_buf);
+    const rocksdb::Slice end_ts_slice(end_ts_buf);
+
+    rocksdb::ReadOptions read_opts;
+    read_opts.iter_start_ts = &start_ts_slice;
+    read_opts.timestamp = &end_ts_slice;
+    if (all_have_prefix) {
+      read_opts.prefix_same_as_start = true;
+      read_opts.total_order_seek = false;
+    } else {
+      read_opts.prefix_same_as_start = false;
+      read_opts.total_order_seek = true;
+    }
+
+    std::unique_ptr<rocksdb::Iterator> iter(
+        impl_->db->NewIterator(read_opts, cf));
+    if (!iter) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::BatchHasPutInTimestampRange failed to allocate "
+          "iterator");
+    }
+
+    for (size_t i = run_start; i < run_end; ++i) {
+      const uint64_t key_start_ts = start_ts_per_key[i];
+      if (key_start_ts > end_ts || std::max(key_start_ts, ts_low) > end_ts) {
+        continue;
+      }
+
+      const std::string_view logical_key = sorted_keys[i];
+      iter->Seek(rocksdb::Slice(logical_key.data(), logical_key.size()));
+      if (!iter->status().ok()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "RocksEngine::BatchHasPutInTimestampRange seek failed: " +
+                iter->status().ToString());
+      }
+      if (!iter->Valid()) {
+        continue;
+      }
+
+      // RocksDB's `BytewiseComparatorWithU64Ts` sorts versions of the same
+      // `logical_key` by DESCENDING timestamp, so `Seek(logical_key)` lands on
+      // the highest-timestamp entry in `[eff_start_ts, end_ts]` for that key.
+      // Thus checking `entry_ts >= key_start_ts` on the first match is exact.
+      const rocksdb::Slice found_slice = iter->key();
+      const std::string_view found_key(found_slice.data(), found_slice.size());
+      uint64_t entry_ts = 0;
+      bool matched = false;
+
+      if (found_key.size() == logical_key.size() + kInternalUdtSuffixBytes &&
+          found_key.substr(0, logical_key.size()) == logical_key) {
+        const rocksdb::Slice raw_ts(found_key.data() + logical_key.size(),
+                                    kUdtTimestampBytes);
+        if (!rocksdb::DecodeU64Ts(raw_ts, &entry_ts).ok()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "RocksEngine::BatchHasPutInTimestampRange failed to decode "
+              "internal key timestamp");
+        }
+        matched = true;
+      } else if (found_key == logical_key) {
+        if (!rocksdb::DecodeU64Ts(iter->timestamp(), &entry_ts).ok()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "RocksEngine::BatchHasPutInTimestampRange failed to decode "
+              "iterator timestamp");
+        }
+        matched = true;
+      }
+
+      if (matched && entry_ts >= key_start_ts) {
+        (*has_put_out)[i] = true;
+      }
+    }
+
+    run_start = run_end;
+  }
+
+  return Status::Ok();
 }
 
 std::unique_ptr<StorageIterator> RocksEngine::NewStorageIterator(

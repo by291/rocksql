@@ -244,6 +244,12 @@ class RocksEngine final : public StorageAccess {
   // enabled and configurable fsync durability (`sync_wal`).
   [[nodiscard]] Status WriteBatch(StorageWriteBatch* batch, bool sync_wal);
 
+  // Durably flushes and fsyncs all previously written WAL records without
+  // blocking concurrent non-sync `WriteBatch(..., false)` appends. Used by
+  // Stage 2 of the pipelined group-commit engine to coalesce WAL fsyncs
+  // across overlapping commit batches.
+  [[nodiscard]] Status SyncWAL();
+
   // --- Native RocksDB UDT Read & Scan APIs (`cf_data` / `cf_index` / `cf_meta`) ---
 
   // Point-reads `logical_key` at MVCC snapshot `read_ts` directly via
@@ -281,6 +287,18 @@ class RocksEngine final : public StorageAccess {
   // commit-time conflict validation.
   [[nodiscard]] Result<bool> HasPutInTimestampRange(
       std::string_view logical_key, uint64_t start_ts, uint64_t end_ts) const;
+
+  // Batched variant of `HasPutInTimestampRange` over ascending `sorted_keys`.
+  // Partitions `sorted_keys` into contiguous same-CF runs (`cf_data` ->
+  // `cf_index` -> `cf_meta`), opening at most ONE `rocksdb::Iterator` per CF
+  // run with `iter_start_ts = max(min_start_ts_in_run, FullHistoryTsLow())`
+  // and `timestamp = end_ts`, seeking each key in ascending order, and setting
+  // `(*has_put_out)[i] = true` iff an entry matching `sorted_keys[i]` has
+  // decoded UDT timestamp `>= start_ts_per_key[i]` (and `<= end_ts`).
+  [[nodiscard]] Status BatchHasPutInTimestampRange(
+      std::span<const std::string_view> sorted_keys,
+      std::span<const uint64_t> start_ts_per_key, uint64_t end_ts,
+      std::vector<bool>* has_put_out) const;
 
   // Opens a RocksDB-free `StorageIterator` over the UDT CF owning
   // `cf_key_hint`, scoped to MVCC snapshot `read_ts` and logical key bounds
