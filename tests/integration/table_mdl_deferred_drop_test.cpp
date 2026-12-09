@@ -978,43 +978,49 @@ TEST(TableMdlDeferredDropTest,
   EXPECT_EQ(old_rows.rows[0][1].GetInt4(), 20);
   EXPECT_EQ(old_rows.rows[0][2].GetText(), "r2");
 
-  // `s1` inserting a brand-new row (`id=4, v=40`) writes with `WriteIntent::INSERT`
-  // on disjoint keys and commits cleanly while maintaining `idx_t2_v`.
-  ASSERT_TRUE(s1->Execute("INSERT INTO t2 VALUES (4, 40, 'r4')").ok());
-  ASSERT_TRUE(s1->Execute("COMMIT").ok());
+  // Under true MVCC catalog snapshots, `s1`, `s1_upd`, and `s1_del` see the
+  // pre-index `TableCatalogEntry` (without `idx_t2_v`), so any DML write
+  // (`INSERT`, `UPDATE`, `DELETE`) targeting `t2` fails fast with `40001
+  // SERIALIZATION_FAILURE` via `CheckTableWriteCompatible()` instead of writing
+  // rows missing `idx_t2_v` index entries.
+  {
+    auto ins_res = s1->Execute("INSERT INTO t2 VALUES (4, 40, 'r4')");
+    ASSERT_FALSE(ins_res.ok());
+    EXPECT_EQ(ins_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
+  }
 
-  // Option 1 OCC rule: older `REPEATABLE READ` `UPDATE` or `DELETE` on an
-  // existing row whose secondary index key `(v, pk)` was backfilled at
-  // `created_commit_ts > read_ts` raises standard OCC `40001` at `COMMIT`
-  // without needing extra state in `TxnWriteBuffer`.
-  ASSERT_TRUE(s1_upd->Execute("UPDATE t2 SET v = 22 WHERE id = 2").ok());
-  auto upd_commit = s1_upd->Execute("COMMIT");
-  EXPECT_FALSE(upd_commit.ok());
-  EXPECT_EQ(upd_commit.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
-  EXPECT_EQ(s1_upd->TransactionStatusChar(), 'I');
+  {
+    auto upd_res = s1_upd->Execute("UPDATE t2 SET v = 22 WHERE id = 2");
+    ASSERT_FALSE(upd_res.ok());
+    EXPECT_EQ(upd_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ASSERT_TRUE(s1_upd->Execute("ROLLBACK").ok());
+    EXPECT_EQ(s1_upd->TransactionStatusChar(), 'I');
+  }
 
-  ASSERT_TRUE(s1_del->Execute("DELETE FROM t2 WHERE id = 3").ok());
-  auto del_commit = s1_del->Execute("COMMIT");
-  EXPECT_FALSE(del_commit.ok());
-  EXPECT_EQ(del_commit.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
-  EXPECT_EQ(s1_del->TransactionStatusChar(), 'I');
-
-  // Fresh `s3` (`read_ts >= created_commit_ts`) uses `IndexScan` on `idx_t2_v`
-  // and sees both pre-existing rows AND `s1`'s newly inserted row `(4, 40)`.
-  const std::string fresh_plan =
-      ExplainText(s3.get(), "SELECT id, v, note FROM t2 WHERE v = 20");
-  EXPECT_NE(fresh_plan.find("IndexScan"), std::string::npos) << fresh_plan;
-  EXPECT_NE(fresh_plan.find("idx_t2_v"), std::string::npos) << fresh_plan;
-  EXPECT_EQ(QueryInt4Scalar(s3.get(), "SELECT id FROM t2 WHERE v = 20"), 2);
-  EXPECT_EQ(QueryInt4Scalar(s3.get(), "SELECT id FROM t2 WHERE v = 40"), 4);
+  {
+    auto del_res = s1_del->Execute("DELETE FROM t2 WHERE id = 3");
+    ASSERT_FALSE(del_res.ok());
+    EXPECT_EQ(del_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ASSERT_TRUE(s1_del->Execute("ROLLBACK").ok());
+    EXPECT_EQ(s1_del->TransactionStatusChar(), 'I');
+  }
 
   // `READ COMMITTED` `s_rc` (started before `CREATE INDEX`) refreshes its
-  // statement snapshot `read_ts_ >= created_commit_ts` and updates row 2
-  // cleanly with zero `40001`.
+  // statement snapshot `read_ts_ >= created_commit_ts`, inserting `(4, 40)` and
+  // updating row 2 (`v = 25`) cleanly while maintaining `idx_t2_v`.
+  ASSERT_TRUE(s_rc->Execute("INSERT INTO t2 VALUES (4, 40, 'r4')").ok());
   ASSERT_TRUE(s_rc->Execute("UPDATE t2 SET v = 25 WHERE id = 2").ok());
   ASSERT_TRUE(s_rc->Execute("COMMIT").ok());
 
+  // Fresh `s3` (`read_ts >= created_commit_ts`) uses `IndexScan` on `idx_t2_v`
+  // and sees both `s_rc`'s updated row `(2, 25)` and newly inserted `(4, 40)`.
+  const std::string fresh_plan =
+      ExplainText(s3.get(), "SELECT id, v, note FROM t2 WHERE v = 25");
+  EXPECT_NE(fresh_plan.find("IndexScan"), std::string::npos) << fresh_plan;
+  EXPECT_NE(fresh_plan.find("idx_t2_v"), std::string::npos) << fresh_plan;
   EXPECT_EQ(QueryInt4Scalar(s3.get(), "SELECT id FROM t2 WHERE v = 25"), 2);
+  EXPECT_EQ(QueryInt4Scalar(s3.get(), "SELECT id FROM t2 WHERE v = 40"), 4);
   EXPECT_TRUE(
       MustExecOne(s3.get(), "SELECT id FROM t2 WHERE v = 20").rows.empty());
 }

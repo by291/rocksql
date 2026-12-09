@@ -580,9 +580,14 @@ class Session {
   [[nodiscard]] bool NeedsSafeSnapshot(const Transaction* txn) const noexcept;
   [[nodiscard]] Status EnsureSafeSnapshot(Transaction* txn);
   [[nodiscard]] MdlExecContext BuildMdlExecContext(
-      Transaction* viewer_txn = nullptr) const noexcept;
+      Transaction* viewer_txn = nullptr,
+      bool use_latest_committed = false) const noexcept;
   [[nodiscard]] Status AcquireMdlTargets(
       uint64_t owner_id, const std::vector<MdlLockTarget>& targets);
+  [[nodiscard]] Status AcquireStatementMdl(
+      uint64_t owner_id, const ast::Statement& stmt,
+      const MdlExecContext& mdl_ctx, bool force_share = false,
+      std::vector<MdlLockTarget>* out_locked = nullptr);
   [[nodiscard]] Status AcquireStatementMdl(
       uint64_t owner_id, const ast::Statement& stmt, bool force_share = false,
       std::vector<MdlLockTarget>* out_locked = nullptr);

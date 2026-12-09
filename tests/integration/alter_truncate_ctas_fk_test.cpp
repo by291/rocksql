@@ -514,8 +514,9 @@ TEST(AlterTruncateCtasFkTest,
       env.db->catalog()->GetTable("public", "kl").value()->FindColumnIndex("bad_col").has_value());
   env.MustExec("COMMIT");
 
-  // 7. Concurrent older REPEATABLE READ snapshot hitting `min_compatible_read_ts`
-  //    after row-rewriting ALTER TABLE returns clean `40001` (never RowCodec error).
+  // 7. Concurrent older REPEATABLE READ snapshot pinned BEFORE row-rewriting
+  //    `ALTER TABLE` reads the exact pre-DDL schema and rows cleanly via
+  //    versioned MVCC catalog snapshots, while post-DDL DML raises `40001`.
   env.MustExec("CREATE TABLE anchor (id INT PRIMARY KEY)");
   auto old_rr = env.db->CreateSession();
   P22bTestDb::MustExecOn(old_rr.get(),
@@ -523,8 +524,15 @@ TEST(AlterTruncateCtasFkTest,
   P22bTestDb::MustExecOn(old_rr.get(), "SELECT COUNT(*) FROM anchor");
 
   env.MustExec("ALTER TABLE kl ADD COLUMN extra TEXT DEFAULT 'ok'");
-  EXPECT_EQ(P22bTestDb::ExecStatusOn(old_rr.get(), "SELECT * FROM kl").sql_state(),
-            SqlState::SERIALIZATION_FAILURE);
+  auto old_kl = P22bTestDb::MustExecOn(old_rr.get(), "SELECT * FROM kl ORDER BY a");
+  ASSERT_EQ(old_kl.columns.size(), 1u);
+  ASSERT_EQ(old_kl.rows.size(), 2u);
+  EXPECT_EQ(old_kl.rows[0][0].GetInt4(), 10);
+  EXPECT_EQ(old_kl.rows[1][0].GetInt4(), 20);
+  EXPECT_EQ(
+      P22bTestDb::ExecStatusOn(old_rr.get(), "INSERT INTO kl VALUES (30)")
+          .sql_state(),
+      SqlState::SERIALIZATION_FAILURE);
   P22bTestDb::MustExecOn(old_rr.get(), "ROLLBACK");
   old_rr.reset();
 
@@ -1132,8 +1140,8 @@ TEST(AlterTruncateCtasFkTest,
 
   // Open an older `REPEATABLE READ` session BEFORE O(1) evolution and snapshot
   // via `parent_p` (NOT `t`, so `stale_sess` does not hold `ACCESS_SHARE` MDL
-  // on `t` during `ALTER TABLE t`) to verify `min_compatible_read_ts` rejects
-  // stale snapshots with `40001`.
+  // on `t` during `ALTER TABLE t`) to verify true MVCC catalog snapshots serve
+  // pre-DDL reads cleanly while fencing post-DDL DML writes with `40001`.
   auto stale_sess = env.db->CreateSession();
   env.MustExecOn(stale_sess.get(),
                  "BEGIN ISOLATION LEVEL REPEATABLE READ");
@@ -1157,9 +1165,19 @@ TEST(AlterTruncateCtasFkTest,
   env.MustExec(
       "ALTER TABLE t ADD COLUMN pid INT DEFAULT 7 REFERENCES parent_p(pid)");  // v7
 
-  // Verify stale `REPEATABLE READ` snapshot receives `40001` (`min_compatible_read_ts`).
-  EXPECT_EQ(env.ExecStatusOn(stale_sess.get(), "SELECT * FROM t").sql_state(),
-            SqlState::SERIALIZATION_FAILURE);
+  // Older `REPEATABLE READ` snapshot sees the exact pre-DDL 3-column schema
+  // `(id, a, b)` and 3 pre-DDL rows; post-DDL DML raises `40001`.
+  auto old_t = env.MustExecOn(stale_sess.get(), "SELECT * FROM t ORDER BY id");
+  ASSERT_EQ(old_t.columns.size(), 3u);
+  ASSERT_EQ(old_t.rows.size(), 3u);
+  EXPECT_EQ(old_t.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(old_t.rows[0][1].GetInt4(), 10);
+  EXPECT_EQ(old_t.rows[0][2].GetText(), "one");
+  EXPECT_EQ(old_t.rows[2][2].GetText(), "three");
+  EXPECT_EQ(
+      env.ExecStatusOn(stale_sess.get(), "UPDATE t SET a = 99 WHERE id = 1")
+          .sql_state(),
+      SqlState::SERIALIZATION_FAILURE);
   env.MustExecOn(stale_sess.get(), "ROLLBACK");
   stale_sess.reset();
 

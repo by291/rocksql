@@ -966,7 +966,12 @@ TEST(GroupCommitIntegrationTest,
           const int final_val = id * 10;
           const int base = id * 100;
 
-          if (auto r = sess->Execute("BEGIN"); !r.ok()) {
+          // Use `READ COMMITTED` so concurrent `CREATE INDEX` on `dml_items`
+          // between `BEGIN` and `INSERT` refreshes the statement catalog
+          // snapshot cleanly instead of tripping `REPEATABLE READ` schema
+          // write-compatibility fencing (`40001`).
+          if (auto r = sess->Execute("BEGIN ISOLATION LEVEL READ COMMITTED");
+              !r.ok()) {
             record_error("DML BEGIN failed: " + r.status().message());
             return;
           }

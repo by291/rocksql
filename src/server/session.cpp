@@ -590,14 +590,18 @@ std::string FormatPlanCommandTag(const PhysicalPlanNode* root,
 }  // namespace session_detail
 
 MdlExecContext Session::BuildMdlExecContext(
-    Transaction* viewer_txn) const noexcept {
+    Transaction* viewer_txn, bool use_latest_committed) const noexcept {
   Transaction* effective_txn =
       (viewer_txn != nullptr) ? viewer_txn : active_txn_.get();
+  CatalogView view = MakeCatalogView(effective_txn);
+  if (use_latest_committed) {
+    view = view.WithLatestCommitted();
+  }
   return MdlExecContext{
       .activity = activity_.get(),
       .session_pid = conn_id_,
       .lock_timeout_ms = config_.effective().lock_timeout_ms,
-      .catalog_view = MakeCatalogView(effective_txn),
+      .catalog_view = view,
   };
 }
 
@@ -605,6 +609,15 @@ Status Session::AcquireMdlTargets(uint64_t owner_id,
                                   const std::vector<MdlLockTarget>& targets) {
   return mdl_planner_.AcquireMdlTargets(owner_id, targets,
                                         BuildMdlExecContext());
+}
+
+Status Session::AcquireStatementMdl(uint64_t owner_id,
+                                    const ast::Statement& stmt,
+                                    const MdlExecContext& mdl_ctx,
+                                    bool force_share,
+                                    std::vector<MdlLockTarget>* out_locked) {
+  return mdl_planner_.AcquireStatementMdl(owner_id, stmt, mdl_ctx, force_share,
+                                          out_locked);
 }
 
 Status Session::AcquireStatementMdl(uint64_t owner_id,

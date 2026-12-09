@@ -430,13 +430,18 @@ Result<QueryResult> Session::ExecuteExplain(
         return safe_st;
       }
 
-      if (Status mdl_st = AcquireStatementMdl(run_txn->txn_id(), stmt);
+      if (Status mdl_st = AcquireStatementMdl(
+              run_txn->txn_id(), stmt,
+              BuildMdlExecContext(run_txn, /*use_latest_committed=*/false));
           !mdl_st.ok()) {
         txn_mgr->Abort(owned_txn.get());
         return mdl_st;
       }
     } else {
-      if (Status mdl_st = AcquireStatementMdl(idle_owner_guard.owner_id(), stmt);
+      if (Status mdl_st = AcquireStatementMdl(
+              idle_owner_guard.owner_id(), stmt,
+              BuildMdlExecContext(/*viewer_txn=*/nullptr,
+                                  /*use_latest_committed=*/true));
           !mdl_st.ok()) {
         return mdl_st;
       }
@@ -460,7 +465,11 @@ Result<QueryResult> Session::ExecuteExplain(
       return safe_st;
     }
 
-    if (Status mdl_st = AcquireStatementMdl(active_txn->txn_id(), stmt);
+    const bool rc_fresh =
+        active_txn->isolation_level() == IsolationLevel::READ_COMMITTED;
+    if (Status mdl_st = AcquireStatementMdl(
+            active_txn->txn_id(), stmt,
+            BuildMdlExecContext(active_txn, rc_fresh));
         !mdl_st.ok()) {
       return mdl_st;
     }
@@ -469,7 +478,11 @@ Result<QueryResult> Session::ExecuteExplain(
       transient_explain_undo_mark =
           txn_mgr->lock_manager()->CaptureUndoMark(active_txn->txn_id());
     }
-    if (Status mdl_st = AcquireStatementMdl(active_txn->txn_id(), stmt);
+    const bool rc_fresh =
+        active_txn->isolation_level() == IsolationLevel::READ_COMMITTED;
+    if (Status mdl_st = AcquireStatementMdl(
+            active_txn->txn_id(), stmt,
+            BuildMdlExecContext(active_txn, rc_fresh));
         !mdl_st.ok()) {
       return mdl_st;
     }

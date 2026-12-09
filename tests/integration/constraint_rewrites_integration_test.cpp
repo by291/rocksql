@@ -362,12 +362,12 @@ TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIs
 
   ExecOk(*s_old, "COMMIT");
 
-  // (d) Prepared Generic Plan Cache + `ADD COLUMN ... CHECK` (`min_compatible_read_ts`):
-  //     A Generic Plan compiled on a fresh session after `ADD COLUMN z INT CHECK
-  //     (z > 0)` folds `WHERE z <= 0` to `Values (0 rows)`. On a session whose
-  //     pinned `REPEATABLE READ` snapshot predates `ADD COLUMN`, re-executing a
-  //     prepared statement MUST NOT reuse a folded Generic Plan and bypass
-  //     `40001 SERIALIZATION_FAILURE`!
+  // (d) True MVCC catalog isolation + `ADD COLUMN ... CHECK`:
+  //     A `REPEATABLE READ` snapshot pinned BEFORE `ADD COLUMN z INT DEFAULT 5
+  //     CHECK (z > 0)` reads pre-existing columns `(id, a)` cleanly, rejects a
+  //     query referencing post-snapshot column `z` with `42703 UNDEFINED_COLUMN`
+  //     (because `z` did not exist at `s_pc`'s snapshot), and raises `40001
+  //     SERIALIZATION_FAILURE` on any post-DDL DML write!
   ExecOk(*s_setup, "CREATE TABLE t_rew (id INT PRIMARY KEY, a INT)");
   ExecOk(*s_setup, "INSERT INTO t_rew VALUES (1, 10)");
 
@@ -381,17 +381,29 @@ TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIs
   ExecOk(*s_ddl,
          "ALTER TABLE t_rew ADD COLUMN z INT DEFAULT 5 CHECK (z > 0)");
 
-  ASSERT_TRUE(
-      s_pc->Parse("p_chk", "SELECT id FROM t_rew WHERE z <= 0", {}).ok());
-  ASSERT_TRUE(s_pc->BindText("", "p_chk", {}).ok());
-  auto exec_res = s_pc->ExecutePortal("", 0);
-  ASSERT_FALSE(exec_res.ok());
-  EXPECT_EQ(exec_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  // Pre-existing columns remain readable with pre-DDL rows.
+  auto pre_cols = ExecOk(*s_pc, "SELECT id, a FROM t_rew");
+  ASSERT_EQ(pre_cols.rows.size(), 1u);
+  EXPECT_EQ(pre_cols.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(pre_cols.rows[0][1].GetInt4(), 10);
+
+  // Newly added column `z` does not exist in `s_pc`'s historical snapshot.
+  ExecOk(*s_pc, "SAVEPOINT sp_undef");
+  Status parse_z =
+      s_pc->Parse("p_chk", "SELECT id FROM t_rew WHERE z <= 0", {});
+  ASSERT_FALSE(parse_z.ok());
+  EXPECT_EQ(parse_z.sql_state(), SqlState::UNDEFINED_COLUMN);
+  ExecOk(*s_pc, "ROLLBACK TO SAVEPOINT sp_undef");
+
+  // Post-DDL DML write in the pinned `REPEATABLE READ` snapshot raises `40001`.
+  auto dml_err = s_pc->Execute("UPDATE t_rew SET a = 20 WHERE id = 1");
+  ASSERT_FALSE(dml_err.ok());
+  EXPECT_EQ(dml_err.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
   ExecOk(*s_pc, "ROLLBACK");
 
   // (e) Rewrite 1 (`LEFT JOIN` elimination) + post-snapshot `ADD COLUMN`:
-  //     Dropping the nullable side would skip `CheckTableSnapshotCompatible`
-  //     and silently return `(1)` instead of `40001 SERIALIZATION_FAILURE`.
+  //     `s_lj_old` reads the pre-DDL schema cleanly (`[(1)]`), while post-DDL
+  //     DML on `lj_r` raises `40001 SERIALIZATION_FAILURE`.
   ExecOk(*s_setup, "CREATE TABLE lj_l (id INT PRIMARY KEY)");
   ExecOk(*s_setup, "CREATE TABLE lj_r (id INT PRIMARY KEY)");
   ExecOk(*s_setup, "INSERT INTO lj_l VALUES (1)");
@@ -403,15 +415,21 @@ TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIs
 
   ExecOk(*s_ddl, "ALTER TABLE lj_r ADD COLUMN extra INT DEFAULT 0");
 
-  auto lj_err = s_lj_old->Execute(
+  auto lj_ok = ExecOk(
+      *s_lj_old,
       "SELECT lj_l.id FROM lj_l LEFT JOIN lj_r ON lj_l.id = lj_r.id");
-  ASSERT_FALSE(lj_err.ok());
-  EXPECT_EQ(lj_err.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ASSERT_EQ(lj_ok.rows.size(), 1u);
+  EXPECT_EQ(lj_ok.rows[0][0].GetInt4(), 1);
+  auto lj_dml_err = s_lj_old->Execute("INSERT INTO lj_r VALUES (2)");
+  ASSERT_FALSE(lj_dml_err.ok());
+  EXPECT_EQ(lj_dml_err.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
   ExecOk(*s_lj_old, "ROLLBACK");
 
   // (f) Rewrite 1 + post-snapshot `ADD PRIMARY KEY` on a previously keyless
-  //     `NOT NULL` table with duplicates: MUST fail with `40001` instead of
-  //     falsely assuming uniqueness and dropping `lj_r_nopk`.
+  //     `NOT NULL` table with duplicates: `s_lj_old`'s historical snapshot
+  //     observes the pre-DDL keyless schema and both historical duplicate rows
+  //     (`[(1), (1)]`), never applying Rewrite 1 using the post-snapshot PK;
+  //     post-DDL DML raises `40001`.
   ExecOk(*s_setup, "CREATE TABLE lj_r_nopk (id INT NOT NULL)");
   ExecOk(*s_setup, "INSERT INTO lj_r_nopk VALUES (1), (1)");
 
@@ -422,10 +440,15 @@ TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIs
   ExecOk(*s_ddl, "INSERT INTO lj_r_nopk VALUES (1)");
   ExecOk(*s_ddl, "ALTER TABLE lj_r_nopk ADD PRIMARY KEY (id)");
 
-  auto pk_err = s_lj_old->Execute(
+  auto pk_ok = ExecOk(
+      *s_lj_old,
       "SELECT lj_l.id FROM lj_l LEFT JOIN lj_r_nopk ON lj_l.id = lj_r_nopk.id");
-  ASSERT_FALSE(pk_err.ok());
-  EXPECT_EQ(pk_err.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ASSERT_EQ(pk_ok.rows.size(), 2u);
+  EXPECT_EQ(pk_ok.rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(pk_ok.rows[1][0].GetInt4(), 1);
+  auto pk_dml_err = s_lj_old->Execute("DELETE FROM lj_r_nopk WHERE id = 1");
+  ASSERT_FALSE(pk_dml_err.ok());
+  EXPECT_EQ(pk_dml_err.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
   ExecOk(*s_lj_old, "ROLLBACK");
 }
 

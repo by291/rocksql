@@ -66,26 +66,28 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
   }
 
   TxnManager* const txn_mgr = session->db_->txn_manager();
+  Catalog* const catalog = session->db_->catalog();
 
   // Acquires statement MDL, reusing `opts.plan_cache->cached_stmt_mdl` when
-  // eligible (`!is_ddl`, `!HasMetaWrites`, valid `search_path`, and valid
-  // per-table `PlanDependencySet`) with a 1-atomic-load post-lock check so
-  // concurrent DDL cannot slip in while waiting for lock grants.
-  auto acquire_stmt_mdl = [&](uint64_t owner_id,
-                              Transaction* viewer_txn) -> Status {
+  // eligible (`!is_ddl`, `!IsHistoricalSnapshot`, `!HasMetaWrites`, valid
+  // `search_path`, and valid per-table `PlanDependencySet`) with a
+  // 1-atomic-load post-lock check so concurrent DDL cannot slip in while
+  // waiting for lock grants.
+  auto acquire_stmt_mdl = [&](uint64_t owner_id, Transaction* viewer_txn,
+                              const MdlExecContext& mdl_ctx) -> Status {
+    const CatalogView& cat_view = mdl_ctx.catalog_view;
     const bool mdl_cache_eligible =
         opts.plan_cache != nullptr && !opts.is_ddl &&
+        !cat_view.IsHistoricalSnapshot() &&
         (viewer_txn == nullptr || !viewer_txn->HasMetaWrites()) &&
         (stmt.kind == ast::StmtKind::SELECT ||
          stmt.kind == ast::StmtKind::INSERT ||
          stmt.kind == ast::StmtKind::UPDATE ||
          stmt.kind == ast::StmtKind::DELETE);
     if (!mdl_cache_eligible) {
-      return session->AcquireStatementMdl(owner_id, stmt);
+      return session->AcquireStatementMdl(owner_id, stmt, mdl_ctx);
     }
 
-    const MdlExecContext mdl_ctx = session->BuildMdlExecContext(viewer_txn);
-    const CatalogView& cat_view = mdl_ctx.catalog_view;
     const std::vector<std::string>& cur_search_path =
         session->config_.effective().search_path;
 
@@ -124,7 +126,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     const uint64_t pre_lock_ddl_epoch = cat_view.ddl_epoch();
     std::vector<MdlLockTarget> locked_targets;
     if (Status mdl_st = session->AcquireStatementMdl(
-            owner_id, stmt, /*force_share=*/false, &locked_targets);
+            owner_id, stmt, mdl_ctx, /*force_share=*/false, &locked_targets);
         !mdl_st.ok()) {
       return mdl_st;
     }
@@ -171,7 +173,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
 
     if (opts.is_ddl) {
-      if (Status mdl_st = session->AcquireStatementMdl(owner_id, stmt);
+      const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
+          /*viewer_txn=*/nullptr, /*use_latest_committed=*/true);
+      if (Status mdl_st = session->AcquireStatementMdl(owner_id, stmt, mdl_ctx);
           !mdl_st.ok()) {
         if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
           session->AbortForTermination();
@@ -223,7 +227,10 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
         }
       }
     } else {
-      if (Status mdl_st = acquire_stmt_mdl(owner_id, /*viewer_txn=*/nullptr);
+      const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
+          /*viewer_txn=*/nullptr, /*use_latest_committed=*/true);
+      if (Status mdl_st =
+              acquire_stmt_mdl(owner_id, /*viewer_txn=*/nullptr, mdl_ctx);
           !mdl_st.ok()) {
         if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
           session->AbortForTermination();
@@ -261,8 +268,10 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       }
 
       if (defer_mdl) {
+        const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
+            scope.txn(), /*use_latest_committed=*/false);
         if (Status mdl_st =
-                acquire_stmt_mdl(scope.txn()->txn_id(), scope.txn());
+                acquire_stmt_mdl(scope.txn()->txn_id(), scope.txn(), mdl_ctx);
             !mdl_st.ok()) {
           return scope.Fail(std::move(mdl_st));
         }
@@ -303,21 +312,81 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     return session->FailInTxn(std::move(safe_st));
   }
 
-  if (Status mdl_st = acquire_stmt_mdl(active_txn->txn_id(), active_txn);
-      !mdl_st.ok()) {
-    active_txn->RollbackStatement();
-    if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      session->AbortForTermination();
-      return mdl_st;
-    }
-    return session->FailInTxn(std::move(mdl_st));
-  }
+  // Preserve `READ COMMITTED` ordering (acquire MDL strictly BEFORE
+  // `BeginStatement()` so any statement waiting behind DDL refreshes `read_ts_`
+  // past that DDL) wrapped in a bounded lock-and-recheck loop. Because
+  // `active_txn->read_ts_` still holds the previous statement's timestamp prior
+  // to `BeginStatement()`, resolve MDL targets and `cached_stmt_mdl`
+  // dependencies against `LatestSnapshotWithRyow(active_txn)`.
+  if (active_txn->isolation_level() == IsolationLevel::READ_COMMITTED) {
+    LockManager* const lm = txn_mgr->lock_manager();
+    constexpr int kMaxDdlRecheckRetries = 8;
+    bool acquired = false;
 
-  // Mark snapshot/catalog consumption (forbidding subsequent `SET TRANSACTION`
-  // with `25001`) and refresh `READ COMMITTED` statement `read_ts_` strictly
-  // AFTER acquiring statement MDL so scans/backfills observe committed DDL.
-  active_txn->MarkQueryExecuted();
-  txn_mgr->BeginStatement(active_txn);
+    for (int attempt = 0; attempt <= kMaxDdlRecheckRetries; ++attempt) {
+      const uint64_t pre_mdl_ddl_epoch =
+          (catalog != nullptr) ? catalog->ddl_epoch() : 0;
+      const size_t stmt_mdl_undo_mark =
+          (lm != nullptr) ? lm->CaptureUndoMark(active_txn->txn_id()) : 0;
+
+      const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
+          active_txn, /*use_latest_committed=*/true);
+      if (Status mdl_st =
+              acquire_stmt_mdl(active_txn->txn_id(), active_txn, mdl_ctx);
+          !mdl_st.ok()) {
+        active_txn->RollbackStatement();
+        if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+          session->AbortForTermination();
+          return mdl_st;
+        }
+        return session->FailInTxn(std::move(mdl_st));
+      }
+
+      active_txn->MarkQueryExecuted();
+      txn_mgr->BeginStatement(active_txn);
+
+      if (catalog == nullptr || catalog->ddl_epoch() == pre_mdl_ddl_epoch) {
+        acquired = true;
+        break;
+      }
+
+      // Concurrent DDL committed while waiting for MDL (e.g., `RENAME TABLE`
+      // or a newly created shadowing table in `search_path`): roll back only
+      // this statement's MDL locks and retry against the fresh catalog.
+      if (lm != nullptr) {
+        lm->RollbackToUndoMark(active_txn->txn_id(), stmt_mdl_undo_mark);
+      }
+      if (opts.plan_cache != nullptr) {
+        opts.plan_cache->cached_stmt_mdl.reset();
+      }
+    }
+
+    if (!acquired) {
+      active_txn->RollbackStatement();
+      return session->FailInTxn(Status::Error(
+          SqlState::SERIALIZATION_FAILURE,
+          "could not serialize access due to concurrent DDL"));
+    }
+  } else {
+    // `REPEATABLE READ` / `SERIALIZABLE`: `active_txn->read_ts_` is pinned for
+    // the transaction; resolve MDL against the transaction's visible snapshot
+    // (with historical `RENAME` dual-locking in `MetadataLockPlanner`).
+    const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
+        active_txn, /*use_latest_committed=*/false);
+    if (Status mdl_st =
+            acquire_stmt_mdl(active_txn->txn_id(), active_txn, mdl_ctx);
+        !mdl_st.ok()) {
+      active_txn->RollbackStatement();
+      if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+        session->AbortForTermination();
+        return mdl_st;
+      }
+      return session->FailInTxn(std::move(mdl_st));
+    }
+
+    active_txn->MarkQueryExecuted();
+    txn_mgr->BeginStatement(active_txn);
+  }
   if (session->activity_) {
     session->activity_->SetBackendXmin(active_txn->read_ts());
   }

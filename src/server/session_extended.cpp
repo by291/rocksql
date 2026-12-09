@@ -233,7 +233,13 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         "prepared statement \"{}\" already exists", stmt_name)));
   }
 
-  const CatalogView parse_cat_view = MakeCatalogView(active_txn_.get());
+  const bool parse_use_latest =
+      active_txn_ != nullptr &&
+      active_txn_->isolation_level() == IsolationLevel::READ_COMMITTED;
+  const CatalogView parse_cat_view =
+      parse_use_latest
+          ? MakeCatalogView(active_txn_.get()).WithLatestCommitted()
+          : MakeCatalogView(active_txn_.get());
   std::vector<LogicalType> param_hints;
   param_hints.reserve(param_oids.size());
   for (size_t i = 0; i < param_oids.size(); ++i) {
@@ -331,8 +337,10 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     }
   }};
 
-  if (Status mdl_st = AcquireStatementMdl(mdl_owner_id, *entry.parsed_ast,
-                                          /*force_share=*/true);
+  if (Status mdl_st = AcquireStatementMdl(
+          mdl_owner_id, *entry.parsed_ast,
+          BuildMdlExecContext(active_txn_.get(), parse_use_latest),
+          /*force_share=*/true);
       !mdl_st.ok()) {
     if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
       AbortForTermination();
@@ -384,7 +392,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
        bound.kind == BoundStmtKind::DELETE) &&
       (active_txn_ == nullptr ||
        (!active_txn_->HasMetaWrites() &&
-        !db_->catalog()->IsHistoricalSnapshot(active_txn_.get())));
+        !parse_cat_view.IsHistoricalSnapshot()));
   if (bind_cacheable && entry.plan_cache != nullptr) {
     PlanDependencySet bind_deps = PlanCacheManager::BuildPlanDependencySet(
         *entry.parsed_ast, bound_res.value().get(), parse_cat_view);

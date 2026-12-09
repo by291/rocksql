@@ -220,6 +220,74 @@ void AppendTableOwnedResourcesMdl(const CatalogView& cat,
   }
 }
 
+// When a historical `REPEATABLE READ` / `SERIALIZABLE` transaction resolves a
+// table `(schema, name) -> table_id` in its visible snapshot whose
+// `(schema, name)` changed in the latest committed catalog (e.g., concurrent
+// `ALTER TABLE t RENAME TO t2`), also append `ACCESS_SHARE` MDL on
+// `(latest_schema, latest_name)` looked up by immutable `table_id` strictly
+// BEFORE `CanonicalizeMdlTargets()` sorts the lock set. This preserves global
+// canonical lock order (zero deadlocks) while fencing concurrent `DROP TABLE`
+// on the renamed table. (If `table_id` was already dropped in `latest`,
+// `DeferredDropQueue` already pins its physical ranges until `safe_gc_ts >
+// read_ts`.)
+void AppendHistoricalRenamedTableMdl(const CatalogView& cat_view,
+                                     std::vector<MdlLockTarget>* targets) {
+  if (!cat_view || !cat_view.IsHistoricalSnapshot() ||
+      cat_view.txn() == nullptr ||
+      cat_view.txn()->isolation_level() == IsolationLevel::READ_COMMITTED) {
+    return;
+  }
+
+  const CatalogView latest_view = cat_view.WithTxn(nullptr);
+  const size_t initial_size = targets->size();
+  for (size_t i = 0; i < initial_size; ++i) {
+    const MdlLockTarget& t = (*targets)[i];
+    if (t.domain != MdlObjectDomain::TABLE || t.name.empty()) {
+      continue;
+    }
+
+    const std::string_view vis_schema =
+        t.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
+                         : std::string_view{t.schema};
+    if (vis_schema == Catalog::kPgCatalogSchema) {
+      continue;
+    }
+
+    auto vis_tbl_res = cat_view.GetTable(vis_schema, t.name);
+    if (!vis_tbl_res.ok() || vis_tbl_res.value() == nullptr) {
+      continue;
+    }
+
+    const uint32_t tid = vis_tbl_res.value()->table_id;
+    auto latest_tbl_res = latest_view.GetTableById(tid);
+    if (!latest_tbl_res.ok() || latest_tbl_res.value() == nullptr) {
+      continue;
+    }
+
+    const TableCatalogEntry& latest_tbl = *latest_tbl_res.value();
+    if (latest_tbl.schema_name != vis_schema ||
+        latest_tbl.table_name != t.name) {
+      targets->push_back(MdlLockTarget{
+          LockResourceKind::RELATION,
+          latest_tbl.schema_name,
+          latest_tbl.table_name,
+          RowLockMode::ACCESS_SHARE,
+          MdlObjectDomain::TABLE,
+      });
+      if (latest_tbl.schema_name != vis_schema &&
+          latest_tbl.schema_name != Catalog::kPgCatalogSchema) {
+        targets->push_back(MdlLockTarget{
+            LockResourceKind::OBJECT,
+            latest_tbl.schema_name,
+            "",
+            RowLockMode::SHARE,
+            MdlObjectDomain::SCHEMA,
+        });
+      }
+    }
+  }
+}
+
 }  // namespace
 
 Status MetadataLockPlanner::AcquireMdlTargets(
@@ -260,6 +328,9 @@ Status MetadataLockPlanner::AcquireMdlTargets(
       if (auto tbl_res = cat_view.GetTable(schema_sv, target.name);
           tbl_res.ok()) {
         table_id = tbl_res.value()->table_id;
+      } else if (auto latest_res = catalog_->GetTable(schema_sv, target.name);
+                 latest_res.ok()) {
+        table_id = latest_res.value()->table_id;
       }
       mdl_key = LockManager::EncodeTableMdlKey(schema_sv, target.name);
     } else if (target.domain == MdlObjectDomain::INDEX) {
@@ -307,6 +378,7 @@ Status MetadataLockPlanner::AcquireClosureMdl(
   constexpr int kMaxClosureRetries = 8;
   for (int attempt = 0; attempt <= kMaxClosureRetries; ++attempt) {
     std::vector<MdlLockTarget> targets = compute_targets(cat_view);
+    AppendHistoricalRenamedTableMdl(cat_view, &targets);
     CanonicalizeMdlTargets(&targets);
 
     const size_t undo_mark = lock_manager_->CaptureUndoMark(owner_id);
@@ -316,6 +388,7 @@ Status MetadataLockPlanner::AcquireClosureMdl(
     }
 
     std::vector<MdlLockTarget> verify = compute_targets(cat_view);
+    AppendHistoricalRenamedTableMdl(cat_view, &verify);
     CanonicalizeMdlTargets(&verify);
     if (verify == targets) {
       if (out_locked != nullptr) {
@@ -1410,6 +1483,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
   std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat_view);
   ExpandViewReadClosure(cat_view, &targets);
   AppendSchemaShareMdlForObjects(&targets);
+  AppendHistoricalRenamedTableMdl(cat_view, &targets);
   CanonicalizeMdlTargets(&targets);
   if (force_share) {
     // Extended Query `Parse` downgrades every extracted MDL target to `SHARE`

@@ -1476,6 +1476,18 @@ Status CatalogStore::CheckTableWriteCompatible(uint32_t table_id,
   std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
   const std::shared_ptr<const CatalogSnapshot>& latest =
       committed_history_.back().snapshot;
+  if (txn.read_ts() < committed_history_.front().commit_ts) {
+    // Base snapshot predates the oldest retained snapshot (e.g., standalone
+    // component test without `SetOldestActiveReadTsCallback`): conservatively
+    // reject writes to any table present in `latest` while still allowing
+    // writes to uncommitted tables created inside `txn`.
+    if (latest->table_schema_epochs.contains(table_id)) {
+      return Status::Error(
+          SqlState::SERIALIZATION_FAILURE,
+          "could not serialize access due to concurrent schema change");
+    }
+    return Status::Ok();
+  }
   const std::shared_ptr<const CatalogSnapshot> base =
       SnapshotForReadTsLocked(txn.read_ts());
   if (base.get() == latest.get()) {
@@ -4318,18 +4330,43 @@ Status CatalogStore::ValidateStageAndCommitDdl(
 
   std::shared_ptr<const CatalogSnapshot> committed;
   std::shared_ptr<const CatalogSnapshot> base_snap;
+  bool base_pruned = false;
   {
     std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
     committed = committed_history_.back().snapshot;
-    base_snap = is_snapshot_isolated ? SnapshotForReadTsLocked(base_read_ts)
-                                     : committed;
+    if (is_snapshot_isolated) {
+      base_pruned = (base_read_ts < committed_history_.front().commit_ts);
+      base_snap = SnapshotForReadTsLocked(base_read_ts);
+    } else {
+      base_snap = committed;
+    }
   }
+
+  auto exists_in_committed = [&](char kind, uint32_t obj_id) -> bool {
+    switch (kind) {
+      case KeyCodec::kMetaTableKind:
+        return committed->tables_by_id.contains(obj_id);
+      case KeyCodec::kMetaSchemaKind:
+        return committed->schemas_by_id.contains(obj_id);
+      case KeyCodec::kMetaViewKind:
+        return committed->views_by_id.contains(obj_id);
+      case KeyCodec::kMetaTypeKind:
+        return committed->types_by_id.contains(obj_id);
+      case KeyCodec::kMetaSequenceKind:
+        return committed->sequences_by_id.contains(obj_id);
+      default:
+        return false;
+    }
+  };
 
   // Optimistic per-object concurrency check for non-`READ_COMMITTED` DDL
   // transactions: reject with `40001 SERIALIZATION_FAILURE` if any `0x03`
   // object mutated or deleted by this transaction changed or was dropped
-  // between `base_snap` (`base_read_ts`) and `committed` (`latest`).
-  if (is_snapshot_isolated && base_snap.get() != committed.get()) {
+  // between `base_snap` (`base_read_ts`) and `committed` (`latest`), or if
+  // `base_read_ts` predates the oldest retained snapshot while `obj_id` exists
+  // in `committed`.
+  if (is_snapshot_isolated &&
+      (base_snap.get() != committed.get() || base_pruned)) {
     for (const StagedMetaWrite& mw : meta_writes) {
       char kind = 0;
       uint32_t obj_id = 0;
@@ -4337,6 +4374,15 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "CatalogStore::ValidateStageAndCommitDdl malformed 0x03 key");
+      }
+
+      if (base_pruned) {
+        if (exists_in_committed(kind, obj_id)) {
+          return Status::Error(
+              SqlState::SERIALIZATION_FAILURE,
+              "could not serialize access due to concurrent schema change");
+        }
+        continue;
       }
 
       bool conflict = false;
@@ -4432,23 +4478,6 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   bool schema_changed = false;
   std::vector<SequenceManager::CommitLockGuard::SeqCommitOp> seq_ops;
   std::unordered_set<uint32_t> seen_seq_ops;
-
-  auto exists_in_committed = [&](char kind, uint32_t obj_id) -> bool {
-    switch (kind) {
-      case KeyCodec::kMetaTableKind:
-        return committed->tables_by_id.contains(obj_id);
-      case KeyCodec::kMetaSchemaKind:
-        return committed->schemas_by_id.contains(obj_id);
-      case KeyCodec::kMetaViewKind:
-        return committed->views_by_id.contains(obj_id);
-      case KeyCodec::kMetaTypeKind:
-        return committed->types_by_id.contains(obj_id);
-      case KeyCodec::kMetaSequenceKind:
-        return committed->sequences_by_id.contains(obj_id);
-      default:
-        return false;
-    }
-  };
 
   for (const StagedMetaWrite& mw : meta_writes) {
     char kind = 0;

@@ -1610,4 +1610,236 @@ TEST(TransactionalDdlTest,
   }
 }
 
+TEST(TransactionalDdlTest,
+     MvccCatalogRepeatableReadReadsAcrossDdlWriteFencingAndPlanCacheBypass) {
+  ScopedTempDir tmp("rocksql_mvcc_catalog_rr_reads_and_fencing_test");
+  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto s_ddl = db->CreateSession();
+  auto s_rr = db->CreateSession();
+
+  ASSERT_TRUE(s_ddl->Execute("CREATE TABLE anchor (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO anchor VALUES (1)").ok());
+
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE t_alt (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      s_ddl->Execute("INSERT INTO t_alt VALUES (1, 10), (2, 20)").ok());
+
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE t_drop (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO t_drop VALUES (1, 100)").ok());
+
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE t_trunc (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO t_trunc VALUES (1, 200)").ok());
+
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE t_ren (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO t_ren VALUES (1, 300)").ok());
+
+  // Prepare a cached query on `s_rr` BEFORE pinning the historical snapshot so
+  // we can verify `PlanCacheManager` bypasses shared `PlanCacheState` (zero
+  // cache mutation/invalidation) while `s_rr` runs on a historical snapshot.
+  ASSERT_TRUE(
+      s_rr->Parse("q_alt", "SELECT v FROM t_alt WHERE id = $1", {}).ok());
+  {
+    ASSERT_TRUE(s_rr->BindText("", "q_alt", {"1"}).ok());
+    auto r0 = s_rr->ExecutePortal("", 0);
+    ASSERT_TRUE(r0.ok()) << r0.status().message();
+    ASSERT_EQ(r0.value().rows.size(), 1u);
+    EXPECT_EQ(r0.value().rows[0][0].GetInt4(), 10);
+  }
+  const auto pre_hist_stats = s_rr->GetPreparedStatementStats("q_alt");
+  ASSERT_TRUE(pre_hist_stats.has_value());
+
+  // Pin `s_rr` under `REPEATABLE READ` via unrelated `anchor` (no MDL on the
+  // target tables).
+  ASSERT_TRUE(
+      s_rr->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+  EXPECT_EQ(QueryInt8Scalar(s_rr.get(), "SELECT COUNT(*) FROM anchor"), 1);
+
+  // Execute all 5 concurrent DDLs on `s_ddl` strictly after `s_rr.read_ts()`.
+  ASSERT_TRUE(
+      s_ddl->Execute("ALTER TABLE t_alt ADD COLUMN extra TEXT DEFAULT 'z'")
+          .ok());
+  ASSERT_TRUE(s_ddl->Execute("CREATE INDEX idx_t_alt_v ON t_alt (v)").ok());
+  ASSERT_TRUE(s_ddl->Execute("DROP TABLE t_drop").ok());
+  ASSERT_TRUE(s_ddl->Execute("TRUNCATE TABLE t_trunc").ok());
+  ASSERT_TRUE(s_ddl->Execute("ALTER TABLE t_ren RENAME TO t_ren2").ok());
+
+  EXPECT_GT(db->catalog()->SnapshotHistorySize(), 1u);
+
+  // 1. Read-only `SELECT`s in `s_rr` succeed cleanly across ALL 5 DDLs with
+  //    exact pre-DDL schemas and pre-DDL rows!
+  {
+    auto r_alt = s_rr->Execute("SELECT * FROM t_alt ORDER BY id");
+    ASSERT_TRUE(r_alt.ok()) << r_alt.status().message();
+    ASSERT_EQ(r_alt.value()[0].columns.size(), 2u);
+    ASSERT_EQ(r_alt.value()[0].rows.size(), 2u);
+    EXPECT_EQ(r_alt.value()[0].rows[0][1].GetInt4(), 10);
+    EXPECT_EQ(r_alt.value()[0].rows[1][1].GetInt4(), 20);
+  }
+  EXPECT_EQ(QueryInt4Scalar(s_rr.get(), "SELECT v FROM t_drop WHERE id = 1"),
+            100);
+  EXPECT_EQ(QueryInt4Scalar(s_rr.get(), "SELECT v FROM t_trunc WHERE id = 1"),
+            200);
+  EXPECT_EQ(QueryInt4Scalar(s_rr.get(), "SELECT v FROM t_ren WHERE id = 1"),
+            300);
+
+  // 2. Prepared statement executed on the historical `REPEATABLE READ`
+  //    snapshot succeeds AND bypasses shared `PlanCacheState` (neither
+  //    invalidating nor bumping generic/custom counters).
+  {
+    ASSERT_TRUE(s_rr->BindText("", "q_alt", {"2"}).ok());
+    auto rh = s_rr->ExecutePortal("", 0);
+    ASSERT_TRUE(rh.ok()) << rh.status().message();
+    ASSERT_EQ(rh.value().rows.size(), 1u);
+    EXPECT_EQ(rh.value().rows[0][0].GetInt4(), 20);
+
+    const auto post_hist_stats = s_rr->GetPreparedStatementStats("q_alt");
+    ASSERT_TRUE(post_hist_stats.has_value());
+    EXPECT_EQ(post_hist_stats->cache_invalidations,
+              pre_hist_stats->cache_invalidations);
+    EXPECT_EQ(post_hist_stats->generic_plan_executions,
+              pre_hist_stats->generic_plan_executions);
+    EXPECT_EQ(post_hist_stats->custom_plan_executions,
+              pre_hist_stats->custom_plan_executions);
+  }
+
+  // 3. Post-DDL `REPEATABLE READ` DML writes (`INSERT`, `UPDATE`, `DELETE`,
+  //    `SELECT ... FOR UPDATE`) MUST all fail with `40001
+  //    SERIALIZATION_FAILURE`.
+  const std::vector<std::string> fenced_dmls = {
+      "INSERT INTO t_alt VALUES (3, 30)",
+      "UPDATE t_alt SET v = 99 WHERE id = 1",
+      "DELETE FROM t_alt WHERE id = 1",
+      "SELECT id FROM t_alt WHERE id = 1 FOR UPDATE",
+      "INSERT INTO t_drop VALUES (2, 200)",
+      "UPDATE t_trunc SET v = 201 WHERE id = 1",
+      "DELETE FROM t_ren WHERE id = 1",
+  };
+  for (const std::string& dml : fenced_dmls) {
+    ASSERT_TRUE(s_rr->Execute("SAVEPOINT sp_fenced").ok());
+    auto res = s_rr->Execute(dml);
+    ASSERT_FALSE(res.ok()) << "Expected 40001 for: " << dml;
+    EXPECT_EQ(res.status().sql_state(), SqlState::SERIALIZATION_FAILURE)
+        << "SQL: " << dml << " msg: " << res.status().message();
+    ASSERT_TRUE(s_rr->Execute("ROLLBACK TO SAVEPOINT sp_fenced").ok());
+  }
+
+  ASSERT_TRUE(s_rr->Execute("COMMIT").ok());
+
+  // 4. Once the long reader finishes, `RunVacuum()` prunes `committed_history_`
+  //    back down to strictly 1 snapshot without requiring another DDL commit.
+  ASSERT_TRUE(db->RunVacuum().ok());
+  EXPECT_EQ(db->catalog()->SnapshotHistorySize(), 1u);
+}
+
+TEST(TransactionalDdlTest,
+     ReadCommittedFreshnessHistoricalRenameDualMdlAndSchemaHistoryCap) {
+  ScopedTempDir tmp("rocksql_mvcc_rc_fresh_rename_mdl_cap_test");
+  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto s_ddl = db->CreateSession();
+  auto s_rc = db->CreateSession();
+  auto s_rr = db->CreateSession();
+  auto obs = db->CreateSession();
+
+  ASSERT_TRUE(s_ddl->Execute("CREATE TABLE base_rc (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO base_rc VALUES (1)").ok());
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE ren_rc (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO ren_rc VALUES (1, 77)").ok());
+
+  // 1. Explicit `READ COMMITTED` transaction sees DDL (`CREATE TABLE` and
+  //    `RENAME TABLE`) committed between Statement 1 and Statement 2 across
+  //    both Simple Query and Extended Query (`Parse`/`Bind`/`Execute`).
+  ASSERT_TRUE(s_rc->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+  EXPECT_EQ(QueryInt8Scalar(s_rc.get(), "SELECT COUNT(*) FROM base_rc"), 1);
+
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE new_rc (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO new_rc VALUES (1, 42)").ok());
+  ASSERT_TRUE(s_ddl->Execute("ALTER TABLE ren_rc RENAME TO ren_rc_new").ok());
+
+  EXPECT_EQ(QueryInt4Scalar(s_rc.get(), "SELECT v FROM new_rc WHERE id = 1"),
+            42);
+  EXPECT_EQ(
+      QueryInt4Scalar(s_rc.get(), "SELECT v FROM ren_rc_new WHERE id = 1"), 77);
+  ASSERT_TRUE(
+      s_rc->Parse("p_new_rc", "SELECT v FROM new_rc WHERE id = $1", {}).ok());
+  ASSERT_TRUE(s_rc->BindText("", "p_new_rc", {"1"}).ok());
+  auto ext_rc = s_rc->ExecutePortal("", 0);
+  ASSERT_TRUE(ext_rc.ok()) << ext_rc.status().message();
+  ASSERT_EQ(ext_rc.value().rows.size(), 1u);
+  EXPECT_EQ(ext_rc.value().rows[0][0].GetInt4(), 42);
+  ASSERT_TRUE(s_rc->Execute("COMMIT").ok());
+
+  // 2. Historical `REPEATABLE READ` `SELECT` after `RENAME orig_t -> moved_t`
+  //    acquires `ACCESS_SHARE` MDL on `moved_t` (strictly in canonical order)
+  //    fencing concurrent `DROP TABLE moved_t` until `s_rr` finishes!
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE orig_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO orig_t VALUES (1, 555)").ok());
+
+  ASSERT_TRUE(s_rr->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+  EXPECT_EQ(QueryInt8Scalar(s_rr.get(), "SELECT COUNT(*) FROM base_rc"), 1);
+
+  ASSERT_TRUE(s_ddl->Execute("ALTER TABLE orig_t RENAME TO moved_t").ok());
+
+  EXPECT_EQ(QueryInt4Scalar(s_rr.get(), "SELECT v FROM orig_t WHERE id = 1"),
+            555);
+
+  std::promise<Result<std::vector<QueryResult>>> drop_promise;
+  auto drop_future = drop_promise.get_future();
+  std::thread drop_thread([&]() {
+    drop_promise.set_value(s_ddl->Execute("DROP TABLE moved_t"));
+  });
+
+  // `s_ddl`'s `DROP TABLE moved_t` MUST block on `AccessExclusiveLock` because
+  // `s_rr` dual-locked `moved_t` with `AccessShareLock`.
+  ASSERT_TRUE(WaitForLockEntry(obs.get(), s_ddl->conn_id(),
+                               "AccessExclusiveLock", /*granted=*/false));
+  EXPECT_EQ(drop_future.wait_for(std::chrono::milliseconds(0)),
+            std::future_status::timeout);
+
+  ASSERT_TRUE(s_rr->Execute("COMMIT").ok());
+  auto drop_res = drop_future.get();
+  drop_thread.join();
+  ASSERT_TRUE(drop_res.ok()) << drop_res.status().message();
+
+  // 3. `schema_history` cap (`kMaxSchemaHistoryVersions = 256`): on the 257th
+  //    metadata-only evolution without an intervening rewrite, `ALTER TABLE`
+  //    forces a full rewrite, resetting `schema_history` cleanly while
+  //    preserving existing rows; and `TRUNCATE TABLE` also clears
+  //    `schema_history`.
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE cap_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s_ddl->Execute("INSERT INTO cap_t VALUES (1, 9)").ok());
+
+  for (size_t i = 0; i < 129; ++i) {
+    const std::string col = "c_" + std::to_string(i);
+    ASSERT_TRUE(
+        s_ddl->Execute("ALTER TABLE cap_t ADD COLUMN " + col + " INT DEFAULT 1")
+            .ok());
+    ASSERT_TRUE(
+        s_ddl->Execute("ALTER TABLE cap_t DROP COLUMN " + col).ok());
+    auto tbl_now = db->catalog()->GetTable("public", "cap_t").value();
+    EXPECT_LE(tbl_now->schema_history.size(), kMaxSchemaHistoryVersions);
+  }
+  // 129 ADD + 129 DROP = 258 evolutions: 257th triggered forced rewrite, so
+  // `schema_history` holds at most 1 entry (`258 - 257 = 1`) and row `(1, 9)`
+  // survived intact.
+  EXPECT_LE(db->catalog()->GetTable("public", "cap_t").value()->schema_history.size(),
+            1u);
+  EXPECT_EQ(QueryInt4Scalar(s_ddl.get(), "SELECT v FROM cap_t WHERE id = 1"), 9);
+
+  ASSERT_TRUE(
+      s_ddl->Execute("ALTER TABLE cap_t ADD COLUMN extra INT DEFAULT 3").ok());
+  EXPECT_FALSE(
+      db->catalog()->GetTable("public", "cap_t").value()->schema_history.empty());
+  ASSERT_TRUE(s_ddl->Execute("TRUNCATE TABLE cap_t").ok());
+  EXPECT_TRUE(
+      db->catalog()->GetTable("public", "cap_t").value()->schema_history.empty());
+}
+
 }  // namespace

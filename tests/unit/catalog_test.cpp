@@ -19,6 +19,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/catalog_store.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog_test_helpers.hpp"
@@ -2160,5 +2161,407 @@ TEST(CatalogTest, CreateUniqueIndexStreamingSpilledMergeDedupSuccessAndCleanup) 
     EXPECT_EQ(leftover_files, 0u);
   }
 
+  std::filesystem::remove_all(tmp);
+}
+
+namespace {
+
+void ExpectDerivedIndexesMatchRebuild(const CatalogSnapshot& snap) {
+  CatalogSnapshot rebuilt;
+  rebuilt.tables_by_id = snap.tables_by_id;
+  rebuilt.schemas_by_id = snap.schemas_by_id;
+  rebuilt.views_by_id = snap.views_by_id;
+  rebuilt.types_by_id = snap.types_by_id;
+  rebuilt.sequences_by_id = snap.sequences_by_id;
+  ASSERT_TRUE(rebuilt.RebuildDerivedIndexes().ok());
+
+  EXPECT_EQ(snap.schema_id_by_name, rebuilt.schema_id_by_name);
+  EXPECT_EQ(snap.table_id_by_name, rebuilt.table_id_by_name);
+  EXPECT_EQ(snap.pk_table_id_by_name, rebuilt.pk_table_id_by_name);
+  EXPECT_EQ(snap.view_id_by_name, rebuilt.view_id_by_name);
+  EXPECT_EQ(snap.type_id_by_name, rebuilt.type_id_by_name);
+  EXPECT_EQ(snap.seq_id_by_name, rebuilt.seq_id_by_name);
+
+  ASSERT_EQ(snap.index_loc_by_name.size(), rebuilt.index_loc_by_name.size());
+  for (const auto& [k, loc] : rebuilt.index_loc_by_name) {
+    const auto it = snap.index_loc_by_name.find(k);
+    ASSERT_NE(it, snap.index_loc_by_name.end()) << k.schema << "." << k.name;
+    EXPECT_EQ(it->second.table_id, loc.table_id);
+    EXPECT_EQ(it->second.index_id, loc.index_id);
+  }
+
+  ASSERT_EQ(snap.ext_stat_loc_by_name.size(),
+            rebuilt.ext_stat_loc_by_name.size());
+  for (const auto& [k, loc] : rebuilt.ext_stat_loc_by_name) {
+    const auto it = snap.ext_stat_loc_by_name.find(k);
+    ASSERT_NE(it, snap.ext_stat_loc_by_name.end()) << k.schema << "." << k.name;
+    EXPECT_EQ(it->second.table_id, loc.table_id);
+    EXPECT_EQ(it->second.stat_id, loc.stat_id);
+  }
+
+  ASSERT_EQ(snap.referencing_fks_by_target_id.size(),
+            rebuilt.referencing_fks_by_target_id.size());
+  for (const auto& [parent_tid, vec] : rebuilt.referencing_fks_by_target_id) {
+    const auto it = snap.referencing_fks_by_target_id.find(parent_tid);
+    ASSERT_NE(it, snap.referencing_fks_by_target_id.end());
+    ASSERT_EQ(it->second.size(), vec.size());
+    for (size_t i = 0; i < vec.size(); ++i) {
+      EXPECT_EQ(it->second[i].child_table_id, vec[i].child_table_id);
+      EXPECT_EQ(it->second[i].fk, vec[i].fk);
+    }
+  }
+}
+
+}  // namespace
+
+TEST(CatalogTest, IncrementalDerivedIndexDeltaMatchesFullRebuildParity) {
+  auto tmp = FreshTestDir("rocksql_catalog_incremental_delta_parity_test");
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), /*sync_wal=*/false);
+    auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
+    cat->SetOldestActiveReadTsCallback([&mgr](uint64_t exclude_tid) {
+      return mgr.OldestActiveReadTsExcluding(exclude_tid);
+    });
+
+    // 1. Create schema, parent + child tables (with PK, index, FK, extended
+    //    stat), view, sequence, and composite type, asserting exact derived
+    //    index parity against `RebuildDerivedIndexes()` after every commit.
+    {
+      auto txn = mgr.Begin();
+      ASSERT_TRUE(cat->CreateSchemaInTxn("app", false, txn.get()).ok());
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    }
+
+    uint32_t parent_tid = 0;
+    uint32_t child_tid = 0;
+    {
+      auto txn = mgr.Begin();
+      CreateTableRequest preq;
+      preq.schema_name = "app";
+      preq.table_name = "parent_t";
+      preq.columns = {{0, "id", {TypeId::INT4}, false}};
+      preq.pk_column_names = {"id"};
+      auto pres = cat->CreateTableInTxn(preq, txn.get());
+      ASSERT_TRUE(pres.ok()) << pres.status().message();
+      parent_tid = pres.value()->table_id;
+
+      CreateTableRequest creq;
+      creq.schema_name = "app";
+      creq.table_name = "child_t";
+      creq.columns = {{0, "id", {TypeId::INT4}, false},
+                      {1, "pid", {TypeId::INT4}, true},
+                      {2, "tag", {TypeId::INT4}, true}};
+      creq.pk_column_names = {"id"};
+      creq.foreign_keys.push_back(CreateTableForeignKeySpec{
+          "fk_child_parent", {"pid"}, "app", "parent_t", {"id"},
+          ForeignKeyAction::NO_ACTION, ForeignKeyAction::NO_ACTION});
+      auto cres = cat->CreateTableInTxn(creq, txn.get());
+      ASSERT_TRUE(cres.ok()) << cres.status().message();
+      child_tid = cres.value()->table_id;
+
+      CreateIndexRequest ireq{"app", "idx_child_tag", "child_t", false, false,
+                              {{2, false}}};
+      ASSERT_TRUE(cat->CreateIndexInTxn(ireq, txn.get()).ok());
+
+      CreateExtendedStatRequest esreq;
+      esreq.schema_name = "app";
+      esreq.stat_name = "st_child_pid_tag";
+      esreq.table_id = child_tid;
+      esreq.col_ids = {cres.value()->columns[1].col_id,
+                       cres.value()->columns[2].col_id};
+      esreq.kinds = kExtStatAll;
+      ASSERT_TRUE(cat->CreateExtendedStatInTxn(esreq, txn.get()).ok());
+
+      CreateViewRequest vreq;
+      vreq.schema_name = "app";
+      vreq.view_name = "child_v";
+      vreq.query_sql = "SELECT id FROM app.child_t";
+      vreq.columns = {{"id", {TypeId::INT4}}};
+      vreq.dep_table_ids = {child_tid};
+      ASSERT_TRUE(cat->CreateViewInTxn(vreq, txn.get()).ok());
+
+      CreateSequenceRequest sreq;
+      sreq.schema_name = "app";
+      sreq.seq_name = "app_seq";
+      ASSERT_TRUE(cat->CreateSequenceInTxn(sreq, txn.get()).ok());
+
+      CreateCompositeTypeRequest treq;
+      treq.schema_name = "app";
+      treq.type_name = "pair_t";
+      treq.fields = {{"a", {TypeId::INT4}}, {"b", {TypeId::TEXT}}};
+      ASSERT_TRUE(cat->CreateCompositeTypeInTxn(treq, txn.get()).ok());
+
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    }
+
+    // 2. Rename view (`child_v -> child_v2`), drop view, rename schema
+    //    (`app -> app2`, migrating tables, indexes, extended stats, sequences,
+    //    and composite types in one multi-object delta), and drop every object,
+    //    verifying exact parity against `RebuildDerivedIndexes()` at each step.
+    {
+      auto txn = mgr.Begin();
+      ASSERT_TRUE(
+          cat->RenameViewInTxn("app", "child_v", "child_v2", txn.get()).ok());
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    }
+
+    {
+      auto txn = mgr.Begin();
+      ASSERT_TRUE(
+          cat->DropViewInTxn("app", "child_v2", false, txn.get()).ok());
+      ASSERT_TRUE(cat->RenameSchemaInTxn("app", "app2", txn.get()).ok());
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    }
+
+    {
+      auto txn = mgr.Begin();
+      ASSERT_TRUE(
+          cat->DropExtendedStatInTxn("app2", "st_child_pid_tag", false, txn.get())
+              .ok());
+      ASSERT_TRUE(
+          cat->DropIndexInTxn("app2", "idx_child_tag", false, txn.get()).ok());
+      ASSERT_TRUE(
+          cat->DropTableInTxn("app2", "child_t", false, txn.get()).ok());
+      ASSERT_TRUE(
+          cat->DropTableInTxn("app2", "parent_t", false, txn.get()).ok());
+      ASSERT_TRUE(
+          cat->DropSequenceInTxn("app2", "app_seq", false, txn.get()).ok());
+      ASSERT_TRUE(cat->DropCompositeTypeInTxn("app2", "pair_t", false, false,
+                                              txn.get())
+                      .ok());
+      ASSERT_TRUE(cat->DropSchemaInTxn("app2", false, txn.get()).ok());
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+      EXPECT_FALSE(cat->GetTableById(parent_tid).ok());
+      EXPECT_FALSE(cat->GetTableById(child_tid).ok());
+    }
+
+    // 3. Concurrent duplicate `CREATE TABLE`/`VIEW`/`INDEX`/`SCHEMA` under
+    //    `REPEATABLE READ` (bypassing MDL) must be caught at commit time by
+    //    `ApplyIncrementalMetaDelta` with exact SQLSTATE parity, and
+    //    concurrent conflicting `REPEATABLE READ` mutations on the same table
+    //    must raise `40001 SERIALIZATION_FAILURE`.
+    {
+      auto t1 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto t2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      CreateTableRequest req;
+      req.table_name = "dup_tbl";
+      req.columns = {{0, "id", {TypeId::INT4}, false}};
+      req.pk_column_names = {"id"};
+      ASSERT_TRUE(cat->CreateTableInTxn(req, t1.get()).ok());
+      ASSERT_TRUE(cat->CreateTableInTxn(req, t2.get()).ok());
+      ASSERT_TRUE(mgr.Commit(t1.get(), cat.get()).ok());
+      Status c2 = mgr.Commit(t2.get(), cat.get());
+      EXPECT_FALSE(c2.ok());
+      EXPECT_EQ(c2.sql_state(), SqlState::DUPLICATE_TABLE);
+      mgr.Abort(t2.get());
+    }
+
+    {
+      auto t1 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto t2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      CreateViewRequest vreq;
+      vreq.view_name = "dup_view";
+      vreq.query_sql = "SELECT 1";
+      vreq.columns = {{"c", {TypeId::INT4}}};
+      ASSERT_TRUE(cat->CreateViewInTxn(vreq, t1.get()).ok());
+      ASSERT_TRUE(cat->CreateViewInTxn(vreq, t2.get()).ok());
+      ASSERT_TRUE(mgr.Commit(t1.get(), cat.get()).ok());
+      Status c2 = mgr.Commit(t2.get(), cat.get());
+      EXPECT_FALSE(c2.ok());
+      EXPECT_EQ(c2.sql_state(), SqlState::DUPLICATE_TABLE);
+      mgr.Abort(t2.get());
+    }
+
+    {
+      auto t1 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto t2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      ASSERT_TRUE(cat->CreateSchemaInTxn("dup_sch", false, t1.get()).ok());
+      ASSERT_TRUE(cat->CreateSchemaInTxn("dup_sch", false, t2.get()).ok());
+      ASSERT_TRUE(mgr.Commit(t1.get(), cat.get()).ok());
+      Status c2 = mgr.Commit(t2.get(), cat.get());
+      EXPECT_FALSE(c2.ok());
+      EXPECT_EQ(c2.sql_state(), SqlState::DUPLICATE_SCHEMA);
+      mgr.Abort(t2.get());
+    }
+
+    {
+      CreateTableRequest req;
+      req.table_name = "idx_race_tbl";
+      req.columns = {{0, "id", {TypeId::INT4}, false},
+                     {1, "v", {TypeId::INT4}, true}};
+      req.pk_column_names = {"id"};
+      auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, req).value();
+
+      // Concurrent conflicting `REPEATABLE READ` DDL mutating the same table
+      // must fail at commit time with `40001 SERIALIZATION_FAILURE`.
+      auto t1 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto t2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      CreateIndexRequest ireq1{"public", "idx_race_1", "idx_race_tbl", false,
+                               false, {{1, false}}};
+      CreateIndexRequest ireq2{"public", "idx_race_2", "idx_race_tbl", false,
+                               false, {{1, false}}};
+      ASSERT_TRUE(cat->CreateIndexInTxn(ireq1, t1.get()).ok());
+      ASSERT_TRUE(cat->CreateIndexInTxn(ireq2, t2.get()).ok());
+      ASSERT_TRUE(mgr.Commit(t1.get(), cat.get()).ok());
+      Status c2 = mgr.Commit(t2.get(), cat.get());
+      EXPECT_FALSE(c2.ok());
+      EXPECT_EQ(c2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+      mgr.Abort(t2.get());
+
+      // Concurrent duplicate index name across different tables under RR raises
+      // `42710 DUPLICATE_OBJECT` via `ApplyIncrementalMetaDelta`.
+      CreateTableRequest req_other;
+      req_other.table_name = "idx_race_tbl2";
+      req_other.columns = {{0, "id", {TypeId::INT4}, false},
+                           {1, "v", {TypeId::INT4}, true}};
+      req_other.pk_column_names = {"id"};
+      ASSERT_TRUE(
+          test_helpers::TestCreateTable(cat.get(), &mgr, req_other).ok());
+
+      auto ti1 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto ti2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      CreateIndexRequest idup1{"public", "shared_idx_name", "idx_race_tbl",
+                               false, false, {{1, false}}};
+      CreateIndexRequest idup2{"public", "shared_idx_name", "idx_race_tbl2",
+                               false, false, {{1, false}}};
+      ASSERT_TRUE(cat->CreateIndexInTxn(idup1, ti1.get()).ok());
+      ASSERT_TRUE(cat->CreateIndexInTxn(idup2, ti2.get()).ok());
+      ASSERT_TRUE(mgr.Commit(ti1.get(), cat.get()).ok());
+      Status ci2 = mgr.Commit(ti2.get(), cat.get());
+      EXPECT_FALSE(ci2.ok());
+      EXPECT_EQ(ci2.sql_state(), SqlState::DUPLICATE_OBJECT);
+      mgr.Abort(ti2.get());
+      (void)tbl;
+    }
+
+    ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    cat->SetOldestActiveReadTsCallback(nullptr);
+  }
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, RyowCacheAbortEvictionHistoryRingGcAndTruncateSchemaHistory) {
+  auto tmp = FreshTestDir("rocksql_catalog_mvcc_ring_hygiene_test");
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), /*sync_wal=*/false);
+    auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
+
+    cat->SetOldestActiveReadTsCallback([&mgr](uint64_t exclude_tid) {
+      return mgr.OldestActiveReadTsExcluding(exclude_tid);
+    });
+    mgr.SetPostAbortCallback(
+        [&cat](uint64_t txn_id) { cat->OnTxnAborted(txn_id); });
+
+    // 1. Aborted DDL transactions (both explicit `Abort()` and RAII
+    //    `~Transaction()` auto-abort) evict `ryow_cache_` immediately with zero
+    //    leaks.
+    EXPECT_EQ(cat->RyowCacheSize(), 0u);
+    for (int i = 0; i < 8; ++i) {
+      auto txn = mgr.Begin();
+      CreateTableRequest req;
+      req.table_name = "aborted_t_" + std::to_string(i);
+      req.columns = {{0, "id", {TypeId::INT4}, false}};
+      req.pk_column_names = {"id"};
+      ASSERT_TRUE(cat->CreateTableInTxn(req, txn.get()).ok());
+      ASSERT_TRUE(cat->View(txn.get()).GetTable("public", req.table_name).ok());
+      EXPECT_EQ(cat->RyowCacheSize(), 1u);
+      if (i % 2 == 0) {
+        mgr.Abort(txn.get());
+      } else {
+        txn.reset();  // RAII auto-abort path.
+      }
+      EXPECT_EQ(cat->RyowCacheSize(), 0u);
+    }
+
+    // 2. `committed_history_` retains historical snapshots strictly while an
+    //    older `REPEATABLE READ` reader pins `read_ts`, serves the exact
+    //    historical catalog to that reader, and reclaims down to `1` snapshot
+    //    via `PruneSnapshotHistory()` once the reader finishes (even without a
+    //    subsequent DDL commit!).
+    EXPECT_EQ(cat->SnapshotHistorySize(), 1u);
+
+    auto long_reader = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+    EXPECT_FALSE(cat->IsHistoricalSnapshot(long_reader.get()));
+
+    uint32_t evo_tid = 0;
+    for (int i = 0; i < 3; ++i) {
+      CreateTableRequest req;
+      req.table_name = "hist_t_" + std::to_string(i);
+      req.columns = {{0, "id", {TypeId::INT4}, false}};
+      req.pk_column_names = {"id"};
+      auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, req).value();
+      if (i == 0) {
+        evo_tid = tbl->table_id;
+      }
+    }
+
+    EXPECT_GT(cat->SnapshotHistorySize(), 1u);
+    EXPECT_TRUE(cat->IsHistoricalSnapshot(long_reader.get()));
+    EXPECT_FALSE(
+        cat->View(long_reader.get()).GetTable("public", "hist_t_0").ok());
+    EXPECT_TRUE(cat->GetTable("public", "hist_t_0").ok());
+
+    // Releasing `long_reader` and invoking `PruneSnapshotHistory(safe_gc_ts)`
+    // immediately collapses `committed_history_` back to 1 snapshot.
+    mgr.Abort(long_reader.get());
+    long_reader.reset();
+    cat->PruneSnapshotHistory(mgr.OldestActiveReadTs());
+    EXPECT_EQ(cat->SnapshotHistorySize(), 1u);
+
+    // 3. `RefreshEvolutionLayouts()` builds exact physical-to-logical mappings
+    //    across multiple historical versions, and `TruncateTableInTxn()` clears
+    //    `schema_history` cleanly.
+    {
+      auto base_tbl = cat->GetTableById(evo_tid).value();
+      TableCatalogEntry evolved = *base_tbl;
+      evolved.schema_history.push_back(
+          SchemaVersionEntry{1, {base_tbl->columns[0].col_id}});
+      ColumnDef added_col;
+      added_col.col_id = evolved.next_col_id++;
+      added_col.name = "extra";
+      added_col.type = LogicalType{TypeId::INT4};
+      added_col.nullable = true;
+      added_col.missing_default_value = Value::MakeInt4(7);
+      evolved.columns.push_back(added_col);
+      evolved.schema_version = 2;
+      evolved.RefreshEvolutionLayouts();
+
+      const auto* layout_v1 = evolved.FindEvolutionLayout(1);
+      ASSERT_NE(layout_v1, nullptr);
+      ASSERT_EQ(layout_v1->logical_to_physical.size(), 2u);
+      EXPECT_EQ(layout_v1->logical_to_physical[0].physical_slot, 0u);
+      EXPECT_EQ(layout_v1->logical_to_physical[1].physical_slot,
+                EvolvedColumnBinding::kAbsentSlot);
+      EXPECT_EQ(layout_v1->logical_to_physical[1].default_value.GetInt4(), 7);
+
+      auto txn = mgr.Begin();
+      TableOverlayMutationFlags flags;
+      ASSERT_TRUE(cat->StageTableMutationInTxn(
+                         txn.get(),
+                         std::make_shared<const TableCatalogEntry>(evolved),
+                         flags)
+                      .ok());
+      ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+      EXPECT_EQ(cat->GetTableById(evo_tid).value()->schema_history.size(), 1u);
+
+      auto trunc_txn = mgr.Begin();
+      ASSERT_TRUE(cat->TruncateTableInTxn(evo_tid, trunc_txn.get()).ok());
+      ASSERT_TRUE(mgr.Commit(trunc_txn.get(), cat.get()).ok());
+
+      auto post_trunc = cat->GetTableById(evo_tid).value();
+      EXPECT_TRUE(post_trunc->schema_history.empty());
+      EXPECT_FALSE(post_trunc->columns[1].missing_default_value.has_value());
+    }
+
+    mgr.SetPostAbortCallback(nullptr);
+    cat->SetOldestActiveReadTsCallback(nullptr);
+  }
   std::filesystem::remove_all(tmp);
 }
