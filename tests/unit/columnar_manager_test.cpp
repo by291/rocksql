@@ -139,6 +139,10 @@ std::shared_ptr<const TableCatalogEntry> CreateTableWithReplicaInCatalog(
   };
   TableOverlayMutationFlags flags;
   flags.replica_only = true;
+  // Unit tests calling this helper explicitly exercise `OnReplicaCommitted()`
+  // or `ActivatePrebuiltReplica()` directly at deterministic points after
+  // staging initial data.
+  flags.prebuilt_columnar_replica_activated = true;
   EXPECT_TRUE(catalog->StageTableMutationInTxn(txn.get(), updated, flags).ok());
   EXPECT_TRUE(txn_mgr->Commit(txn.get(), catalog).ok());
 
