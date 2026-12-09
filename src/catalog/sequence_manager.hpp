@@ -20,24 +20,32 @@
 //
 // Acyclic Lock Hierarchy (Zero `pending_ddl_barriers`, Zero `ddl_cv`):
 //   - `id_mu_` (leaf): guards the 7 chunked object-ID allocators.
-//   - `mu_` -> `slot->mu` (in strictly ascending ID order):
-//       * `NextVal` / `SetVal` / `AllocateRowId` look up (or lazily create) a
-//         slot under `mu_`, release `mu_`, and then lock `slot->mu` across
-//         optional `cf_sys` rollover I/O.
-//       * `TxnManager::ExecuteBarrierDdlCommit` (holding `[Active Leader Role]`)
-//         acquires affected committed `RowIdSlot::mu` and `SeqSlot::mu` locks
-//         in strictly ascending ID order via `AcquireCommitLocks(...)`, holding
-//         them across `ALTER SEQUENCE` re-validation, `WriteBatch`,
-//         `watermark_->Complete()`, and in-memory slot update/drop.
+//   - `rowid_shards_[tid & 63].mu` / `seq_shards_[sid & 63].mu`
+//       (`std::shared_mutex`, 64 cache-line-aligned shards)
+//       -> `AtomicRowIdSlot::refill_mu` (ascending `table_id`)
+//       -> `AtomicSeqSlot::refill_mu` (ascending `seq_id`):
+//       * Hot `NextValFast` / `TryAllocateRowIdFast` acquire ONLY a
+//         `shared_lock` on 1 of 64 shards to fetch the `shared_ptr` slot, then
+//         allocate via a single lock-free 64-bit packed CAS on `lease_state`
+//         (`[version:32 | remaining:31 | active:1]`) — ZERO mutexes and ZERO
+//         RocksDB writes within a durable lease!
+//       * Cold lease refills, `SetVal`, and `TxnManager::ExecuteBarrierDdlCommit`
+//         (`AcquireCommitLocks`) lock `slot->refill_mu` and atomically
+//         invalidate `lease_state` (`active = 0, version + 1`) before mutating
+//         or dropping the slot.
 //     Because `SequenceManager` never acquires `TxnManager`, `LockManager`, or
-//     `CatalogStore` locks, `[Active Leader Role] -> mu_ -> slot->mu` is 100%
-//     acyclic and completely eliminates `pending_ddl_barriers` / `ddl_cv`.
+//     `CatalogStore` locks, `[Active Leader Role] -> shard.mu -> refill_mu` is
+//     100% acyclic.
 // =============================================================================
 
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -57,9 +65,13 @@ class TxnDdlJournal;
 
 class SequenceManager {
  public:
+  static constexpr size_t kNumSlotShards = 64;
   static constexpr uint32_t kIdChunkSize = 64;
-  static constexpr int64_t kRowIdChunkSize = 64;
-  static constexpr int64_t kMinSeqChunkSteps = 32;
+  static constexpr int64_t kRowIdLeaseBatch = 1024;
+  static constexpr int64_t kRowIdChunkSize = kRowIdLeaseBatch;
+  static constexpr int64_t kDefaultSeqLeaseBatch = 256;
+  static constexpr int64_t kMinSeqChunkSteps = kDefaultSeqLeaseBatch;
+  static constexpr uint32_t kMaxLeaseBatch = (1u << 30);
 
   static constexpr const char* kNextTableIdKey = "seq:next_table_id";
   static constexpr const char* kNextIndexIdKey = "seq:next_index_id";
@@ -133,9 +145,16 @@ class SequenceManager {
       uint32_t seq_id, const SequenceCatalogEntry& visible_def,
       const Transaction* viewer_txn) const;
 
+  // Fast path for committed sequences when the caller has no uncommitted DDL
+  // overlay (`txn == nullptr || (!txn->HasMetaWrites() &&
+  // txn->ddl_journal().Empty())`), bypassing `CatalogStore::snapshot_mu_` and
+  // advancing via the lock-free packed-CAS atomic lease.
+  [[nodiscard]] Result<int64_t> NextValFastById(uint32_t seq_id);
+
   // Advances `seq_id` atomically (using `viewer_txn->ddl_journal()` when
-  // staged in the active transaction, otherwise advancing committed `SeqSlot`
-  // with chunked `cf_sys["seq_val:<sid>"]` rollover).
+  // staged in the active transaction, otherwise advancing committed
+  // `AtomicSeqSlot` via lock-free packed-CAS atomic leases with chunked
+  // `cf_sys["seq_val:<sid>"]` rollover).
   [[nodiscard]] Result<int64_t> NextVal(
       uint32_t seq_id, const SequenceCatalogEntry& visible_def,
       bool exists_committed, Transaction* viewer_txn);
@@ -146,9 +165,17 @@ class SequenceManager {
                               bool exists_committed, int64_t val,
                               bool is_called, Transaction* viewer_txn);
 
+  // Fast path for committed tables whose `AtomicRowIdSlot` already exists in
+  // `rowid_shards_` (bypasses `CatalogStore::snapshot_mu_`). Returns `true`
+  // with `*out` populated when the slot was found (including `42P01` if
+  // dropped), or `false` if no slot has been created yet so the caller can
+  // verify table existence once via `CatalogStore`.
+  [[nodiscard]] bool TryAllocateRowIdFast(uint32_t table_id,
+                                          Result<int64_t>* out);
+
   // Allocates the next monotonic `_rowid` for `table_id` (staging in
   // `viewer_txn->ddl_journal()` for uncommitted tables, or advancing committed
-  // `RowIdSlot` with chunk-64 `cf_sys["seq:rowid:<tid>"]` rollover).
+  // `AtomicRowIdSlot` with chunk-1024 `cf_sys["seq:rowid:<tid>"]` rollover).
   [[nodiscard]] Result<int64_t> AllocateRowId(uint32_t table_id,
                                               bool exists_committed,
                                               Transaction* viewer_txn);
@@ -156,19 +183,55 @@ class SequenceManager {
   // --- Barrier DDL Commit Coordination (Sorted Slot Locks) -----------------
 
  private:
+  // Single-word packed lease state layout:
+  //   [version: 32 bits (63..32) | remaining: 31 bits (31..1) | active: 1 bit (0)]
+  [[nodiscard]] static constexpr uint64_t PackLease(uint32_t version,
+                                                    uint32_t remaining,
+                                                    bool active) noexcept {
+    return (static_cast<uint64_t>(version) << 32) |
+           ((static_cast<uint64_t>(remaining) & 0x7FFFFFFFull) << 1) |
+           (active ? 1ull : 0ull);
+  }
+  [[nodiscard]] static constexpr uint32_t LeaseVersion(
+      uint64_t state) noexcept {
+    return static_cast<uint32_t>(state >> 32);
+  }
+  [[nodiscard]] static constexpr uint32_t LeaseRemaining(
+      uint64_t state) noexcept {
+    return static_cast<uint32_t>((state >> 1) & 0x7FFFFFFFull);
+  }
+  [[nodiscard]] static constexpr bool IsLeaseActive(uint64_t state) noexcept {
+    return (state & 1ull) != 0ull;
+  }
+
+  [[nodiscard]] static constexpr size_t SlotShardIndex(uint32_t id) noexcept {
+    return static_cast<size_t>(id & (kNumSlotShards - 1));
+  }
+
   struct ChunkedIdCounter {
     const char* sys_key = nullptr;
     uint32_t next_id = 1;
     uint32_t persisted_hwm = 0;
   };
 
-  struct RowIdSlot {
-    std::mutex mu;
+  struct alignas(64) AtomicRowIdSlot {
+    // Single-word packed lease state: `[version:32 | remaining:31 | active:1]`.
+    std::atomic<uint64_t> lease_state{0};
+
+    // Immutable for a given `(version, active=1)` epoch (`increment == +1`).
+    // Stored as relaxed atomics so concurrent lock-free CAS readers and cold
+    // refill writers have zero C++ data races under TSan.
+    std::atomic<int64_t> lease_base{1};
+    std::atomic<uint32_t> lease_total{0};
+
+    // Cold-path mutex acquired strictly on lease refill or `DROP TABLE`.
+    mutable std::mutex refill_mu;
+
     bool dropped = false;
     int64_t next_id = 1;
     int64_t persisted_hwm = 0;
 
-    RowIdSlot(int64_t next, int64_t hwm) noexcept
+    AtomicRowIdSlot(int64_t next, int64_t hwm) noexcept
         : next_id(next), persisted_hwm(hwm) {}
   };
 
@@ -179,15 +242,61 @@ class SequenceManager {
     bool persisted_is_called = false;
   };
 
-  struct SeqSlot {
-    std::mutex mu;
+  struct alignas(64) AtomicSeqSlot {
+    // Single-word packed lease state: `[version:32 | remaining:31 | active:1]`.
+    std::atomic<uint64_t> lease_state{0};
+
+    // Immutable for a given `(version, active=1)` epoch. Stored as relaxed
+    // atomics to guarantee zero C++ data races under ThreadSanitizer.
+    std::atomic<int64_t> lease_base{0};
+    std::atomic<int64_t> lease_increment{1};
+    std::atomic<uint32_t> lease_total{0};
+
+    // Cold-path mutex acquired strictly on lease refill, `SetVal`,
+    // `InspectSequenceRuntime`, `ALTER SEQUENCE`, `DROP SEQUENCE`, and
+    // `AcquireCommitLocks`.
+    mutable std::mutex refill_mu;
+
     bool dropped = false;
     SequenceCatalogEntry def;
     SeqRuntimeState rt;
 
-    SeqSlot(SequenceCatalogEntry d, SeqRuntimeState r)
+    AtomicSeqSlot(SequenceCatalogEntry d, SeqRuntimeState r)
         : def(std::move(d)), rt(r) {}
   };
+
+  struct alignas(64) RowIdShard {
+    mutable std::shared_mutex mu;
+    ankerl::unordered_dense::map<uint32_t, std::shared_ptr<AtomicRowIdSlot>>
+        slots;
+  };
+
+  struct alignas(64) SeqShard {
+    mutable std::shared_mutex mu;
+    ankerl::unordered_dense::map<uint32_t, std::shared_ptr<AtomicSeqSlot>>
+        slots;
+  };
+
+  // Attempts to claim one value from `slot`'s active packed atomic lease
+  // without taking any mutex. Returns `true` and populates `*out` on success.
+  [[nodiscard]] static bool TryClaimSeqLeaseFast(AtomicSeqSlot* slot,
+                                                 int64_t* out) noexcept;
+  [[nodiscard]] static bool TryClaimRowIdLeaseFast(AtomicRowIdSlot* slot,
+                                                   int64_t* out) noexcept;
+
+  // Atomically invalidates any active lease (`active = 0, version + 1`) and
+  // reconciles all fast-path values consumed prior to invalidation into
+  // `slot->rt` / `slot->next_id`. Caller MUST hold `slot->refill_mu`.
+  static void InvalidateAndSyncSeqSlotLocked(AtomicSeqSlot* slot) noexcept;
+  static void InvalidateAndSyncRowIdSlotLocked(AtomicRowIdSlot* slot) noexcept;
+
+  // Allocates one value from an existing committed `AtomicSeqSlot` using the
+  // lock-free fast path first and falling back to `slot->refill_mu` on cold
+  // lease refill, `CYCLE` wrap, or exhaustion.
+  [[nodiscard]] Result<int64_t> AllocateFromCommittedSeqSlot(
+      uint32_t seq_id, const std::shared_ptr<AtomicSeqSlot>& slot);
+  [[nodiscard]] Result<int64_t> AllocateFromCommittedRowIdSlot(
+      uint32_t table_id, const std::shared_ptr<AtomicRowIdSlot>& slot);
 
  public:
   // Holds sorted `RowIdSlot::mu` and `SeqSlot::mu` locks across DDL validation,
@@ -231,10 +340,10 @@ class SequenceManager {
     friend class SequenceManager;
 
     SequenceManager* mgr_ = nullptr;
-    std::vector<std::pair<uint32_t, std::shared_ptr<RowIdSlot>>>
+    std::vector<std::pair<uint32_t, std::shared_ptr<AtomicRowIdSlot>>>
         locked_rowid_slots_;
     std::vector<std::unique_lock<std::mutex>> rowid_locks_;
-    std::vector<std::pair<uint32_t, std::shared_ptr<SeqSlot>>>
+    std::vector<std::pair<uint32_t, std::shared_ptr<AtomicSeqSlot>>>
         locked_seq_slots_;
     std::vector<std::unique_lock<std::mutex>> seq_locks_;
 
@@ -282,10 +391,8 @@ class SequenceManager {
   ChunkedIdCounter type_id_counter_{kNextTypeIdKey, 20000, 0};
   ChunkedIdCounter stat_id_counter_{kNextStatIdKey, 1, 0};
 
-  mutable std::mutex mu_;
-  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<RowIdSlot>>
-      rowid_slots_;
-  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<SeqSlot>> seq_slots_;
+  std::array<RowIdShard, kNumSlotShards> rowid_shards_;
+  std::array<SeqShard, kNumSlotShards> seq_shards_;
 };
 
 }  // namespace rocksql

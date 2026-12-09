@@ -18,6 +18,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -25,11 +27,13 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/sequence_manager.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "storage/rocks_engine.hpp"
@@ -302,6 +306,292 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
                   .ok());
   EXPECT_FALSE(env.catalog->GetSequence("public", "orders_id_seq").ok());
   EXPECT_FALSE(env.catalog->GetSequence("public", "orders_seq_no_seq").ok());
+}
+
+TEST(CatalogSequenceTest,
+     ConcurrentLockFreeNextValAndAllocateRowIdExactCoverageAndRuntimeState) {
+  TempCatalogEnv env("concurrent_lockfree_leases");
+
+  CreateSequenceRequest sreq;
+  sreq.seq_name = "s_hot";
+  auto s_res = test_helpers::TestCreateSequence(
+      env.catalog.get(), env.txn_mgr.get(), sreq);
+  ASSERT_TRUE(s_res.ok()) << s_res.status().message();
+  const uint32_t sid = s_res.value().seq_id;
+
+  CreateTableRequest treq;
+  treq.table_name = "keyless_hot";
+  treq.columns = {{0, "v", LogicalType{TypeId::INT4}, true}};
+  auto t_res = test_helpers::TestCreateTable(
+      env.catalog.get(), env.txn_mgr.get(), treq);
+  ASSERT_TRUE(t_res.ok()) << t_res.status().message();
+  const uint32_t tid = t_res.value()->table_id;
+
+  // Prime first `_rowid` slot so all worker threads hit the lock-free fast path
+  // directly (exercising `TryAllocateRowIdFast` without `snapshot_mu_`).
+  constexpr int kThreads = 8;
+  constexpr int kPerThread = 500;
+  constexpr int kTotal = kThreads * kPerThread;
+
+  std::vector<std::vector<int64_t>> seq_vals(kThreads);
+  std::vector<std::vector<int64_t>> rowid_vals(kThreads);
+
+  // Use an active read-only transaction (zero meta writes) on half the threads
+  // and `nullptr` on the other half to exercise both fast-path entry forms.
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      seq_vals[t].reserve(kPerThread);
+      rowid_vals[t].reserve(kPerThread);
+      auto txn = (t % 2 == 0) ? env.txn_mgr->Begin() : nullptr;
+      for (int i = 0; i < kPerThread; ++i) {
+        auto sv = env.catalog->NextVal(sid, txn.get());
+        ASSERT_TRUE(sv.ok()) << sv.status().message();
+        seq_vals[t].push_back(sv.value());
+
+        auto rv = env.catalog->AllocateRowId(tid, txn.get());
+        ASSERT_TRUE(rv.ok()) << rv.status().message();
+        rowid_vals[t].push_back(rv.value());
+      }
+      if (txn) {
+        env.txn_mgr->Abort(txn.get());
+      }
+    });
+  }
+  for (std::thread& th : workers) {
+    th.join();
+  }
+
+  // Merge and verify exact contiguous coverage `[1..kTotal]` with zero gaps
+  // and zero duplicates across multiple durable lease refills (`256` / `1024`).
+  std::vector<int64_t> all_seqs;
+  std::vector<int64_t> all_rowids;
+  all_seqs.reserve(kTotal);
+  all_rowids.reserve(kTotal);
+  for (int t = 0; t < kThreads; ++t) {
+    all_seqs.insert(all_seqs.end(), seq_vals[t].begin(), seq_vals[t].end());
+    all_rowids.insert(all_rowids.end(), rowid_vals[t].begin(),
+                      rowid_vals[t].end());
+  }
+  std::sort(all_seqs.begin(), all_seqs.end());
+  std::sort(all_rowids.begin(), all_rowids.end());
+
+  ASSERT_EQ(all_seqs.size(), static_cast<size_t>(kTotal));
+  ASSERT_EQ(all_rowids.size(), static_cast<size_t>(kTotal));
+  for (int i = 0; i < kTotal; ++i) {
+    EXPECT_EQ(all_seqs[i], static_cast<int64_t>(i + 1));
+    EXPECT_EQ(all_rowids[i], static_cast<int64_t>(i + 1));
+  }
+
+  // Mid-lease `InspectSequenceRuntime` MUST accurately reflect the exact last
+  // allocated value (`kTotal`, even though the active 256-value lease still
+  // has unconsumed entries remaining).
+  const auto def = env.catalog->GetSequenceById(sid).value();
+  const auto [live_val, live_called] =
+      env.catalog->sequence_manager()->InspectSequenceRuntime(sid, def,
+                                                              nullptr);
+  EXPECT_EQ(live_val, static_cast<int64_t>(kTotal));
+  EXPECT_TRUE(live_called);
+
+  // Subsequent allocation continues seamlessly from `kTotal + 1`.
+  EXPECT_EQ(env.catalog->NextVal(sid).value(), static_cast<int64_t>(kTotal + 1));
+  EXPECT_EQ(env.catalog->AllocateRowId(tid).value(),
+            static_cast<int64_t>(kTotal + 1));
+
+  // After restart, persisted lease HWMs guarantee strict monotonicity (zero
+  // duplicate IDs ever).
+  env.Reopen();
+  EXPECT_GT(env.catalog->NextVal(sid).value(), static_cast<int64_t>(kTotal + 1));
+  EXPECT_GT(env.catalog->AllocateRowId(tid).value(),
+            static_cast<int64_t>(kTotal + 1));
+}
+
+TEST(CatalogSequenceTest,
+     ConcurrentNextValRacesWithSetValAlterCycleAndDropLinearizable) {
+  TempCatalogEnv env("concurrent_races");
+
+  // 1. Concurrent `NextVal` racing with `CYCLE` wrap and `SetVal`.
+  {
+    CreateSequenceRequest cyc_req;
+    cyc_req.seq_name = "s_cyc";
+    cyc_req.min_value = 1;
+    cyc_req.max_value = 10;
+    cyc_req.start_value = 1;
+    cyc_req.cycle = true;
+    const uint32_t sid = test_helpers::TestCreateSequence(
+                             env.catalog.get(), env.txn_mgr.get(), cyc_req)
+                             .value()
+                             .seq_id;
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+      readers.emplace_back([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+          auto res = env.catalog->NextVal(sid);
+          ASSERT_TRUE(res.ok()) << res.status().message();
+          EXPECT_GE(res.value(), 1);
+          EXPECT_LE(res.value(), 10);
+        }
+      });
+    }
+
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_TRUE(env.catalog->SetVal(sid, 1, /*is_called=*/false).ok());
+      ASSERT_TRUE(env.catalog->SetVal(sid, 10, /*is_called=*/true).ok());
+    }
+    stop.store(true, std::memory_order_release);
+    for (std::thread& th : readers) {
+      th.join();
+    }
+  }
+
+  // 2. Concurrent `NextVal` racing with `AlterSequence` (`INCREMENT` &
+  //    `RESTART WITH 100000`).
+  {
+    CreateSequenceRequest alt_req;
+    alt_req.seq_name = "s_alt";
+    const uint32_t sid = test_helpers::TestCreateSequence(
+                             env.catalog.get(), env.txn_mgr.get(), alt_req)
+                             .value()
+                             .seq_id;
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> restart_committed{false};
+    std::vector<std::vector<int64_t>> post_restart_vals(4);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t]() {
+        while (!stop.load(std::memory_order_acquire)) {
+          const bool after = restart_committed.load(std::memory_order_acquire);
+          auto res = env.catalog->NextVal(sid);
+          ASSERT_TRUE(res.ok()) << res.status().message();
+          if (after) {
+            EXPECT_GE(res.value(), 100000);
+            post_restart_vals[t].push_back(res.value());
+          }
+        }
+      });
+    }
+
+    // Alter increment from 1 -> 5 while workers hammer the lock-free lease.
+    AlterSequenceRequest inc_req;
+    inc_req.seq_name = "s_alt";
+    inc_req.increment = 5;
+    ASSERT_TRUE(test_helpers::TestAlterSequence(
+                    env.catalog.get(), env.txn_mgr.get(), inc_req)
+                    .ok());
+
+    // Restart at 100000: once committed, every subsequent NextVal must observe
+    // `>= 100000` with zero stale pre-restart lease values leaking!
+    AlterSequenceRequest rst_req;
+    rst_req.seq_name = "s_alt";
+    rst_req.has_restart = true;
+    rst_req.restart_value = 100000;
+    ASSERT_TRUE(test_helpers::TestAlterSequence(
+                    env.catalog.get(), env.txn_mgr.get(), rst_req)
+                    .ok());
+    restart_committed.store(true, std::memory_order_release);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    stop.store(true, std::memory_order_release);
+    for (std::thread& th : workers) {
+      th.join();
+    }
+
+    std::vector<int64_t> merged;
+    for (const auto& v : post_restart_vals) {
+      merged.insert(merged.end(), v.begin(), v.end());
+    }
+    std::sort(merged.begin(), merged.end());
+    EXPECT_EQ(std::adjacent_find(merged.begin(), merged.end()), merged.end());
+  }
+
+  // 3. Concurrent `NextVal` racing with `DropSequence` and `AllocateRowId`
+  //    racing with `DropTable`: zero dropped-object values ever returned after
+  //    drop commits (`42P01` guaranteed).
+  {
+    CreateSequenceRequest dreq;
+    dreq.seq_name = "s_drop";
+    const uint32_t drop_sid = test_helpers::TestCreateSequence(
+                                  env.catalog.get(), env.txn_mgr.get(), dreq)
+                                  .value()
+                                  .seq_id;
+
+    CreateTableRequest dtreq;
+    dtreq.table_name = "t_drop_kl";
+    dtreq.columns = {{0, "v", LogicalType{TypeId::INT4}, true}};
+    const uint32_t drop_tid = test_helpers::TestCreateTable(
+                                  env.catalog.get(), env.txn_mgr.get(), dtreq)
+                                  .value()
+                                  ->table_id;
+    ASSERT_TRUE(env.catalog->AllocateRowId(drop_tid).ok());
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> dropped{false};
+    std::vector<std::vector<int64_t>> seen_seq(4);
+    std::vector<std::vector<int64_t>> seen_rid(4);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t]() {
+        while (!stop.load(std::memory_order_acquire)) {
+          const bool after_drop = dropped.load(std::memory_order_acquire);
+
+          auto sr = env.catalog->NextVal(drop_sid);
+          if (after_drop) {
+            EXPECT_FALSE(sr.ok());
+            EXPECT_EQ(sr.status().sql_state(), SqlState::UNDEFINED_TABLE);
+          } else if (sr.ok()) {
+            seen_seq[t].push_back(sr.value());
+          } else {
+            EXPECT_EQ(sr.status().sql_state(), SqlState::UNDEFINED_TABLE);
+          }
+
+          auto rr = env.catalog->AllocateRowId(drop_tid);
+          if (after_drop) {
+            EXPECT_FALSE(rr.ok());
+            EXPECT_EQ(rr.status().sql_state(), SqlState::UNDEFINED_TABLE);
+          } else if (rr.ok()) {
+            seen_rid[t].push_back(rr.value());
+          } else {
+            EXPECT_EQ(rr.status().sql_state(), SqlState::UNDEFINED_TABLE);
+          }
+        }
+      });
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(test_helpers::TestDropSequence(
+                    env.catalog.get(), env.txn_mgr.get(), "public", "s_drop",
+                    false)
+                    .ok());
+    ASSERT_TRUE(test_helpers::TestDropTable(
+                    env.catalog.get(), env.txn_mgr.get(), "public", "t_drop_kl",
+                    false)
+                    .ok());
+    dropped.store(true, std::memory_order_release);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    stop.store(true, std::memory_order_release);
+    for (std::thread& th : workers) {
+      th.join();
+    }
+
+    // All pre-drop values returned across threads must be strictly unique.
+    std::vector<int64_t> all_seq;
+    std::vector<int64_t> all_rid;
+    for (int t = 0; t < 4; ++t) {
+      all_seq.insert(all_seq.end(), seen_seq[t].begin(), seen_seq[t].end());
+      all_rid.insert(all_rid.end(), seen_rid[t].begin(), seen_rid[t].end());
+    }
+    std::sort(all_seq.begin(), all_seq.end());
+    std::sort(all_rid.begin(), all_rid.end());
+    EXPECT_EQ(std::adjacent_find(all_seq.begin(), all_seq.end()),
+              all_seq.end());
+    EXPECT_EQ(std::adjacent_find(all_rid.begin(), all_rid.end()),
+              all_rid.end());
+  }
 }
 
 }  // namespace

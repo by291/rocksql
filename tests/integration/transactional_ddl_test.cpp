@@ -723,14 +723,14 @@ TEST(TransactionalDdlTest,
                   ->GetSys("seq:rowid:" + std::to_string(keyless_tid))
                   .value()
                   .value(),
-              "64");
+              std::to_string(Catalog::kRowIdChunkSize));
     EXPECT_EQ(CollectCommittedKeylessRowIds(db->engine(), keyless_tid),
               (std::vector<int64_t>{1, 2, 4}));
   }
 
   // Reopen DB from disk: recreated `t` survives, `idx_reuse` survives,
-  // `keyless` resumes strictly past persisted HWM (`64 -> 65`) with zero
-  // `_rowid` collision.
+  // `keyless` resumes strictly past persisted HWM (`kRowIdChunkSize -> +1`)
+  // with zero `_rowid` collision.
   {
     auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
     auto s = db->CreateSession();
@@ -741,7 +741,7 @@ TEST(TransactionalDdlTest,
 
     ASSERT_TRUE(s->Execute("INSERT INTO keyless VALUES (50)").ok());
     EXPECT_EQ(CollectCommittedKeylessRowIds(db->engine(), keyless_tid),
-              (std::vector<int64_t>{1, 2, 4, 65}));
+              (std::vector<int64_t>{1, 2, 4, Catalog::kRowIdChunkSize + 1}));
 
     QueryResult kl_rows =
         MustExecOne(s.get(), "SELECT a FROM keyless ORDER BY a");

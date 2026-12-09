@@ -292,8 +292,10 @@ TEST(CatalogTest, RowIdSequenceAdvancesAcrossChunkBoundaryAndRestarts) {
               .value()
               ->table_id;
 
-    // Cross the first chunk boundary (64 -> 65 triggers second chunk [65..128]).
-    for (int i = 1; i <= 65; ++i) {
+    // Cross the first lease batch boundary (`1024 -> 1025` triggers second
+    // lease batch `[1025..2048]`).
+    const int64_t batch_size = Catalog::kRowIdChunkSize;
+    for (int64_t i = 1; i <= batch_size + 1; ++i) {
       auto id = cat->AllocateRowId(tid);
       ASSERT_TRUE(id.ok());
       EXPECT_EQ(id.value(), i);
@@ -301,16 +303,17 @@ TEST(CatalogTest, RowIdSequenceAdvancesAcrossChunkBoundaryAndRestarts) {
     }
   }
 
-  // Reload: must resume strictly past persisted high-water mark (128 -> 129).
+  // Reload: must resume strictly past persisted high-water mark (`2 * batch`).
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), true).value();
 
+    const int64_t expected_next = (2 * Catalog::kRowIdChunkSize) + 1;
     auto next_id = cat->AllocateRowId(tid);
     ASSERT_TRUE(next_id.ok());
     EXPECT_GT(next_id.value(), last_id);
-    EXPECT_EQ(next_id.value(), 129);
-    EXPECT_EQ(cat->AllocateRowId(tid).value(), 130);
+    EXPECT_EQ(next_id.value(), expected_next);
+    EXPECT_EQ(cat->AllocateRowId(tid).value(), expected_next + 1);
   }
 
   std::filesystem::remove_all(tmp);
@@ -827,15 +830,17 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
     EXPECT_EQ(eng->GetSys("seq:rowid:" + std::to_string(committed_keyless_tid))
                   .value()
                   .value(),
-              "64");
+              std::to_string(Catalog::kRowIdChunkSize));
   }
 
-  // Reopen: _rowid must resume strictly past 64, and recreated objects survive.
+  // Reopen: _rowid must resume strictly past the persisted batch HWM, and
+  // recreated objects survive.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), true).value();
 
-    EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid).value(), 65);
+    EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid).value(),
+              Catalog::kRowIdChunkSize + 1);
     EXPECT_EQ(cat->GetTable("public", "recycle").value()->table_id, new_tbl_id);
     EXPECT_EQ(cat->GetIndex("public", "idx_recycle").value().index_id,
               new_idx_id);

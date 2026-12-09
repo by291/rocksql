@@ -82,8 +82,8 @@ struct CatalogReadContext {
 
 class Catalog final : public TxnCommitParticipant {
  public:
-  static constexpr int64_t kRowIdChunkSize = 64;
-  static constexpr int64_t kMinSeqChunkSteps = 32;
+  static constexpr int64_t kRowIdChunkSize = 1024;
+  static constexpr int64_t kMinSeqChunkSteps = 256;
 
   static constexpr const char* kStatsKeyPrefix = "stats:";
   static constexpr const char* kSeqValKeyPrefix = "seq_val:";

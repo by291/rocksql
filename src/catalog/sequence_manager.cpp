@@ -87,16 +87,44 @@ Result<std::pair<int64_t, bool>> ComputeNextSequenceValue(
   return std::make_pair(static_cast<int64_t>(candidate), /*wrapped=*/false);
 }
 
+// Computes the number of contiguous sequence values starting at `base_val`
+// that fit inside `[entry.min_value, entry.max_value]` without overflowing
+// `int64_t` or crossing a `CYCLE` boundary, capped at `target_batch <=
+// kMaxLeaseBatch`.
+uint32_t ComputeSequenceLeaseCount(const SequenceCatalogEntry& entry,
+                                   int64_t base_val) noexcept {
+  const int64_t target_batch = std::min<int64_t>(
+      std::max<int64_t>(entry.cache_size,
+                        SequenceManager::kDefaultSeqLeaseBatch),
+      static_cast<int64_t>(SequenceManager::kMaxLeaseBatch));
+
+  __int128 extra_steps = 0;
+  if (entry.increment > 0) {
+    const __int128 room =
+        static_cast<__int128>(entry.max_value) - static_cast<__int128>(base_val);
+    extra_steps = room / static_cast<__int128>(entry.increment);
+  } else {
+    const __int128 room =
+        static_cast<__int128>(base_val) - static_cast<__int128>(entry.min_value);
+    const __int128 abs_inc = -static_cast<__int128>(entry.increment);
+    extra_steps = room / abs_inc;
+  }
+
+  const __int128 total =
+      std::min<__int128>(static_cast<__int128>(target_batch), extra_steps + 1);
+  return static_cast<uint32_t>(std::max<__int128>(1, total));
+}
+
 // Computes the clamped chunk high-water mark to persist in `cf_sys["seq_val:
-// <sid>"]` without wrapping across `CYCLE` boundaries.
+// <sid>"]` without wrapping across `CYCLE` boundaries (used by uncommitted
+// `ALTER SEQUENCE` without `RESTART` cold-path fallback).
 int64_t ComputeSequenceChunkHwm(const SequenceCatalogEntry& entry,
                                 int64_t next_val) noexcept {
-  const int64_t chunk_steps =
-      std::max<int64_t>(entry.cache_size, SequenceManager::kMinSeqChunkSteps);
+  const uint32_t lease_count = ComputeSequenceLeaseCount(entry, next_val);
   const __int128 projected =
       static_cast<__int128>(next_val) +
       static_cast<__int128>(entry.increment) *
-          static_cast<__int128>(chunk_steps - 1);
+          static_cast<__int128>(lease_count - 1u);
   if (projected < static_cast<__int128>(entry.min_value)) {
     return entry.min_value;
   }
@@ -106,13 +134,13 @@ int64_t ComputeSequenceChunkHwm(const SequenceCatalogEntry& entry,
   return static_cast<int64_t>(projected);
 }
 
-// Rounds an uncommitted keyless table's `next_rowid` up to the next chunk-64
-// high-water mark boundary (matching PostgreSQL/RockSQL `_rowid` durability).
+// Rounds an uncommitted keyless table's `next_rowid` up to the next durable
+// lease batch boundary (matching PostgreSQL/RockSQL `_rowid` durability).
 int64_t RoundUpRowIdHwm(int64_t next_rowid) noexcept {
   const int64_t max_used = std::max<int64_t>(1, next_rowid - 1);
   const int64_t chunks =
-      ((max_used - 1) / SequenceManager::kRowIdChunkSize) + 1;
-  return chunks * SequenceManager::kRowIdChunkSize;
+      ((max_used - 1) / SequenceManager::kRowIdLeaseBatch) + 1;
+  return chunks * SequenceManager::kRowIdLeaseBatch;
 }
 
 }  // namespace
@@ -383,7 +411,9 @@ Status SequenceManager::LoadFromDisk(
   }
 
   // Load persisted `_rowid` high-water marks (`cf_sys["seq:rowid:<tid>"]`).
-  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<RowIdSlot>>
+  std::array<
+      ankerl::unordered_dense::map<uint32_t, std::shared_ptr<AtomicRowIdSlot>>,
+      kNumSlotShards>
       loaded_rowids;
   {
     const std::string_view prefix(kRowIdSeqKeyPrefix);
@@ -402,7 +432,8 @@ Status SequenceManager::LoadFromDisk(
             "SequenceManager: corrupt _rowid counter '" + std::string(key) +
                 "'");
       }
-      loaded_rowids.emplace(tid, std::make_shared<RowIdSlot>(hwm + 1, hwm));
+      loaded_rowids[SlotShardIndex(tid)].emplace(
+          tid, std::make_shared<AtomicRowIdSlot>(hwm + 1, hwm));
     }
     if (Status st = iter->status(); !st.ok()) {
       return st;
@@ -410,7 +441,10 @@ Status SequenceManager::LoadFromDisk(
   }
 
   // Load persisted sequence runtime values (`cf_sys["seq_val:<sid>"]`).
-  ankerl::unordered_dense::map<uint32_t, std::shared_ptr<SeqSlot>> loaded_seqs;
+  std::array<
+      ankerl::unordered_dense::map<uint32_t, std::shared_ptr<AtomicSeqSlot>>,
+      kNumSlotShards>
+      loaded_seqs;
   {
     const std::string_view prefix(kSeqValKeyPrefix);
     auto iter = engine_->NewSysPrefixIterator(prefix);
@@ -438,8 +472,8 @@ Status SequenceManager::LoadFromDisk(
         return val_res.status();
       }
       const auto [last_val, is_called] = val_res.value();
-      loaded_seqs.emplace(
-          sid, std::make_shared<SeqSlot>(
+      loaded_seqs[SlotShardIndex(sid)].emplace(
+          sid, std::make_shared<AtomicSeqSlot>(
                    def_it->second,
                    SeqRuntimeState{last_val, is_called, last_val, is_called}));
     }
@@ -450,18 +484,26 @@ Status SequenceManager::LoadFromDisk(
 
   // Seed default slots for any committed sequence lacking a persisted seq_val.
   for (const auto& [sid, def] : committed_sequences) {
-    if (!loaded_seqs.contains(sid)) {
-      loaded_seqs.emplace(
-          sid, std::make_shared<SeqSlot>(
+    auto& bucket = loaded_seqs[SlotShardIndex(sid)];
+    if (!bucket.contains(sid)) {
+      bucket.emplace(
+          sid, std::make_shared<AtomicSeqSlot>(
                    def, SeqRuntimeState{def.start_value, /*is_called=*/false,
                                         def.start_value,
                                         /*persisted_is_called=*/false}));
     }
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  rowid_slots_ = std::move(loaded_rowids);
-  seq_slots_ = std::move(loaded_seqs);
+  for (size_t i = 0; i < kNumSlotShards; ++i) {
+    {
+      std::unique_lock<std::shared_mutex> lock(rowid_shards_[i].mu);
+      rowid_shards_[i].slots = std::move(loaded_rowids[i]);
+    }
+    {
+      std::unique_lock<std::shared_mutex> lock(seq_shards_[i].mu);
+      seq_shards_[i].slots = std::move(loaded_seqs[i]);
+    }
+  }
   return Status::Ok();
 }
 
@@ -524,6 +566,260 @@ Result<uint32_t> SequenceManager::AllocateStatId() {
 }
 
 // =============================================================================
+// Lock-Free Packed-CAS Atomic Lease Helpers
+// =============================================================================
+
+bool SequenceManager::TryClaimSeqLeaseFast(AtomicSeqSlot* slot,
+                                           int64_t* out) noexcept {
+  uint64_t s = slot->lease_state.load(std::memory_order_acquire);
+  while (IsLeaseActive(s) && LeaseRemaining(s) > 0u) {
+    const uint32_t ver = LeaseVersion(s);
+    const uint32_t rem = LeaseRemaining(s);
+
+    // Payload fields are immutable for any `(ver, active=1)` epoch and stored
+    // as relaxed atomics to avoid C++ data races under TSan when a cold refill
+    // updates them under `refill_mu` (which always invalidates `ver` first).
+    const int64_t base = slot->lease_base.load(std::memory_order_relaxed);
+    const int64_t inc = slot->lease_increment.load(std::memory_order_relaxed);
+    const uint32_t total = slot->lease_total.load(std::memory_order_relaxed);
+
+    const uint64_t next_s = PackLease(ver, rem - 1u, /*active=*/true);
+    if (slot->lease_state.compare_exchange_weak(s, next_s,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+      const uint32_t offset = total - rem;
+      const __int128 val =
+          static_cast<__int128>(base) +
+          static_cast<__int128>(offset) * static_cast<__int128>(inc);
+      *out = static_cast<int64_t>(val);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SequenceManager::TryClaimRowIdLeaseFast(AtomicRowIdSlot* slot,
+                                             int64_t* out) noexcept {
+  uint64_t s = slot->lease_state.load(std::memory_order_acquire);
+  while (IsLeaseActive(s) && LeaseRemaining(s) > 0u) {
+    const uint32_t ver = LeaseVersion(s);
+    const uint32_t rem = LeaseRemaining(s);
+    const int64_t base = slot->lease_base.load(std::memory_order_relaxed);
+    const uint32_t total = slot->lease_total.load(std::memory_order_relaxed);
+
+    const uint64_t next_s = PackLease(ver, rem - 1u, /*active=*/true);
+    if (slot->lease_state.compare_exchange_weak(s, next_s,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+      const uint32_t offset = total - rem;
+      *out = base + static_cast<int64_t>(offset);
+      return true;
+    }
+  }
+  return false;
+}
+
+void SequenceManager::InvalidateAndSyncSeqSlotLocked(
+    AtomicSeqSlot* slot) noexcept {
+  uint64_t s = slot->lease_state.load(std::memory_order_acquire);
+  while (true) {
+    const uint32_t next_ver = LeaseVersion(s) + 1u;
+    const uint64_t invalidated = PackLease(next_ver, 0u, /*active=*/false);
+    if (slot->lease_state.compare_exchange_weak(s, invalidated,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+      if (IsLeaseActive(s)) {
+        const uint32_t total =
+            slot->lease_total.load(std::memory_order_relaxed);
+        const uint32_t rem = LeaseRemaining(s);
+        const uint32_t consumed = (total >= rem) ? (total - rem) : 0u;
+        if (consumed > 0u) {
+          const int64_t base = slot->lease_base.load(std::memory_order_relaxed);
+          const int64_t inc =
+              slot->lease_increment.load(std::memory_order_relaxed);
+          const __int128 last =
+              static_cast<__int128>(base) +
+              static_cast<__int128>(consumed - 1u) * static_cast<__int128>(inc);
+          slot->rt.cur_val = static_cast<int64_t>(last);
+          slot->rt.is_called = true;
+        }
+      }
+      break;
+    }
+  }
+}
+
+void SequenceManager::InvalidateAndSyncRowIdSlotLocked(
+    AtomicRowIdSlot* slot) noexcept {
+  uint64_t s = slot->lease_state.load(std::memory_order_acquire);
+  while (true) {
+    const uint32_t next_ver = LeaseVersion(s) + 1u;
+    const uint64_t invalidated = PackLease(next_ver, 0u, /*active=*/false);
+    if (slot->lease_state.compare_exchange_weak(s, invalidated,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+      if (IsLeaseActive(s)) {
+        const uint32_t total =
+            slot->lease_total.load(std::memory_order_relaxed);
+        const uint32_t rem = LeaseRemaining(s);
+        const uint32_t consumed = (total >= rem) ? (total - rem) : 0u;
+        const int64_t base = slot->lease_base.load(std::memory_order_relaxed);
+        slot->next_id = base + static_cast<int64_t>(consumed);
+      }
+      break;
+    }
+  }
+}
+
+Result<int64_t> SequenceManager::AllocateFromCommittedSeqSlot(
+    uint32_t seq_id, const std::shared_ptr<AtomicSeqSlot>& slot) {
+  int64_t fast_val = 0;
+  if (TryClaimSeqLeaseFast(slot.get(), &fast_val)) {
+    return fast_val;
+  }
+
+  // Cold path: refill durable lease, wrap on `CYCLE`, or report exhaustion /
+  // dropped sequence under `slot->refill_mu`.
+  std::lock_guard<std::mutex> slot_lock(slot->refill_mu);
+  if (slot->dropped) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "sequence with id " + std::to_string(seq_id) + " does not exist");
+  }
+
+  // Double-check whether another thread refilled the lease while we waited on
+  // `slot->refill_mu` (avoids redundant `PutSys` flushes under burst contention).
+  if (TryClaimSeqLeaseFast(slot.get(), &fast_val)) {
+    return fast_val;
+  }
+
+  // Quiesce any exhausted active lease and reconcile `slot->rt.cur_val` before
+  // computing the next durable lease window.
+  InvalidateAndSyncSeqSlotLocked(slot.get());
+
+  const SequenceCatalogEntry& eff_def = slot->def;
+  SeqRuntimeState& rt = slot->rt;
+
+  auto step = ComputeNextSequenceValue(eff_def, rt.cur_val, rt.is_called);
+  if (!step.ok()) {
+    return step.status();
+  }
+  const int64_t base_val = step.value().first;
+  const bool wrapped = step.value().second;
+
+  const uint32_t lease_count = ComputeSequenceLeaseCount(eff_def, base_val);
+  const __int128 lease_end_128 =
+      static_cast<__int128>(base_val) +
+      static_cast<__int128>(eff_def.increment) *
+          static_cast<__int128>(lease_count - 1u);
+  const int64_t lease_end = static_cast<int64_t>(lease_end_128);
+
+  const bool needs_flush =
+      !rt.persisted_is_called || wrapped ||
+      (eff_def.increment > 0 && lease_end > rt.persisted_hwm) ||
+      (eff_def.increment < 0 && lease_end < rt.persisted_hwm);
+  if (needs_flush) {
+    auto val_pb = catalog_detail::SerializeSequenceValueProto(
+        lease_end, /*is_called=*/true);
+    if (!val_pb.ok()) {
+      return val_pb.status();
+    }
+    if (Status st = engine_->PutSys(SeqValKey(seq_id), val_pb.value(),
+                                    sync_wal_);
+        !st.ok()) {
+      return st;
+    }
+    rt.persisted_hwm = lease_end;
+    rt.persisted_is_called = true;
+  }
+
+  // Reserve index `0` (`base_val`) for the caller and publish the remaining
+  // `lease_count - 1` values for subsequent lock-free fast-path callers.
+  rt.cur_val = base_val;
+  rt.is_called = true;
+
+  if (lease_count > 1u) {
+    const uint32_t cur_ver =
+        LeaseVersion(slot->lease_state.load(std::memory_order_relaxed));
+    slot->lease_base.store(base_val, std::memory_order_relaxed);
+    slot->lease_increment.store(eff_def.increment, std::memory_order_relaxed);
+    slot->lease_total.store(lease_count, std::memory_order_relaxed);
+    slot->lease_state.store(
+        PackLease(cur_ver + 1u, lease_count - 1u, /*active=*/true),
+        std::memory_order_release);
+  }
+
+  return base_val;
+}
+
+Result<int64_t> SequenceManager::AllocateFromCommittedRowIdSlot(
+    uint32_t table_id, const std::shared_ptr<AtomicRowIdSlot>& slot) {
+  int64_t fast_val = 0;
+  if (TryClaimRowIdLeaseFast(slot.get(), &fast_val)) {
+    return fast_val;
+  }
+
+  std::lock_guard<std::mutex> slot_lock(slot->refill_mu);
+  if (slot->dropped) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "table with id " + std::to_string(table_id) + " does not exist");
+  }
+
+  if (TryClaimRowIdLeaseFast(slot.get(), &fast_val)) {
+    return fast_val;
+  }
+
+  InvalidateAndSyncRowIdSlotLocked(slot.get());
+
+  const int64_t base_val = slot->next_id;
+  if (base_val == std::numeric_limits<int64_t>::max()) {
+    return Status::Error(SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
+                         "internal _rowid generator reached INT64_MAX");
+  }
+
+  uint32_t lease_count = 1u;
+  if (slot->persisted_hwm >= base_val) {
+    // Reuse already-persisted high-water mark budget (e.g., following an
+    // in-txn `CREATE TABLE` commit whose HWM was rounded up to `kRowIdLeaseBatch`).
+    const __int128 avail =
+        static_cast<__int128>(slot->persisted_hwm) -
+        static_cast<__int128>(base_val) + 1;
+    lease_count = static_cast<uint32_t>(
+        std::min<__int128>(avail, static_cast<__int128>(kRowIdLeaseBatch)));
+  } else {
+    const __int128 room =
+        static_cast<__int128>(std::numeric_limits<int64_t>::max()) -
+        static_cast<__int128>(base_val) + 1;
+    lease_count = static_cast<uint32_t>(
+        std::min<__int128>(room, static_cast<__int128>(kRowIdLeaseBatch)));
+    const int64_t new_hwm =
+        base_val + static_cast<int64_t>(lease_count) - 1;
+    if (Status st = engine_->PutSys(RowIdKey(table_id), std::to_string(new_hwm),
+                                    sync_wal_);
+        !st.ok()) {
+      return st;
+    }
+    slot->persisted_hwm = new_hwm;
+  }
+
+  // Reserve index `0` (`base_val`) for the caller and publish the remaining
+  // `lease_count - 1` values for subsequent lock-free fast-path callers.
+  slot->next_id = base_val + 1;
+  if (lease_count > 1u) {
+    const uint32_t cur_ver =
+        LeaseVersion(slot->lease_state.load(std::memory_order_relaxed));
+    slot->lease_base.store(base_val, std::memory_order_relaxed);
+    slot->lease_total.store(lease_count, std::memory_order_relaxed);
+    slot->lease_state.store(
+        PackLease(cur_ver + 1u, lease_count - 1u, /*active=*/true),
+        std::memory_order_release);
+  }
+
+  return base_val;
+}
+
+// =============================================================================
 // Runtime Operations (`NextVal`, `SetVal`, `AllocateRowId`)
 // =============================================================================
 
@@ -537,18 +833,57 @@ std::pair<int64_t, bool> SequenceManager::InspectSequenceRuntime(
     }
   }
 
-  std::shared_ptr<SeqSlot> slot;
+  std::shared_ptr<AtomicSeqSlot> slot;
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (const auto it = seq_slots_.find(seq_id); it != seq_slots_.end()) {
+    const SeqShard& shard = seq_shards_[SlotShardIndex(seq_id)];
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    if (const auto it = shard.slots.find(seq_id); it != shard.slots.end()) {
       slot = it->second;
     }
   }
   if (slot) {
-    std::lock_guard<std::mutex> slot_lock(slot->mu);
+    std::lock_guard<std::mutex> slot_lock(slot->refill_mu);
+    const uint64_t s = slot->lease_state.load(std::memory_order_acquire);
+    if (IsLeaseActive(s)) {
+      const uint32_t total = slot->lease_total.load(std::memory_order_relaxed);
+      const uint32_t rem = LeaseRemaining(s);
+      const uint32_t consumed = (total >= rem) ? (total - rem) : 0u;
+      if (consumed > 0u) {
+        const int64_t base = slot->lease_base.load(std::memory_order_relaxed);
+        const int64_t inc =
+            slot->lease_increment.load(std::memory_order_relaxed);
+        const __int128 last =
+            static_cast<__int128>(base) +
+            static_cast<__int128>(consumed - 1u) * static_cast<__int128>(inc);
+        return {static_cast<int64_t>(last), true};
+      }
+    }
     return {slot->rt.cur_val, slot->rt.is_called};
   }
   return {visible_def.start_value, false};
+}
+
+Result<int64_t> SequenceManager::NextValFastById(uint32_t seq_id) {
+  if (engine_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "SequenceManager::NextValFastById called with null "
+                         "RocksEngine");
+  }
+
+  std::shared_ptr<AtomicSeqSlot> slot;
+  {
+    const SeqShard& shard = seq_shards_[SlotShardIndex(seq_id)];
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    const auto it = shard.slots.find(seq_id);
+    if (it == shard.slots.end() || it->second == nullptr) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "sequence with id " + std::to_string(seq_id) + " does not exist");
+    }
+    slot = it->second;
+  }
+
+  return AllocateFromCommittedSeqSlot(seq_id, slot);
 }
 
 Result<int64_t> SequenceManager::NextVal(
@@ -585,14 +920,16 @@ Result<int64_t> SequenceManager::NextVal(
     }
   }
 
-  // 2. Committed sequence: look up the live `SeqSlot` without lazy creation so
-  //    a concurrent `DROP SEQUENCE` that already erased `seq_slots_[seq_id]`
-  //    can never be resurrected.
-  std::shared_ptr<SeqSlot> slot;
+  // 2. Committed sequence: look up the live `AtomicSeqSlot` under 1-of-64
+  //    `shared_lock` without lazy creation so a concurrent `DROP SEQUENCE`
+  //    that already erased `seq_shards_[s].slots[seq_id]` can never be
+  //    resurrected.
+  std::shared_ptr<AtomicSeqSlot> slot;
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = seq_slots_.find(seq_id);
-    if (it == seq_slots_.end() || it->second == nullptr) {
+    const SeqShard& shard = seq_shards_[SlotShardIndex(seq_id)];
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    const auto it = shard.slots.find(seq_id);
+    if (it == shard.slots.end() || it->second == nullptr) {
       return Status::Error(
           SqlState::UNDEFINED_TABLE,
           "sequence with id " + std::to_string(seq_id) + " does not exist");
@@ -600,20 +937,25 @@ Result<int64_t> SequenceManager::NextVal(
     slot = it->second;
   }
 
-  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  const bool altered_this_seq_without_restart =
+      staged.has_value() && staged->altered_committed_without_restart;
+  if (!altered_this_seq_without_restart) {
+    return AllocateFromCommittedSeqSlot(seq_id, slot);
+  }
+
+  // 3. Uncommitted `ALTER SEQUENCE` without `RESTART` inside `viewer_txn`:
+  //    serialize on `slot->refill_mu` and invalidate any active lease so
+  //    concurrent transactions never observe uncommitted `visible_def`.
+  std::lock_guard<std::mutex> slot_lock(slot->refill_mu);
   if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
         "sequence with id " + std::to_string(seq_id) + " does not exist");
   }
 
-  // 3. Determine the effective sequence definition: ONLY use `visible_def` when
-  //    `viewer_txn` explicitly altered THIS sequence without `RESTART`; never
-  //    fall back to unlocked `visible_def` for unrelated DDL in `viewer_txn`.
-  const bool altered_this_seq_without_restart =
-      staged.has_value() && staged->altered_committed_without_restart;
-  const SequenceCatalogEntry& eff_def =
-      altered_this_seq_without_restart ? visible_def : slot->def;
+  InvalidateAndSyncSeqSlotLocked(slot.get());
+
+  const SequenceCatalogEntry& eff_def = visible_def;
   SeqRuntimeState& rt = slot->rt;
 
   auto step = ComputeNextSequenceValue(eff_def, rt.cur_val, rt.is_called);
@@ -627,10 +969,8 @@ Result<int64_t> SequenceManager::NextVal(
   // that `next_val` lies OUTSIDE committed `slot->def.[min_value, max_value]`,
   // stage the runtime in `ddl_journal()` instead of mutating `slot->rt` /
   // `cf_sys`, so `ROLLBACK` cannot leave committed runtime permanently out of
-  // bounds of `slot->def`. Otherwise advance `slot->rt` non-transactionally
-  // (preserving RockSQL's non-transactional `nextval()` contract on rollback).
-  if (altered_this_seq_without_restart &&
-      (next_val < slot->def.min_value || next_val > slot->def.max_value)) {
+  // bounds of `slot->def`. Otherwise advance `slot->rt` non-transactionally.
+  if (next_val < slot->def.min_value || next_val > slot->def.max_value) {
     viewer_txn->ddl_journal().RecordSeqRuntime(
         seq_id, next_val, /*is_called=*/true, /*is_reset=*/true,
         /*altered_committed_without_restart=*/false);
@@ -642,19 +982,15 @@ Result<int64_t> SequenceManager::NextVal(
       (eff_def.increment > 0 && next_val > rt.persisted_hwm) ||
       (eff_def.increment < 0 && next_val < rt.persisted_hwm);
   if (needs_flush) {
-    // Clamp chunk HWM inside committed `slot->def` bounds when advancing under
-    // an uncommitted `ALTER SEQUENCE`, so `ROLLBACK` + crash recovery never
-    // reloads an out-of-bounds persisted HWM.
     int64_t new_hwm = ComputeSequenceChunkHwm(eff_def, next_val);
-    if (altered_this_seq_without_restart) {
-      new_hwm = std::clamp(new_hwm, slot->def.min_value, slot->def.max_value);
-    }
-    auto val_pb =
-        catalog_detail::SerializeSequenceValueProto(new_hwm, /*is_called=*/true);
+    new_hwm = std::clamp(new_hwm, slot->def.min_value, slot->def.max_value);
+    auto val_pb = catalog_detail::SerializeSequenceValueProto(
+        new_hwm, /*is_called=*/true);
     if (!val_pb.ok()) {
       return val_pb.status();
     }
-    if (Status st = engine_->PutSys(SeqValKey(seq_id), val_pb.value(), sync_wal_);
+    if (Status st = engine_->PutSys(SeqValKey(seq_id), val_pb.value(),
+                                    sync_wal_);
         !st.ok()) {
       return st;
     }
@@ -698,11 +1034,12 @@ Status SequenceManager::SetVal(uint32_t seq_id,
   }
 
   // 2. Committed sequence: look up without lazy resurrection.
-  std::shared_ptr<SeqSlot> slot;
+  std::shared_ptr<AtomicSeqSlot> slot;
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = seq_slots_.find(seq_id);
-    if (it == seq_slots_.end() || it->second == nullptr) {
+    const SeqShard& shard = seq_shards_[SlotShardIndex(seq_id)];
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    const auto it = shard.slots.find(seq_id);
+    if (it == shard.slots.end() || it->second == nullptr) {
       return Status::Error(
           SqlState::UNDEFINED_TABLE,
           "sequence with id " + std::to_string(seq_id) + " does not exist");
@@ -710,7 +1047,7 @@ Status SequenceManager::SetVal(uint32_t seq_id,
     slot = it->second;
   }
 
-  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  std::lock_guard<std::mutex> slot_lock(slot->refill_mu);
   if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
@@ -739,6 +1076,11 @@ Status SequenceManager::SetVal(uint32_t seq_id,
     return Status::Ok();
   }
 
+  // Atomically invalidate any active fast-path lease BEFORE persisting so no
+  // concurrent lock-free `NextVal` can return a stale pre-`SetVal` value after
+  // `SetVal` takes effect.
+  InvalidateAndSyncSeqSlotLocked(slot.get());
+
   auto val_pb = catalog_detail::SerializeSequenceValueProto(val, is_called);
   if (!val_pb.ok()) {
     return val_pb.status();
@@ -750,6 +1092,30 @@ Status SequenceManager::SetVal(uint32_t seq_id,
 
   slot->rt = SeqRuntimeState{val, is_called, val, is_called};
   return Status::Ok();
+}
+
+bool SequenceManager::TryAllocateRowIdFast(uint32_t table_id,
+                                           Result<int64_t>* out) {
+  if (engine_ == nullptr) {
+    *out = Status::Error(SqlState::INTERNAL_ERROR,
+                         "SequenceManager::TryAllocateRowIdFast called with "
+                         "null RocksEngine");
+    return true;
+  }
+
+  std::shared_ptr<AtomicRowIdSlot> slot;
+  {
+    const RowIdShard& shard = rowid_shards_[SlotShardIndex(table_id)];
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    const auto it = shard.slots.find(table_id);
+    if (it == shard.slots.end() || it->second == nullptr) {
+      return false;
+    }
+    slot = it->second;
+  }
+
+  *out = AllocateFromCommittedRowIdSlot(table_id, slot);
+  return true;
 }
 
 Result<int64_t> SequenceManager::AllocateRowId(uint32_t table_id,
@@ -768,36 +1134,25 @@ Result<int64_t> SequenceManager::AllocateRowId(uint32_t table_id,
     return viewer_txn->ddl_journal().AllocateStagedRowId(table_id);
   }
 
-  std::shared_ptr<RowIdSlot> slot;
+  RowIdShard& shard = rowid_shards_[SlotShardIndex(table_id)];
+  std::shared_ptr<AtomicRowIdSlot> slot;
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto& entry_slot = rowid_slots_[table_id];
+    std::shared_lock<std::shared_mutex> rlock(shard.mu);
+    if (const auto it = shard.slots.find(table_id);
+        it != shard.slots.end() && it->second != nullptr) {
+      slot = it->second;
+    }
+  }
+  if (!slot) {
+    std::unique_lock<std::shared_mutex> wlock(shard.mu);
+    auto& entry_slot = shard.slots[table_id];
     if (!entry_slot) {
-      entry_slot = std::make_shared<RowIdSlot>(1, 0);
+      entry_slot = std::make_shared<AtomicRowIdSlot>(1, 0);
     }
     slot = entry_slot;
   }
 
-  std::lock_guard<std::mutex> slot_lock(slot->mu);
-  if (slot->dropped) {
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "table with id " + std::to_string(table_id) + " does not exist");
-  }
-
-  if (slot->next_id > slot->persisted_hwm) {
-    const int64_t new_hwm = slot->persisted_hwm + kRowIdChunkSize;
-    if (Status st = engine_->PutSys(RowIdKey(table_id), std::to_string(new_hwm),
-                                    sync_wal_);
-        !st.ok()) {
-      return st;
-    }
-    slot->persisted_hwm = new_hwm;
-  }
-
-  const int64_t allocated = slot->next_id;
-  ++slot->next_id;
-  return allocated;
+  return AllocateFromCommittedRowIdSlot(table_id, slot);
 }
 
 // =============================================================================
@@ -826,23 +1181,37 @@ SequenceManager::CommitLockGuard SequenceManager::AcquireCommitLocks(
   sorted_seqs.erase(std::unique(sorted_seqs.begin(), sorted_seqs.end()),
                     sorted_seqs.end());
 
-  // Fetch all affected slots under `mu_` first, release `mu_`, then lock all
-  // `RowIdSlot::mu` in ascending `table_id` order followed by all `SeqSlot::mu`
-  // in ascending `seq_id` order.
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (uint32_t tid : sorted_rowids) {
-      if (const auto it = rowid_slots_.find(tid);
-          it != rowid_slots_.end() && it->second != nullptr) {
-        guard.locked_rowid_slots_.emplace_back(tid, it->second);
+  // Fetch affected slots one shard at a time (releasing each shard lock before
+  // touching the next shard or any `refill_mu`), then lock `refill_mu` in
+  // strictly ascending `table_id` order followed by strictly ascending `seq_id`
+  // order, immediately invalidating every locked slot's packed atomic lease so
+  // concurrent fast-path callers serialize cleanly onto `refill_mu`.
+  for (uint32_t tid : sorted_rowids) {
+    RowIdShard& shard = rowid_shards_[SlotShardIndex(tid)];
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    if (const auto it = shard.slots.find(tid);
+        it != shard.slots.end() && it->second != nullptr) {
+      guard.locked_rowid_slots_.emplace_back(tid, it->second);
+    }
+  }
+
+  for (uint32_t sid : sorted_seqs) {
+    SeqShard& shard = seq_shards_[SlotShardIndex(sid)];
+    std::shared_ptr<AtomicSeqSlot> slot_ptr;
+    {
+      std::shared_lock<std::shared_mutex> lock(shard.mu);
+      if (const auto it = shard.slots.find(sid);
+          it != shard.slots.end() && it->second != nullptr) {
+        slot_ptr = it->second;
       }
     }
-    for (uint32_t sid : sorted_seqs) {
-      auto& slot_ptr = seq_slots_[sid];
-      if (!slot_ptr) {
+    if (!slot_ptr) {
+      std::unique_lock<std::shared_mutex> lock(shard.mu);
+      auto& entry = shard.slots[sid];
+      if (!entry) {
         for (const auto& op : seq_ops) {
           if (op.seq_id == sid) {
-            slot_ptr = std::make_shared<SeqSlot>(
+            entry = std::make_shared<AtomicSeqSlot>(
                 op.prev_def,
                 SeqRuntimeState{op.prev_def.start_value, /*is_called=*/false,
                                 op.prev_def.start_value,
@@ -851,21 +1220,24 @@ SequenceManager::CommitLockGuard SequenceManager::AcquireCommitLocks(
           }
         }
       }
-      if (slot_ptr) {
-        guard.locked_seq_slots_.emplace_back(sid, slot_ptr);
-      }
+      slot_ptr = entry;
+    }
+    if (slot_ptr) {
+      guard.locked_seq_slots_.emplace_back(sid, std::move(slot_ptr));
     }
   }
 
   guard.rowid_locks_.reserve(guard.locked_rowid_slots_.size());
   for (auto& [tid, slot] : guard.locked_rowid_slots_) {
     (void)tid;
-    guard.rowid_locks_.emplace_back(slot->mu);
+    guard.rowid_locks_.emplace_back(slot->refill_mu);
+    InvalidateAndSyncRowIdSlotLocked(slot.get());
   }
   guard.seq_locks_.reserve(guard.locked_seq_slots_.size());
   for (auto& [sid, slot] : guard.locked_seq_slots_) {
     (void)sid;
-    guard.seq_locks_.emplace_back(slot->mu);
+    guard.seq_locks_.emplace_back(slot->refill_mu);
+    InvalidateAndSyncSeqSlotLocked(slot.get());
   }
 
   return guard;
@@ -882,7 +1254,7 @@ Status SequenceManager::CommitLockGuard::ValidateAndStageSysWrites(
                          "batch");
   }
 
-  auto find_locked_seq = [&](uint32_t sid) -> std::shared_ptr<SeqSlot> {
+  auto find_locked_seq = [&](uint32_t sid) -> std::shared_ptr<AtomicSeqSlot> {
     for (const auto& [id, slot] : locked_seq_slots_) {
       if (id == sid) {
         return slot;
@@ -937,10 +1309,10 @@ Status SequenceManager::CommitLockGuard::ValidateAndStageSysWrites(
       apply.new_persisted_is_called = false;
     } else if (auto slot = find_locked_seq(op.seq_id); slot != nullptr) {
       // Pre-existing committed sequence altered WITHOUT `RESTART`: re-validate
-      // locked live `cur_val` unconditionally (even when `is_called == false`,
-      // matching `ApplyAlterSequenceOptions`) against new `[min_value,
-      // max_value]` and flush `seq_val` whenever increment direction flipped or
-      // `persisted_hwm` fell outside the tightened bounds.
+      // locked live `cur_val` (already reconciled by `AcquireCommitLocks`)
+      // unconditionally against new `[min_value, max_value]` and flush
+      // `seq_val` whenever increment direction flipped or `persisted_hwm` fell
+      // outside the tightened bounds.
       const SeqRuntimeState& live_rt = slot->rt;
       if (live_rt.cur_val < op.new_def.min_value ||
           live_rt.cur_val > op.new_def.max_value) {
@@ -978,7 +1350,7 @@ Status SequenceManager::CommitLockGuard::ValidateAndStageSysWrites(
     prepared_dropped_rowids_.push_back(tid);
   }
 
-  // 3. Stage chunk-aligned `_rowid` HWMs for surviving uncommitted keyless
+  // 3. Stage batch-aligned `_rowid` HWMs for surviving uncommitted keyless
   //    tables that allocated at least one `_rowid` inside the transaction.
   for (const auto& [tid, next_rowid] : surviving_rowid_hwms) {
     if (next_rowid <= 1) {
@@ -997,9 +1369,10 @@ void SequenceManager::CommitLockGuard::ApplyCommitted() {
     return;
   }
 
-  // Mark dropped slots while their per-slot mutexes are still held so any
-  // concurrent thread waiting on `slot->mu` immediately observes `dropped =
-  // true` and returns `42P01`.
+  // Mark dropped slots while their per-slot `refill_mu` locks are still held
+  // (and their packed leases are already inactive) so any concurrent thread
+  // waiting on `slot->refill_mu` immediately observes `dropped = true` and
+  // returns `42P01`.
   for (auto& [tid, slot] : locked_rowid_slots_) {
     if (std::find(prepared_dropped_rowids_.begin(),
                   prepared_dropped_rowids_.end(),
@@ -1008,7 +1381,7 @@ void SequenceManager::CommitLockGuard::ApplyCommitted() {
     }
   }
 
-  auto find_locked_seq = [&](uint32_t sid) -> std::shared_ptr<SeqSlot> {
+  auto find_locked_seq = [&](uint32_t sid) -> std::shared_ptr<AtomicSeqSlot> {
     for (const auto& [id, slot] : locked_seq_slots_) {
       if (id == sid) {
         return slot;
@@ -1038,28 +1411,36 @@ void SequenceManager::CommitLockGuard::ApplyCommitted() {
     }
   }
 
-  // Release per-slot locks BEFORE acquiring `mgr_->mu_` to respect the strict
-  // global lock order `mu_ -> slot->mu`! Because dropped slots already have
-  // `dropped = true` and updated slots already have their new `def`/`rt`, no
-  // waiter can observe stale state between unlock and map cleanup.
+  // Release per-slot `refill_mu` locks BEFORE acquiring shard `unique_lock`s
+  // to strictly preserve the global lock hierarchy `shard.mu -> slot->refill_mu`.
+  // Because dropped slots already have `dropped = true` (and `active = false`)
+  // and altered slots already have their new `def`/`rt`, no waiter can observe
+  // stale state between unlock and shard map cleanup.
   seq_locks_.clear();
   rowid_locks_.clear();
 
-  std::lock_guard<std::mutex> lock(mgr_->mu_);
   for (uint32_t tid : prepared_dropped_rowids_) {
-    mgr_->rowid_slots_.erase(tid);
+    RowIdShard& shard = mgr_->rowid_shards_[SlotShardIndex(tid)];
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    shard.slots.erase(tid);
   }
   for (const PreparedNewRowId& nr : prepared_new_rowids_) {
-    mgr_->rowid_slots_[nr.table_id] =
-        std::make_shared<RowIdSlot>(nr.next_id, nr.persisted_hwm);
+    RowIdShard& shard = mgr_->rowid_shards_[SlotShardIndex(nr.table_id)];
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    shard.slots[nr.table_id] =
+        std::make_shared<AtomicRowIdSlot>(nr.next_id, nr.persisted_hwm);
   }
   for (const PreparedSeqApply& apply : prepared_seq_applies_) {
     if (apply.is_delete) {
-      mgr_->seq_slots_.erase(apply.seq_id);
+      SeqShard& shard = mgr_->seq_shards_[SlotShardIndex(apply.seq_id)];
+      std::unique_lock<std::shared_mutex> lock(shard.mu);
+      shard.slots.erase(apply.seq_id);
     }
   }
   for (const PreparedSeqApply& apply : new_seq_inserts) {
-    mgr_->seq_slots_[apply.seq_id] = std::make_shared<SeqSlot>(
+    SeqShard& shard = mgr_->seq_shards_[SlotShardIndex(apply.seq_id)];
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    shard.slots[apply.seq_id] = std::make_shared<AtomicSeqSlot>(
         apply.new_def, SeqRuntimeState{apply.new_cur_val, apply.new_is_called,
                                        apply.new_hwm,
                                        apply.new_persisted_is_called});
