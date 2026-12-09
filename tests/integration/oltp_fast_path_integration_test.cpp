@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -519,7 +520,13 @@ bool WriteAllBytes(int fd, const void* data, size_t len) {
   size_t off = 0;
   while (off < len) {
     const ssize_t n = ::write(fd, ptr + off, len - off);
-    if (n <= 0) {
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (n == 0) {
       return false;
     }
     off += static_cast<size_t>(n);
@@ -532,7 +539,13 @@ bool ReadAllBytes(int fd, void* data, size_t len) {
   size_t off = 0;
   while (off < len) {
     const ssize_t n = ::read(fd, ptr + off, len - off);
-    if (n <= 0) {
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (n == 0) {
       return false;
     }
     off += static_cast<size_t>(n);
@@ -760,6 +773,7 @@ std::string FormatFixed(double value, int precision = 2) {
 // one `::write()` call and drains backend packets through `ReadyForQuery` ('Z').
 struct FusedReply {
   bool ok = false;
+  bool saw_bind_complete = false;
   std::string error;
   std::string command_tag;
   std::vector<std::vector<std::optional<std::string>>> rows;
@@ -792,7 +806,9 @@ FusedReply RunFusedExtendedQuery(
       return reply;
     }
 
-    if (pkt.type == 'D') {
+    if (pkt.type == '2') {
+      reply.saw_bind_complete = true;
+    } else if (pkt.type == 'D') {
       reply.rows.push_back(DecodeDataRowValues(pkt.body));
     } else if (pkt.type == 'C') {
       reply.command_tag = DecodeCommandTag(pkt.body);
@@ -810,7 +826,7 @@ FusedReply RunFusedExtendedQuery(
   const auto t1 = std::chrono::steady_clock::now();
   reply.elapsed_us =
       std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
-  reply.ok = !saw_error && reply.txn_status == 'I';
+  reply.ok = !saw_error && reply.saw_bind_complete && reply.txn_status == 'I';
   return reply;
 }
 
@@ -878,14 +894,19 @@ TEST(OltpFastPathIntegrationTest,
     errors.push_back(std::move(msg));
   };
 
+  // Declare `embed_sess` strictly BEFORE `ThreadTeardownGuard` so that on any
+  // early `ASSERT_*` unwind, `~ThreadTeardownGuard()` always joins
+  // `embed_thread` before `embed_sess` (or any other captured state) destructs.
+  auto embed_sess = db->CreateSession();
+
   std::thread srv_thread;
   std::thread ddl_thread;
   std::thread embed_thread;
 
   // RAII unwind guard guaranteeing that even if an early `ASSERT_*` aborts the
   // test body, background workers are signaled, the client socket is shut down
-  // to unblock `ServeClientFdForTest`, and every thread joins BEFORE `server`
-  // or `db` destructs.
+  // to unblock `ServeClientFdForTest`, and every thread joins BEFORE
+  // `embed_sess`, `errors`, `sp`, `server`, or `db` destructs.
   struct ThreadTeardownGuard {
     std::atomic<bool>* stop_flag = nullptr;
     WireSocketPairGuard* sock = nullptr;
@@ -972,11 +993,10 @@ TEST(OltpFastPathIntegrationTest,
     ASSERT_EQ(parse_completes, 5u);
   }
 
-  // Prepare the identical 5 statements on an embedded mirror session so we can
+  // Prepare the identical 5 statements on the embedded mirror session so we can
   // inspect `PreparedStatementStats` (`point_plan_executions`, `mdl_cache_hits`,
   // `cache_invalidations`) directly while both OLTP workloads run concurrently
   // against staging DDL + `AUTO-ANALYZE`.
-  auto embed_sess = db->CreateSession();
   ASSERT_TRUE(embed_sess->Parse("e_pk_sel", kSqlPkSel, {}).ok());
   ASSERT_TRUE(embed_sess->Parse("e_uq_sel", kSqlUqSel, {}).ok());
   ASSERT_TRUE(embed_sess->Parse("e_ins", kSqlIns, {}).ok());
