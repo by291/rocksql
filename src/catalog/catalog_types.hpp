@@ -887,6 +887,32 @@ struct TableStats {
   }
 };
 
+// Zero-copy view combining a table's immutable persisted `TableStats` snapshot
+// with online post-`ANALYZE` incremental row deltas and leading-PK bounds.
+struct LiveTableStatsView {
+  std::shared_ptr<const TableStats> base;
+  int64_t live_row_delta = 0;
+  std::optional<std::string> live_min_pk_key;
+  std::optional<std::string> live_max_pk_key;
+
+  // Returns `max(0, base->row_count + live_row_delta)` with overflow/underflow
+  // protection, or `0` when `base == nullptr`.
+  [[nodiscard]] uint64_t EffectiveRowCount() const noexcept {
+    if (!base) {
+      return 0;
+    }
+    if (live_row_delta >= 0) {
+      const uint64_t add = static_cast<uint64_t>(live_row_delta);
+      return (base->row_count <= std::numeric_limits<uint64_t>::max() - add)
+                 ? (base->row_count + add)
+                 : std::numeric_limits<uint64_t>::max();
+    }
+    const uint64_t sub =
+        static_cast<uint64_t>(-(live_row_delta + 1)) + uint64_t{1};
+    return (base->row_count > sub) ? (base->row_count - sub) : uint64_t{0};
+  }
+};
+
 // Persistent deferred physical drop record (`cf_sys["gc_drop:<20-digit-id>"]`).
 //
 // Why deferred physical drops exist:

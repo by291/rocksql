@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/stats_manager.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "common/hash_utils.hpp"
 #include "common/type.hpp"
@@ -1510,6 +1511,11 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
 Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
                                        const TableCatalogEntry& table,
                                        const AnalyzeRunOptions& opts) {
+  // Register an RAII analyze scope strictly BEFORE `Begin()` so every commit
+  // arriving while the `REPEATABLE READ` snapshot and Phase 2 build are in
+  // flight is buffered into `pending_analyze_deltas` for linearizable handoff.
+  AnalyzeStatsScope analyze_scope(catalog.stats_manager(), table.table_id);
+
   // Snapshot cumulative DML mutation count strictly BEFORE `Begin()` so every
   // write counted in `observed_mods` is guaranteed visible in our snapshot,
   // while concurrent DML arriving after `Begin()` is never masked out.
@@ -1527,6 +1533,7 @@ Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
         SqlState::INTERNAL_ERROR,
         "RunTableAnalyzePass failed to begin READ_ONLY transaction");
   }
+  const uint64_t analyzed_read_ts = txn->read_ts();
   if (opts.out_txn_id != nullptr) {
     *opts.out_txn_id = txn->txn_id();
   }
@@ -1557,10 +1564,11 @@ Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
 
   if (Status st = catalog.UpdateTableStats(stats_res.value(), observed_mods,
                                            opts.force_bump_version,
-                                           opts.caller_txn);
+                                           opts.caller_txn, analyzed_read_ts);
       !st.ok()) {
     return st;
   }
+  analyze_scope.Disarm();
 
   return stats_res;
 }

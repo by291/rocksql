@@ -77,10 +77,11 @@ Database::~Database() {
     }
     txn_manager_->SetPostCommitMutationCallback(nullptr);
   }
-  // Detach telemetry provider and elastic BlockCache hook strictly BEFORE
-  // `engine_` or `spill_engine_` begins tearing down so no concurrent scan or
-  // residual memory release can access a stale subsystem pointer.
+  // Persist any remaining dirty sharded mutation counters before shutting down
+  // `engine_`, and detach telemetry provider / elastic BlockCache hook strictly
+  // BEFORE `engine_` or `spill_engine_` begins tearing down.
   if (catalog_ != nullptr) {
+    (void)catalog_->FlushDirtyMutationCounters();
     catalog_->SetTelemetryProvider(nullptr);
   }
   if (memory_pool_ != nullptr) {
@@ -396,13 +397,15 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   catalog->SetLockManager(txn_manager->lock_manager());
   catalog->SetSsiManager(txn_manager->ssi_manager());
 
-  // Wire post-commit per-table mutation tracking into `Catalog` so committed
-  // DML batches and barrier commits drive `AUTO-ANALYZE` safely without
-  // counting rolled-back transactions.
+  // Wire post-commit per-table statistics delta tracking into `Catalog` so
+  // committed DML batches and barrier commits drive `AUTO-ANALYZE` and online
+  // incremental row deltas / leading-PK watermarks safely without counting
+  // rolled-back transactions.
   Catalog* raw_catalog = catalog.get();
   txn_manager->SetPostCommitMutationCallback(
-      [raw_catalog](const std::unordered_map<uint32_t, uint64_t>& counts) {
-        raw_catalog->RecordCommittedTableMutations(counts);
+      [raw_catalog](
+          const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
+        raw_catalog->RecordCommittedTableMutations(deltas);
       });
 
   // Resolve unified concurrency & maintenance budgets from `normalized` and
@@ -630,6 +633,13 @@ Result<GcStats> Database::RunGcNow() {
 }
 
 Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
+  // Periodically flush dirty sharded mutation counters (`cf_sys["stats_mut:*"]`,
+  // non-sync WAL) from background maintenance even when no GC watermark advance
+  // is needed.
+  if (catalog_ != nullptr) {
+    (void)catalog_->FlushDirtyMutationCounters();
+  }
+
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
   const uint64_t safe_gc_ts = txn_manager_->OldestActiveReadTs();
   // `acquire` load pairs with `release` increments in
@@ -779,6 +789,13 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeOnce() {
 Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     std::string_view trigger) {
   AutoAnalyzeStats summary;
+
+  // Flush dirty sharded mutation counters before checking due tables so
+  // restarts preserve accumulated `AUTO-ANALYZE` progress and live deltas.
+  if (catalog_ != nullptr) {
+    (void)catalog_->FlushDirtyMutationCounters();
+  }
+
   const std::vector<uint32_t> due_tables = catalog_->GetTablesDueForAutoAnalyze(
       config_.auto_analyze_threshold, config_.auto_analyze_scale_factor);
   if (due_tables.empty()) {
@@ -912,6 +929,11 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     }
 
     ++summary.tables_analyzed;
+  }
+
+  // Persist updated `analyzed_at_modifications` and post-`ANALYZE` live deltas.
+  if (catalog_ != nullptr && summary.tables_analyzed > 0) {
+    (void)catalog_->FlushDirtyMutationCounters();
   }
 
   if (summary.tables_analyzed > 0 || summary.tables_skipped_locked > 0) {

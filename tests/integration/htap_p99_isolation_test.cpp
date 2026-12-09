@@ -740,8 +740,10 @@ TEST(HtapP99IsolationTest,
         // Keep `olap_analyze_target` eligible for periodic `AUTO-ANALYZE`
         // sampling passes so `L2_OLAP` maintenance runs repeatedly throughout
         // the storm window.
+        TableCommitStatsDelta synth_delta;
+        synth_delta.total_modifications = 1000u;
         db_ptr->catalog()->RecordCommittedTableMutations(
-            {{analyze_target_tid, 1000u}});
+            {{analyze_target_tid, synth_delta}});
         db_ptr->resource_scheduler()->RunAutoAnalyzeNow();
         auto_analyze_ticks->fetch_add(1, std::memory_order_relaxed);
 

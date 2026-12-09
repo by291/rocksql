@@ -1,5 +1,5 @@
 // =============================================================================
-// catalog/stats_manager.cpp — Binary TableStats Persistence & AUTO-ANALYZE
+// catalog/stats_manager.cpp — Binary TableStats Persistence & Online Deltas
 // =============================================================================
 
 #include "catalog/stats_manager.hpp"
@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "catalog/catalog_codec.hpp"
+#include "common/binary_codec.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -32,6 +33,43 @@ bool ParseUnsignedDecimalU32(std::string_view text, uint32_t* out) noexcept {
   }
   *out = val;
   return true;
+}
+
+// Encodes `{total_modifications, analyzed_at_modifications, live_row_delta}`
+// into a fixed 24-byte little-endian payload for `cf_sys["stats_mut:<tid>"]`.
+std::string EncodeMutationRecord(uint64_t total_mods, uint64_t analyzed_at,
+                                 int64_t live_delta) {
+  std::string buf;
+  buf.reserve(StatsManager::kStatsMutRecordBytes);
+  binary_codec::AppendU64Le(&buf, total_mods);
+  binary_codec::AppendU64Le(&buf, analyzed_at);
+  binary_codec::AppendI64Le(&buf, live_delta);
+  return buf;
+}
+
+// Decodes a 24-byte little-endian `cf_sys["stats_mut:<tid>"]` payload.
+bool DecodeMutationRecord(std::string_view raw, uint64_t* out_total,
+                          uint64_t* out_analyzed_at,
+                          int64_t* out_live_delta) noexcept {
+  if (raw.size() != StatsManager::kStatsMutRecordBytes) {
+    return false;
+  }
+  const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
+  *out_total = binary_codec::DecodeU64Le(p);
+  *out_analyzed_at = binary_codec::DecodeU64Le(p + 8);
+  *out_live_delta = static_cast<int64_t>(binary_codec::DecodeU64Le(p + 16));
+  return true;
+}
+
+// Monotonically widens `dst_min` / `dst_max` with optional non-empty bounds.
+void WidenPkBounds(const std::string& src_min, const std::string& src_max,
+                   std::string* dst_min, std::string* dst_max) {
+  if (!src_min.empty() && (dst_min->empty() || src_min < *dst_min)) {
+    *dst_min = src_min;
+  }
+  if (!src_max.empty() && (dst_max->empty() || src_max > *dst_max)) {
+    *dst_max = src_max;
+  }
 }
 
 // Returns true iff refreshed `next` statistics differ materially from `prev`
@@ -61,13 +99,7 @@ bool ParseUnsignedDecimalU32(std::string_view text, uint32_t* out) noexcept {
   }
 
   for (const ColumnStats& p : prev.column_stats) {
-    const ColumnStats* matched = nullptr;
-    for (const ColumnStats& n : next.column_stats) {
-      if (n.col_id == p.col_id) {
-        matched = &n;
-        break;
-      }
-    }
+    const ColumnStats* matched = next.FindColumnStats(p.col_id);
     if (matched == nullptr) {
       return true;
     }
@@ -96,9 +128,86 @@ bool ParseUnsignedDecimalU32(std::string_view text, uint32_t* out) noexcept {
 
 }  // namespace
 
+// =============================================================================
+// AnalyzeStatsScope
+// =============================================================================
+
+AnalyzeStatsScope::AnalyzeStatsScope(StatsManager* mgr,
+                                     uint32_t table_id) noexcept
+    : mgr_(mgr), table_id_(table_id), active_(mgr != nullptr && table_id != 0) {
+  if (active_) {
+    mgr_->BeginAnalyze(table_id_);
+  }
+}
+
+AnalyzeStatsScope::~AnalyzeStatsScope() noexcept {
+  if (active_ && mgr_ != nullptr) {
+    mgr_->AbortAnalyze(table_id_);
+  }
+}
+
+AnalyzeStatsScope::AnalyzeStatsScope(AnalyzeStatsScope&& other) noexcept
+    : mgr_(other.mgr_), table_id_(other.table_id_), active_(other.active_) {
+  other.active_ = false;
+  other.mgr_ = nullptr;
+}
+
+AnalyzeStatsScope& AnalyzeStatsScope::operator=(
+    AnalyzeStatsScope&& other) noexcept {
+  if (this != &other) {
+    if (active_ && mgr_ != nullptr) {
+      mgr_->AbortAnalyze(table_id_);
+    }
+    mgr_ = other.mgr_;
+    table_id_ = other.table_id_;
+    active_ = other.active_;
+    other.active_ = false;
+    other.mgr_ = nullptr;
+  }
+  return *this;
+}
+
+// =============================================================================
+// Key Formatting & Sharded Slot Helpers
+// =============================================================================
+
 std::string StatsManager::StatsKey(uint32_t table_id) {
   return std::string(kStatsKeyPrefix) + std::to_string(table_id);
 }
+
+std::string StatsManager::StatsMutKey(uint32_t table_id) {
+  return std::string(kStatsMutKeyPrefix) + std::to_string(table_id);
+}
+
+std::shared_ptr<StatsManager::AtomicTableMutationSlot>
+StatsManager::FindMutationSlot(uint32_t table_id) const noexcept {
+  const MutationShard& shard = mutation_shards_[ShardIndex(table_id)];
+  std::shared_lock<std::shared_mutex> lock(shard.mu);
+  const auto it = shard.slots.find(table_id);
+  return (it != shard.slots.end()) ? it->second : nullptr;
+}
+
+std::shared_ptr<StatsManager::AtomicTableMutationSlot>
+StatsManager::GetOrCreateMutationSlot(uint32_t table_id) {
+  MutationShard& shard = mutation_shards_[ShardIndex(table_id)];
+  {
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    if (const auto it = shard.slots.find(table_id); it != shard.slots.end()) {
+      return it->second;
+    }
+  }
+
+  std::unique_lock<std::shared_mutex> lock(shard.mu);
+  auto& slot = shard.slots[table_id];
+  if (!slot) {
+    slot = std::make_shared<AtomicTableMutationSlot>();
+  }
+  return slot;
+}
+
+// =============================================================================
+// Persistence (`LoadFromDisk` & `FlushDirtyMutationCounters`)
+// =============================================================================
 
 Status StatsManager::LoadFromDisk(
     const ankerl::unordered_dense::map<
@@ -116,61 +225,233 @@ Status StatsManager::LoadFromDisk(
   ankerl::unordered_dense::map<uint32_t, uint64_t> loaded_versions;
   uint64_t next_ver = 1;
 
-  const std::string_view prefix(kStatsKeyPrefix);
-  auto iter = engine_->NewSysPrefixIterator(prefix);
-  for (iter->Seek(prefix); iter->Valid(); iter->Next()) {
-    const std::string_view key = iter->Key();
-    if (!key.starts_with(prefix)) {
-      break;
+  // Phase 1: Load persisted `cf_sys["stats:*"]` Protobuf payloads.
+  {
+    const std::string_view prefix(kStatsKeyPrefix);
+    auto iter = engine_->NewSysPrefixIterator(prefix);
+    for (iter->Seek(prefix); iter->Valid(); iter->Next()) {
+      const std::string_view key = iter->Key();
+      if (!key.starts_with(prefix)) {
+        break;
+      }
+
+      uint32_t tid = 0;
+      if (!ParseUnsignedDecimalU32(key.substr(prefix.size()), &tid) ||
+          tid == 0) {
+        spdlog::warn("StatsManager: skipping malformed cf_sys key '{}'", key);
+        continue;
+      }
+
+      const auto tbl_it = tables_by_id.find(tid);
+      if (tbl_it == tables_by_id.end() || !tbl_it->second) {
+        // Orphaned stats for a dropped table are silently ignored on startup.
+        continue;
+      }
+
+      auto dec_res = catalog_detail::DeserializeTableStatsProto(iter->Value(),
+                                                              *tbl_it->second);
+      if (!dec_res.ok()) {
+        // Corrupt statistics payload must never brick startup; warn and skip so
+        // `ANALYZE` can rebuild cleanly.
+        spdlog::warn(
+            "StatsManager: skipping corrupt persisted stats for table_id={}: "
+            "{}",
+            tid, dec_res.status().message());
+        continue;
+      }
+
+      auto shared_stats =
+          std::make_shared<const TableStats>(std::move(dec_res).value());
+      loaded_versioned.emplace(tid, shared_stats);
+      loaded.emplace(tid, std::move(shared_stats));
+      loaded_versions.emplace(tid, next_ver++);
     }
 
-    uint32_t tid = 0;
-    if (!ParseUnsignedDecimalU32(key.substr(prefix.size()), &tid) || tid == 0) {
-      spdlog::warn("StatsManager: skipping malformed cf_sys key '{}'", key);
-      continue;
+    if (Status st = iter->status(); !st.ok()) {
+      return st;
     }
-
-    const auto tbl_it = tables_by_id.find(tid);
-    if (tbl_it == tables_by_id.end() || !tbl_it->second) {
-      // Orphaned stats for a dropped table are silently ignored on startup.
-      continue;
-    }
-
-    auto dec_res = catalog_detail::DeserializeTableStatsProto(iter->Value(),
-                                                            *tbl_it->second);
-    if (!dec_res.ok()) {
-      // Corrupt statistics payload must never brick startup; warn and skip so
-      // `ANALYZE` can rebuild cleanly.
-      spdlog::warn(
-          "StatsManager: skipping corrupt persisted stats for table_id={}: {}",
-          tid, dec_res.status().message());
-      continue;
-    }
-
-    auto shared_stats =
-        std::make_shared<const TableStats>(std::move(dec_res).value());
-    loaded_versioned.emplace(tid, shared_stats);
-    loaded.emplace(tid, std::move(shared_stats));
-    loaded_versions.emplace(tid, next_ver++);
   }
 
-  if (Status st = iter->status(); !st.ok()) {
+  // Phase 2: Load persisted `cf_sys["stats_mut:*"]` 24-byte LE mutation
+  // counter records into the 64 shards (silently ignoring orphaned or corrupt
+  // keys so startup never fails).
+  struct LoadedMutationRow {
+    uint32_t tid = 0;
+    uint64_t total_mods = 0;
+    uint64_t analyzed_at = 0;
+    int64_t live_delta = 0;
+  };
+  std::vector<LoadedMutationRow> loaded_muts;
+  {
+    const std::string_view mut_prefix(kStatsMutKeyPrefix);
+    auto iter = engine_->NewSysPrefixIterator(mut_prefix);
+    for (iter->Seek(mut_prefix); iter->Valid(); iter->Next()) {
+      const std::string_view key = iter->Key();
+      if (!key.starts_with(mut_prefix)) {
+        break;
+      }
+
+      uint32_t tid = 0;
+      if (!ParseUnsignedDecimalU32(key.substr(mut_prefix.size()), &tid) ||
+          tid == 0) {
+        spdlog::warn("StatsManager: skipping malformed cf_sys key '{}'", key);
+        continue;
+      }
+
+      const auto tbl_it = tables_by_id.find(tid);
+      if (tbl_it == tables_by_id.end() || !tbl_it->second) {
+        continue;
+      }
+
+      uint64_t total_mods = 0;
+      uint64_t analyzed_at = 0;
+      int64_t live_delta = 0;
+      if (!DecodeMutationRecord(iter->Value(), &total_mods, &analyzed_at,
+                                &live_delta)) {
+        spdlog::warn(
+            "StatsManager: skipping corrupt stats_mut record for table_id={} "
+            "(size={})",
+            tid, iter->Value().size());
+        continue;
+      }
+
+      loaded_muts.push_back(LoadedMutationRow{
+          .tid = tid,
+          .total_mods = total_mods,
+          .analyzed_at = std::min(analyzed_at, total_mods),
+          .live_delta = live_delta,
+      });
+    }
+
+    if (Status st = iter->status(); !st.ok()) {
+      return st;
+    }
+  }
+
+  // Publish stats cache under `mu_` first, then replace shard maps cleanly
+  // (never nesting `mu_` with shard locks).
+  {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    stats_by_table_id_ = std::move(loaded);
+    versioned_stats_by_table_id_ = std::move(loaded_versioned);
+    stats_versions_ = std::move(loaded_versions);
+    next_stats_version_ = next_ver;
+  }
+
+  for (MutationShard& shard : mutation_shards_) {
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    shard.slots.clear();
+  }
+
+  for (const LoadedMutationRow& row : loaded_muts) {
+    auto slot = std::make_shared<AtomicTableMutationSlot>();
+    slot->total_modifications.store(row.total_mods, std::memory_order_relaxed);
+    slot->analyzed_at_modifications.store(row.analyzed_at,
+                                          std::memory_order_relaxed);
+    slot->live_row_delta.store(row.live_delta, std::memory_order_relaxed);
+    slot->dirty_for_persist.store(false, std::memory_order_relaxed);
+
+    MutationShard& shard = mutation_shards_[ShardIndex(row.tid)];
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    shard.slots.insert_or_assign(row.tid, std::move(slot));
+  }
+
+  return Status::Ok();
+}
+
+Status StatsManager::FlushDirtyMutationCounters() {
+  if (engine_ == nullptr) {
+    return Status::Ok();
+  }
+
+  // Collect dirty `(table_id, slot)` pairs across all 64 shards without
+  // holding any shard lock across RocksDB I/O.
+  std::vector<std::pair<uint32_t, std::shared_ptr<AtomicTableMutationSlot>>>
+      dirty_slots;
+  for (const MutationShard& shard : mutation_shards_) {
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    for (const auto& [tid, slot] : shard.slots) {
+      if (slot != nullptr &&
+          slot->dirty_for_persist.load(std::memory_order_acquire)) {
+        dirty_slots.emplace_back(tid, slot);
+      }
+    }
+  }
+
+  if (dirty_slots.empty()) {
+    return Status::Ok();
+  }
+
+  StorageWriteBatch batch = engine_->NewWriteBatch();
+  for (const auto& [tid, slot] : dirty_slots) {
+    // Clear `dirty_for_persist` BEFORE sampling the counters so any concurrent
+    // writer incrementing right after we read re-sets the dirty bit for the
+    // next flush tick.
+    (void)slot->dirty_for_persist.exchange(false, std::memory_order_acq_rel);
+
+    const uint64_t total_mods =
+        slot->total_modifications.load(std::memory_order_relaxed);
+    const uint64_t analyzed_at = std::min(
+        slot->analyzed_at_modifications.load(std::memory_order_relaxed),
+        total_mods);
+    const int64_t live_delta =
+        slot->live_row_delta.load(std::memory_order_relaxed);
+
+    batch.PutSys(StatsMutKey(tid),
+                 EncodeMutationRecord(total_mods, analyzed_at, live_delta));
+  }
+
+  // Non-sync WAL write: mutation counters are advisory/recoverable telemetry
+  // that must never contend with transactional WAL fsyncs.
+  Status st = engine_->WriteBatch(&batch, /*sync_wal=*/false);
+  if (!st.ok()) {
+    for (const auto& [_, slot] : dirty_slots) {
+      slot->dirty_for_persist.store(true, std::memory_order_release);
+    }
     return st;
   }
 
-  std::unique_lock<std::shared_mutex> lock(mu_);
-  stats_by_table_id_ = std::move(loaded);
-  versioned_stats_by_table_id_ = std::move(loaded_versioned);
-  stats_versions_ = std::move(loaded_versions);
-  next_stats_version_ = next_ver;
   return Status::Ok();
+}
+
+// =============================================================================
+// Linearizable `ANALYZE` Handoff & Stats Publication
+// =============================================================================
+
+void StatsManager::BeginAnalyze(uint32_t table_id) {
+  if (table_id == 0) {
+    return;
+  }
+  auto slot = GetOrCreateMutationSlot(table_id);
+  std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+  ++slot->active_analyzes;
+}
+
+void StatsManager::AbortAnalyze(uint32_t table_id) noexcept {
+  if (table_id == 0) {
+    return;
+  }
+  auto slot = FindMutationSlot(table_id);
+  if (!slot) {
+    return;
+  }
+  std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+  if (slot->active_analyzes > 0) {
+    --slot->active_analyzes;
+  }
+  if (slot->active_analyzes == 0) {
+    slot->pending_analyze_deltas.clear();
+    slot->pending_overflowed = false;
+    slot->pending_overflow_agg = PendingAnalyzeDelta{};
+  }
 }
 
 Status StatsManager::UpdateTableStats(
     const TableStats& stats,
     const std::function<std::shared_ptr<const TableCatalogEntry>(uint32_t)>&
         lookup_committed_table,
-    std::optional<uint64_t> analyzed_at_mods, bool force_bump_version) {
+    std::optional<uint64_t> analyzed_at_mods, bool force_bump_version,
+    std::optional<uint64_t> analyzed_read_ts) {
   if (engine_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "StatsManager::UpdateTableStats called with null "
@@ -287,26 +568,95 @@ Status StatsManager::UpdateTableStats(
           SqlState::UNDEFINED_TABLE,
           "table with id " + std::to_string(tid) + " does not exist");
     }
+    // Concurrent DDL superseded this `ANALYZE`, so release the caller's
+    // active-analyze reservation cleanly before returning `Ok()`.
+    if (analyzed_read_ts.has_value()) {
+      AbortAnalyze(tid);
+    }
     return Status::Ok();
   }
 
-  // Advance `analyzed_at_modifications` strictly AFTER releasing `mu_` so
-  // `mutation_mu_` remains an independent leaf mutex.
-  {
-    std::lock_guard<std::mutex> mut_lock(mutation_mu_);
-    if (auto it = mutation_counters_.find(tid);
-        it != mutation_counters_.end()) {
-      TableMutationCounter& counter = it->second;
-      const uint64_t observed =
-          analyzed_at_mods.value_or(counter.total_modifications);
-      counter.analyzed_at_modifications =
-          std::max(counter.analyzed_at_modifications,
-                   std::min(observed, counter.total_modifications));
+  // Linearize `analyzed_at_modifications`, `live_row_delta`, and live PK
+  // bounds strictly AFTER releasing `mu_` so shard and slot locks remain
+  // independent leaf locks.
+  auto slot = analyzed_read_ts.has_value() ? GetOrCreateMutationSlot(tid)
+                                           : FindMutationSlot(tid);
+  if (slot != nullptr) {
+    const uint64_t total_mods =
+        slot->total_modifications.load(std::memory_order_relaxed);
+    const uint64_t observed = analyzed_at_mods.value_or(total_mods);
+    const uint64_t target_analyzed_at = std::min(observed, total_mods);
+
+    uint64_t prev_analyzed =
+        slot->analyzed_at_modifications.load(std::memory_order_relaxed);
+    while (prev_analyzed < target_analyzed_at &&
+           !slot->analyzed_at_modifications.compare_exchange_weak(
+               prev_analyzed, target_analyzed_at, std::memory_order_relaxed)) {
     }
+
+    std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+    if (analyzed_read_ts.has_value()) {
+      // Advance `last_analyzed_read_ts` monotonically and rebuild
+      // `live_row_delta` + live PK watermarks strictly from concurrent commits
+      // whose `commit_ts > cutoff` (neither dropping concurrent commits nor
+      // double-counting commits already included in the `ANALYZE` snapshot).
+      slot->last_analyzed_read_ts =
+          std::max(slot->last_analyzed_read_ts, *analyzed_read_ts);
+      const uint64_t cutoff = slot->last_analyzed_read_ts;
+
+      int64_t rebuilt_delta = 0;
+      std::string rebuilt_min_pk;
+      std::string rebuilt_max_pk;
+
+      for (const PendingAnalyzeDelta& entry : slot->pending_analyze_deltas) {
+        if (entry.commit_ts > cutoff) {
+          rebuilt_delta += entry.net_row_delta;
+          WidenPkBounds(entry.min_pk_prefix, entry.max_pk_prefix,
+                        &rebuilt_min_pk, &rebuilt_max_pk);
+        }
+      }
+      if (slot->pending_overflowed &&
+          slot->pending_overflow_agg.commit_ts > cutoff) {
+        rebuilt_delta += slot->pending_overflow_agg.net_row_delta;
+        WidenPkBounds(slot->pending_overflow_agg.min_pk_prefix,
+                      slot->pending_overflow_agg.max_pk_prefix, &rebuilt_min_pk,
+                      &rebuilt_max_pk);
+      }
+
+      slot->live_row_delta.store(rebuilt_delta, std::memory_order_relaxed);
+      slot->live_min_pk_suffix = std::move(rebuilt_min_pk);
+      slot->live_max_pk_suffix = std::move(rebuilt_max_pk);
+
+      if (slot->active_analyzes > 0) {
+        --slot->active_analyzes;
+      }
+      if (slot->active_analyzes == 0) {
+        slot->pending_analyze_deltas.clear();
+        slot->pending_overflowed = false;
+        slot->pending_overflow_agg = PendingAnalyzeDelta{};
+      } else {
+        std::erase_if(slot->pending_analyze_deltas,
+                      [cutoff](const PendingAnalyzeDelta& e) {
+                        return e.commit_ts <= cutoff;
+                      });
+      }
+    } else {
+      // Direct stats publication without an `ANALYZE` snapshot scope resets
+      // incremental overlays so synthetic test updates reflect exact rows.
+      slot->live_row_delta.store(0, std::memory_order_relaxed);
+      slot->live_min_pk_suffix.clear();
+      slot->live_max_pk_suffix.clear();
+    }
+
+    slot->dirty_for_persist.store(true, std::memory_order_release);
   }
 
   return Status::Ok();
 }
+
+// =============================================================================
+// Zero-Copy Read Lookups & DDL Cache Maintenance
+// =============================================================================
 
 std::shared_ptr<const TableStats> StatsManager::GetTableStats(
     uint32_t table_id) const {
@@ -316,6 +666,27 @@ std::shared_ptr<const TableStats> StatsManager::GetTableStats(
     return nullptr;
   }
   return it->second;
+}
+
+LiveTableStatsView StatsManager::GetLiveTableStats(uint32_t table_id) const {
+  LiveTableStatsView view;
+  view.base = GetTableStats(table_id);
+  if (!view.base) {
+    return view;
+  }
+
+  auto slot = FindMutationSlot(table_id);
+  if (slot != nullptr) {
+    std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+    view.live_row_delta = slot->live_row_delta.load(std::memory_order_relaxed);
+    if (!slot->live_min_pk_suffix.empty()) {
+      view.live_min_pk_key = slot->live_min_pk_suffix;
+    }
+    if (!slot->live_max_pk_suffix.empty()) {
+      view.live_max_pk_key = slot->live_max_pk_suffix;
+    }
+  }
+  return view;
 }
 
 uint64_t StatsManager::GetTableStatsVersion(uint32_t table_id) const noexcept {
@@ -328,6 +699,7 @@ void StatsManager::StageDeleteStats(uint32_t table_id,
                                     StorageWriteBatch* batch) {
   if (batch != nullptr && table_id != 0) {
     batch->DeleteSys(StatsKey(table_id));
+    batch->DeleteSys(StatsMutKey(table_id));
   }
 }
 
@@ -348,8 +720,25 @@ void StatsManager::OnStatsCleared(uint32_t table_id, bool reset_mutations) {
     versioned_stats_by_table_id_.erase(table_id);
     stats_versions_[table_id] = next_stats_version_++;
   }
-  if (reset_mutations) {
-    ResetTableMutations(table_id);
+
+  // Always clear post-`ANALYZE` online row deltas and leading-PK bounds on
+  // `TRUNCATE` or schema-changing DDL so stale pre-clear bounds never leak.
+  if (auto slot = FindMutationSlot(table_id); slot != nullptr) {
+    {
+      std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+      slot->live_row_delta.store(0, std::memory_order_relaxed);
+      slot->live_min_pk_suffix.clear();
+      slot->live_max_pk_suffix.clear();
+      slot->pending_analyze_deltas.clear();
+      slot->pending_overflowed = false;
+      slot->pending_overflow_agg = PendingAnalyzeDelta{};
+    }
+    if (reset_mutations) {
+      const uint64_t total =
+          slot->total_modifications.load(std::memory_order_relaxed);
+      slot->analyzed_at_modifications.store(total, std::memory_order_relaxed);
+    }
+    slot->dirty_for_persist.store(true, std::memory_order_release);
   }
 }
 
@@ -411,68 +800,136 @@ void StatsManager::PruneOrphanedExtendedStats(
   stats_versions_[updated_table.table_id] = next_stats_version_++;
 }
 
+// =============================================================================
+// 64-Shard Atomic Mutation Tracking & `AUTO-ANALYZE` Selection
+// =============================================================================
+
 void StatsManager::RecordCommittedTableMutations(
-    const std::unordered_map<uint32_t, uint64_t>& counts) {
-  if (counts.empty()) {
+    const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
+  if (deltas.empty()) {
     return;
   }
 
-  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
-  for (const auto& [tid, delta] : counts) {
-    if (delta == 0) {
+  for (const auto& [tid, delta] : deltas) {
+    if (tid == 0 || delta.Empty()) {
       continue;
     }
-    mutation_counters_[tid].total_modifications += delta;
+
+    auto slot = GetOrCreateMutationSlot(tid);
+
+    // 1. Always increment cumulative `AUTO-ANALYZE` modification counter
+    //    atomically so delayed callbacks still trigger future refreshes.
+    if (delta.total_modifications > 0) {
+      slot->total_modifications.fetch_add(delta.total_modifications,
+                                          std::memory_order_relaxed);
+      slot->dirty_for_persist.store(true, std::memory_order_release);
+    }
+
+    // 2. Update online incremental row delta and leading-PK bounds under the
+    //    per-table leaf lock, ignoring delayed callbacks whose `commit_ts` was
+    //    already absorbed by a newer published `ANALYZE` snapshot.
+    if (delta.net_row_delta != 0 || !delta.min_pk_prefix.empty() ||
+        !delta.max_pk_prefix.empty()) {
+      std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+      if (slot->last_analyzed_read_ts > 0 &&
+          delta.commit_ts <= slot->last_analyzed_read_ts) {
+        continue;
+      }
+
+      if (delta.net_row_delta != 0) {
+        slot->live_row_delta.fetch_add(delta.net_row_delta,
+                                       std::memory_order_relaxed);
+        slot->dirty_for_persist.store(true, std::memory_order_release);
+      }
+
+      WidenPkBounds(delta.min_pk_prefix, delta.max_pk_prefix,
+                    &slot->live_min_pk_suffix, &slot->live_max_pk_suffix);
+
+      if (slot->active_analyzes > 0) {
+        if (slot->pending_analyze_deltas.size() < kMaxPendingAnalyzeDeltas) {
+          slot->pending_analyze_deltas.push_back(PendingAnalyzeDelta{
+              .commit_ts = delta.commit_ts,
+              .net_row_delta = delta.net_row_delta,
+              .min_pk_prefix = delta.min_pk_prefix,
+              .max_pk_prefix = delta.max_pk_prefix,
+          });
+        } else {
+          // Bounded-memory fallback: coalesce excess concurrent commits into
+          // one aggregate delta retaining the max commit_ts and widest bounds.
+          slot->pending_overflowed = true;
+          slot->pending_overflow_agg.commit_ts =
+              std::max(slot->pending_overflow_agg.commit_ts, delta.commit_ts);
+          slot->pending_overflow_agg.net_row_delta += delta.net_row_delta;
+          WidenPkBounds(delta.min_pk_prefix, delta.max_pk_prefix,
+                        &slot->pending_overflow_agg.min_pk_prefix,
+                        &slot->pending_overflow_agg.max_pk_prefix);
+        }
+      }
+    }
   }
 }
 
 uint64_t StatsManager::SnapshotTableModificationCount(
     uint32_t table_id) const noexcept {
-  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
-  const auto it = mutation_counters_.find(table_id);
-  return (it != mutation_counters_.end()) ? it->second.total_modifications : 0;
+  auto slot = FindMutationSlot(table_id);
+  return (slot != nullptr)
+             ? slot->total_modifications.load(std::memory_order_relaxed)
+             : 0;
 }
 
 uint64_t StatsManager::GetTablePendingModifications(
     uint32_t table_id) const noexcept {
-  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
-  const auto it = mutation_counters_.find(table_id);
-  if (it == mutation_counters_.end()) {
+  auto slot = FindMutationSlot(table_id);
+  if (!slot) {
     return 0;
   }
-  const TableMutationCounter& c = it->second;
-  return (c.total_modifications >= c.analyzed_at_modifications)
-             ? (c.total_modifications - c.analyzed_at_modifications)
-             : 0;
+  const uint64_t total =
+      slot->total_modifications.load(std::memory_order_relaxed);
+  const uint64_t analyzed_at =
+      slot->analyzed_at_modifications.load(std::memory_order_relaxed);
+  return (total >= analyzed_at) ? (total - analyzed_at) : 0;
 }
 
 void StatsManager::ResetTableMutations(uint32_t table_id) noexcept {
-  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
-  if (auto it = mutation_counters_.find(table_id);
-      it != mutation_counters_.end()) {
-    it->second.analyzed_at_modifications = it->second.total_modifications;
+  auto slot = FindMutationSlot(table_id);
+  if (!slot) {
+    return;
   }
+  const uint64_t total =
+      slot->total_modifications.load(std::memory_order_relaxed);
+  slot->analyzed_at_modifications.store(total, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
+    slot->live_row_delta.store(0, std::memory_order_relaxed);
+    slot->live_min_pk_suffix.clear();
+    slot->live_max_pk_suffix.clear();
+  }
+  slot->dirty_for_persist.store(true, std::memory_order_release);
 }
 
 void StatsManager::EraseTableMutations(uint32_t table_id) noexcept {
-  std::lock_guard<std::mutex> mut_lock(mutation_mu_);
-  mutation_counters_.erase(table_id);
+  MutationShard& shard = mutation_shards_[ShardIndex(table_id)];
+  std::unique_lock<std::shared_mutex> lock(shard.mu);
+  shard.slots.erase(table_id);
 }
 
 std::vector<uint32_t> StatsManager::GetTablesDueForAutoAnalyze(
     uint64_t threshold, double scale_factor,
     const std::function<bool(uint32_t)>& is_eligible_table) const {
-  // Phase 1: Snapshot candidates under leaf `mutation_mu_`, then release it
-  // BEFORE inspecting table existence and `mu_`.
+  // Phase 1: Snapshot candidates across the 64 independent shards strictly
+  // BEFORE inspecting table existence or `mu_`.
   std::vector<std::pair<uint32_t, uint64_t>> candidates;
-  {
-    std::lock_guard<std::mutex> mut_lock(mutation_mu_);
-    candidates.reserve(mutation_counters_.size());
-    for (const auto& [tid, c] : mutation_counters_) {
-      const uint64_t pending =
-          (c.total_modifications >= c.analyzed_at_modifications)
-              ? (c.total_modifications - c.analyzed_at_modifications)
-              : 0;
+  for (const MutationShard& shard : mutation_shards_) {
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    for (const auto& [tid, slot] : shard.slots) {
+      if (!slot) {
+        continue;
+      }
+      const uint64_t total =
+          slot->total_modifications.load(std::memory_order_relaxed);
+      const uint64_t analyzed_at =
+          slot->analyzed_at_modifications.load(std::memory_order_relaxed);
+      const uint64_t pending = (total >= analyzed_at) ? (total - analyzed_at) : 0;
       if (pending > 0 && pending >= threshold) {
         candidates.emplace_back(tid, pending);
       }

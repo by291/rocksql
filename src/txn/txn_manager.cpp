@@ -223,7 +223,7 @@ struct TxnManager::StagedTxnWrites {
   std::vector<StagedMetaWrite> meta_writes;
   std::unordered_map<uint32_t, std::vector<std::string>> written_keys_by_table;
   std::unordered_set<uint32_t> escalated_write_tables;
-  std::unordered_map<uint32_t, uint64_t> table_mutations;
+  std::unordered_map<uint32_t, TableCommitStatsDelta> table_mutations;
   std::unordered_set<uint32_t> written_table_ids;
   std::vector<std::pair<std::string, bool>> pending_in_batch_updates;
   std::vector<ChangeEvent> change_events;
@@ -728,6 +728,7 @@ Status TxnManager::StageAndValidateTxnWrites(
     bool from_in_batch = false;
     bool in_batch_is_tombstone = false;
     uint64_t in_batch_commit_ts = 0;
+    bool latest_was_live = false;
   };
 
   std::vector<ChunkEntry> chunk;
@@ -799,7 +800,7 @@ Status TxnManager::StageAndValidateTxnWrites(
     notfound_indices.clear();
     size_t db_pos = 0;
     for (size_t i = 0; i < chunk.size(); ++i) {
-      const ChunkEntry& item = chunk[i];
+      ChunkEntry& item = chunk[i];
 
       bool latest_exists = false;
       bool latest_is_tombstone = false;
@@ -818,6 +819,12 @@ Status TxnManager::StageAndValidateTxnWrites(
         }
         ++db_pos;
       }
+
+      // Preserve whether a committed non-tombstone version existed prior to
+      // this write so `DELETE` decrements `net_row_delta` strictly when
+      // deleting an actually live committed row (making same-txn
+      // `INSERT -> DELETE` net 0 without touching `WriteEntry` layout).
+      item.latest_was_live = (latest_exists && !latest_is_tombstone);
 
       if (!item.write_entry.is_delete &&
           item.write_entry.intent == WriteIntent::INSERT) {
@@ -1005,7 +1012,29 @@ Status TxnManager::StageAndValidateTxnWrites(
         out->written_table_ids.insert(*tid);
         if (suppress_auto_analyze_tids == nullptr ||
             !suppress_auto_analyze_tids->contains(*tid)) {
-          ++out->table_mutations[*tid];
+          TableCommitStatsDelta& delta = out->table_mutations[*tid];
+          delta.commit_ts = candidate_ts;
+          ++delta.total_modifications;
+
+          if (!item.write_entry.is_delete &&
+              item.write_entry.intent == WriteIntent::INSERT) {
+            ++delta.net_row_delta;
+          } else if (item.write_entry.is_delete && item.latest_was_live) {
+            --delta.net_row_delta;
+          }
+
+          if (!item.write_entry.is_delete && item.logical_key.size() > 6) {
+            const std::string_view pk_suffix(item.logical_key.data() + 6,
+                                             item.logical_key.size() - 6);
+            if (delta.min_pk_prefix.empty() ||
+                pk_suffix < delta.min_pk_prefix) {
+              delta.min_pk_prefix.assign(pk_suffix);
+            }
+            if (delta.max_pk_prefix.empty() ||
+                pk_suffix > delta.max_pk_prefix) {
+              delta.max_pk_prefix.assign(pk_suffix);
+            }
+          }
         }
 
         if (capture_changes && change_stream_ != nullptr &&
@@ -1282,9 +1311,9 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   bool batch_change_oversized = false;
   bool batch_has_uncaptured_table_writes = false;
 
-  // Deduplicated per-table high-water commit timestamps and row-mutation counts
-  // across all accepted transactions in this group batch.
-  std::unordered_map<uint32_t, uint64_t> batch_table_mutations;
+  // Deduplicated per-table high-water commit timestamps and statistics deltas
+  // across all accepted transactions in this atomically published group batch.
+  std::unordered_map<uint32_t, TableCommitStatsDelta> batch_table_mutations;
   std::unordered_map<uint32_t, uint64_t> batch_written_table_max_ts;
 
   for (CommitRequest* r : batch) {
@@ -1340,8 +1369,8 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       }
     }
 
-    for (const auto& [tid, cnt] : staged.table_mutations) {
-      batch_table_mutations[tid] += cnt;
+    for (const auto& [tid, delta] : staged.table_mutations) {
+      batch_table_mutations[tid].MergeFrom(delta);
     }
     for (uint32_t tid : staged.written_table_ids) {
       auto& max_slot = batch_written_table_max_ts[tid];
@@ -1657,9 +1686,16 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                          batch[i]->bumped_ts);
   }
 
-  // Publish committed per-table row modification counts strictly AFTER Stage 3
-  // publication so `Catalog::mutation_mu_` never contends with commit stages.
+  // Publish committed per-table statistics deltas strictly AFTER Stage 3
+  // publication so stats shard locks never contend with commit stages. Because
+  // `watermark_->Complete(first_ts, accepted_count)` exposes `[first_ts,
+  // max_ts]` atomically, every MVCC snapshot's `read_ts` lies strictly below
+  // `first_ts` or at/above `max_ts`, so stamping `max_ts` preserves exact
+  // `ANALYZE` linearizability for every merged table delta.
   if (!batch_table_mutations.empty()) {
+    for (auto& [_, delta] : batch_table_mutations) {
+      delta.commit_ts = max_ts;
+    }
     PostCommitMutationCallback cb;
     {
       std::lock_guard<std::mutex> lock(test_hook_mu_);

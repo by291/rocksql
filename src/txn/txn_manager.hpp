@@ -48,6 +48,7 @@
 #include <unordered_set>
 
 #include "common/config.hpp"
+#include "common/table_stats_delta.hpp"
 #include "common/hash_utils.hpp"
 #include "common/status.hpp"
 #include "txn/change_stream.hpp"
@@ -225,12 +226,12 @@ class TxnManager {
   }
 
   // Registers an optional post-commit callback receiving per-table committed
-  // row-modification counts (`KeyCodec::kTablePrefix` keys only, invoked
-  // strictly AFTER durable WAL commit, watermark publication, leader handoff,
-  // and catalog overlay application). Used by `Database` to drive
-  // `AUTO-ANALYZE`.
-  using PostCommitMutationCallback =
-      std::function<void(const std::unordered_map<uint32_t, uint64_t>&)>;
+  // statistics deltas (`KeyCodec::kTablePrefix` keys only, invoked strictly
+  // AFTER durable WAL commit, watermark publication, leader handoff, and
+  // catalog overlay application). Used by `Database` to drive `AUTO-ANALYZE`
+  // and online incremental row-count / leading-PK watermark updates.
+  using PostCommitMutationCallback = std::function<void(
+      const std::unordered_map<uint32_t, TableCommitStatsDelta>&)>;
   void SetPostCommitMutationCallback(PostCommitMutationCallback cb);
 
   // Exposes the shared row-level `LockManager` (e.g. for `Catalog` and live

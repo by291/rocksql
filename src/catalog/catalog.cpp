@@ -1186,7 +1186,8 @@ Catalog::ListCompositeTypesInSchema(std::string_view schema,
 
 Status Catalog::UpdateTableStats(const TableStats& stats,
                                  std::optional<uint64_t> analyzed_at_mods,
-                                 bool force_bump_version, Transaction* txn) {
+                                 bool force_bump_version, Transaction* txn,
+                                 std::optional<uint64_t> analyzed_read_ts) {
   const uint32_t tid = stats.table_id;
   const Transaction* viewer_txn = txn;
 
@@ -1219,7 +1220,7 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
         const auto it = committed->tables_by_id.find(table_id);
         return (it != committed->tables_by_id.end()) ? it->second : nullptr;
       },
-      analyzed_at_mods, force_bump_version);
+      analyzed_at_mods, force_bump_version, analyzed_read_ts);
 }
 
 std::shared_ptr<const TableStats> Catalog::GetTableStats(
@@ -1241,9 +1242,40 @@ std::shared_ptr<const TableStats> Catalog::GetTableStats(
   return stats_mgr_->GetTableStats(table_id);
 }
 
+LiveTableStatsView Catalog::GetLiveTableStats(uint32_t table_id,
+                                              Transaction* txn) const {
+  const Transaction* viewer_txn = txn;
+  if (viewer_txn != nullptr) {
+    if (viewer_txn->ddl_journal().HasClearedStatsForTable(table_id)) {
+      return LiveTableStatsView{};
+    }
+    if (viewer_txn->HasMetaWrites()) {
+      auto committed = store_->CommittedSnapshot();
+      auto visible = store_->VisibleSnapshot(viewer_txn);
+      if (!committed->tables_by_id.contains(table_id) ||
+          !visible->tables_by_id.contains(table_id)) {
+        return LiveTableStatsView{};
+      }
+    }
+  }
+  return stats_mgr_->GetLiveTableStats(table_id);
+}
+
+void Catalog::BeginAnalyze(uint32_t table_id) {
+  stats_mgr_->BeginAnalyze(table_id);
+}
+
+void Catalog::AbortAnalyze(uint32_t table_id) noexcept {
+  stats_mgr_->AbortAnalyze(table_id);
+}
+
+Status Catalog::FlushDirtyMutationCounters() {
+  return stats_mgr_->FlushDirtyMutationCounters();
+}
+
 void Catalog::RecordCommittedTableMutations(
-    const std::unordered_map<uint32_t, uint64_t>& counts) {
-  stats_mgr_->RecordCommittedTableMutations(counts);
+    const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
+  stats_mgr_->RecordCommittedTableMutations(deltas);
 }
 
 uint64_t Catalog::SnapshotTableModificationCount(

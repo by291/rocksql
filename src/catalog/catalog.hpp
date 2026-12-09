@@ -35,6 +35,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
+#include "common/table_stats_delta.hpp"
 #include "txn/txn_commit_participant.hpp"
 
 namespace rocksql {
@@ -400,13 +401,21 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] Status UpdateTableStats(
       const TableStats& stats,
       std::optional<uint64_t> analyzed_at_mods = std::nullopt,
-      bool force_bump_version = true, Transaction* txn = nullptr);
+      bool force_bump_version = true, Transaction* txn = nullptr,
+      std::optional<uint64_t> analyzed_read_ts = std::nullopt);
 
   [[nodiscard]] std::shared_ptr<const TableStats> GetTableStats(
       uint32_t table_id, Transaction* txn = nullptr) const;
 
+  [[nodiscard]] LiveTableStatsView GetLiveTableStats(
+      uint32_t table_id, Transaction* txn = nullptr) const;
+
+  void BeginAnalyze(uint32_t table_id);
+  void AbortAnalyze(uint32_t table_id) noexcept;
+  [[nodiscard]] Status FlushDirtyMutationCounters();
+
   void RecordCommittedTableMutations(
-      const std::unordered_map<uint32_t, uint64_t>& counts);
+      const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas);
   [[nodiscard]] uint64_t SnapshotTableModificationCount(
       uint32_t table_id) const noexcept;
   [[nodiscard]] uint64_t GetTablePendingModifications(
@@ -699,6 +708,10 @@ class CatalogView {
   [[nodiscard]] std::shared_ptr<const TableStats> GetTableStats(
       uint32_t table_id) const {
     return catalog_->GetTableStats(table_id, txn_);
+  }
+
+  [[nodiscard]] LiveTableStatsView GetLiveTableStats(uint32_t table_id) const {
+    return catalog_->GetLiveTableStats(table_id, txn_);
   }
 
   [[nodiscard]] uint64_t ddl_epoch() const noexcept {
