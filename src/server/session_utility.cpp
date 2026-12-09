@@ -372,13 +372,15 @@ Result<QueryResult> Session::ExecuteExplain(
        IsLockFreeAdminSelect(*explain_ast->inner));
 
   // For `IDLE` `EXPLAIN [ANALYZE]`, pre-allocate `owner_id` so MDL locks and
-  // any `EXPLAIN ANALYZE` transaction share the exact `LockManager` owner ID
+  // Pre-allocate `owner_id` inside each retry attempt so MDL locks and any
+  // `EXPLAIN ANALYZE` transaction share the exact `LockManager` owner ID
   // (released automatically on scope exit unless adopted by `Begin`).
-  ScopedLockOwnerGuard idle_owner_guard(
-      txn_mgr->lock_manager(),
-      (active_txn == nullptr) ? txn_mgr->AllocateLockOwnerId() : 0);
+  std::optional<ScopedLockOwnerGuard> idle_owner_guard;
   std::unique_ptr<Transaction> owned_txn;
   Transaction* run_txn = active_txn;
+  uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
+  LockManager* const lm = txn_mgr->lock_manager();
+  constexpr int kMaxDdlRecheckRetries = 8;
 
   // If plain `EXPLAIN` (without `ANALYZE`) runs inside an unstarted
   // `DEFERRABLE` transaction (`NeedsSafeSnapshot(active_txn) == true`), release
@@ -387,9 +389,9 @@ Result<QueryResult> Session::ExecuteExplain(
   std::optional<size_t> transient_explain_undo_mark;
   auto rollback_transient_explain_mdl = [&]() {
     if (transient_explain_undo_mark.has_value() && active_txn != nullptr &&
-        txn_mgr->lock_manager() != nullptr) {
-      txn_mgr->lock_manager()->RollbackToUndoMark(
-          active_txn->txn_id(), *transient_explain_undo_mark);
+        lm != nullptr) {
+      lm->RollbackToUndoMark(active_txn->txn_id(),
+                             *transient_explain_undo_mark);
       transient_explain_undo_mark.reset();
     }
   };
@@ -413,15 +415,17 @@ Result<QueryResult> Session::ExecuteExplain(
         }
       }
 
+      const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+      idle_owner_guard.emplace(lm, owner_id);
       owned_txn = txn_mgr->Begin(def_chars.isolation_level,
                                  def_chars.access_mode, def_chars.deferrable,
-                                 conn_id_, idle_owner_guard.owner_id());
+                                 conn_id_, owner_id);
       if (!owned_txn) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "Session::ExecuteExplain failed to begin transaction");
       }
-      idle_owner_guard.Disarm();
+      idle_owner_guard->Disarm();
       last_txn_id_ = owned_txn->txn_id();
       run_txn = owned_txn.get();
 
@@ -437,27 +441,59 @@ Result<QueryResult> Session::ExecuteExplain(
         txn_mgr->Abort(owned_txn.get());
         return mdl_st;
       }
+      run_txn->MarkQueryExecuted();
+      snapshot_read_ts = run_txn->read_ts();
     } else {
-      if (Status mdl_st = AcquireStatementMdl(
-              idle_owner_guard.owner_id(), stmt,
-              BuildMdlExecContext(/*viewer_txn=*/nullptr,
-                                  /*use_latest_committed=*/true));
-          !mdl_st.ok()) {
-        return mdl_st;
-      }
+      bool acquired = false;
+      for (int attempt = 0; attempt <= kMaxDdlRecheckRetries; ++attempt) {
+        const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+        idle_owner_guard.emplace(lm, owner_id);
 
-      if (ast_analyze) {
-        owned_txn = txn_mgr->Begin(def_chars.isolation_level,
-                                   def_chars.access_mode, def_chars.deferrable,
-                                   conn_id_, idle_owner_guard.owner_id());
-        if (!owned_txn) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Session::ExecuteExplain failed to begin transaction");
+        if (Status mdl_st = AcquireStatementMdl(
+                owner_id, stmt,
+                BuildMdlExecContext(/*viewer_txn=*/nullptr,
+                                    /*use_latest_committed=*/true));
+            !mdl_st.ok()) {
+          return mdl_st;
         }
-        idle_owner_guard.Disarm();
-        last_txn_id_ = owned_txn->txn_id();
-        run_txn = owned_txn.get();
+
+        const uint64_t post_mdl_ddl_epoch =
+            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
+
+        if (ast_analyze) {
+          owned_txn = txn_mgr->Begin(def_chars.isolation_level,
+                                     def_chars.access_mode,
+                                     def_chars.deferrable, conn_id_, owner_id);
+          if (!owned_txn) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Session::ExecuteExplain failed to begin transaction");
+          }
+          idle_owner_guard->Disarm();
+          last_txn_id_ = owned_txn->txn_id();
+          run_txn = owned_txn.get();
+          run_txn->MarkQueryExecuted();
+          snapshot_read_ts = run_txn->read_ts();
+        } else {
+          snapshot_read_ts = txn_mgr->CurrentTimestamp();
+        }
+
+        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+          acquired = true;
+          break;
+        }
+
+        if (owned_txn) {
+          txn_mgr->Abort(owned_txn.get());
+          owned_txn.reset();
+          run_txn = nullptr;
+        }
+        idle_owner_guard.reset();
+      }
+      if (!acquired) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent DDL");
       }
     }
   } else if (ast_analyze) {
@@ -465,32 +501,98 @@ Result<QueryResult> Session::ExecuteExplain(
       return safe_st;
     }
 
-    const bool rc_fresh =
-        active_txn->isolation_level() == IsolationLevel::READ_COMMITTED;
-    if (Status mdl_st = AcquireStatementMdl(
-            active_txn->txn_id(), stmt,
-            BuildMdlExecContext(active_txn, rc_fresh));
-        !mdl_st.ok()) {
-      return mdl_st;
+    if (active_txn->isolation_level() == IsolationLevel::READ_COMMITTED) {
+      bool acquired = false;
+      for (int attempt = 0; attempt <= kMaxDdlRecheckRetries; ++attempt) {
+        const size_t stmt_mdl_undo_mark =
+            (lm != nullptr) ? lm->CaptureUndoMark(active_txn->txn_id()) : 0;
+
+        if (Status mdl_st = AcquireStatementMdl(
+                active_txn->txn_id(), stmt,
+                BuildMdlExecContext(active_txn, /*use_latest_committed=*/true));
+            !mdl_st.ok()) {
+          return mdl_st;
+        }
+
+        const uint64_t post_mdl_ddl_epoch =
+            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
+
+        active_txn->MarkQueryExecuted();
+        txn_mgr->BeginStatement(active_txn);
+        snapshot_read_ts = active_txn->read_ts();
+
+        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+          acquired = true;
+          break;
+        }
+        if (lm != nullptr) {
+          lm->RollbackToUndoMark(active_txn->txn_id(), stmt_mdl_undo_mark);
+        }
+      }
+      if (!acquired) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent DDL");
+      }
+    } else {
+      if (Status mdl_st = AcquireStatementMdl(
+              active_txn->txn_id(), stmt,
+              BuildMdlExecContext(active_txn, /*use_latest_committed=*/false));
+          !mdl_st.ok()) {
+        return mdl_st;
+      }
+      active_txn->MarkQueryExecuted();
+      txn_mgr->BeginStatement(active_txn);
+      snapshot_read_ts = active_txn->read_ts();
     }
   } else {
-    if (NeedsSafeSnapshot(active_txn) && txn_mgr->lock_manager() != nullptr) {
-      transient_explain_undo_mark =
-          txn_mgr->lock_manager()->CaptureUndoMark(active_txn->txn_id());
+    if (NeedsSafeSnapshot(active_txn) && lm != nullptr) {
+      transient_explain_undo_mark = lm->CaptureUndoMark(active_txn->txn_id());
     }
-    const bool rc_fresh =
-        active_txn->isolation_level() == IsolationLevel::READ_COMMITTED;
-    if (Status mdl_st = AcquireStatementMdl(
-            active_txn->txn_id(), stmt,
-            BuildMdlExecContext(active_txn, rc_fresh));
-        !mdl_st.ok()) {
-      return mdl_st;
+    if (active_txn->isolation_level() == IsolationLevel::READ_COMMITTED) {
+      bool acquired = false;
+      for (int attempt = 0; attempt <= kMaxDdlRecheckRetries; ++attempt) {
+        const size_t stmt_mdl_undo_mark =
+            (lm != nullptr) ? lm->CaptureUndoMark(active_txn->txn_id()) : 0;
+
+        if (Status mdl_st = AcquireStatementMdl(
+                active_txn->txn_id(), stmt,
+                BuildMdlExecContext(active_txn, /*use_latest_committed=*/true));
+            !mdl_st.ok()) {
+          return mdl_st;
+        }
+
+        const uint64_t post_mdl_ddl_epoch =
+            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
+
+        snapshot_read_ts = txn_mgr->CurrentTimestamp();
+
+        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+          acquired = true;
+          break;
+        }
+        if (lm != nullptr) {
+          lm->RollbackToUndoMark(active_txn->txn_id(), stmt_mdl_undo_mark);
+        }
+      }
+      if (!acquired) {
+        rollback_transient_explain_mdl();
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent DDL");
+      }
+    } else {
+      if (Status mdl_st = AcquireStatementMdl(
+              active_txn->txn_id(), stmt,
+              BuildMdlExecContext(active_txn, /*use_latest_committed=*/false));
+          !mdl_st.ok()) {
+        return mdl_st;
+      }
+      snapshot_read_ts = active_txn->read_ts();
     }
   }
 
-  // Finalize snapshot consumption and `READ_COMMITTED` statement `read_ts_`
-  // strictly BEFORE `BuildPhysicalPlan` so `IndexSelection` enforces
-  // `created_commit_ts <= snapshot_read_ts` using the exact execution snapshot.
+  // Finalize session activity tracking for `EXPLAIN ANALYZE` transactions.
   struct ScopedExplainOwnedTxnActivity {
     SessionActivity* activity = nullptr;
     bool active = false;
@@ -501,29 +603,26 @@ Result<QueryResult> Session::ExecuteExplain(
     }
   } explain_txn_activity{activity_.get(), false};
 
-  uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
   if (ast_analyze) {
-    run_txn->MarkQueryExecuted();
-    if (active_txn != nullptr) {
-      txn_mgr->BeginStatement(run_txn);
-      if (activity_) {
-        activity_->SetBackendXmin(run_txn->read_ts());
-      }
+    if (active_txn != nullptr && activity_) {
+      activity_->SetBackendXmin(run_txn->read_ts());
     } else if (owned_txn && activity_) {
       activity_->OnTransactionStart(owned_txn->txn_id(), owned_txn->read_ts());
       explain_txn_activity.active = true;
     }
-    snapshot_read_ts = run_txn->read_ts();
-  } else if (active_txn == nullptr) {
-    snapshot_read_ts = txn_mgr->CurrentTimestamp();
-  } else {
-    snapshot_read_ts =
-        (active_txn->isolation_level() == IsolationLevel::READ_COMMITTED)
-            ? txn_mgr->CurrentTimestamp()
-            : active_txn->read_ts();
   }
 
-  const CatalogView explain_cat_view = MakeCatalogView(active_txn);
+  // For plain `EXPLAIN` (without `ANALYZE`) inside an explicit `READ COMMITTED`
+  // transaction, `active_txn->read_ts_` still holds the previous statement's
+  // timestamp, so bind against `LatestSnapshotWithRyow(active_txn)` consistent
+  // with `snapshot_read_ts`.
+  const bool explain_use_latest =
+      active_txn != nullptr && !ast_analyze &&
+      active_txn->isolation_level() == IsolationLevel::READ_COMMITTED;
+  const CatalogView explain_cat_view =
+      explain_use_latest
+          ? MakeCatalogView(active_txn).WithLatestCommitted()
+          : MakeCatalogView(active_txn);
   auto bound_res =
       (param_type_hints != nullptr)
           ? Binder::BindWithParams(stmt, explain_cat_view, *param_type_hints,

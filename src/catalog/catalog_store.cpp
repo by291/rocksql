@@ -1512,7 +1512,7 @@ Status CatalogStore::CheckTableWriteCompatible(uint32_t table_id,
 }
 
 uint64_t CatalogStore::ddl_epoch(const Transaction* viewer_txn) const noexcept {
-  if (!IsHistoricalSnapshot(viewer_txn)) {
+  if (viewer_txn == nullptr) {
     return ddl_epoch_.load(std::memory_order_acquire);
   }
   std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
@@ -1521,7 +1521,7 @@ uint64_t CatalogStore::ddl_epoch(const Transaction* viewer_txn) const noexcept {
 
 uint64_t CatalogStore::schema_ddl_epoch(
     const Transaction* viewer_txn) const noexcept {
-  if (!IsHistoricalSnapshot(viewer_txn)) {
+  if (viewer_txn == nullptr) {
     return schema_ddl_epoch_.load(std::memory_order_acquire);
   }
   std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
@@ -3063,6 +3063,9 @@ Result<uint32_t> CatalogStore::CreateExtendedStatInTxn(
         SqlState::UNDEFINED_TABLE,
         "table with id " + std::to_string(req.table_id) + " does not exist");
   }
+  if (Status st = CheckTableWriteCompatible(req.table_id, *txn); !st.ok()) {
+    return st;
+  }
   const std::shared_ptr<const TableCatalogEntry> cur_tbl = tbl_it->second;
 
   std::vector<uint32_t> sorted_cids = req.col_ids;
@@ -3134,6 +3137,9 @@ Status CatalogStore::DropExtendedStatInTxn(std::string_view schema_name,
 
   const uint32_t tid = ex_it->second.table_id;
   const uint32_t stat_id = ex_it->second.stat_id;
+  if (Status st = CheckTableWriteCompatible(tid, *txn); !st.ok()) {
+    return st;
+  }
   const auto& cur_tbl = snap->tables_by_id.at(tid);
 
   TableCatalogEntry updated = *cur_tbl;
@@ -4553,23 +4559,38 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
 
   // Incrementally update primary maps and all derived lookup indexes while
-  // validating cross-namespace `(schema, name)` uniqueness before touching
-  // `SequenceManager` locks or `StorageWriteBatch`.
+  // validating cross-namespace `(schema, name)` uniqueness and cross-object
+  // referential integrity before touching `SequenceManager` locks or
+  // `StorageWriteBatch`.
   if (!applied_deltas.empty()) {
     if (Status st = next_snap->ApplyIncrementalMetaDelta(applied_deltas);
         !st.ok()) {
       return st;
     }
 
-    // Verify every surviving schema-scoped object still resides in a live
-    // schema in `next_snap` (guarding against concurrent `DROP/RENAME SCHEMA`
-    // under `REPEATABLE READ`).
+    const bool rr_snapshot_diverged =
+        is_snapshot_isolated &&
+        (base_snap.get() != committed.get() || base_pruned);
+
+    auto make_ref_error = [&](SqlState fallback_state,
+                              std::string fallback_msg) -> Status {
+      if (rr_snapshot_diverged) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent schema change");
+      }
+      return Status::Error(fallback_state, std::move(fallback_msg));
+    };
+
+    // (a) Verify every surviving schema-scoped object (including extended
+    //     statistics and indexes on mutated/created tables) still resides in a
+    //     live schema in `next_snap`.
     auto verify_schema_alive = [&](std::string_view sch_name) -> Status {
       if (next_snap->schema_id_by_name.contains(sch_name)) {
         return Status::Ok();
       }
       if (is_snapshot_isolated &&
-          base_snap->schema_id_by_name.contains(sch_name)) {
+          (base_pruned || base_snap->schema_id_by_name.contains(sch_name))) {
         return Status::Error(
             SqlState::SERIALIZATION_FAILURE,
             "could not serialize access due to concurrent schema change");
@@ -4579,10 +4600,44 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           "schema \"" + std::string(sch_name) + "\" does not exist");
     };
 
+    ankerl::unordered_dense::set<std::string_view> disappeared_schema_names;
+    ankerl::unordered_dense::set<std::string_view> renamed_target_schema_names;
+    ankerl::unordered_dense::set<uint32_t> dropped_tids;
+    ankerl::unordered_dense::set<uint32_t> dropped_vids;
+    ankerl::unordered_dense::set<uint32_t> dropped_typids;
+
     for (const CatalogSnapshot::ObjectDelta& d : applied_deltas) {
-      if (d.is_delete) {
+      if (d.kind == KeyCodec::kMetaSchemaKind) {
+        if (const auto sit = committed->schemas_by_id.find(d.obj_id);
+            sit != committed->schemas_by_id.end()) {
+          if (d.is_delete) {
+            if (!next_snap->schema_id_by_name.contains(
+                    sit->second.schema_name)) {
+              disappeared_schema_names.insert(sit->second.schema_name);
+            }
+          } else if (d.schema.has_value() &&
+                     d.schema->schema_name != sit->second.schema_name) {
+            if (!next_snap->schema_id_by_name.contains(
+                    sit->second.schema_name)) {
+              disappeared_schema_names.insert(sit->second.schema_name);
+            }
+            renamed_target_schema_names.insert(d.schema->schema_name);
+          }
+        }
         continue;
       }
+
+      if (d.is_delete) {
+        if (d.kind == KeyCodec::kMetaTableKind) {
+          dropped_tids.insert(d.obj_id);
+        } else if (d.kind == KeyCodec::kMetaViewKind) {
+          dropped_vids.insert(d.obj_id);
+        } else if (d.kind == KeyCodec::kMetaTypeKind) {
+          dropped_typids.insert(d.obj_id);
+        }
+        continue;
+      }
+
       switch (d.kind) {
         case KeyCodec::kMetaTableKind:
           if (d.table != nullptr) {
@@ -4590,16 +4645,91 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                 !st.ok()) {
               return st;
             }
+            for (const IndexCatalogEntry& idx : d.table->indexes) {
+              if (Status st = verify_schema_alive(idx.schema_name); !st.ok()) {
+                return st;
+              }
+            }
+            for (const ExtendedStatDef& ext : d.table->extended_stats) {
+              if (Status st = verify_schema_alive(ext.schema_name); !st.ok()) {
+                return st;
+              }
+            }
+
+            // (c1) Verify every outgoing FK on a created/mutated table still
+            //      targets a live parent table with a covering PK/unique key.
+            for (const ForeignKeyConstraintDef& fk : d.table->foreign_keys) {
+              const auto pit = next_snap->tables_by_id.find(fk.ref_table_id);
+              if (pit == next_snap->tables_by_id.end() ||
+                  pit->second == nullptr) {
+                return make_ref_error(
+                    SqlState::UNDEFINED_TABLE,
+                    "referenced table with id " +
+                        std::to_string(fk.ref_table_id) + " does not exist");
+              }
+              if (!HasCoveringUniqueKey(*pit->second, fk.ref_col_ids)) {
+                return make_ref_error(
+                    SqlState::INVALID_FOREIGN_KEY,
+                    "there is no unique constraint matching given keys for "
+                    "referenced table \"" +
+                        pit->second->table_name + "\"");
+              }
+            }
+
+            // If an altered table had unique/PK constraints modified, verify
+            // every surviving child FK referencing it still has a covering key.
+            if (const auto rfk_it =
+                    next_snap->referencing_fks_by_target_id.find(d.obj_id);
+                rfk_it != next_snap->referencing_fks_by_target_id.end()) {
+              for (const CatalogSnapshot::ReverseFkEntry& entry :
+                   rfk_it->second) {
+                if (!HasCoveringUniqueKey(*d.table, entry.fk.ref_col_ids)) {
+                  return make_ref_error(
+                      SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                      "cannot alter table \"" + d.table->table_name +
+                          "\" because foreign key constraint \"" +
+                          entry.fk.name + "\" depends on its unique key");
+                }
+              }
+            }
           }
           break;
+
         case KeyCodec::kMetaViewKind:
           if (d.view != nullptr) {
             if (Status st = verify_schema_alive(d.view->schema_name);
                 !st.ok()) {
               return st;
             }
+            // (c2) Verify all objects depended upon by a created/mutated view
+            //      still exist in `next_snap`.
+            for (uint32_t dep_tid : d.view->dep_table_ids) {
+              if (!next_snap->tables_by_id.contains(dep_tid)) {
+                return make_ref_error(
+                    SqlState::UNDEFINED_TABLE,
+                    "relation referenced by view \"" + d.view->view_name +
+                        "\" does not exist");
+              }
+            }
+            for (uint32_t dep_vid : d.view->dep_view_ids) {
+              if (!next_snap->views_by_id.contains(dep_vid)) {
+                return make_ref_error(
+                    SqlState::UNDEFINED_TABLE,
+                    "view referenced by view \"" + d.view->view_name +
+                        "\" does not exist");
+              }
+            }
+            for (uint32_t dep_typid : d.view->dep_type_ids) {
+              if (!next_snap->types_by_id.contains(dep_typid)) {
+                return make_ref_error(
+                    SqlState::UNDEFINED_OBJECT,
+                    "type referenced by view \"" + d.view->view_name +
+                        "\" does not exist");
+              }
+            }
           }
           break;
+
         case KeyCodec::kMetaTypeKind:
           if (d.type != nullptr) {
             if (Status st = verify_schema_alive(d.type->schema_name);
@@ -4608,45 +4738,44 @@ Status CatalogStore::ValidateStageAndCommitDdl(
             }
           }
           break;
+
         case KeyCodec::kMetaSequenceKind:
           if (d.sequence.has_value()) {
             if (Status st = verify_schema_alive(d.sequence->schema_name);
                 !st.ok()) {
               return st;
             }
+            // (c3) Verify `OWNED BY` target table still exists in `next_snap`.
+            if (d.sequence->owned_by_table_id != 0 &&
+                !next_snap->tables_by_id.contains(
+                    d.sequence->owned_by_table_id)) {
+              return make_ref_error(
+                  SqlState::UNDEFINED_TABLE,
+                  "table owning sequence \"" + d.sequence->seq_name +
+                      "\" does not exist");
+            }
           }
           break;
+
         default:
           break;
       }
     }
 
-    // Verify that any schema deleted in `applied_deltas` still has zero
-    // surviving child objects in `next_snap` (guarding against concurrent
-    // `CREATE TABLE/VIEW/TYPE/SEQUENCE` inside a schema concurrently dropped
-    // under `REPEATABLE READ`).
-    ankerl::unordered_dense::set<std::string_view> deleted_schema_names;
-    for (const CatalogSnapshot::ObjectDelta& d : applied_deltas) {
-      if (d.kind == KeyCodec::kMetaSchemaKind && d.is_delete) {
-        if (const auto sit = committed->schemas_by_id.find(d.obj_id);
-            sit != committed->schemas_by_id.end()) {
-          deleted_schema_names.insert(sit->second.schema_name);
-        }
-      }
-    }
-    if (!deleted_schema_names.empty()) {
+    // (b) Verify any schema whose old name disappeared in `next_snap` (either
+    //     dropped OR renamed via `ALTER SCHEMA s RENAME TO s2`) has ZERO
+    //     remaining tables, indexes, extended stats, views, types, or sequences
+    //     still referencing that old schema name — and for `ALTER SCHEMA
+    //     RENAME`, zero surviving views depending on objects in the renamed
+    //     schema.
+    if (!disappeared_schema_names.empty()) {
       auto check_no_orphan = [&](std::string_view sch_name) -> Status {
-        if (!deleted_schema_names.contains(sch_name)) {
+        if (!disappeared_schema_names.contains(sch_name)) {
           return Status::Ok();
         }
-        if (is_snapshot_isolated) {
-          return Status::Error(
-              SqlState::SERIALIZATION_FAILURE,
-              "could not serialize access due to concurrent schema change");
-        }
-        return Status::Error(
+        return make_ref_error(
             SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-            "cannot drop schema \"" + std::string(sch_name) +
+            "cannot drop or rename schema \"" + std::string(sch_name) +
                 "\" because other objects depend on it");
       };
       for (const auto& [tid, tbl] : next_snap->tables_by_id) {
@@ -4654,6 +4783,16 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         if (tbl != nullptr) {
           if (Status st = check_no_orphan(tbl->schema_name); !st.ok()) {
             return st;
+          }
+          for (const IndexCatalogEntry& idx : tbl->indexes) {
+            if (Status st = check_no_orphan(idx.schema_name); !st.ok()) {
+              return st;
+            }
+          }
+          for (const ExtendedStatDef& ext : tbl->extended_stats) {
+            if (Status st = check_no_orphan(ext.schema_name); !st.ok()) {
+              return st;
+            }
           }
         }
       }
@@ -4677,6 +4816,142 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         (void)sid;
         if (Status st = check_no_orphan(seq.schema_name); !st.ok()) {
           return st;
+        }
+      }
+    }
+
+    if (!renamed_target_schema_names.empty()) {
+      ankerl::unordered_dense::set<uint32_t> renamed_tids;
+      ankerl::unordered_dense::set<uint32_t> renamed_vids;
+      ankerl::unordered_dense::set<uint32_t> renamed_typids;
+      for (const auto& [tid, tbl] : next_snap->tables_by_id) {
+        if (tbl != nullptr &&
+            renamed_target_schema_names.contains(tbl->schema_name)) {
+          renamed_tids.insert(tid);
+        }
+      }
+      for (const auto& [vid, view] : next_snap->views_by_id) {
+        if (view != nullptr &&
+            renamed_target_schema_names.contains(view->schema_name)) {
+          renamed_vids.insert(vid);
+        }
+      }
+      for (const auto& [typid, ct] : next_snap->types_by_id) {
+        if (ct != nullptr &&
+            renamed_target_schema_names.contains(ct->schema_name)) {
+          renamed_typids.insert(typid);
+        }
+      }
+      for (const auto& [vid, view] : next_snap->views_by_id) {
+        (void)vid;
+        if (view == nullptr) {
+          continue;
+        }
+        for (uint32_t dep_tid : view->dep_table_ids) {
+          if (renamed_tids.contains(dep_tid)) {
+            return make_ref_error(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot rename schema because view \"" + view->view_name +
+                    "\" depends on objects in it");
+          }
+        }
+        for (uint32_t dep_vid : view->dep_view_ids) {
+          if (renamed_vids.contains(dep_vid)) {
+            return make_ref_error(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot rename schema because view \"" + view->view_name +
+                    "\" depends on objects in it");
+          }
+        }
+        for (uint32_t dep_typid : view->dep_type_ids) {
+          if (renamed_typids.contains(dep_typid)) {
+            return make_ref_error(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot rename schema because view \"" + view->view_name +
+                    "\" depends on objects in it");
+          }
+        }
+      }
+    }
+
+    // (c4) Verify no surviving object in `next_snap` still depends on any
+    //      table, view, or composite type dropped in `applied_deltas`.
+    if (!dropped_tids.empty()) {
+      for (uint32_t tid : dropped_tids) {
+        if (const auto rfk_it =
+                next_snap->referencing_fks_by_target_id.find(tid);
+            rfk_it != next_snap->referencing_fks_by_target_id.end()) {
+          for (const CatalogSnapshot::ReverseFkEntry& entry : rfk_it->second) {
+            if (entry.child_table_id != tid) {
+              return make_ref_error(
+                  SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                  "cannot drop table because foreign key constraint \"" +
+                      entry.fk.name + "\" depends on it");
+            }
+          }
+        }
+      }
+      for (const auto& [sid, seq] : next_snap->sequences_by_id) {
+        (void)sid;
+        if (seq.owned_by_table_id != 0 &&
+            dropped_tids.contains(seq.owned_by_table_id)) {
+          return make_ref_error(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop table because sequence \"" + seq.seq_name +
+                  "\" depends on it");
+        }
+      }
+    }
+
+    if (!dropped_tids.empty() || !dropped_vids.empty() ||
+        !dropped_typids.empty()) {
+      for (const auto& [vid, view] : next_snap->views_by_id) {
+        (void)vid;
+        if (view == nullptr) {
+          continue;
+        }
+        for (uint32_t dep_tid : view->dep_table_ids) {
+          if (dropped_tids.contains(dep_tid)) {
+            return make_ref_error(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop table because view \"" + view->view_name +
+                    "\" depends on it");
+          }
+        }
+        for (uint32_t dep_vid : view->dep_view_ids) {
+          if (dropped_vids.contains(dep_vid)) {
+            return make_ref_error(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop view because view \"" + view->view_name +
+                    "\" depends on it");
+          }
+        }
+        for (uint32_t dep_typid : view->dep_type_ids) {
+          if (dropped_typids.contains(dep_typid)) {
+            return make_ref_error(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop type because view \"" + view->view_name +
+                    "\" depends on it");
+          }
+        }
+      }
+    }
+
+    if (!dropped_typids.empty()) {
+      for (const auto& [tid, tbl] : next_snap->tables_by_id) {
+        (void)tid;
+        if (tbl == nullptr) {
+          continue;
+        }
+        for (const ColumnDef& col : tbl->columns) {
+          for (uint32_t doomed_tid : dropped_typids) {
+            if (LogicalTypeReferencesOid(col.type, doomed_tid)) {
+              return make_ref_error(
+                  SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                  "cannot drop type because column \"" + col.name +
+                      "\" of table \"" + tbl->table_name + "\" depends on it");
+            }
+          }
         }
       }
     }
@@ -4859,17 +5134,18 @@ Status CatalogStore::ValidateStageAndCommitDdl(
 
     std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
     const uint64_t next_epoch =
-        ddl_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        ddl_epoch_.load(std::memory_order_relaxed) + 1;
     next_snap->ddl_epoch = next_epoch;
-    if (schema_changed) {
-      const uint64_t next_schema_epoch =
-          schema_ddl_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
-      next_snap->schema_ddl_epoch = next_schema_epoch;
-    }
+    const uint64_t next_schema_epoch =
+        schema_changed
+            ? (schema_ddl_epoch_.load(std::memory_order_relaxed) + 1)
+            : schema_ddl_epoch_.load(std::memory_order_relaxed);
+    next_snap->schema_ddl_epoch = next_schema_epoch;
 
-    // Append to `committed_history_` strictly ascending by `commit_ts` and
-    // immediately prune obsolete front snapshots no longer needed by any active
-    // reader.
+    // Publish `next_snap` into `committed_history_` and update
+    // `latest_ddl_commit_ts_` strictly BEFORE advancing lock-free
+    // `ddl_epoch_` / `schema_ddl_epoch_` atomics so no reader can observe a
+    // post-DDL epoch alongside a pre-DDL `latest_ddl_commit_ts_`.
     if (!committed_history_.empty() &&
         committed_history_.back().commit_ts == effective_commit_ts) {
       committed_history_.back().snapshot = next_snap;
@@ -4878,6 +5154,10 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           VersionedCatalogSnapshot{effective_commit_ts, next_snap});
     }
     latest_ddl_commit_ts_.store(effective_commit_ts, std::memory_order_release);
+    ddl_epoch_.store(next_epoch, std::memory_order_release);
+    if (schema_changed) {
+      schema_ddl_epoch_.store(next_schema_epoch, std::memory_order_release);
+    }
     PruneSnapshotHistoryLocked(safe_gc_ts);
   }
 

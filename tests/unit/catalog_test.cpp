@@ -2565,3 +2565,245 @@ TEST(CatalogTest, RyowCacheAbortEvictionHistoryRingGcAndTruncateSchemaHistory) {
   }
   std::filesystem::remove_all(tmp);
 }
+
+TEST(CatalogTest, RepeatableReadCrossObjectAndSchemaReferentialGuards) {
+  auto tmp = FreshTestDir("rocksql_catalog_rr_referential_guards_test");
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), /*sync_wal=*/false);
+    auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
+    cat->SetOldestActiveReadTsCallback([&mgr](uint64_t exclude_tid) {
+      return mgr.OldestActiveReadTsExcluding(exclude_tid);
+    });
+
+    // Seed shared base table `public.base_t` for extended-stats tests.
+    CreateTableRequest base_req;
+    base_req.table_name = "base_t";
+    base_req.columns = {{0, "id", {TypeId::INT4}, false},
+                        {1, "a", {TypeId::INT4}, true},
+                        {2, "b", {TypeId::INT4}, true}};
+    base_req.pk_column_names = {"id"};
+    auto base_tbl = test_helpers::TestCreateTable(cat.get(), &mgr, base_req).value();
+    const uint32_t base_tid = base_tbl->table_id;
+    const uint32_t col_a_id = base_tbl->columns[1].col_id;
+    const uint32_t col_b_id = base_tbl->columns[2].col_id;
+
+    // 1. Concurrent RR `DROP SCHEMA` vs `CREATE STATISTICS` in BOTH commit
+    //    orders -> second committer raises `40001 SERIALIZATION_FAILURE` with
+    //    zero orphaned extended stats.
+    for (int order = 0; order < 2; ++order) {
+      const std::string sch = "st_sch_" + std::to_string(order);
+      const std::string stat_name = "st_obj_" + std::to_string(order);
+      {
+        auto t = mgr.Begin();
+        ASSERT_TRUE(cat->CreateSchemaInTxn(sch, false, t.get()).ok());
+        ASSERT_TRUE(mgr.Commit(t.get(), cat.get()).ok());
+      }
+
+      auto t_drop = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto t_stat = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      ASSERT_TRUE(cat->DropSchemaInTxn(sch, false, t_drop.get()).ok());
+      CreateExtendedStatRequest esreq;
+      esreq.schema_name = sch;
+      esreq.stat_name = stat_name;
+      esreq.table_id = base_tid;
+      esreq.col_ids = {col_a_id, col_b_id};
+      ASSERT_TRUE(cat->CreateExtendedStatInTxn(esreq, t_stat.get()).ok());
+
+      if (order == 0) {
+        ASSERT_TRUE(mgr.Commit(t_drop.get(), cat.get()).ok());
+        Status st2 = mgr.Commit(t_stat.get(), cat.get());
+        EXPECT_FALSE(st2.ok());
+        EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+        mgr.Abort(t_stat.get());
+        EXPECT_FALSE(cat->SchemaExists(sch));
+        EXPECT_FALSE(cat->GetExtendedStat(sch, stat_name).ok());
+      } else {
+        ASSERT_TRUE(mgr.Commit(t_stat.get(), cat.get()).ok());
+        Status st2 = mgr.Commit(t_drop.get(), cat.get());
+        EXPECT_FALSE(st2.ok());
+        EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+        mgr.Abort(t_drop.get());
+        EXPECT_TRUE(cat->SchemaExists(sch));
+        EXPECT_TRUE(cat->GetExtendedStat(sch, stat_name).ok());
+      }
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    }
+
+    // 2. Concurrent RR `ALTER SCHEMA RENAME` vs `CREATE TABLE` in BOTH commit
+    //    orders -> second committer raises `40001 SERIALIZATION_FAILURE` with
+    //    zero objects orphaned under the old schema name.
+    for (int order = 0; order < 2; ++order) {
+      const std::string old_s = "ren_old_" + std::to_string(order);
+      const std::string new_s = "ren_new_" + std::to_string(order);
+      const std::string tbl_name = "t_in_ren_" + std::to_string(order);
+      {
+        auto t = mgr.Begin();
+        ASSERT_TRUE(cat->CreateSchemaInTxn(old_s, false, t.get()).ok());
+        ASSERT_TRUE(mgr.Commit(t.get(), cat.get()).ok());
+      }
+
+      auto t_ren = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto t_ct = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      ASSERT_TRUE(cat->RenameSchemaInTxn(old_s, new_s, t_ren.get()).ok());
+      CreateTableRequest req;
+      req.schema_name = old_s;
+      req.table_name = tbl_name;
+      req.columns = {{0, "id", {TypeId::INT4}, false}};
+      req.pk_column_names = {"id"};
+      ASSERT_TRUE(cat->CreateTableInTxn(req, t_ct.get()).ok());
+
+      if (order == 0) {
+        ASSERT_TRUE(mgr.Commit(t_ren.get(), cat.get()).ok());
+        Status st2 = mgr.Commit(t_ct.get(), cat.get());
+        EXPECT_FALSE(st2.ok());
+        EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+        mgr.Abort(t_ct.get());
+        EXPECT_FALSE(cat->SchemaExists(old_s));
+        EXPECT_TRUE(cat->SchemaExists(new_s));
+        EXPECT_FALSE(cat->GetTable(old_s, tbl_name).ok());
+      } else {
+        ASSERT_TRUE(mgr.Commit(t_ct.get(), cat.get()).ok());
+        Status st2 = mgr.Commit(t_ren.get(), cat.get());
+        EXPECT_FALSE(st2.ok());
+        EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+        mgr.Abort(t_ren.get());
+        EXPECT_TRUE(cat->SchemaExists(old_s));
+        EXPECT_FALSE(cat->SchemaExists(new_s));
+        EXPECT_TRUE(cat->GetTable(old_s, tbl_name).ok());
+      }
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    }
+
+    // 3. Concurrent RR `DROP TABLE` vs `CREATE VIEW` in BOTH commit orders ->
+    //    second committer raises `40001 SERIALIZATION_FAILURE` with zero
+    //    dangling view dependencies.
+    for (int order = 0; order < 2; ++order) {
+      const std::string tname = "view_base_" + std::to_string(order);
+      const std::string vname = "view_dep_" + std::to_string(order);
+      CreateTableRequest req;
+      req.table_name = tname;
+      req.columns = {{0, "id", {TypeId::INT4}, false}};
+      req.pk_column_names = {"id"};
+      const uint32_t tid =
+          test_helpers::TestCreateTable(cat.get(), &mgr, req).value()->table_id;
+
+      auto t_drop = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto t_view = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      ASSERT_TRUE(cat->DropTableInTxn("public", tname, false, t_drop.get()).ok());
+      CreateViewRequest vreq;
+      vreq.view_name = vname;
+      vreq.query_sql = "SELECT id FROM public." + tname;
+      vreq.columns = {{"id", {TypeId::INT4}}};
+      vreq.dep_table_ids = {tid};
+      ASSERT_TRUE(cat->CreateViewInTxn(vreq, t_view.get()).ok());
+
+      if (order == 0) {
+        ASSERT_TRUE(mgr.Commit(t_drop.get(), cat.get()).ok());
+        Status st2 = mgr.Commit(t_view.get(), cat.get());
+        EXPECT_FALSE(st2.ok());
+        EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+        mgr.Abort(t_view.get());
+        EXPECT_FALSE(cat->GetTable("public", tname).ok());
+        EXPECT_FALSE(cat->GetView("public", vname).ok());
+      } else {
+        ASSERT_TRUE(mgr.Commit(t_view.get(), cat.get()).ok());
+        Status st2 = mgr.Commit(t_drop.get(), cat.get());
+        EXPECT_FALSE(st2.ok());
+        EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+        mgr.Abort(t_drop.get());
+        EXPECT_TRUE(cat->GetTable("public", tname).ok());
+        EXPECT_TRUE(cat->GetView("public", vname).ok());
+      }
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    }
+
+    // 4. Concurrent RR `CREATE TABLE child REFERENCES parent(id)` vs `DROP
+    //    TABLE parent` in BOTH commit orders -> second committer raises `40001
+    //    SERIALIZATION_FAILURE` with zero dangling FK references.
+    for (int order = 0; order < 2; ++order) {
+      const std::string pname = "fk_par_" + std::to_string(order);
+      const std::string cname = "fk_chd_" + std::to_string(order);
+      CreateTableRequest preq;
+      preq.table_name = pname;
+      preq.columns = {{0, "id", {TypeId::INT4}, false}};
+      preq.pk_column_names = {"id"};
+      ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, preq).ok());
+
+      auto t_drop = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      auto t_chd = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      ASSERT_TRUE(cat->DropTableInTxn("public", pname, false, t_drop.get()).ok());
+      CreateTableRequest creq;
+      creq.table_name = cname;
+      creq.columns = {{0, "id", {TypeId::INT4}, false},
+                      {1, "pid", {TypeId::INT4}, true}};
+      creq.pk_column_names = {"id"};
+      creq.foreign_keys.push_back(CreateTableForeignKeySpec{
+          "fk_" + cname, {"pid"}, "public", pname, {"id"},
+          ForeignKeyAction::NO_ACTION, ForeignKeyAction::NO_ACTION});
+      ASSERT_TRUE(cat->CreateTableInTxn(creq, t_chd.get()).ok());
+
+      if (order == 0) {
+        ASSERT_TRUE(mgr.Commit(t_drop.get(), cat.get()).ok());
+        Status st2 = mgr.Commit(t_chd.get(), cat.get());
+        EXPECT_FALSE(st2.ok());
+        EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+        mgr.Abort(t_chd.get());
+        EXPECT_FALSE(cat->GetTable("public", pname).ok());
+        EXPECT_FALSE(cat->GetTable("public", cname).ok());
+      } else {
+        ASSERT_TRUE(mgr.Commit(t_chd.get(), cat.get()).ok());
+        Status st2 = mgr.Commit(t_drop.get(), cat.get());
+        EXPECT_FALSE(st2.ok());
+        EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+        mgr.Abort(t_drop.get());
+        EXPECT_TRUE(cat->GetTable("public", pname).ok());
+        EXPECT_TRUE(cat->GetTable("public", cname).ok());
+      }
+      ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
+    }
+
+    // 5. Upfront `CheckTableWriteCompatible` in `CreateExtendedStatInTxn` and
+    //    `DropExtendedStatInTxn` rejects stale RR snapshots immediately (`40001`).
+    {
+      CreateTableRequest st_tbl_req;
+      st_tbl_req.table_name = "st_compat_t";
+      st_tbl_req.columns = {{0, "id", {TypeId::INT4}, false},
+                            {1, "x", {TypeId::INT4}, true},
+                            {2, "y", {TypeId::INT4}, true}};
+      st_tbl_req.pk_column_names = {"id"};
+      auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, st_tbl_req).value();
+      {
+        auto t = mgr.Begin();
+        CreateExtendedStatRequest init_st;
+        init_st.stat_name = "st_compat_existing";
+        init_st.table_id = tbl->table_id;
+        init_st.col_ids = {tbl->columns[1].col_id, tbl->columns[2].col_id};
+        ASSERT_TRUE(cat->CreateExtendedStatInTxn(init_st, t.get()).ok());
+        ASSERT_TRUE(mgr.Commit(t.get(), cat.get()).ok());
+      }
+
+      auto rr_stale = mgr.Begin(IsolationLevel::REPEATABLE_READ);
+      CreateIndexRequest ireq{"public", "idx_st_compat_x", "st_compat_t", false,
+                              false, {{1, false}}};
+      ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr, ireq).ok());
+
+      CreateExtendedStatRequest new_st;
+      new_st.stat_name = "st_compat_new";
+      new_st.table_id = tbl->table_id;
+      new_st.col_ids = {tbl->columns[1].col_id, tbl->columns[2].col_id};
+      auto c_res = cat->CreateExtendedStatInTxn(new_st, rr_stale.get());
+      EXPECT_FALSE(c_res.ok());
+      EXPECT_EQ(c_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+
+      Status d_res = cat->DropExtendedStatInTxn(
+          "public", "st_compat_existing", false, rr_stale.get());
+      EXPECT_FALSE(d_res.ok());
+      EXPECT_EQ(d_res.sql_state(), SqlState::SERIALIZATION_FAILURE);
+      mgr.Abort(rr_stale.get());
+    }
+
+    cat->SetOldestActiveReadTsCallback(nullptr);
+  }
+  std::filesystem::remove_all(tmp);
+}

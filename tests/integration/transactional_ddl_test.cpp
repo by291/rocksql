@@ -1752,7 +1752,8 @@ TEST(TransactionalDdlTest,
 
   // 1. Explicit `READ COMMITTED` transaction sees DDL (`CREATE TABLE` and
   //    `RENAME TABLE`) committed between Statement 1 and Statement 2 across
-  //    both Simple Query and Extended Query (`Parse`/`Bind`/`Execute`).
+  //    Simple Query, plain `EXPLAIN`, `EXPLAIN ANALYZE`, and Extended Query
+  //    (`Parse`/`Bind`/`Execute`).
   ASSERT_TRUE(s_rc->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
   EXPECT_EQ(QueryInt8Scalar(s_rc.get(), "SELECT COUNT(*) FROM base_rc"), 1);
 
@@ -1760,6 +1761,17 @@ TEST(TransactionalDdlTest,
       s_ddl->Execute("CREATE TABLE new_rc (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(s_ddl->Execute("INSERT INTO new_rc VALUES (1, 42)").ok());
   ASSERT_TRUE(s_ddl->Execute("ALTER TABLE ren_rc RENAME TO ren_rc_new").ok());
+
+  // Plain `EXPLAIN` (before `BeginStatement()` refreshes `read_ts_`) MUST bind
+  // against `LatestSnapshotWithRyow(active_txn)` and succeed on `new_rc`!
+  auto exp_new = s_rc->Execute("EXPLAIN SELECT v FROM new_rc WHERE id = 1");
+  ASSERT_TRUE(exp_new.ok()) << exp_new.status().message();
+  ASSERT_FALSE(exp_new.value().empty());
+  ASSERT_FALSE(exp_new.value()[0].rows.empty());
+
+  auto exp_analyze_new =
+      s_rc->Execute("EXPLAIN ANALYZE SELECT v FROM new_rc WHERE id = 1");
+  ASSERT_TRUE(exp_analyze_new.ok()) << exp_analyze_new.status().message();
 
   EXPECT_EQ(QueryInt4Scalar(s_rc.get(), "SELECT v FROM new_rc WHERE id = 1"),
             42);
@@ -1840,6 +1852,73 @@ TEST(TransactionalDdlTest,
   ASSERT_TRUE(s_ddl->Execute("TRUNCATE TABLE cap_t").ok());
   EXPECT_TRUE(
       db->catalog()->GetTable("public", "cap_t").value()->schema_history.empty());
+
+  // 4. Concurrent `REPEATABLE READ` prepared queries running alongside a
+  //    concurrent DDL thread creating/dropping unrelated tables and adding an
+  //    index on `pc_t`: `PlanCacheManager` never poisons cached plans or
+  //    corrupts query results, and post-DDL fresh executions adopt the new
+  //    index cleanly.
+  ASSERT_TRUE(
+      s_ddl->Execute("CREATE TABLE pc_t (id INT PRIMARY KEY, k INT NOT NULL)")
+          .ok());
+  ASSERT_TRUE(
+      s_ddl->Execute("INSERT INTO pc_t SELECT g, g FROM generate_series(1, 500) AS g")
+          .ok());
+  ASSERT_TRUE(s_ddl->Execute("ANALYZE pc_t").ok());
+
+  auto s_q = db->CreateSession();
+  ASSERT_TRUE(
+      s_q->Parse("q_pc", "SELECT id FROM pc_t WHERE k = $1", {}).ok());
+
+  std::atomic<bool> ddl_done{false};
+  std::thread ddl_worker([&]() {
+    auto s_bg = db->CreateSession();
+    for (int i = 0; i < 6; ++i) {
+      const std::string t = "bg_ddl_" + std::to_string(i);
+      EXPECT_TRUE(
+          s_bg->Execute("CREATE TABLE " + t + " (id INT PRIMARY KEY)").ok());
+      if (i == 3) {
+        EXPECT_TRUE(s_bg->Execute("CREATE INDEX idx_pc_t_k ON pc_t (k)").ok());
+      }
+      EXPECT_TRUE(s_bg->Execute("DROP TABLE " + t).ok());
+    }
+    ddl_done.store(true, std::memory_order_release);
+  });
+
+  // Repeatedly run `q_pc` inside short `REPEATABLE READ` blocks while
+  // `ddl_worker` concurrently bumps `ddl_epoch` and creates `idx_pc_t_k`.
+  for (int iter = 0; iter < 15 || !ddl_done.load(std::memory_order_acquire);
+       ++iter) {
+    ASSERT_TRUE(s_q->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+    const int target_k = (iter % 500) + 1;
+    ASSERT_TRUE(
+        s_q->BindText("", "q_pc", {std::to_string(target_k)}).ok());
+    auto qr = s_q->ExecutePortal("", 0);
+    ASSERT_TRUE(qr.ok()) << qr.status().message();
+    ASSERT_EQ(qr.value().rows.size(), 1u);
+    EXPECT_EQ(qr.value().rows[0][0].GetInt4(), target_k);
+    ASSERT_TRUE(s_q->Execute("COMMIT").ok());
+    if (iter > 200) {
+      break;
+    }
+  }
+  ddl_worker.join();
+
+  // After all concurrent DDL finishes, executing `q_pc` on a fresh snapshot
+  // still returns exact results and `EXPLAIN` utilizes `idx_pc_t_k`.
+  ASSERT_TRUE(s_q->BindText("", "q_pc", {"42"}).ok());
+  auto final_qr = s_q->ExecutePortal("", 0);
+  ASSERT_TRUE(final_qr.ok()) << final_qr.status().message();
+  ASSERT_EQ(final_qr.value().rows.size(), 1u);
+  EXPECT_EQ(final_qr.value().rows[0][0].GetInt4(), 42);
+  auto exp_idx = s_q->Execute("EXPLAIN SELECT id FROM pc_t WHERE k = 42");
+  ASSERT_TRUE(exp_idx.ok()) << exp_idx.status().message();
+  std::string exp_text;
+  for (const auto& row : exp_idx.value()[0].rows) {
+    exp_text += row[0].GetText();
+    exp_text.push_back('\n');
+  }
+  EXPECT_NE(exp_text.find("idx_pc_t_k"), std::string::npos) << exp_text;
 }
 
 }  // namespace

@@ -167,34 +167,60 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       }
     }
 
-    // Pre-allocate `owner_id` so MDL locks and any row locks acquired inside
-    // the implicit `Transaction` share the exact same `LockManager` owner ID.
-    const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
-    ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
-
     if (opts.is_ddl) {
-      const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
-          /*viewer_txn=*/nullptr, /*use_latest_committed=*/true);
-      if (Status mdl_st = session->AcquireStatementMdl(owner_id, stmt, mdl_ctx);
-          !mdl_st.ok()) {
-        if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-          session->AbortForTermination();
+      constexpr int kMaxDdlRecheckRetries = 8;
+      std::unique_ptr<Transaction> owned_txn;
+
+      for (int attempt = 0; attempt <= kMaxDdlRecheckRetries; ++attempt) {
+        const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+        ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
+
+        const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
+            /*viewer_txn=*/nullptr, /*use_latest_committed=*/true);
+        if (Status mdl_st =
+                session->AcquireStatementMdl(owner_id, stmt, mdl_ctx);
+            !mdl_st.ok()) {
+          if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+            session->AbortForTermination();
+          }
+          return mdl_st;
         }
-        return mdl_st;
+
+        // Capture `post_mdl_ddl_epoch` strictly AFTER `AcquireStatementMdl`
+        // (whose `AcquireClosureMdl` already verified target stability after
+        // lock grant) and BEFORE `Begin()`, so waiters legitimately unblocked
+        // by a committing DDL never starve while any concurrent DDL slipping in
+        // between MDL grant and `Begin()` triggers a clean retry.
+        const uint64_t post_mdl_ddl_epoch =
+            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
+
+        // Every autocommit DDL runs through an implicit `READ_COMMITTED` /
+        // `READ_WRITE` transaction adopting `owner_id`, unifying standalone and
+        // explicit-transaction DDL on the same `cf_meta` + `TxnDdlJournal` path.
+        owned_txn = txn_mgr->Begin(
+            IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
+            /*deferrable=*/false, session->conn_id_, owner_id);
+        if (!owned_txn) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "TxnStatementScope failed to begin implicit DDL transaction");
+        }
+        owner_guard.Disarm();
+
+        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+          break;
+        }
+
+        txn_mgr->Abort(owned_txn.get());
+        owned_txn.reset();
       }
 
-      // Every autocommit DDL runs through an implicit `READ_COMMITTED` /
-      // `READ_WRITE` transaction adopting `owner_id`, unifying standalone and
-      // explicit-transaction DDL on the same `cf_meta` + `TxnDdlJournal` path.
-      std::unique_ptr<Transaction> owned_txn = txn_mgr->Begin(
-          IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
-          /*deferrable=*/false, session->conn_id_, owner_id);
       if (!owned_txn) {
         return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "TxnStatementScope failed to begin implicit DDL transaction");
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent DDL");
       }
-      owner_guard.Disarm();
+
       session->last_txn_id_ = owned_txn->txn_id();
       Transaction* raw_txn = owned_txn.get();
       if (session->activity_) {
@@ -216,7 +242,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     // `EnsureSafeSnapshot()` FIRST before acquiring MDL so sleeping on
     // `SsiManager::State::cv` holds zero MDL locks and cannot deadlock against
     // concurrent RW DDL. For all other modes, acquire MDL strictly BEFORE
-    // `Begin(..., owner_id)` so `read_ts_` observes all committed DDL.
+    // `Begin(..., owner_id)` inside a bounded `pre_mdl_ddl_epoch` recheck loop
+    // so `read_ts_` and MDL targets stay consistent across concurrent DDL.
+    std::unique_ptr<Transaction> owned_txn;
     if (lock_free_admin || defer_mdl) {
       if (session->activity_) {
         if (Status st = session->activity_->CheckCancelled(); !st.ok()) {
@@ -226,28 +254,66 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
           return st;
         }
       }
+
+      const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+      ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
+      owned_txn = txn_mgr->Begin(def_chars.isolation_level,
+                                 def_chars.access_mode, def_chars.deferrable,
+                                 session->conn_id_, owner_id);
+      if (!owned_txn) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "TxnStatementScope failed to begin autocommit transaction");
+      }
+      owner_guard.Disarm();
     } else {
-      const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
-          /*viewer_txn=*/nullptr, /*use_latest_committed=*/true);
-      if (Status mdl_st =
-              acquire_stmt_mdl(owner_id, /*viewer_txn=*/nullptr, mdl_ctx);
-          !mdl_st.ok()) {
-        if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-          session->AbortForTermination();
+      constexpr int kMaxDdlRecheckRetries = 8;
+      for (int attempt = 0; attempt <= kMaxDdlRecheckRetries; ++attempt) {
+        const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+        ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
+
+        const MdlExecContext mdl_ctx = session->BuildMdlExecContext(
+            /*viewer_txn=*/nullptr, /*use_latest_committed=*/true);
+        if (Status mdl_st =
+                acquire_stmt_mdl(owner_id, /*viewer_txn=*/nullptr, mdl_ctx);
+            !mdl_st.ok()) {
+          if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
+            session->AbortForTermination();
+          }
+          return mdl_st;
         }
-        return mdl_st;
+
+        const uint64_t post_mdl_ddl_epoch =
+            (catalog != nullptr) ? catalog->ddl_epoch() : 0;
+
+        owned_txn = txn_mgr->Begin(def_chars.isolation_level,
+                                   def_chars.access_mode, def_chars.deferrable,
+                                   session->conn_id_, owner_id);
+        if (!owned_txn) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "TxnStatementScope failed to begin autocommit transaction");
+        }
+        owner_guard.Disarm();
+
+        if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
+          break;
+        }
+
+        txn_mgr->Abort(owned_txn.get());
+        owned_txn.reset();
+        if (opts.plan_cache != nullptr) {
+          opts.plan_cache->cached_stmt_mdl.reset();
+        }
+      }
+
+      if (!owned_txn) {
+        return Status::Error(
+            SqlState::SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent DDL");
       }
     }
 
-    std::unique_ptr<Transaction> owned_txn = txn_mgr->Begin(
-        def_chars.isolation_level, def_chars.access_mode, def_chars.deferrable,
-        session->conn_id_, owner_id);
-    if (!owned_txn) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "TxnStatementScope failed to begin autocommit transaction");
-    }
-    owner_guard.Disarm();
     session->last_txn_id_ = owned_txn->txn_id();
     Transaction* raw_txn = owned_txn.get();
     if (session->activity_) {
@@ -324,8 +390,6 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     bool acquired = false;
 
     for (int attempt = 0; attempt <= kMaxDdlRecheckRetries; ++attempt) {
-      const uint64_t pre_mdl_ddl_epoch =
-          (catalog != nullptr) ? catalog->ddl_epoch() : 0;
       const size_t stmt_mdl_undo_mark =
           (lm != nullptr) ? lm->CaptureUndoMark(active_txn->txn_id()) : 0;
 
@@ -342,17 +406,20 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
         return session->FailInTxn(std::move(mdl_st));
       }
 
+      const uint64_t post_mdl_ddl_epoch =
+          (catalog != nullptr) ? catalog->ddl_epoch() : 0;
+
       active_txn->MarkQueryExecuted();
       txn_mgr->BeginStatement(active_txn);
 
-      if (catalog == nullptr || catalog->ddl_epoch() == pre_mdl_ddl_epoch) {
+      if (catalog == nullptr || catalog->ddl_epoch() == post_mdl_ddl_epoch) {
         acquired = true;
         break;
       }
 
-      // Concurrent DDL committed while waiting for MDL (e.g., `RENAME TABLE`
-      // or a newly created shadowing table in `search_path`): roll back only
-      // this statement's MDL locks and retry against the fresh catalog.
+      // Concurrent DDL committed between MDL grant and `BeginStatement()`
+      // (e.g., a newly created shadowing table in `search_path`): roll back
+      // only this statement's MDL locks and retry against the fresh catalog.
       if (lm != nullptr) {
         lm->RollbackToUndoMark(active_txn->txn_id(), stmt_mdl_undo_mark);
       }

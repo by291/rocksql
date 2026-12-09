@@ -1089,7 +1089,11 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       (txn == nullptr ||
        (!txn->HasMetaWrites() && !catalog->IsHistoricalSnapshot(txn)));
 
-  if (!cache_eligible) {
+  // Compiles directly against `cat_view` without reading or mutating
+  // `plan_cache` (used for uncacheable statements, RYOW overlays, and
+  // historical `REPEATABLE READ` / `SERIALIZABLE` snapshots, including when a
+  // concurrent DDL commits mid-preparation).
+  auto compile_without_cache = [&]() -> Result<PreparedExecutionPlan> {
     auto bound_res =
         (param_type_hints != nullptr)
             ? Binder::BindWithParams(stmt, cat_view, *param_type_hints, nullptr)
@@ -1153,6 +1157,14 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     return make_physical(
         std::shared_ptr<const PhysicalPlanNode>(std::move(physical_res).value()),
         bound->kind);
+  };
+
+  auto can_persist_to_cache = [&]() noexcept -> bool {
+    return txn == nullptr || !catalog->IsHistoricalSnapshot(txn);
+  };
+
+  if (!cache_eligible) {
+    return compile_without_cache();
   }
 
   // ---------------------------------------------------------------------------
@@ -1228,6 +1240,12 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
 
     if (!fingerprint_valid) {
+      // If a concurrent DDL committed right after entry and turned `txn` into
+      // a historical snapshot, avoid clobbering or poisoning `plan_cache` and
+      // compile directly against `txn`'s historical catalog snapshot.
+      if (!can_persist_to_cache()) {
+        return compile_without_cache();
+      }
       plan_cache->generic_plan.reset();
       plan_cache->warmup_tracked = false;
       plan_cache->tracked_deps = PlanDependencySet{};
@@ -1608,10 +1626,12 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
     BuiltGenericPlan local_generic = std::move(generic_res).value();
 
-    // Persist into the session cache strictly when this snapshot saw every
-    // committed index & constraint on referenced tables, preventing an older
-    // `REPEATABLE READ` snapshot from poisoning future transactions.
-    if (!local_generic.any_index_hidden_by_snapshot &&
+    // Persist into the session cache strictly when this snapshot is still
+    // non-historical and saw every committed index & constraint on referenced
+    // tables, preventing an older `REPEATABLE READ` snapshot (or one racing
+    // concurrent DDL) from poisoning future transactions.
+    if (can_persist_to_cache() &&
+        !local_generic.any_index_hidden_by_snapshot &&
         !plan_cache->generic_plan.has_value()) {
       plan_cache->generic_plan = local_generic.entry;
     }
@@ -1678,7 +1698,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       std::shared_ptr<const PhysicalPlanNode> phys_ptr =
           built.entry.physical_plan;
       const BoundStmtKind kind = built.entry.bound_kind;
-      if (!built.any_index_hidden_by_snapshot) {
+      if (can_persist_to_cache() && !built.any_index_hidden_by_snapshot) {
         plan_cache->generic_plan = std::move(built.entry);
       }
       ++plan_cache->total_generic_executions;
@@ -1714,7 +1734,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
           AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
       local_profile =
           AnalyzePspSensitivity(*first_bound, cat_view, txn->read_ts());
-      if (!any_hidden) {
+      if (can_persist_to_cache() && !any_hidden) {
         plan_cache->psp_profile_computed = true;
         plan_cache->psp_profile = local_profile;
         plan_cache->warmup_tracked = true;
@@ -1767,7 +1787,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
         return variant_res.status();
       }
       BuiltGenericPlan built = std::move(variant_res).value();
-      if (!built.any_index_hidden_by_snapshot) {
+      if (can_persist_to_cache() && !built.any_index_hidden_by_snapshot) {
         variants.erase(
             std::remove_if(
                 variants.begin(), variants.end(),
@@ -1803,7 +1823,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     // READ` snapshot hiding a newly created unique index cannot advance
     // `custom_plan_count` and suppress zero-warmup `PointPlan` adoption for
     // subsequent transactions).
-    if (!custom.any_metadata_hidden_by_snapshot) {
+    if (can_persist_to_cache() && !custom.any_metadata_hidden_by_snapshot) {
       plan_cache->warmup_tracked = true;
       plan_cache->tracked_deps = std::move(custom.deps);
       plan_cache->tracked_search_path = cur_search_path;
@@ -1847,7 +1867,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
     BuiltGenericPlan built = std::move(generic_res).value();
 
-    if (!built.any_index_hidden_by_snapshot &&
+    if (can_persist_to_cache() && !built.any_index_hidden_by_snapshot &&
         !plan_cache->generic_plan.has_value()) {
       plan_cache->generic_plan = std::move(built.entry);
       candidate = &(*plan_cache->generic_plan);
@@ -1886,7 +1906,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   }
   BuiltCustomPlan custom = std::move(custom_res).value();
 
-  if (!custom.any_metadata_hidden_by_snapshot) {
+  if (can_persist_to_cache() && !custom.any_metadata_hidden_by_snapshot) {
     ++plan_cache->custom_plan_count;
     plan_cache->total_custom_cost += custom.estimated_cost;
   }

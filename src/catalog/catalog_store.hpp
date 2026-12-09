@@ -215,6 +215,8 @@ struct CatalogSnapshot {
   // maps and all derived lookup indexes in O(object's indexes + FKs),
   // validating cross-namespace uniqueness with exact parity against
   // `RebuildDerivedIndexes()`.
+  // Precondition: call on a fresh mutable copy; on non-OK status `*this` may
+  // be partially mutated and MUST be discarded by the caller.
   [[nodiscard]] Status ApplyObjectDelta(const ObjectDelta& delta);
 
   // Two-phase incremental batch delta applied by `BuildRyowSnapshot()` and
@@ -226,6 +228,8 @@ struct CatalogSnapshot {
   // Two-phase execution handles multi-object swaps/drop-recreates within a
   // single transaction (e.g., `ALTER TABLE a RENAME TO tmp; ALTER TABLE b
   // RENAME TO a; ALTER TABLE tmp RENAME TO b;`) in O(delta size).
+  // Precondition: call on a fresh mutable copy; on non-OK status `*this` may
+  // be partially mutated and MUST be discarded by the caller.
   [[nodiscard]] Status ApplyIncrementalMetaDelta(
       std::span<const ObjectDelta> deltas);
 
