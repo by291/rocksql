@@ -24,7 +24,7 @@
 //       (`std::shared_mutex`, 64 cache-line-aligned shards)
 //       -> `AtomicRowIdSlot::refill_mu` (ascending `table_id`)
 //       -> `AtomicSeqSlot::refill_mu` (ascending `seq_id`):
-//       * Hot `NextValFast` / `TryAllocateRowIdFast` acquire ONLY a
+//       * Hot `NextValFastById` / `AllocateRowIdFastById` acquire ONLY a
 //         `shared_lock` on 1 of 64 shards to fetch the `shared_ptr` slot, then
 //         allocate via a single lock-free 64-bit packed CAS on `lease_state`
 //         (`[version:32 | remaining:31 | active:1]`) — ZERO mutexes and ZERO
@@ -126,7 +126,8 @@ class SequenceManager {
   [[nodiscard]] Status LoadFromDisk(
       const LoadedIdFloors& floors,
       const ankerl::unordered_dense::map<uint32_t, SequenceCatalogEntry>&
-          committed_sequences);
+          committed_sequences,
+      const ankerl::unordered_dense::set<uint32_t>& committed_table_ids);
 
   // --- Chunked Monotonic Object-ID Allocators (`cf_sys`, chunk 64) ---------
 
@@ -165,17 +166,17 @@ class SequenceManager {
                               bool exists_committed, int64_t val,
                               bool is_called, Transaction* viewer_txn);
 
-  // Fast path for committed tables whose `AtomicRowIdSlot` already exists in
-  // `rowid_shards_` (bypasses `CatalogStore::snapshot_mu_`). Returns `true`
-  // with `*out` populated when the slot was found (including `42P01` if
-  // dropped), or `false` if no slot has been created yet so the caller can
-  // verify table existence once via `CatalogStore`.
-  [[nodiscard]] bool TryAllocateRowIdFast(uint32_t table_id,
-                                          Result<int64_t>* out);
+  // Fast path for committed tables whose `AtomicRowIdSlot` is eagerly
+  // registered in `rowid_shards_` on load / `CREATE TABLE` commit and erased on
+  // `DROP TABLE` commit (bypasses `CatalogStore::snapshot_mu_` with zero lazy
+  // slot resurrection). Returns `SqlState::UNDEFINED_TABLE` (`42P01`) if the
+  // table does not exist or has been dropped.
+  [[nodiscard]] Result<int64_t> AllocateRowIdFastById(uint32_t table_id);
 
   // Allocates the next monotonic `_rowid` for `table_id` (staging in
-  // `viewer_txn->ddl_journal()` for uncommitted tables, or advancing committed
-  // `AtomicRowIdSlot` with chunk-1024 `cf_sys["seq:rowid:<tid>"]` rollover).
+  // `viewer_txn->ddl_journal()` for uncommitted tables, or advancing the
+  // eagerly registered committed `AtomicRowIdSlot` with chunk-1024
+  // `cf_sys["seq:rowid:<tid>"]` rollover).
   [[nodiscard]] Result<int64_t> AllocateRowId(uint32_t table_id,
                                               bool exists_committed,
                                               Transaction* viewer_txn);
@@ -228,11 +229,12 @@ class SequenceManager {
     mutable std::mutex refill_mu;
 
     bool dropped = false;
+    bool exhausted = false;
     int64_t next_id = 1;
     int64_t persisted_hwm = 0;
 
-    AtomicRowIdSlot(int64_t next, int64_t hwm) noexcept
-        : next_id(next), persisted_hwm(hwm) {}
+    AtomicRowIdSlot(int64_t next, int64_t hwm, bool is_exhausted = false) noexcept
+        : exhausted(is_exhausted), next_id(next), persisted_hwm(hwm) {}
   };
 
   struct SeqRuntimeState {
@@ -329,6 +331,7 @@ class SequenceManager {
         const std::vector<SeqCommitOp>& seq_ops,
         const std::vector<uint32_t>& dropped_committed_table_ids,
         const std::vector<std::pair<uint32_t, int64_t>>& surviving_rowid_hwms,
+        const std::vector<uint32_t>& new_committed_table_ids,
         StorageWriteBatch* batch);
 
     // Applies committed sequence and `_rowid` slot mutations in memory while

@@ -971,7 +971,14 @@ Status CatalogStore::LoadFromDisk() {
   }
 
   // 3. Load non-transactional `cf_sys` subsystems against the loaded catalog.
-  if (Status st = seq_mgr_->LoadFromDisk(floors, snap->sequences_by_id);
+  ankerl::unordered_dense::set<uint32_t> committed_table_ids;
+  committed_table_ids.reserve(snap->tables_by_id.size());
+  for (const auto& [tid, tbl] : snap->tables_by_id) {
+    (void)tbl;
+    committed_table_ids.insert(tid);
+  }
+  if (Status st = seq_mgr_->LoadFromDisk(floors, snap->sequences_by_id,
+                                         committed_table_ids);
       !st.ok()) {
     return st;
   }
@@ -3909,11 +3916,21 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
 
   // Filter `staged_rowid_next` to keyless tables that actually survived in
-  // `next_snap` (so rolled-back `CREATE TABLE` leaves zero `cf_sys` residue).
+  // `next_snap` (so rolled-back `CREATE TABLE` leaves zero `cf_sys` residue),
+  // and collect newly created committed table IDs so `SequenceManager` eagerly
+  // registers their in-memory `AtomicRowIdSlot(1, 0)` slots before publishing
+  // `committed_snapshot_`.
   std::vector<std::pair<uint32_t, int64_t>> surviving_rowid_hwms;
   for (const auto& [tid, next_rowid] : ddl_journal.staged_rowid_next()) {
     if (next_rowid > 1 && next_snap->tables_by_id.contains(tid)) {
       surviving_rowid_hwms.emplace_back(tid, next_rowid);
+    }
+  }
+  std::vector<uint32_t> new_committed_table_ids;
+  for (uint32_t tid : upserted_table_ids) {
+    if (!committed->tables_by_id.contains(tid) &&
+        next_snap->tables_by_id.contains(tid)) {
+      new_committed_table_ids.push_back(tid);
     }
   }
 
@@ -3966,7 +3983,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       seq_mgr_->AcquireCommitLocks(seq_ops, dropped_committed_table_ids);
 
   if (Status st = seq_guard.ValidateAndStageSysWrites(
-          seq_ops, dropped_committed_table_ids, surviving_rowid_hwms, batch);
+          seq_ops, dropped_committed_table_ids, surviving_rowid_hwms,
+          new_committed_table_ids, batch);
       !st.ok()) {
     return st;
   }

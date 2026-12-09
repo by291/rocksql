@@ -594,5 +594,129 @@ TEST(CatalogSequenceTest,
   }
 }
 
+TEST(CatalogSequenceTest,
+     ConcurrentAllocateRowIdVsDropTableNeverResurrectsSlotOrSysKey) {
+  TempCatalogEnv env("rowid_drop_race");
+
+  // Repeat across 12 tables (some never allocated before DROP, some actively
+  // hammered mid-DROP) to stress the exact window between
+  // `seq_guard.ApplyCommitted()` erasing `rowid_shards_` and
+  // `committed_snapshot_ = next_snap` publication.
+  for (int iter = 0; iter < 12; ++iter) {
+    const std::string tname = "t_race_" + std::to_string(iter);
+    CreateTableRequest req;
+    req.table_name = tname;
+    req.columns = {{0, "v", LogicalType{TypeId::INT4}, true}};
+    auto tbl_res = test_helpers::TestCreateTable(
+        env.catalog.get(), env.txn_mgr.get(), req);
+    ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+    const uint32_t tid = tbl_res.value()->table_id;
+
+    // On odd iterations, do NOT prime AllocateRowId before racing DROP TABLE so
+    // the eager slot registration path is exercised directly under contention.
+    if ((iter % 2) == 0) {
+      ASSERT_TRUE(env.catalog->AllocateRowId(tid).ok());
+    }
+
+    std::atomic<bool> start{false};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> drop_committed{false};
+    std::vector<std::vector<int64_t>> seen(4);
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t]() {
+        while (!start.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        while (!stop.load(std::memory_order_acquire)) {
+          const bool after_drop =
+              drop_committed.load(std::memory_order_acquire);
+          auto rr = env.catalog->AllocateRowId(tid);
+          if (after_drop) {
+            EXPECT_FALSE(rr.ok());
+            EXPECT_EQ(rr.status().sql_state(), SqlState::UNDEFINED_TABLE);
+          } else if (rr.ok()) {
+            seen[t].push_back(rr.value());
+          } else {
+            EXPECT_EQ(rr.status().sql_state(), SqlState::UNDEFINED_TABLE);
+          }
+        }
+      });
+    }
+
+    start.store(true, std::memory_order_release);
+    ASSERT_TRUE(test_helpers::TestDropTable(
+                    env.catalog.get(), env.txn_mgr.get(), "public", tname,
+                    false)
+                    .ok());
+    drop_committed.store(true, std::memory_order_release);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    stop.store(true, std::memory_order_release);
+    for (std::thread& th : workers) {
+      th.join();
+    }
+
+    // Post-DROP: `AllocateRowId` MUST return `UNDEFINED_TABLE` (zero slot
+    // resurrection) and `cf_sys["seq:rowid:<tid>"]` MUST NOT exist!
+    auto post_drop = env.catalog->AllocateRowId(tid);
+    EXPECT_FALSE(post_drop.ok());
+    EXPECT_EQ(post_drop.status().sql_state(), SqlState::UNDEFINED_TABLE);
+
+    auto sys_key = env.engine->GetSys(SequenceManager::RowIdKey(tid));
+    ASSERT_TRUE(sys_key.ok());
+    EXPECT_FALSE(sys_key.value().has_value())
+        << "Orphaned cf_sys rowid key resurrected for dropped table " << tid;
+
+    // All pre-drop IDs returned across threads must be strictly unique.
+    std::vector<int64_t> all_ids;
+    for (int t = 0; t < 4; ++t) {
+      all_ids.insert(all_ids.end(), seen[t].begin(), seen[t].end());
+    }
+    std::sort(all_ids.begin(), all_ids.end());
+    EXPECT_EQ(std::adjacent_find(all_ids.begin(), all_ids.end()),
+              all_ids.end());
+  }
+
+  // Also verify overflow-safe `INT64_MAX` boundary on `_rowid` recovery &
+  // allocation (zero signed int64 overflow UB).
+  {
+    CreateTableRequest max_req;
+    max_req.table_name = "t_rowid_max";
+    max_req.columns = {{0, "v", LogicalType{TypeId::INT4}, true}};
+    const uint32_t max_tid = test_helpers::TestCreateTable(
+                                 env.catalog.get(), env.txn_mgr.get(), max_req)
+                                 .value()
+                                 ->table_id;
+
+    // Seed persisted HWM at `INT64_MAX - 1`, reload, allocate `INT64_MAX`, then
+    // verify the next call returns `2200H` cleanly without overflow!
+    const int64_t near_max = std::numeric_limits<int64_t>::max() - 1;
+    ASSERT_TRUE(env.engine
+                    ->PutSys(SequenceManager::RowIdKey(max_tid),
+                             std::to_string(near_max), /*sync_wal=*/false)
+                    .ok());
+    env.Reopen();
+
+    auto last_ok = env.catalog->AllocateRowId(max_tid);
+    ASSERT_TRUE(last_ok.ok()) << last_ok.status().message();
+    EXPECT_EQ(last_ok.value(), std::numeric_limits<int64_t>::max());
+
+    auto over = env.catalog->AllocateRowId(max_tid);
+    EXPECT_FALSE(over.ok());
+    EXPECT_EQ(over.status().sql_state(),
+              SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED);
+
+    // Reopen again with `hwm == INT64_MAX` on disk: must load as exhausted and
+    // return `2200H` cleanly without `hwm + 1` signed overflow!
+    env.Reopen();
+    auto after_reload = env.catalog->AllocateRowId(max_tid);
+    EXPECT_FALSE(after_reload.ok());
+    EXPECT_EQ(after_reload.status().sql_state(),
+              SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

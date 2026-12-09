@@ -1332,23 +1332,13 @@ Status Catalog::SetVal(uint32_t seq_id, int64_t val, bool is_called,
 }
 
 Result<int64_t> Catalog::AllocateRowId(uint32_t table_id, Transaction* txn) {
-  // Hot OLTP fast path: bypass `CatalogStore::snapshot_mu_` whenever the
-  // transaction carries no uncommitted DDL overlay and the table's
-  // `AtomicRowIdSlot` is already installed in `SequenceManager`.
+  // Hot OLTP fast path: bypass `CatalogStore::snapshot_mu_` completely and
+  // allocate directly from the eagerly registered `AtomicRowIdSlot` in
+  // `SequenceManager` (symmetric with `NextValFastById`, preventing any
+  // post-`DROP TABLE` slot resurrection).
   if (txn == nullptr ||
       (!txn->HasMetaWrites() && txn->ddl_journal().Empty())) {
-    Result<int64_t> fast_res = 0;
-    if (seq_mgr_->TryAllocateRowIdFast(table_id, &fast_res)) {
-      return fast_res;
-    }
-
-    auto committed = store_->CommittedSnapshot();
-    if (!committed->tables_by_id.contains(table_id)) {
-      return Status::Error(
-          SqlState::UNDEFINED_TABLE,
-          "table with id " + std::to_string(table_id) + " does not exist");
-    }
-    return seq_mgr_->AllocateRowId(table_id, /*exists_committed=*/true, txn);
+    return seq_mgr_->AllocateRowIdFastById(table_id);
   }
 
   auto [visible, committed] = store_->VisibleAndCommittedSnapshots(txn);

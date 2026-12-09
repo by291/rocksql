@@ -341,7 +341,8 @@ Status SequenceManager::ApplyAlterSequenceOptions(
 Status SequenceManager::LoadFromDisk(
     const LoadedIdFloors& floors,
     const ankerl::unordered_dense::map<uint32_t, SequenceCatalogEntry>&
-        committed_sequences) {
+        committed_sequences,
+    const ankerl::unordered_dense::set<uint32_t>& committed_table_ids) {
   if (engine_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "SequenceManager::LoadFromDisk called with null "
@@ -432,11 +433,29 @@ Status SequenceManager::LoadFromDisk(
             "SequenceManager: corrupt _rowid counter '" + std::string(key) +
                 "'");
       }
+      if (!committed_table_ids.contains(tid)) {
+        // Orphaned _rowid counter for a dropped table: ignore safely.
+        continue;
+      }
+      const bool exhausted = (hwm == std::numeric_limits<int64_t>::max());
+      const int64_t next_id = exhausted ? hwm : (hwm + 1);
       loaded_rowids[SlotShardIndex(tid)].emplace(
-          tid, std::make_shared<AtomicRowIdSlot>(hwm + 1, hwm));
+          tid, std::make_shared<AtomicRowIdSlot>(next_id, hwm, exhausted));
     }
     if (Status st = iter->status(); !st.ok()) {
       return st;
+    }
+  }
+
+  // Eagerly seed default `_rowid` slots for every committed table lacking a
+  // persisted `seq:rowid:<tid>` so `AllocateRowIdFastById` never performs lazy
+  // slot creation (preventing `DROP TABLE` slot resurrection races) while
+  // supporting both keyless tables and PK tables that later drop their PK via
+  // `ALTER TABLE`. Zero `cf_sys` writes occur until `_rowid` is allocated.
+  for (uint32_t tid : committed_table_ids) {
+    auto& bucket = loaded_rowids[SlotShardIndex(tid)];
+    if (!bucket.contains(tid)) {
+      bucket.emplace(tid, std::make_shared<AtomicRowIdSlot>(1, 0));
     }
   }
 
@@ -612,7 +631,9 @@ bool SequenceManager::TryClaimRowIdLeaseFast(AtomicRowIdSlot* slot,
                                                 std::memory_order_acq_rel,
                                                 std::memory_order_acquire)) {
       const uint32_t offset = total - rem;
-      *out = base + static_cast<int64_t>(offset);
+      const __int128 val =
+          static_cast<__int128>(base) + static_cast<__int128>(offset);
+      *out = static_cast<int64_t>(val);
       return true;
     }
   }
@@ -664,7 +685,15 @@ void SequenceManager::InvalidateAndSyncRowIdSlotLocked(
         const uint32_t rem = LeaseRemaining(s);
         const uint32_t consumed = (total >= rem) ? (total - rem) : 0u;
         const int64_t base = slot->lease_base.load(std::memory_order_relaxed);
-        slot->next_id = base + static_cast<int64_t>(consumed);
+        const __int128 next_128 =
+            static_cast<__int128>(base) + static_cast<__int128>(consumed);
+        if (next_128 >
+            static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+          slot->next_id = std::numeric_limits<int64_t>::max();
+          slot->exhausted = true;
+        } else {
+          slot->next_id = static_cast<int64_t>(next_128);
+        }
       }
       break;
     }
@@ -772,11 +801,11 @@ Result<int64_t> SequenceManager::AllocateFromCommittedRowIdSlot(
 
   InvalidateAndSyncRowIdSlotLocked(slot.get());
 
-  const int64_t base_val = slot->next_id;
-  if (base_val == std::numeric_limits<int64_t>::max()) {
+  if (slot->exhausted) {
     return Status::Error(SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
                          "internal _rowid generator reached INT64_MAX");
   }
+  const int64_t base_val = slot->next_id;
 
   uint32_t lease_count = 1u;
   if (slot->persisted_hwm >= base_val) {
@@ -793,8 +822,10 @@ Result<int64_t> SequenceManager::AllocateFromCommittedRowIdSlot(
         static_cast<__int128>(base_val) + 1;
     lease_count = static_cast<uint32_t>(
         std::min<__int128>(room, static_cast<__int128>(kRowIdLeaseBatch)));
-    const int64_t new_hwm =
-        base_val + static_cast<int64_t>(lease_count) - 1;
+    const __int128 new_hwm_128 =
+        static_cast<__int128>(base_val) +
+        static_cast<__int128>(lease_count - 1u);
+    const int64_t new_hwm = static_cast<int64_t>(new_hwm_128);
     if (Status st = engine_->PutSys(RowIdKey(table_id), std::to_string(new_hwm),
                                     sync_wal_);
         !st.ok()) {
@@ -805,7 +836,12 @@ Result<int64_t> SequenceManager::AllocateFromCommittedRowIdSlot(
 
   // Reserve index `0` (`base_val`) for the caller and publish the remaining
   // `lease_count - 1` values for subsequent lock-free fast-path callers.
-  slot->next_id = base_val + 1;
+  if (base_val == std::numeric_limits<int64_t>::max()) {
+    slot->next_id = std::numeric_limits<int64_t>::max();
+    slot->exhausted = true;
+  } else {
+    slot->next_id = base_val + 1;
+  }
   if (lease_count > 1u) {
     const uint32_t cur_ver =
         LeaseVersion(slot->lease_state.load(std::memory_order_relaxed));
@@ -1094,28 +1130,30 @@ Status SequenceManager::SetVal(uint32_t seq_id,
   return Status::Ok();
 }
 
-bool SequenceManager::TryAllocateRowIdFast(uint32_t table_id,
-                                           Result<int64_t>* out) {
+Result<int64_t> SequenceManager::AllocateRowIdFastById(uint32_t table_id) {
   if (engine_ == nullptr) {
-    *out = Status::Error(SqlState::INTERNAL_ERROR,
-                         "SequenceManager::TryAllocateRowIdFast called with "
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "SequenceManager::AllocateRowIdFastById called with "
                          "null RocksEngine");
-    return true;
   }
 
+  // Look up the eagerly registered `AtomicRowIdSlot` without lazy creation so
+  // a concurrent `DROP TABLE` that already erased `table_id` can never be
+  // resurrected (symmetric with `NextValFastById`).
   std::shared_ptr<AtomicRowIdSlot> slot;
   {
     const RowIdShard& shard = rowid_shards_[SlotShardIndex(table_id)];
     std::shared_lock<std::shared_mutex> lock(shard.mu);
     const auto it = shard.slots.find(table_id);
     if (it == shard.slots.end() || it->second == nullptr) {
-      return false;
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "table with id " + std::to_string(table_id) + " does not exist");
     }
     slot = it->second;
   }
 
-  *out = AllocateFromCommittedRowIdSlot(table_id, slot);
-  return true;
+  return AllocateFromCommittedRowIdSlot(table_id, slot);
 }
 
 Result<int64_t> SequenceManager::AllocateRowId(uint32_t table_id,
@@ -1134,25 +1172,7 @@ Result<int64_t> SequenceManager::AllocateRowId(uint32_t table_id,
     return viewer_txn->ddl_journal().AllocateStagedRowId(table_id);
   }
 
-  RowIdShard& shard = rowid_shards_[SlotShardIndex(table_id)];
-  std::shared_ptr<AtomicRowIdSlot> slot;
-  {
-    std::shared_lock<std::shared_mutex> rlock(shard.mu);
-    if (const auto it = shard.slots.find(table_id);
-        it != shard.slots.end() && it->second != nullptr) {
-      slot = it->second;
-    }
-  }
-  if (!slot) {
-    std::unique_lock<std::shared_mutex> wlock(shard.mu);
-    auto& entry_slot = shard.slots[table_id];
-    if (!entry_slot) {
-      entry_slot = std::make_shared<AtomicRowIdSlot>(1, 0);
-    }
-    slot = entry_slot;
-  }
-
-  return AllocateFromCommittedRowIdSlot(table_id, slot);
+  return AllocateRowIdFastById(table_id);
 }
 
 // =============================================================================
@@ -1247,6 +1267,7 @@ Status SequenceManager::CommitLockGuard::ValidateAndStageSysWrites(
     const std::vector<SeqCommitOp>& seq_ops,
     const std::vector<uint32_t>& dropped_committed_table_ids,
     const std::vector<std::pair<uint32_t, int64_t>>& surviving_rowid_hwms,
+    const std::vector<uint32_t>& new_committed_table_ids,
     StorageWriteBatch* batch) {
   if (batch == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1351,7 +1372,12 @@ Status SequenceManager::CommitLockGuard::ValidateAndStageSysWrites(
   }
 
   // 3. Stage batch-aligned `_rowid` HWMs for surviving uncommitted keyless
-  //    tables that allocated at least one `_rowid` inside the transaction.
+  //    tables that allocated at least one `_rowid` inside the transaction, and
+  //    eagerly register default in-memory `AtomicRowIdSlot(1, 0)` slots for
+  //    every other newly created committed table (zero `cf_sys` write until
+  //    first `_rowid` allocation).
+  ankerl::unordered_dense::set<uint32_t> seeded_tids;
+  seeded_tids.reserve(surviving_rowid_hwms.size());
   for (const auto& [tid, next_rowid] : surviving_rowid_hwms) {
     if (next_rowid <= 1) {
       continue;
@@ -1359,6 +1385,14 @@ Status SequenceManager::CommitLockGuard::ValidateAndStageSysWrites(
     const int64_t hwm = RoundUpRowIdHwm(next_rowid);
     batch->PutSys(RowIdKey(tid), std::to_string(hwm));
     prepared_new_rowids_.push_back(PreparedNewRowId{tid, next_rowid, hwm});
+    seeded_tids.insert(tid);
+  }
+  for (uint32_t tid : new_committed_table_ids) {
+    if (!seeded_tids.contains(tid)) {
+      prepared_new_rowids_.push_back(PreparedNewRowId{tid, /*next_id=*/1,
+                                                      /*persisted_hwm=*/0});
+      seeded_tids.insert(tid);
+    }
   }
 
   return Status::Ok();
