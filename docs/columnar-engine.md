@@ -158,7 +158,7 @@ Every persistent file (`.pax`, `.del`, `manifest.pb`) uses a strict POSIX atomic
   - `FLOAT8` keys deduplicate on raw `std::bit_cast<uint64_t>(double)` so `-0.0` vs. `+0.0` and distinct NaN payloads survive bit-exact.
   - 16-byte types (`NUMERIC`, `INTERVAL`, `UUID`) deduplicate via `Raw16Key` hashed with `HashRawBytes64`.
   - Variable-length types deduplicate on zero-copy `std::string_view` keys.
-- **Tight `0..64`-Bit Packing & Hoisted Decode**: `BitPackU64` / `BitUnpackU64` pack codes, FOR offsets, and deltas tightly using word-level extraction (`bit_width = 0` emits 0 bytes for constant sequences). `DecodePaxMiniBlock` hoists fixed-width type dispatch outside inner row loops and reuses a caller-owned `PaxDecodeScratch` across `PaxSegmentReader` and `ColumnarScanSession` to eliminate per-Mini-Block scratch reallocations.
+- **Tight `0..64`-Bit Packing, Reusable `ZSTD_DCtx`, & Zero-Churn Varlen Decode**: `BitPackU64` / `BitUnpackU64` pack codes, FOR offsets, and deltas tightly using word-level extraction (`bit_width = 0` emits 0 bytes for constant sequences). `DecodePaxMiniBlock` hoists fixed-width type dispatch outside inner row loops and reuses a caller-owned `PaxDecodeScratch` across `PaxSegmentReader` and `ColumnarScanSession` — including a lazily-initialized `ZSTD_DCtx` (private to `pax_codec.cpp`, reset via `ZSTD_DCtx_reset` on error) to avoid per-Mini-Block decompression context churn. For variable-length columns (`TEXT`, `BYTEA`, `JSONB`), `DICTIONARY` decoding interns each dictionary string into the target `StringHeap` at most once (lazily when `out_n < dict_size`), `PLAIN` identity decoding bulk-copies `flat_bytes` into a contiguous `StringHeap::AllocateBytes` slab, and `StringHeap` grows blocks geometrically up to `64 KiB` while retaining up to `256 KiB` across `Reset()` to eliminate per-batch heap churn.
 - **Conditional Outer Block Compression (`< 95%` Gate)**: `ApplyOuterCompression` attempts the replica's configured `ZSTD` (default level `3`) or `LZ4` codec on the encoded Mini-Block bytes. Outer compression is kept **strictly when `comp_size * 100 < raw.size() * 95`**; otherwise the Mini-Block is stored verbatim with `ColumnarCompression::NONE` to avoid wasted decompression CPU on incompressible data.
 
 ### All 15 PostgreSQL Types + `_rowid` Support Matrix
@@ -202,8 +202,13 @@ For each non-pruned RowGroup, `AdvanceRowGroupMiniBlock` processes one 4,096-row
   Mini-Block (4,096 rows)
          │
          ▼
-  [Step 1] Decode `_commit_ts` + SegmentDeleteMap::FilterVisibleMiniBlockRows(read_ts)
-           + (only if DeltaStore/RYOW non-empty) Decode `_pk_bytes` & suppress overridden PKs
+  [Step 1] MVCC & Delete Visibility:
+           • Fast path when `footer.max_commit_ts <= read_ts`: skips `_commit_ts` decode entirely
+             (if `delete_map` is empty, marks all `0..mb_rows` visible in O(1); otherwise filters
+             deletes via `SegmentDeleteMap::FilterVisibleMiniBlockRows(..., commit_ts = nullptr)`).
+           • Historical snapshot path (`max_commit_ts > read_ts`): decodes `_commit_ts` + filters
+             via `SegmentDeleteMap::FilterVisibleMiniBlockRows(read_ts)`.
+           • (Only if DeltaStore/RYOW non-empty) Decodes `_pk_bytes` & suppresses overridden PKs
            ──► mb_sel (0 .. 4,096 visible row offsets)
          │ (if empty -> skip entire Mini-Block!)
          ▼
@@ -213,13 +218,19 @@ For each non-pruned RowGroup, `AdvanceRowGroupMiniBlock` processes one 4,096-row
          ▼
   [Step 3] Stage 1 (Filter Columns): For each Stage1ColGroup (grouped by col_idx):
            • DecodeMiniBlockColumn(..., &mb_sel, mb_sel_count) compactly into [0..mb_sel_count)
-           • EvalPushedPredicateOnVector + single-column RF on local [0..mb_sel_count)
-           • Remap surviving local indices back onto `mb_sel`
+           • EvalPushedPredicateOnVector + single-column RF (swapping `filter_vec` in/out of
+             `rf_chunk` via RAII guard so `VectorBuffer` refcount stays 1 with zero CoW churn)
+           • Remap surviving local indices back onto `mb_sel` (recording `stage1_out_maps`
+             for any projected Stage-1 column)
            • If 0 survivors: ++mini_blocks_skipped_late_mat -> SKIP ALL STAGE-2 COLUMNS (0 disk I/O!)
          │
          ▼
-  [Step 4] Stage 2 (Deferred Payload Columns):
-           • DecodeMiniBlockColumn(..., &mb_sel, mb_sel_count) ONLY for surviving row offsets
+  [Step 4] Stage 2 (Deferred Payload Columns & Stage-1 Handoff):
+           • Projected Stage-1 columns reuse their already-decoded vectors (zero-copy `std::swap`
+             when 100% pass-through; compact `GatherFlatVector` across composed Stage-1 maps when
+             narrowed) — zero duplicate disk reads or decodes
+           • Non-Stage-1 payload columns: DecodeMiniBlockColumn(..., &mb_sel, mb_sel_count) ONLY
+             for surviving row offsets
            • Apply composite Runtime Filters (if any)
            • Slice out `<= 1,024`-row DataChunks (`kStandardVectorSize`)
 ```

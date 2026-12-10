@@ -1,7 +1,7 @@
 # RockSQL OLAP Projection Pruning & Zero-Churn PAX Decode Design (Iterations A + B)
 
 **Date:** 2026-12-10
-**Status:** Draft (Pending User Approval)
+**Status:** Implemented (2026-12-10)
 **Scope:** `src/optimizer/column_pruning.cpp`, `src/runtime/vector.{hpp,cpp}`, `src/columnar/{pax_codec,pax_segment_reader,segment_delete_map,columnar_scan_session}.{hpp,cpp}`, `benchmarks/micro/bench_columnar_exec.cpp`, `tests/unit/`
 
 ---
@@ -28,7 +28,7 @@ Profiling RockSQL's OLAP Macro and Columnar Micro suites against the `opt-auto-w
 2. **Reusable `ZSTD_DCtx` in `PaxDecodeScratch`:** Reuse one lazily-allocated `ZSTD_DCtx` across Mini-Blocks without leaking `<zstd.h>` into `pax_codec.hpp`.
 3. **Growable reusable `StringHeap` & zero-redundant-copy varlen PAX decoding:**
    - Grow `StringHeap` blocks geometrically up to `64 KiB` and retain up to `256 KiB` across `Reset()` using a block cursor.
-   - Add contiguous bulk allocation (`ReserveBytes(size_t)`) on `StringHeap` / `Vector`.
+   - Add contiguous bulk allocation (`AllocateBytes(size_t)`) on `StringHeap` / `Vector`.
    - Intern `DICTIONARY` varlen entries once per dictionary entry (instead of per row); bulk-copy `PLAIN` varlen `flat_bytes` on the identity fast path; use `LoadU32Le` in varlen offset parsing.
 4. **Zero-redundant-work `ColumnarScanSession`:**
    - Skip `_commit_ts` decode and `FilterVisibleMiniBlockRows` in O(1) when `footer.max_commit_ts <= read_ts_` and `delete_map` is null/empty (and allow `commit_ts == nullptr` in `FilterVisibleMiniBlockRows` when deletes exist but `max_commit_ts <= read_ts_`).

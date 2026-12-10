@@ -167,9 +167,9 @@ A single templated selectivity engine serves both logical (`LogicalColumnStatMap
 | **2.5a** | CTE Cost Optimizer | `src/optimizer/cte_cost_optimizer.cpp` | `has_cte` | Symmetric post-lowering cost comparison of CTE materialization vs consumer inlining |
 | **2.5b** | Eager Aggregation | `src/optimizer/eager_aggregation.cpp` | `has_aggregate && has_join` | Pushes algebraic partial aggregation below `INNER`/`LEFT` joins onto high-fan-in inputs |
 | **3.1** | Large `IN` Rewrite | `src/optimizer/in_list_rewrite.cpp` | `has_in_or_neq` | Rewrites non-index-absorbable `IN`/`NOT IN` (`>= 64` constants) to `HashJoin(SEMI/ANTI, Values)` |
-| **3.2** | Pre-DP Column Pruning | `src/optimizer/column_pruning.cpp` | Always | Prunes unused columns before DPhyp so `COLUMNAR_PAX` leaves price exact projected widths |
+| **3.2** | Pre-DP Column Pruning | `src/optimizer/column_pruning.cpp` | Always | Prunes unused columns & side-effect-free intermediate projection expressions before DPhyp so `COLUMNAR_PAX` leaves price exact projected widths |
 | **3.3** | DPhyp Join Reordering | `src/optimizer/join_order.cpp` | `has_join` | Hypergraph CD-C + Pareto DPhyp join enumeration (with GOO + Linearized DP fallback) |
-| **4** | Final Column Pruning | `src/optimizer/column_pruning.cpp` | Always | Idempotent top-down dead-column elimination across the final logical plan |
+| **4** | Final Column Pruning | `src/optimizer/column_pruning.cpp` | Always | Idempotent top-down dead-column & pure intermediate-projection expression elimination across the final logical plan (via `ComputeExprProperties`, preserving volatile/fault-prone/subquery/window/aggregate expressions and `LogicalSubquery` contracts) |
 
 ### Stage 2 Fixed-Point Loop & `ValueDomain`
 
