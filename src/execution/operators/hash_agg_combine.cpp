@@ -42,11 +42,14 @@ using hash_agg_detail::FinalizeActiveGroupsToResults;
 using hash_agg_detail::HashSeedForDepth;
 using hash_agg_detail::InitGroupAggBuffer;
 using hash_agg_detail::kCancelCheckStride;
+using hash_agg_detail::kDefaultMaxPreSizeHtBytes;
+using hash_agg_detail::kMaxEstimatedPreSizeEntries;
 using hash_agg_detail::kSpillCheckStrideMask;
 using hash_agg_detail::MergeGroupStates;
 using hash_agg_detail::MergeImmediateAggs;
 using hash_agg_detail::NextNewGroupGrowthBytes;
 using hash_agg_detail::PartitionOfHash;
+using hash_agg_detail::PlannedReserveBoundedBytes;
 using hash_agg_detail::RunBatchCombines;
 using hash_agg_detail::SerializePartialGroupRecord;
 using hash_agg_detail::SpillResidentGroupsToPartialPartitions;
@@ -252,19 +255,9 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
     }
 
     uint64_t new_groups_checked = 0;
-    for (size_t gid = 0; gid < local->groups.size(); ++gid) {
-      if ((gid % kCancelCheckStride) == 0 && state_->exec_ctx != nullptr) {
-        if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
-          local->Cleanup();
-          state_->Cleanup();
-          return st;
-        }
-      }
-
+    auto merge_one_group = [&](size_t gid, uint64_t h) -> Status {
       const uint8_t* key_ptr =
           local->group_keys->RowPtr(static_cast<uint64_t>(gid));
-      const uint64_t h =
-          state_->group_layout.HashCompactRow(key_ptr, seed0, &jsonb_scratch);
 
       const uint64_t* found =
           state_->group_ht.Find(h, [&](uint64_t existing_gid) {
@@ -278,8 +271,6 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
           if (Status st = MergeImmediateAggs(state_.get(), local->groups[gid],
                                              &state_->groups[dst_idx]);
               !st.ok()) {
-            local->Cleanup();
-            state_->Cleanup();
             return st;
           }
         }
@@ -287,7 +278,7 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
           batch_src_states.push_back(local->groups[gid].state_buf);
           batch_dst_states.push_back(state_->groups[dst_idx].state_buf);
         }
-        continue;
+        return Status::Ok();
       }
 
       if (!state_->spilled && !state_->spill_dir.empty() &&
@@ -306,18 +297,14 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
                 *local, key_ptr, local->groups[gid], &key_buf, &agg_buf,
                 &rec_buf);
             !st.ok()) {
-          local->Cleanup();
-          state_->Cleanup();
           return st;
         }
         const size_t p = PartitionOfHash(h);
         if (Status st = state_->partial_agg_partitions[p].AppendRecord(rec_buf);
             !st.ok()) {
-          local->Cleanup();
-          state_->Cleanup();
           return st;
         }
-        continue;
+        return Status::Ok();
       }
 
       const uint64_t used_before = state_->tracker.UsedBytes();
@@ -328,16 +315,12 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
       if (Status st =
               InitGroupAggBuffer(state_.get(), &state_->groups[dst_idx]);
           !st.ok()) {
-        local->Cleanup();
-        state_->Cleanup();
         return st;
       }
       if (combine_modes.has_immediate_combine) {
         if (Status st = MergeImmediateAggs(state_.get(), local->groups[gid],
                                            &state_->groups[dst_idx]);
             !st.ok()) {
-          local->Cleanup();
-          state_->Cleanup();
           return st;
         }
       }
@@ -352,6 +335,52 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
           state_->tracker.ShouldSpill()) {
         EnsurePartialAggPartitions(state_.get());
         state_->spilled = true;
+      }
+      return Status::Ok();
+    };
+
+    // Zero-rehash harvest: `local->group_ht` already stores each group's exact
+    // `seed0` 64-bit hash alongside its `gid` payload; fall back to
+    // `HashCompactRow` only if the table size diverges from `groups.size()`.
+    if (local->group_ht.Size() == local->groups.size()) {
+      Status merge_st = Status::Ok();
+      size_t visited = 0;
+      local->group_ht.ForEachEntry([&](uint64_t h, uint64_t payload) {
+        if (!merge_st.ok()) {
+          return;
+        }
+        if ((visited++ % kCancelCheckStride) == 0 &&
+            state_->exec_ctx != nullptr) {
+          if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+            merge_st = std::move(st);
+            return;
+          }
+        }
+        merge_st = merge_one_group(static_cast<size_t>(payload), h);
+      });
+      if (!merge_st.ok()) {
+        local->Cleanup();
+        state_->Cleanup();
+        return merge_st;
+      }
+    } else {
+      for (size_t gid = 0; gid < local->groups.size(); ++gid) {
+        if ((gid % kCancelCheckStride) == 0 && state_->exec_ctx != nullptr) {
+          if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        const uint8_t* key_ptr =
+            local->group_keys->RowPtr(static_cast<uint64_t>(gid));
+        const uint64_t h =
+            state_->group_layout.HashCompactRow(key_ptr, seed0, &jsonb_scratch);
+        if (Status st = merge_one_group(gid, h); !st.ok()) {
+          local->Cleanup();
+          state_->Cleanup();
+          return st;
+        }
       }
     }
 
@@ -617,19 +646,45 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
             continue;
           }
 
+          // Phase 1 zero-rehash harvest: `src->group_ht` already holds the
+          // exact `seed0` 64-bit hash for every group `gid`, eliminating
+          // `RowPtr` + `HashCompactRow` per worker group (falling back to
+          // `HashCompactRow` only if table size diverges from `groups.size()`).
           auto& buckets = part_refs[idx];
-          for (size_t gid = 0; gid < n_groups; ++gid) {
-            if ((gid % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
-              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-                return st;
+          if (src->group_ht.Size() == n_groups) {
+            Status cancel_st = Status::Ok();
+            size_t visited = 0;
+            src->group_ht.ForEachEntry([&](uint64_t h, uint64_t payload) {
+              if (!cancel_st.ok()) {
+                return;
               }
+              if ((visited++ % kCancelCheckStride) == 0 &&
+                  exec_ctx_ != nullptr) {
+                if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                  cancel_st = std::move(st);
+                  return;
+                }
+              }
+              buckets[PartitionOfHash(h)].push_back(
+                  GroupRef{static_cast<uint32_t>(payload), h});
+            });
+            if (!cancel_st.ok()) {
+              return cancel_st;
             }
-            const uint8_t* key_ptr =
-                src->group_keys->RowPtr(static_cast<uint64_t>(gid));
-            const uint64_t h = state_->group_layout.HashCompactRow(
-                key_ptr, seed0, &jsonb_scratch);
-            buckets[PartitionOfHash(h)].push_back(
-                GroupRef{static_cast<uint32_t>(gid), h});
+          } else {
+            for (size_t gid = 0; gid < n_groups; ++gid) {
+              if ((gid % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+                if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                  return st;
+                }
+              }
+              const uint8_t* key_ptr =
+                  src->group_keys->RowPtr(static_cast<uint64_t>(gid));
+              const uint64_t h = state_->group_layout.HashCompactRow(
+                  key_ptr, seed0, &jsonb_scratch);
+              buckets[PartitionOfHash(h)].push_back(
+                  GroupRef{static_cast<uint32_t>(gid), h});
+            }
           }
         }
         return Status::Ok();
@@ -682,8 +737,11 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
           }
 
           size_t total_refs = 0;
+          size_t max_input_refs = 0;
           for (size_t i = 0; i < num_inputs; ++i) {
-            total_refs += part_refs[i][p].size();
+            const size_t n = part_refs[i][p].size();
+            total_refs += n;
+            max_input_refs = std::max(max_input_refs, n);
           }
           if (total_refs == 0) {
             continue;
@@ -698,6 +756,43 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
               part_work_mem);
           ps->tracker.AttachStageGroup(stage_group);
           CopyHashAggStateMetadata(*state_, ps.get());
+
+          // Pre-size partition `group_ht` and `groups` using `max_input_refs`
+          // (exact lower bound on distinct groups in partition `p`, since keys
+          // within each worker input are already deduplicated), strictly
+          // bounded to 1/4 of partition budget so tight `work_mem` never
+          // triggers false premature depth-1 spills.
+          uint64_t max_ht_bytes =
+              (part_work_mem > 0u)
+                  ? (std::min(part_work_mem,
+                              ps->tracker.EffectiveWorkMemBytes()) /
+                     4u)
+                  : kDefaultMaxPreSizeHtBytes;
+          if (ps->tracker.Root() != nullptr &&
+              ps->tracker.Root()->MaxQueryMemoryBytes() > 0u) {
+            max_ht_bytes = std::min(
+                max_ht_bytes, ps->tracker.Root()->MaxQueryMemoryBytes() / 4u);
+          }
+          const uint64_t planned_ht_bytes =
+              PlannedReserveBoundedBytes(max_input_refs, max_ht_bytes);
+          if (planned_ht_bytes > 0u &&
+              !ps->tracker.ShouldSpill(planned_ht_bytes)) {
+            ps->group_ht.ReserveBounded(max_input_refs, max_ht_bytes);
+          }
+          const size_t max_groups_by_budget =
+              static_cast<size_t>(max_ht_bytes / sizeof(HashAggGroupState));
+          const size_t reserve_groups = std::min<size_t>(
+              {max_input_refs, kMaxEstimatedPreSizeEntries,
+               max_groups_by_budget});
+          if (reserve_groups > 0u) {
+            const uint64_t groups_bytes =
+                static_cast<uint64_t>(reserve_groups) *
+                sizeof(HashAggGroupState);
+            if (!ps->tracker.ShouldSpill(groups_bytes)) {
+              ps->groups.reserve(reserve_groups);
+              ps->SyncGroupVecTrackedBytes();
+            }
+          }
 
           const uint64_t seed1 = HashSeedForDepth(1);
           batch_src_states.clear();

@@ -11,6 +11,7 @@
 
 #include "execution/pipeline_builder_internal.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,6 +26,21 @@
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql::pipeline_builder_detail {
+
+namespace {
+
+[[nodiscard]] uint64_t SanitizeEstimatedRows(double est) noexcept {
+  if (!(est > 0.0) || !std::isfinite(est)) {
+    return 0;
+  }
+  constexpr double kMaxEst = 1e15;
+  if (est >= kMaxEst) {
+    return static_cast<uint64_t>(kMaxEst);
+  }
+  return static_cast<uint64_t>(std::ceil(est));
+}
+
+}  // namespace
 
 Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
                                         LowerChainContext& ctx) {
@@ -201,7 +217,7 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
             std::make_unique<HashAggSink>(
                 state, ClonePhysicalExprs(agg.group_by),
                 ClonePhysicalAggs(agg.aggregates), ctx.exec_ctx, agg.grouping_sets,
-                agg.grouping_func_args),
+                agg.grouping_func_args, SanitizeEstimatedRows(node.estimated_rows)),
             std::make_unique<HashAggSource>(std::move(state),
                                             std::move(out_types)),
             &node, extra_serial);

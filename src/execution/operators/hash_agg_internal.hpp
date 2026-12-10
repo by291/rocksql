@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -37,6 +38,61 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
 // (every 256 new groups) so concurrent external memory pressure is still
 // detected promptly without polling `RootMemoryPool` on every single group.
 inline constexpr uint64_t kSpillCheckStrideMask = 255u;
+
+// Default cap (16 MiB) for bounded hash-table pre-sizing when `work_mem == 0`
+// (unlimited) and no global query memory cap applies.
+inline constexpr uint64_t kDefaultMaxPreSizeHtBytes = 16ULL * 1024ULL * 1024ULL;
+
+// Hard cap on optimizer-estimated initial hash-table pre-size entries so a
+// wildly overestimated plan cardinality never over-allocates upfront RAM.
+inline constexpr size_t kMaxEstimatedPreSizeEntries = 65536u;
+
+// Computes the safe byte ceiling for `LinearProbingHashTable::ReserveBounded`:
+//   - When `work_mem > 0`: `EffectiveWorkMemBytes() / 4` (leaving 3/4 of
+//     budget for `TupleDataCollection`, `AggStateArena`, and group vectors).
+//   - When `work_mem == 0` (unlimited): `kDefaultMaxPreSizeHtBytes` (16 MiB).
+//   - Always clamped to `Root()->MaxQueryMemoryBytes() / 4` when a global
+//     query memory limit is active.
+[[nodiscard]] inline uint64_t ComputeBoundedHtBudgetBytes(
+    const OperatorMemoryPool& tracker) noexcept {
+  uint64_t budget = (tracker.WorkMemBytes() > 0u)
+                        ? (tracker.EffectiveWorkMemBytes() / 4u)
+                        : kDefaultMaxPreSizeHtBytes;
+  if (tracker.Root() != nullptr &&
+      tracker.Root()->MaxQueryMemoryBytes() > 0u) {
+    budget = std::min(budget, tracker.Root()->MaxQueryMemoryBytes() / 4u);
+  }
+  return budget;
+}
+
+// Returns the exact byte allocation that
+// `LinearProbingHashTable::ReserveBounded(expected_entries, max_bytes)` will
+// perform on an empty table (`0` when `ReserveBounded` would be a no-op).
+[[nodiscard]] inline uint64_t PlannedReserveBoundedBytes(
+    size_t expected_entries, uint64_t max_bytes) noexcept {
+  constexpr size_t kInitCap = LinearProbingHashTable::kInitialCapacity;
+  if (expected_entries == 0u ||
+      max_bytes < LinearProbingHashTable::BytesForCapacity(kInitCap)) {
+    return 0u;
+  }
+
+  constexpr size_t kMaxSafeCap = static_cast<size_t>(
+      (std::numeric_limits<uint64_t>::max() -
+       LinearProbingHashTable::kGroupWidth) /
+      (sizeof(uint8_t) + sizeof(LinearProbingHashTable::Slot)));
+
+  size_t target_cap = kInitCap;
+  while (target_cap <= (kMaxSafeCap >> 1) &&
+         expected_entries >
+             (target_cap / 10u) * 7u + ((target_cap % 10u) * 7u) / 10u) {
+    const size_t next_cap = target_cap * 2u;
+    if (LinearProbingHashTable::BytesForCapacity(next_cap) > max_bytes) {
+      break;
+    }
+    target_cap = next_cap;
+  }
+  return LinearProbingHashTable::BytesForCapacity(target_cap);
+}
 
 [[nodiscard]] constexpr bool IsPowerOfTwo(size_t value) noexcept {
   return value != 0 && (value & (value - 1)) == 0;

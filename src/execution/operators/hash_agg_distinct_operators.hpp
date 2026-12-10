@@ -422,7 +422,8 @@ class HashAggSink final
               std::vector<PhysicalAggSpec> aggregates,
               const ExecContext* exec_ctx = nullptr,
               std::vector<std::vector<size_t>> grouping_sets = {},
-              std::vector<std::vector<size_t>> grouping_func_args = {});
+              std::vector<std::vector<size_t>> grouping_func_args = {},
+              uint64_t estimated_groups = 0);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -447,6 +448,7 @@ class HashAggSink final
   std::vector<std::vector<size_t>> grouping_sets_orig_;
   std::vector<std::vector<size_t>> grouping_func_args_orig_;
   const ExecContext* exec_ctx_ = nullptr;
+  uint64_t estimated_groups_ = 0;
   Status layout_status_ = Status::Ok();
 
   // Persistent worker-local stateful executors and reusable output vectors
@@ -478,7 +480,7 @@ class HashAggSink final
   std::vector<uint8_t*> batch_active_states_;
   std::vector<uint32_t> batch_filtered_rows_;
   std::vector<uint8_t*> batch_filtered_states_;
-  UnifiedVectorFormat key_fmt_;
+  std::vector<UnifiedVectorFormat> key_fmts_;
   std::string jsonb_scratch_;
   std::string spill_buf_;
   std::string key_buf_;

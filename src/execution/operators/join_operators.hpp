@@ -577,7 +577,8 @@ class HashJoinBuildSink final
  public:
   HashJoinBuildSink(std::shared_ptr<HashJoinState> state,
                     std::vector<std::unique_ptr<PhysicalExpr>> build_keys,
-                    const ExecContext* exec_ctx = nullptr);
+                    const ExecContext* exec_ctx = nullptr,
+                    uint64_t build_estimated_rows = 0);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -602,6 +603,7 @@ class HashJoinBuildSink final
   std::shared_ptr<HashJoinState> state_;
   std::vector<std::unique_ptr<PhysicalExpr>> build_keys_;
   const ExecContext* exec_ctx_ = nullptr;
+  uint64_t build_estimated_rows_ = 0;
 
   // Persistent worker-local stateful key executor and reusable key/combined
   // vectors (declared AFTER `build_keys_` so `build_key_exec_` destructs

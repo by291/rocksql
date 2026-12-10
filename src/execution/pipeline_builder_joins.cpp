@@ -11,7 +11,9 @@
 
 #include "execution/pipeline_builder_internal.hpp"
 
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -28,6 +30,17 @@ namespace {
 
 using aqe_detail::IsAdaptiveInljEligible;
 using aqe_detail::IsSubtreeSafeForEmptyBuildSkip;
+
+[[nodiscard]] uint64_t SanitizeEstimatedRows(double est) noexcept {
+  if (!(est > 0.0) || !std::isfinite(est)) {
+    return 0;
+  }
+  constexpr double kMaxEst = 1e15;
+  if (est >= kMaxEst) {
+    return static_cast<uint64_t>(kMaxEst);
+  }
+  return static_cast<uint64_t>(std::ceil(est));
+}
 
 // Attaches AQE-1 `EmptyBuildGuard` to non-`HashJoinBuild` probe-side breaker
 // stages (`!is_hash_join_build`, adding DAG edge `build_stage_idx -> pi` so
@@ -90,7 +103,8 @@ Result<LoweredChain> FinishStandardHashJoin(const PhysicalHashJoinNode& hj,
     auto build_pipe = std::make_unique<Pipeline>(
         std::move(build_chain.source), std::move(build_chain.ops),
         std::make_unique<HashJoinBuildSink>(
-            state, ClonePhysicalExprs(hj.build_keys), ctx.exec_ctx),
+            state, ClonePhysicalExprs(hj.build_keys), ctx.exec_ctx,
+            SanitizeEstimatedRows(hj.children[0]->estimated_rows)),
         build_chain.source_plan, std::move(build_chain.op_plans), &node,
         ctx.telemetry, ctx.exec_ctx);
     for (auto& g : build_chain.guards) {

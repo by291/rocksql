@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,15 +25,18 @@
 namespace rocksql {
 
 using hash_agg_detail::AlignUp;
+using hash_agg_detail::ComputeBoundedHtBudgetBytes;
 using hash_agg_detail::EnsureSinkPartitions;
 using hash_agg_detail::FinalizeActiveGroupsToResults;
 using hash_agg_detail::HashSeedForDepth;
 using hash_agg_detail::HasUnboundedDynamicBytesAgg;
 using hash_agg_detail::InitGroupAggBuffer;
 using hash_agg_detail::IsPowerOfTwo;
+using hash_agg_detail::kMaxEstimatedPreSizeEntries;
 using hash_agg_detail::kSpillCheckStrideMask;
 using hash_agg_detail::NextNewGroupGrowthBytes;
 using hash_agg_detail::PartitionOfHash;
+using hash_agg_detail::PlannedReserveBoundedBytes;
 using hash_agg_detail::ReplayUngroupedPartialFile;
 using hash_agg_detail::RunAggUpdateBatchWithTracking;
 using hash_agg_detail::SpillResidentGroupsToPartialPartitions;
@@ -49,13 +53,15 @@ HashAggSink::HashAggSink(
     std::vector<PhysicalAggSpec> aggregates,
     const ExecContext* exec_ctx,
     std::vector<std::vector<size_t>> grouping_sets,
-    std::vector<std::vector<size_t>> grouping_func_args)
+    std::vector<std::vector<size_t>> grouping_func_args,
+    uint64_t estimated_groups)
     : state_(std::move(state)),
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),
       grouping_sets_orig_(grouping_sets),
       grouping_func_args_orig_(grouping_func_args),
       exec_ctx_(exec_ctx),
+      estimated_groups_(estimated_groups),
       gb_exec_(exec_ctx),
       unfiltered_arg_exec_(exec_ctx) {
   execution::EnsureBuiltinFunctionKernelsRegistered();
@@ -582,13 +588,33 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
 
   // 4. Grouped aggregation using compact `TupleDataCollection` +
   //    `LinearProbingHashTable` + `AggStateArena` with Partition-Freeze
-  //    spilling. Shared lambda processes one `(key_vecs)` view across all rows
-  //    of `chunk` so standard `GROUP BY` runs once and `GROUPING SETS / ROLLUP
-  //    / CUBE` loops over `set_id = 0..K-1` reusing already-evaluated vectors.
+  //    spilling.
+  //
+  //    Lazily pre-size `group_ht` on the first non-empty grouped chunk
+  //    (strictly AFTER the ungrouped global fast path above so ungrouped
+  //    queries never allocate an unused hash table). Bound the reservation to
+  //    at most `kMaxEstimatedPreSizeEntries` and 1/4 of effective `work_mem`
+  //    (and skip if `ShouldSpill(planned_bytes)` would fire) so wildly
+  //    overestimated plans never trigger a false premature spill.
+  if (!state_->spilled && state_->group_ht.Capacity() == 0 &&
+      estimated_groups_ > 0u) {
+    const size_t expected = static_cast<size_t>(std::min<uint64_t>(
+        estimated_groups_, kMaxEstimatedPreSizeEntries));
+    const uint64_t max_ht_bytes = ComputeBoundedHtBudgetBytes(state_->tracker);
+    const uint64_t planned_bytes =
+        PlannedReserveBoundedBytes(expected, max_ht_bytes);
+    if (planned_bytes > 0u && !state_->tracker.ShouldSpill(planned_bytes)) {
+      state_->group_ht.ReserveBounded(expected, max_ht_bytes);
+    }
+  }
+
+  //    Shared lambda processes one `(key_vecs)` view across all rows of `chunk`
+  //    so standard `GROUP BY` runs once and `GROUPING SETS / ROLLUP / CUBE`
+  //    loops over `set_id = 0..K-1` reusing already-evaluated vectors.
   const RowLayout& group_layout = state_->group_layout;
   const uint64_t seed0 = HashSeedForDepth(0);
 
-  auto consume_key_view = [&](const std::vector<Vector>& key_vecs) -> Status {
+  auto consume_key_view = [&](std::span<const Vector> key_vecs) -> Status {
     std::vector<Vector> local_spill_cols;
     auto ensure_local_spill = [&]() {
       if (!local_spill_cols.empty() ||
@@ -611,11 +637,19 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       }
     };
 
-    // Stage 1: Vectorized column-major batch hashing for the entire chunk.
+    // Stage 1: Unpack every key column once into `key_fmts_` and batch-hash
+    // the entire chunk. Unpacking inside `consume_key_view` guarantees
+    // `GROUPING SETS` synthetic `[CONSTANT INT4(set_id), active ? gb : NULL]`
+    // views are unpacked accurately per grouping set and reused across
+    // hashing, probe equality, and new-group insertion.
+    key_fmts_.resize(key_vecs.size());
+    for (size_t c = 0; c < key_vecs.size(); ++c) {
+      key_vecs[c].ToUnifiedFormat(row_count, &key_fmts_[c]);
+    }
     batch_hashes_.resize(row_count);
-    group_layout.HashVectorTupleBatch(key_vecs, row_count, seed0,
-                                      batch_hashes_.data(), &jsonb_scratch_,
-                                      &key_fmt_);
+    group_layout.HashVectorTupleBatchUnified(
+        key_vecs, key_fmts_, row_count, seed0, batch_hashes_.data(),
+        &jsonb_scratch_);
 
     constexpr size_t kPrefetchDist = 16;
 
@@ -660,8 +694,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
 
         const uint64_t* found =
             state_->group_ht.Find(h, [&](uint64_t existing_gid) {
-              return group_layout.EqualCompactRowRangeToVectors(
-                  state_->group_keys->RowPtr(existing_gid), 0, key_vecs, r);
+              return group_layout.EqualCompactRowRangeToUnified(
+                  state_->group_keys->RowPtr(existing_gid), 0, key_vecs,
+                  key_fmts_, r);
             });
 
         size_t group_idx = 0;
@@ -698,7 +733,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
 
           const uint64_t used_before = state_->tracker.UsedBytes();
           const uint64_t new_gid =
-              state_->group_keys->AppendRowFromVectors(key_vecs, r);
+              state_->group_keys->AppendRowFromUnified(key_vecs, key_fmts_, r);
           group_idx = static_cast<size_t>(new_gid);
           state_->groups.emplace_back();
           state_->SyncGroupVecTrackedBytes();
@@ -764,8 +799,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
 
       const uint64_t* found =
           state_->group_ht.Find(h, [&](uint64_t existing_gid) {
-            return group_layout.EqualCompactRowRangeToVectors(
-                state_->group_keys->RowPtr(existing_gid), 0, key_vecs, r);
+            return group_layout.EqualCompactRowRangeToUnified(
+                state_->group_keys->RowPtr(existing_gid), 0, key_vecs,
+                key_fmts_, r);
           });
 
       size_t group_idx = 0;
@@ -802,7 +838,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
 
         const uint64_t used_before = state_->tracker.UsedBytes();
         const uint64_t new_gid =
-            state_->group_keys->AppendRowFromVectors(key_vecs, r);
+            state_->group_keys->AppendRowFromUnified(key_vecs, key_fmts_, r);
         group_idx = static_cast<size_t>(new_gid);
         state_->groups.emplace_back();
         state_->SyncGroupVecTrackedBytes();
@@ -1131,7 +1167,8 @@ std::unique_ptr<PhysicalSink> HashAggSink::CreateWorkerSink() const {
 
   return std::make_unique<HashAggSink>(
       std::move(local_state), std::move(gb_clone), std::move(agg_clone),
-      exec_ctx_, grouping_sets_orig_, grouping_func_args_orig_);
+      exec_ctx_, grouping_sets_orig_, grouping_func_args_orig_,
+      estimated_groups_);
 }
 
 }  // namespace rocksql
