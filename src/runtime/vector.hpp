@@ -77,6 +77,8 @@ class StringHeap {
  public:
   static constexpr size_t kSmallBlockSize = 256;
   static constexpr size_t kDefaultBlockSize = 4096;
+  static constexpr size_t kMaxBlockSize = 65536;
+  static constexpr size_t kMaxRetainedBlockBytes = 256 * 1024;
 
   explicit StringHeap(size_t initial_block_size = kDefaultBlockSize) noexcept
       : initial_block_size_(std::clamp(initial_block_size, kSmallBlockSize,
@@ -86,10 +88,15 @@ class StringHeap {
   StringHeap(StringHeap&&) noexcept = default;
   StringHeap& operator=(StringHeap&&) noexcept = default;
 
+  // Allocates `len` contiguous bytes inside the arena (`nullptr` if `len == 0`)
+  // with pointer stability across subsequent allocations until `Reset()`.
+  [[nodiscard]] char* AllocateBytes(size_t len);
+
   // Copies `sv` into arena-owned memory and returns a stable `string_view`.
   [[nodiscard]] std::string_view AddString(std::string_view sv);
 
-  // Releases overflow blocks and rewinds the primary block for batch reuse.
+  // Releases `large_blocks_` and trims overflow standard blocks beyond
+  // `kMaxRetainedBlockBytes`, rewinding retained blocks for zero-churn reuse.
   void Reset() noexcept;
 
   // Updates the initial block size used when allocating the first arena block
@@ -109,6 +116,14 @@ class StringHeap {
     return total;
   }
 
+  // Returns the number of standard arena blocks currently allocated.
+  [[nodiscard]] size_t BlockCount() const noexcept { return blocks_.size(); }
+
+  // Returns the number of dedicated oversized blocks currently allocated.
+  [[nodiscard]] size_t LargeBlockCount() const noexcept {
+    return large_blocks_.size();
+  }
+
  private:
   struct Block {
     std::unique_ptr<char[]> data;
@@ -117,6 +132,7 @@ class StringHeap {
   };
 
   size_t initial_block_size_ = kDefaultBlockSize;
+  size_t active_block_idx_ = 0;
   std::vector<Block> blocks_;
   std::vector<std::unique_ptr<char[]>> large_blocks_;
 };
@@ -427,6 +443,15 @@ class Vector {
 
   // Copies `val` into the underlying `StringHeap` for manual `GetData` writes.
   [[nodiscard]] std::string_view AddString(std::string_view val);
+
+  // Returns mutable access to the underlying `StringHeap` arena for bulk
+  // contiguous allocations. Precondition: caller has already detached this
+  // vector for writing (e.g., via `GetData<T>()` / `DetachForWrite()`).
+  [[nodiscard]] StringHeap& GetStringHeapMutable() {
+    assert(buffer_ != nullptr);
+    assert(!HasSharedBuffer());
+    return buffer_->string_heap;
+  }
 
  private:
   void DetachForWrite();

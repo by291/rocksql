@@ -29,53 +29,78 @@ VectorBuffer::PayloadStorage MakeStorage(LogicalType type, size_t capacity) {
 // StringHeap
 // -----------------------------------------------------------------------------
 
+char* StringHeap::AllocateBytes(size_t len) {
+  if (len == 0) {
+    return nullptr;
+  }
+
+  // Oversized payloads (> kMaxBlockSize) get dedicated `large_blocks_` storage
+  // so they never bloat retained standard blocks across `Reset()`.
+  if (len > kMaxBlockSize) {
+    auto buf = std::make_unique<char[]>(len);
+    char* ptr = buf.get();
+    large_blocks_.push_back(std::move(buf));
+    return ptr;
+  }
+
+  // Scan forward from `active_block_idx_` across retained blocks for O(1)
+  // amortized steady-state reuse without re-scanning exhausted blocks.
+  while (active_block_idx_ < blocks_.size()) {
+    Block& blk = blocks_[active_block_idx_];
+    if (blk.capacity - blk.used >= len) {
+      char* dst = blk.data.get() + blk.used;
+      blk.used += len;
+      return dst;
+    }
+    ++active_block_idx_;
+  }
+
+  // Grow geometrically from `initial_block_size_` (clamped to
+  // `[kSmallBlockSize, kDefaultBlockSize]`) up to `kMaxBlockSize` (`64 KiB`).
+  const size_t base_cap =
+      blocks_.empty() ? initial_block_size_ : blocks_.back().capacity * 2u;
+  const size_t next_cap = std::min(kMaxBlockSize, std::max(len, base_cap));
+
+  Block blk;
+  blk.capacity = next_cap;
+  blk.data = std::make_unique<char[]>(blk.capacity);
+  blk.used = len;
+  char* dst = blk.data.get();
+  blocks_.push_back(std::move(blk));
+  active_block_idx_ = blocks_.size() - 1;
+  return dst;
+}
+
 std::string_view StringHeap::AddString(std::string_view sv) {
   if (sv.empty()) {
     return std::string_view("", 0);
   }
-
-  // Large strings get a dedicated block in `large_blocks_` so they never force
-  // premature discard of partially filled standard 4KB arena blocks.
-  if (sv.size() > kDefaultBlockSize) {
-    auto buf = std::make_unique<char[]>(sv.size());
-    std::memcpy(buf.get(), sv.data(), sv.size());
-    const char* ptr = buf.get();
-    large_blocks_.push_back(std::move(buf));
-    return std::string_view(ptr, sv.size());
-  }
-
-  if (blocks_.empty() ||
-      blocks_.back().used + sv.size() > blocks_.back().capacity) {
-    // Start compact (`kSmallBlockSize = 256 B`) for small-capacity vectors and
-    // double on overflow up to `kDefaultBlockSize` (`4096 B`).
-    size_t next_cap =
-        blocks_.empty()
-            ? initial_block_size_
-            : std::min(kDefaultBlockSize, blocks_.back().capacity * 2u);
-    while (next_cap < sv.size() && next_cap < kDefaultBlockSize) {
-      next_cap = std::min(kDefaultBlockSize, next_cap * 2u);
-    }
-    Block blk;
-    blk.capacity = next_cap;
-    blk.data = std::make_unique<char[]>(blk.capacity);
-    blk.used = 0;
-    blocks_.push_back(std::move(blk));
-  }
-
-  Block& tail = blocks_.back();
-  char* dst = tail.data.get() + tail.used;
+  char* dst = AllocateBytes(sv.size());
   std::memcpy(dst, sv.data(), sv.size());
-  tail.used += sv.size();
   return std::string_view(dst, sv.size());
 }
 
 void StringHeap::Reset() noexcept {
   large_blocks_.clear();
-  if (!blocks_.empty()) {
-    // Retain the first standard arena block to avoid churn across batches.
-    blocks_.resize(1);
-    blocks_[0].used = 0;
+
+  // Retain a prefix of standard blocks up to `kMaxRetainedBlockBytes` (always
+  // keeping `blocks_[0]` if non-empty) and rewind `used = 0` for zero-churn
+  // reuse across steady-state batches.
+  size_t retained_count = 0;
+  size_t cumulative_bytes = 0;
+  for (size_t i = 0; i < blocks_.size(); ++i) {
+    const size_t cap = blocks_[i].capacity;
+    if (i > 0 && cumulative_bytes + cap > kMaxRetainedBlockBytes) {
+      break;
+    }
+    blocks_[i].used = 0;
+    cumulative_bytes += cap;
+    ++retained_count;
   }
+  if (retained_count < blocks_.size()) {
+    blocks_.resize(retained_count);
+  }
+  active_block_idx_ = 0;
 }
 
 // -----------------------------------------------------------------------------

@@ -10,9 +10,11 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "planner/physical_expr.hpp"
@@ -808,4 +810,106 @@ TEST(VectorExecTest, TypeTraitsVisitAndCopySlotFrom) {
   Vector null_vec(Value::Null(TypeId::SQL_NULL));
   dst.data(1).CopySlotFrom(1, null_vec, 0);
   EXPECT_TRUE(dst.data(1).IsNull(1));
+}
+
+TEST(VectorExecTest, StringHeapGeometricGrowthRetentionAndBulkAllocate) {
+  static_assert(StringHeap::kMaxBlockSize == 65536u);
+  static_assert(StringHeap::kMaxRetainedBlockBytes == 256u * 1024u);
+  EXPECT_EQ(StringHeap::kMaxBlockSize, 65536u);
+  EXPECT_EQ(StringHeap::kMaxRetainedBlockBytes, 256u * 1024u);
+
+  // 1. Insert 4,096 x 32B strings (128 KiB), verify pointer stability and
+  //    geometric block growth (<= 8 blocks, 128 KiB <= bytes <= 256 KiB).
+  StringHeap heap;
+  std::vector<std::string> expected_first;
+  std::vector<std::string_view> views_first;
+  expected_first.reserve(4096);
+  views_first.reserve(4096);
+  for (size_t i = 0; i < 4096; ++i) {
+    std::string s(32, static_cast<char>('a' + (i % 26)));
+    s[0] = static_cast<char>('0' + (i % 10));
+    s[31] = static_cast<char>('A' + ((i / 10) % 26));
+    views_first.push_back(heap.AddString(s));
+    expected_first.push_back(std::move(s));
+  }
+  for (size_t i = 0; i < 4096; ++i) {
+    EXPECT_EQ(views_first[i], expected_first[i]);
+  }
+  const size_t steady_bytes = heap.AllocatedBlockBytes();
+  EXPECT_GE(steady_bytes, 128u * 1024u);
+  EXPECT_LE(steady_bytes, 256u * 1024u);
+  EXPECT_LE(heap.BlockCount(), 8u);
+
+  // 2. Reset() retains blocks (not shrunk back to 4 KiB) so steady-state reuse
+  //    incurs zero new block allocations.
+  heap.Reset();
+  EXPECT_EQ(heap.AllocatedBlockBytes(), steady_bytes);
+  EXPECT_GT(heap.AllocatedBlockBytes(), StringHeap::kDefaultBlockSize);
+
+  std::vector<std::string> expected_second;
+  std::vector<std::string_view> views_second;
+  expected_second.reserve(4096);
+  views_second.reserve(4096);
+  for (size_t i = 0; i < 4096; ++i) {
+    std::string s(32, static_cast<char>('z' - (i % 26)));
+    s[0] = static_cast<char>('A' + (i % 26));
+    s[31] = static_cast<char>('0' + ((i / 26) % 10));
+    views_second.push_back(heap.AddString(s));
+    expected_second.push_back(std::move(s));
+  }
+  for (size_t i = 0; i < 4096; ++i) {
+    EXPECT_EQ(views_second[i], expected_second[i]);
+  }
+  EXPECT_EQ(heap.AllocatedBlockBytes(), steady_bytes);
+
+  // 3. Burst > 512 KiB standard strings + 100 KiB large string (> kMaxBlockSize)
+  //    then Reset() caps retained bytes at kMaxRetainedBlockBytes and frees
+  //    large_blocks_.
+  for (size_t i = 0; i < 10; ++i) {
+    std::string chunk_60k(60u * 1024u, static_cast<char>('k' + (i % 10)));
+    EXPECT_EQ(heap.AddString(chunk_60k).size(), chunk_60k.size());
+  }
+  const std::string large_100k(100u * 1024u, 'L');
+  EXPECT_EQ(heap.AddString(large_100k), large_100k);
+  EXPECT_GT(heap.AllocatedBlockBytes(), StringHeap::kMaxRetainedBlockBytes);
+  EXPECT_EQ(heap.LargeBlockCount(), 1u);
+
+  heap.Reset();
+  EXPECT_LE(heap.AllocatedBlockBytes(), StringHeap::kMaxRetainedBlockBytes);
+  EXPECT_EQ(heap.LargeBlockCount(), 0u);
+
+  // Post-burst reuse after cap trim still works cleanly.
+  EXPECT_EQ(heap.AddString("post_reset_ok"), "post_reset_ok");
+
+  // 4. AllocateBytes(0) -> nullptr, binary AllocateBytes(len) with embedded
+  //    '\0', and Vector::GetStringHeapMutable() after GetData<std::string_view>().
+  EXPECT_EQ(heap.AllocateBytes(0), nullptr);
+
+  const char raw_bytes[] = {'x', '\0', 'y', '\0', '\x7F', 'z'};
+  char* dst = heap.AllocateBytes(sizeof(raw_bytes));
+  ASSERT_NE(dst, nullptr);
+  std::memcpy(dst, raw_bytes, sizeof(raw_bytes));
+  EXPECT_EQ(std::memcmp(dst, raw_bytes, sizeof(raw_bytes)), 0);
+
+  Vector vec(LogicalType{TypeId::TEXT}, 4);
+  vec.SetText(0, "initial");
+  Vector shared_ref(LogicalType{TypeId::TEXT}, 4);
+  shared_ref.Reference(vec);
+
+  std::string_view* vec_data = vec.GetData<std::string_view>();
+  StringHeap& vec_heap = vec.GetStringHeapMutable();
+  char* slot0_buf = vec_heap.AllocateBytes(sizeof(raw_bytes));
+  ASSERT_NE(slot0_buf, nullptr);
+  std::memcpy(slot0_buf, raw_bytes, sizeof(raw_bytes));
+  vec_data[0] = std::string_view(slot0_buf, sizeof(raw_bytes));
+
+  const std::string_view slot1_str = "bulk_heap_ok";
+  char* slot1_buf = vec_heap.AllocateBytes(slot1_str.size());
+  ASSERT_NE(slot1_buf, nullptr);
+  std::memcpy(slot1_buf, slot1_str.data(), slot1_str.size());
+  vec_data[1] = std::string_view(slot1_buf, slot1_str.size());
+
+  EXPECT_EQ(vec.GetText(0), std::string_view(raw_bytes, sizeof(raw_bytes)));
+  EXPECT_EQ(vec.GetText(1), slot1_str);
+  EXPECT_EQ(shared_ref.GetText(0), "initial");
 }
