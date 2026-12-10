@@ -91,7 +91,16 @@ RootMemoryPool::RootMemoryPool(uint64_t max_query_memory_bytes,
           (max_query_memory_bytes > 0)
               ? std::min<uint64_t>(oltp_shield_bytes,
                                    max_query_memory_bytes / 2u)
-              : 0u) {}
+              : 0u) {
+  // Precompute the 85% soft spillable OLAP cap once at construction using
+  // overflow-safe integer arithmetic (both `global_limit_` and
+  // `oltp_shield_bytes_` are immutable for the lifetime of `RootMemoryPool`).
+  const uint64_t olap_cap = OlapCapBytes();
+  olap_soft_cap_ =
+      (olap_cap / kOlapSpillSoftRatioDen) * kOlapSpillSoftRatioNum +
+      ((olap_cap % kOlapSpillSoftRatioDen) * kOlapSpillSoftRatioNum) /
+          kOlapSpillSoftRatioDen;
+}
 
 uint64_t RootMemoryPool::SaturatingAddVal(uint64_t a, uint64_t b) noexcept {
   return (b > std::numeric_limits<uint64_t>::max() - a)
@@ -494,16 +503,11 @@ uint64_t RootMemoryPool::ComputeArbitratedBudget(
         std::max<uint64_t>(base_min_floor, OltpProtectedFloor(work_mem_bytes));
   }
 
-  // `STANDARD` targets an 85% soft spillable ceiling of `olap_cap`, reserving
-  // a 15% cushion inside `olap_cap` for small non-spillable buffers and spill
-  // I/O scratch. Overflow-safe integer arithmetic preserves strict ISO C++20.
-  uint64_t eff_cap = global_limit_;
-  if (cls == MemoryClass::STANDARD) {
-    const uint64_t olap_cap = OlapCapBytes();
-    eff_cap = (olap_cap / kOlapSpillSoftRatioDen) * kOlapSpillSoftRatioNum +
-              ((olap_cap % kOlapSpillSoftRatioDen) * kOlapSpillSoftRatioNum) /
-                  kOlapSpillSoftRatioDen;
-  }
+  // `STANDARD` targets the precomputed 85% soft spillable ceiling of
+  // `olap_cap`, reserving a 15% cushion inside `olap_cap` for small
+  // non-spillable buffers and spill I/O scratch.
+  const uint64_t eff_cap =
+      (cls == MemoryClass::STANDARD) ? olap_soft_cap_ : global_limit_;
 
   const uint64_t non_spill =
       non_spillable_bytes_.load(std::memory_order_relaxed);
@@ -1192,17 +1196,70 @@ void OperatorMemoryPool::TransferTo(OperatorMemoryPool& dst,
 }
 
 bool OperatorMemoryPool::ShouldSpill(uint64_t additional_bytes) const noexcept {
+  if (work_mem_bytes_ == 0u && root_ == nullptr) {
+    return false;
+  }
+
+  // Load `cls` and `used` once for the entire check to avoid redundant atomic
+  // reads across `EffectiveWorkMemBytesForClass` and `ProtectedFloorBytes`.
   const MemoryClass cls = MemClass();
   const uint64_t used = UsedBytes();
 
   if (work_mem_bytes_ > 0u && is_spillable_) {
-    const uint64_t eff_budget = EffectiveWorkMemBytesForClass(cls);
+    const uint64_t base_floor = std::min<uint64_t>(
+        work_mem_bytes_, RootMemoryPool::kMinArbitratedWorkMemBytes);
+    uint64_t eff_budget = work_mem_bytes_;
+    uint64_t shortcut_floor = base_floor;
+
+    if (root_ != nullptr && root_->MaxQueryMemoryBytes() > 0u) {
+      const uint64_t stage_budget =
+          root_->ComputeArbitratedBudget(work_mem_bytes_, used, cls);
+      const uint32_t members =
+          (stage_group_ != nullptr)
+              ? std::max<uint32_t>(1u, stage_group_->ActiveMemberCount())
+              : 1u;
+
+      // Preserve bit-exact `EffectiveWorkMemBytesForClass(cls)` +
+      // `ProtectedFloorBytes(cls, additional_bytes)` semantics with a single
+      // load of `OltpShieldedBytes()` and `ActiveMemberCount()`:
+      //   - `member_floor_0` clamps `stage_budget / members` using
+      //     `additional_bytes == 0` (`cur_oltp <= shield`).
+      //   - `shortcut_floor` governs the protected-floor early exit using the
+      //     caller's `additional_bytes` (`additional_bytes <= shield -
+      //     cur_oltp`).
+      // On `STANDARD` queries both floors equal `base_floor` with zero extra
+      // atomic loads.
+      uint64_t member_floor_0 = base_floor;
+      if (cls == MemoryClass::OLTP_SHIELDED) {
+        const uint64_t shield = root_->OltpShieldBytes();
+        if (shield > 0u) {
+          const uint64_t cur_oltp = root_->OltpShieldedBytes();
+          if (cur_oltp <= shield) {
+            uint64_t oltp_floor = root_->OltpProtectedFloor(work_mem_bytes_);
+            if (members > 1u) {
+              oltp_floor = std::max<uint64_t>(base_floor, oltp_floor / members);
+            }
+            member_floor_0 = std::max<uint64_t>(base_floor, oltp_floor);
+            if (additional_bytes <= (shield - cur_oltp)) {
+              shortcut_floor = member_floor_0;
+            }
+          }
+        }
+      }
+
+      eff_budget =
+          (members <= 1u)
+              ? stage_budget
+              : std::clamp<uint64_t>(stage_budget / members, member_floor_0,
+                                     work_mem_bytes_);
+    }
+
     if (used > eff_budget || additional_bytes > (eff_budget - used)) {
       return true;
     }
 
-    const uint64_t floor = ProtectedFloorBytes(cls, additional_bytes);
-    if (used <= floor && additional_bytes <= (floor - used)) {
+    if (used <= shortcut_floor &&
+        additional_bytes <= (shortcut_floor - used)) {
       return false;
     }
   }

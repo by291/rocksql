@@ -33,6 +33,11 @@ namespace rocksql::hash_agg_detail {
 
 inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
 
+// Stride mask for periodic `ShouldSpill` checks on non-growing group inserts
+// (every 256 new groups) so concurrent external memory pressure is still
+// detected promptly without polling `RootMemoryPool` on every single group.
+inline constexpr uint64_t kSpillCheckStrideMask = 255u;
+
 [[nodiscard]] constexpr bool IsPowerOfTwo(size_t value) noexcept {
   return value != 0 && (value & (value - 1)) == 0;
 }
@@ -144,7 +149,8 @@ using rocksql::TypeHasDynamicHeapBytes;
 
 // Computes the worst-case incremental RAM growth required to insert one new
 // group into `state`: `groups` vector doubling + next `AggStateArena` block +
-// `group_ht` table doubling. Shared across all 7 Partition-Freeze spill guards.
+// `group_ht` table doubling + next `group_keys` `DataBlock`. Shared across all
+// Partition-Freeze spill guards.
 [[nodiscard]] inline uint64_t NextNewGroupGrowthBytes(
     const HashAggState& state) noexcept {
   const uint64_t group_vec_growth =
@@ -154,7 +160,12 @@ using rocksql::TypeHasDynamicHeapBytes;
           : 0;
   const uint64_t arena_growth = state.state_arena.NextBlockGrowthBytes(
       state.group_state_bytes, state.group_state_align);
-  return state.group_ht.NextGrowthBytes() + arena_growth + group_vec_growth;
+  const uint64_t key_block_growth =
+      (state.group_keys != nullptr)
+          ? state.group_keys->NextDataBlockGrowthBytes()
+          : 0u;
+  return state.group_ht.NextGrowthBytes() + arena_growth + group_vec_growth +
+         key_block_growth;
 }
 
 // Computes the per-member `work_mem` budget for parallel radix combine or

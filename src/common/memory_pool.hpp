@@ -251,6 +251,12 @@ class RootMemoryPool {
                : 0u;
   }
 
+  // Precomputed 85% soft spillable ceiling of `OlapCapBytes()`, initialized
+  // once in the constructor using exact overflow-safe integer arithmetic.
+  [[nodiscard]] uint64_t OlapSoftCapBytes() const noexcept {
+    return olap_soft_cap_;
+  }
+
   [[nodiscard]] uint64_t CurrentElasticCacheBytes() const noexcept {
     return current_elastic_cache_bytes_.load(std::memory_order_relaxed);
   }
@@ -290,6 +296,7 @@ class RootMemoryPool {
   // Read-mostly configuration fields placed before padded hot atomics.
   uint64_t global_limit_ = 0;
   uint64_t oltp_shield_bytes_ = 0;
+  uint64_t olap_soft_cap_ = 0;
 
   // Independently cache-line-aligned atomic counters (zero false sharing).
   alignas(64) std::atomic<uint64_t> total_tracked_bytes_{0};

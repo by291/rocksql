@@ -42,6 +42,7 @@ using hash_agg_detail::FinalizeActiveGroupsToResults;
 using hash_agg_detail::HashSeedForDepth;
 using hash_agg_detail::InitGroupAggBuffer;
 using hash_agg_detail::kCancelCheckStride;
+using hash_agg_detail::kSpillCheckStrideMask;
 using hash_agg_detail::MergeGroupStates;
 using hash_agg_detail::MergeImmediateAggs;
 using hash_agg_detail::NextNewGroupGrowthBytes;
@@ -250,6 +251,7 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
       batch_dst_states.reserve(local->groups.size());
     }
 
+    uint64_t new_groups_checked = 0;
     for (size_t gid = 0; gid < local->groups.size(); ++gid) {
       if ((gid % kCancelCheckStride) == 0 && state_->exec_ctx != nullptr) {
         if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
@@ -289,10 +291,14 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
       }
 
       if (!state_->spilled && !state_->spill_dir.empty() &&
-          state_->group_keys->RowCount() > 0 &&
-          state_->tracker.ShouldSpill(NextNewGroupGrowthBytes(*state_))) {
-        EnsurePartialAggPartitions(state_.get());
-        state_->spilled = true;
+          state_->group_keys->RowCount() > 0) {
+        const uint64_t growth = NextNewGroupGrowthBytes(*state_);
+        if ((growth > 0u ||
+             (new_groups_checked++ & kSpillCheckStrideMask) == 0u) &&
+            state_->tracker.ShouldSpill(growth)) {
+          EnsurePartialAggPartitions(state_.get());
+          state_->spilled = true;
+        }
       }
 
       if (state_->spilled) {
@@ -314,6 +320,7 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
         continue;
       }
 
+      const uint64_t used_before = state_->tracker.UsedBytes();
       const uint64_t new_gid = state_->group_keys->AppendCompactRow(key_ptr);
       const size_t dst_idx = static_cast<size_t>(new_gid);
       state_->groups.emplace_back();
@@ -340,7 +347,9 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
       }
       (void)state_->group_ht.InsertUnique(h, new_gid);
 
-      if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+      if (!state_->spill_dir.empty() &&
+          state_->tracker.UsedBytes() != used_before &&
+          state_->tracker.ShouldSpill()) {
         EnsurePartialAggPartitions(state_.get());
         state_->spilled = true;
       }
@@ -698,6 +707,7 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
             batch_dst_states.reserve(total_refs);
           }
 
+          uint64_t new_groups_checked = 0;
           for (size_t i = 0; i < num_inputs; ++i) {
             const HashAggState* src = inputs[i];
             const auto& refs = part_refs[i][p];
@@ -735,10 +745,14 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
               }
 
               if (!ps->spilled && !ps->spill_dir.empty() &&
-                  ps->group_keys->RowCount() > 0 &&
-                  ps->tracker.ShouldSpill(NextNewGroupGrowthBytes(*ps))) {
-                EnsurePartialAggPartitions(ps.get());
-                ps->spilled = true;
+                  ps->group_keys->RowCount() > 0) {
+                const uint64_t growth = NextNewGroupGrowthBytes(*ps);
+                if ((growth > 0u ||
+                     (new_groups_checked++ & kSpillCheckStrideMask) == 0u) &&
+                    ps->tracker.ShouldSpill(growth)) {
+                  EnsurePartialAggPartitions(ps.get());
+                  ps->spilled = true;
+                }
               }
 
               if (ps->spilled) {
@@ -763,6 +777,7 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
                 continue;
               }
 
+              const uint64_t used_before = ps->tracker.UsedBytes();
               const uint64_t new_gid =
                   ps->group_keys->AppendCompactRow(key_ptr);
               const size_t dst_idx = static_cast<size_t>(new_gid);
@@ -788,7 +803,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
               }
               (void)ps->group_ht.InsertUnique(ref.hash, new_gid);
 
-              if (!ps->spill_dir.empty() && ps->tracker.ShouldSpill()) {
+              if (!ps->spill_dir.empty() &&
+                  ps->tracker.UsedBytes() != used_before &&
+                  ps->tracker.ShouldSpill()) {
                 EnsurePartialAggPartitions(ps.get());
                 ps->spilled = true;
               }

@@ -1994,5 +1994,181 @@ TEST(MemoryBlindSpotsUnit,
   EXPECT_EQ(pool.UsedBytes(), 0u);
 }
 
+TEST(MemoryGovernanceTest, PrecomputedOlapSoftCapAndShouldSpillFastPathParity) {
+  // 1. Verify `RootMemoryPool::OlapSoftCapBytes()` matches the exact
+  //    overflow-safe `85%` formula across zero, normal, non-divisible, and
+  //    near-`UINT64_MAX` limits.
+  auto expected_soft_cap = [](uint64_t olap_cap) -> uint64_t {
+    return (olap_cap / RootMemoryPool::kOlapSpillSoftRatioDen) *
+               RootMemoryPool::kOlapSpillSoftRatioNum +
+           ((olap_cap % RootMemoryPool::kOlapSpillSoftRatioDen) *
+            RootMemoryPool::kOlapSpillSoftRatioNum) /
+               RootMemoryPool::kOlapSpillSoftRatioDen;
+  };
+
+  {
+    RootMemoryPool unlimited(/*max_query_memory_bytes=*/0,
+                             /*oltp_shield_bytes=*/1 * kMiB);
+    EXPECT_EQ(unlimited.OlapCapBytes(), 0u);
+    EXPECT_EQ(unlimited.OlapSoftCapBytes(), 0u);
+  }
+
+  struct CapCase {
+    uint64_t global_limit;
+    uint64_t oltp_shield;
+  };
+  const CapCase kCases[] = {
+      {4 * kMiB, 1 * kMiB},
+      {3 * kMiB + 99u, 0u},
+      {10 * kMiB + 73u, 2 * kMiB + 17u},
+      {1ULL << 62, 16 * kMiB},
+      {std::numeric_limits<uint64_t>::max(), 16 * kMiB},
+      {std::numeric_limits<uint64_t>::max() - 17u, 0u},
+  };
+  for (const CapCase& tc : kCases) {
+    RootMemoryPool root(tc.global_limit, tc.oltp_shield);
+    const uint64_t olap_cap = root.OlapCapBytes();
+    const uint64_t want_soft = expected_soft_cap(olap_cap);
+    EXPECT_EQ(root.OlapSoftCapBytes(), want_soft);
+
+    // For normal limits, `ComputeArbitratedBudget` with `work_mem >= soft_cap`
+    // returns `OlapSoftCapBytes()` directly under zero pressure.
+    if (tc.global_limit <= (16 * kMiB)) {
+      EXPECT_EQ(root.ComputeArbitratedBudget(tc.global_limit, /*self_used=*/0,
+                                             MemoryClass::STANDARD),
+                want_soft);
+    } else {
+      // Large limits near `UINT64_MAX` must never overflow in arbitration.
+      const uint64_t work_mem = 64 * kMiB;
+      EXPECT_EQ(root.ComputeArbitratedBudget(work_mem, /*self_used=*/0,
+                                             MemoryClass::STANDARD),
+                work_mem);
+    }
+  }
+
+  // 2. Early-exit and un-arbitrated `ShouldSpill` fast paths.
+  {
+    OperatorMemoryPool unguarded(nullptr, /*work_mem_bytes=*/0,
+                                 /*is_spillable=*/true);
+    EXPECT_FALSE(unguarded.ShouldSpill(0u));
+    EXPECT_FALSE(unguarded.ShouldSpill(128 * kMiB));
+
+    OperatorMemoryPool local_wm(nullptr, /*work_mem_bytes=*/256 * kKiB,
+                                /*is_spillable=*/true);
+    local_wm.Reserve(200 * kKiB);
+    EXPECT_FALSE(local_wm.ShouldSpill(56 * kKiB));
+    EXPECT_TRUE(local_wm.ShouldSpill(56 * kKiB + 1u));
+
+    RootMemoryPool unlimited_root(/*max_query_memory_bytes=*/0);
+    OperatorMemoryPool unlimited_op(&unlimited_root,
+                                    /*work_mem_bytes=*/256 * kKiB,
+                                    /*is_spillable=*/true);
+    unlimited_op.Reserve(200 * kKiB);
+    EXPECT_FALSE(unlimited_op.ShouldSpill(56 * kKiB));
+    EXPECT_TRUE(unlimited_op.ShouldSpill(56 * kKiB + 1u));
+  }
+
+  // 3. `STANDARD` with `SpillableStageGroup` (`1` vs `4` active members) and
+  //    protected `base_floor` shortcut under external `TXN_WRITE` pressure.
+  {
+    RootMemoryPool root(/*max_query_memory_bytes=*/4 * kMiB,
+                        /*oltp_shield_bytes=*/1 * kMiB);
+    auto group = std::make_shared<SpillableStageGroup>(&root);
+    OperatorMemoryPool w0(&root, 2 * kMiB, /*is_spillable=*/true,
+                          MemoryClass::STANDARD, group);
+    w0.Reserve(32 * kKiB);
+    const uint64_t soft_cap = root.OlapSoftCapBytes();
+    const uint64_t single_budget = std::min<uint64_t>(2 * kMiB, soft_cap);
+    EXPECT_EQ(w0.EffectiveWorkMemBytes(), single_budget);
+    EXPECT_FALSE(w0.ShouldSpill(single_budget - 32 * kKiB));
+    EXPECT_TRUE(w0.ShouldSpill(single_budget - 32 * kKiB + 1u));
+
+    OperatorMemoryPool w1(&root, 2 * kMiB, /*is_spillable=*/true,
+                          MemoryClass::STANDARD, group);
+    OperatorMemoryPool w2(&root, 2 * kMiB, /*is_spillable=*/true,
+                          MemoryClass::STANDARD, group);
+    OperatorMemoryPool w3(&root, 2 * kMiB, /*is_spillable=*/true,
+                          MemoryClass::STANDARD, group);
+    w1.Reserve(32 * kKiB);
+    w2.Reserve(32 * kKiB);
+    w3.Reserve(32 * kKiB);
+    ASSERT_EQ(group->ActiveMemberCount(), 4u);
+
+    const uint64_t member_budget = single_budget / 4u;
+    EXPECT_EQ(w0.EffectiveWorkMemBytes(), member_budget);
+    EXPECT_FALSE(w0.ShouldSpill(member_budget - 32 * kKiB));
+    EXPECT_TRUE(w0.ShouldSpill(member_budget - 32 * kKiB + 1u));
+
+    // Saturate `TXN_WRITE` so `WouldExceedLimit` is true and `eff_budget`
+    // collapses to `base_floor = 64 KiB`: within `64 KiB`, protected floor
+    // keeps `ShouldSpill == false`; beyond `64 KiB`, `ShouldSpill == true`.
+    root.ForceReserve(4 * kMiB, MemoryPoolKind::TXN_WRITE);
+    EXPECT_EQ(w0.EffectiveWorkMemBytes(),
+              RootMemoryPool::kMinArbitratedWorkMemBytes);
+    EXPECT_FALSE(w0.ShouldSpill(32 * kKiB));
+    EXPECT_TRUE(w0.ShouldSpill(32 * kKiB + 1u));
+    root.Release(4 * kMiB, MemoryPoolKind::TXN_WRITE);
+  }
+
+  // 4. `OLTP_SHIELDED` parity across `SpillableStageGroup` (`1` vs `2` active
+  //    members) AND the subtle boundary
+  //    `cur_oltp <= OltpShieldBytes() < cur_oltp + additional_bytes`, where
+  //    `member_floor_0` clamps `stage_budget / members` using `oltp_floor`
+  //    (`256 KiB`), while `shortcut_floor` falls back to `base_floor` (`64 KiB`).
+  {
+    RootMemoryPool root(/*max_query_memory_bytes=*/4 * kMiB,
+                        /*oltp_shield_bytes=*/1 * kMiB);
+    auto group = std::make_shared<SpillableStageGroup>(&root);
+    OperatorMemoryPool w0(&root, 2 * kMiB, /*is_spillable=*/true,
+                          MemoryClass::OLTP_SHIELDED, group);
+    OperatorMemoryPool w1(&root, 2 * kMiB, /*is_spillable=*/true,
+                          MemoryClass::OLTP_SHIELDED, group);
+
+    // Reserve `100 KiB` on `w0` and `860 KiB` on `w1`:
+    //   - `cur_oltp = 960 KiB <= 1024 KiB (shield)` -> `64 KiB` shield left.
+    //   - `members = 2`, `OltpProtectedFloor(2 MiB) = 512 KiB`, so
+    //     `member_floor_0 = 512 KiB / 2 = 256 KiB`.
+    w0.Reserve(100 * kKiB);
+    w1.Reserve(860 * kKiB);
+    ASSERT_EQ(group->ActiveMemberCount(), 2u);
+    ASSERT_EQ(root.OltpShieldedBytes(), 960 * kKiB);
+
+    // Push `TXN_WRITE` to `4 MiB` so `WouldExceedLimit` is true and
+    // `stage_budget` collapses to `OltpProtectedFloor(2 MiB) = 512 KiB`
+    // (`eff_budget = 256 KiB`).
+    root.ForceReserve(4 * kMiB, MemoryPoolKind::TXN_WRITE);
+    EXPECT_EQ(w0.EffectiveWorkMemBytes(), 256 * kKiB);
+
+    // Case A (`cur_oltp + add <= shield`): `add = 64 KiB` -> `960 + 64 = 1024
+    // KiB <= shield`, so `shortcut_floor = member_floor_0 = 256 KiB`, and
+    // `used + add = 164 KiB <= 256 KiB` => `ShouldSpill == false`.
+    EXPECT_FALSE(w0.ShouldSpill(64 * kKiB));
+
+    // Case B (`cur_oltp <= shield < cur_oltp + add`): `add = 64 KiB + 1` ->
+    // `used + add = 164 KiB + 1 <= eff_budget (256 KiB)`, BUT
+    // `cur_oltp + add > shield`, so `shortcut_floor` drops to `base_floor`
+    // (`64 KiB`). Since `used (100 KiB) > 64 KiB`, the shortcut does not fire
+    // and `root.WouldExceedLimit` returns `true` => `ShouldSpill == true`.
+    EXPECT_TRUE(w0.ShouldSpill(64 * kKiB + 1u));
+
+    // Case C (`WouldExceedLimit == false` at the same boundary): release
+    // `TXN_WRITE` so `total = 960 KiB < 4 MiB`. Now `used + add = 200 KiB <=
+    // eff_budget (256 KiB)` still passes `eff_budget` (clamped by
+    // `member_floor_0`), skips `shortcut_floor`, and `WouldExceedLimit` is
+    // `false` => `ShouldSpill(100 KiB) == false`.
+    root.Release(4 * kMiB, MemoryPoolKind::TXN_WRITE);
+    EXPECT_FALSE(w0.ShouldSpill(100 * kKiB));
+
+    // Case D (`cur_oltp > shield`): once `cur_oltp` exceeds `1 MiB`,
+    // `eff_floor` and `member_floor_0` drop back to `base_floor = 64 KiB`.
+    w1.Reserve(100 * kKiB);  // cur_oltp = 1060 KiB > 1024 KiB
+    root.ForceReserve(4 * kMiB, MemoryPoolKind::TXN_WRITE);
+    EXPECT_EQ(w0.EffectiveWorkMemBytes(),
+              RootMemoryPool::kMinArbitratedWorkMemBytes);
+    EXPECT_TRUE(w0.ShouldSpill(0u));
+    root.Release(4 * kMiB, MemoryPoolKind::TXN_WRITE);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

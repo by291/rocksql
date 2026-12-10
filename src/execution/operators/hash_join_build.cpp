@@ -51,6 +51,39 @@ using hash_join_detail::MakeRuntimeFilterState;
 using hash_join_detail::PartitionOfHash;
 using hash_join_detail::RowHasDisqualifiedNullKey;
 
+namespace {
+
+// Stride mask for periodic `ShouldSpill` checks on non-growing build row
+// appends (every 256 rows) so concurrent external memory pressure is still
+// detected promptly without polling `RootMemoryPool` on every row.
+constexpr uint64_t kJoinSpillCheckStrideMask = 255u;
+
+// Computes the worst-case incremental RAM growth required to append one new
+// build row into `state`: `build_ht` table doubling + next `build_tuples`
+// `DataBlock` + `next_in_chain` capacity doubling + `key_buckets` capacity
+// doubling.
+[[nodiscard]] inline uint64_t NextJoinBuildGrowthBytes(
+    const HashJoinState& state) noexcept {
+  const uint64_t tuple_block_growth =
+      (state.build_tuples != nullptr)
+          ? state.build_tuples->NextDataBlockGrowthBytes()
+          : 0u;
+  const uint64_t chain_growth =
+      (state.next_in_chain.size() == state.next_in_chain.capacity())
+          ? std::max<uint64_t>(state.next_in_chain.capacity(), 1u) *
+                sizeof(uint64_t)
+          : 0u;
+  const uint64_t bucket_growth =
+      (state.key_buckets.size() == state.key_buckets.capacity())
+          ? std::max<uint64_t>(state.key_buckets.capacity(), 1u) *
+                sizeof(HashJoinState::KeyBucket)
+          : 0u;
+  return state.build_ht.NextGrowthBytes() + tuple_block_growth + chain_growth +
+         bucket_growth;
+}
+
+}  // namespace
+
 // =============================================================================
 // HashJoinState Lifecycle & Memory Tracking
 // =============================================================================
@@ -498,6 +531,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
   };
 
   const bool dedup_build_keys = state_->CanDeduplicateBuildKeys();
+  bool appended_in_memory = false;
 
   for (size_t r = 0; r < row_count; ++r) {
     ++state_->total_build_rows;
@@ -526,6 +560,41 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
         continue;
       }
 
+      if (!state_->spill_dir.empty() && state_->build_tuples->RowCount() > 0) {
+        const uint64_t null_chain_growth =
+            (state_->next_in_chain.size() == state_->next_in_chain.capacity())
+                ? std::max<uint64_t>(state_->next_in_chain.capacity(), 1u) *
+                      sizeof(uint64_t)
+                : 0u;
+        const uint64_t null_growth =
+            ((state_->build_tuples != nullptr)
+                 ? state_->build_tuples->NextDataBlockGrowthBytes()
+                 : 0u) +
+            null_chain_growth;
+        if ((null_growth > 0u || (r & kJoinSpillCheckStrideMask) == 0u) &&
+            state_->tracker.ShouldSpill(null_growth)) {
+          if (Status st = TransitionBuildToSpill(&build_jsonb_scratch_,
+                                                 &build_spill_buf_);
+              !st.ok()) {
+            state_->Cleanup();
+            return st;
+          }
+          if (Status st = state_->build_layout.SerializeVectorTuple(
+                  combined_cols_, r, &build_spill_buf_);
+              !st.ok()) {
+            state_->Cleanup();
+            return st;
+          }
+          if (Status st =
+                  state_->null_key_build_file.AppendRecord(build_spill_buf_);
+              !st.ok()) {
+            state_->Cleanup();
+            return st;
+          }
+          continue;
+        }
+      }
+
       if (state_->spill_dir.empty() && state_->tracker.Root() != nullptr &&
           state_->tracker.Root()->MaxQueryMemoryBytes() > 0 &&
           state_->tracker.Root()->WouldExceedLimit(
@@ -537,11 +606,15 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
             "HashJoin build exceeded memory cap without spill directory");
       }
 
+      const uint64_t used_before = state_->tracker.UsedBytes();
       (void)state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
       state_->next_in_chain.push_back(HashJoinState::kNoNext);
       state_->SyncAuxTrackedBytes();
+      appended_in_memory = true;
 
-      if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+      if (!state_->spill_dir.empty() &&
+          state_->tracker.UsedBytes() != used_before &&
+          state_->tracker.ShouldSpill()) {
         if (Status st = TransitionBuildToSpill(&build_jsonb_scratch_,
                                                &build_spill_buf_);
             !st.ok()) {
@@ -579,30 +652,35 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
       continue;
     }
 
-    // Check `ShouldSpill` BEFORE doubling `build_ht`.
-    if (!state_->spill_dir.empty() && state_->build_tuples->RowCount() > 0 &&
-        state_->tracker.ShouldSpill(state_->build_ht.NextGrowthBytes() + 32)) {
-      if (Status st =
-              TransitionBuildToSpill(&build_jsonb_scratch_, &build_spill_buf_);
-          !st.ok()) {
-        state_->Cleanup();
-        return st;
+    // Check `ShouldSpill` BEFORE doubling `build_ht`, `build_tuples`, or
+    // auxiliary chain/bucket vectors (plus a bounded stride check for
+    // concurrent external memory pressure).
+    if (!state_->spill_dir.empty() && state_->build_tuples->RowCount() > 0) {
+      const uint64_t growth = NextJoinBuildGrowthBytes(*state_);
+      if ((growth > 0u || (r & kJoinSpillCheckStrideMask) == 0u) &&
+          state_->tracker.ShouldSpill(growth)) {
+        if (Status st = TransitionBuildToSpill(&build_jsonb_scratch_,
+                                               &build_spill_buf_);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        feed_spilled_rfs(r);
+        if (Status st = state_->build_layout.SerializeVectorTuple(
+                combined_cols_, r, &build_spill_buf_);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        if (Status st =
+                state_->build_partitions[PartitionOfHash(h)].AppendRecord(
+                    build_spill_buf_);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        continue;
       }
-      feed_spilled_rfs(r);
-      if (Status st = state_->build_layout.SerializeVectorTuple(
-              combined_cols_, r, &build_spill_buf_);
-          !st.ok()) {
-        state_->Cleanup();
-        return st;
-      }
-      if (Status st =
-              state_->build_partitions[PartitionOfHash(h)].AppendRecord(
-                  build_spill_buf_);
-          !st.ok()) {
-        state_->Cleanup();
-        return st;
-      }
-      continue;
     }
 
     if (state_->spill_dir.empty() && state_->tracker.Root() != nullptr &&
@@ -616,6 +694,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
           "HashJoin build exceeded memory cap without spill directory");
     }
 
+    const uint64_t used_before = state_->tracker.UsedBytes();
     const uint64_t row_id =
         state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
     state_->next_in_chain.push_back(HashJoinState::kNoNext);
@@ -627,17 +706,32 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
                        state_->build_tuples->RowPtr(row_id));
     }
     state_->SyncAuxTrackedBytes();
+    appended_in_memory = true;
 
     // Post-append check for wide varlen build rows (row `r` is already inside
     // `build_tuples`, so `TransitionBuildToSpill` migrates it without
     // duplicating it).
-    if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+    if (!state_->spill_dir.empty() &&
+        state_->tracker.UsedBytes() != used_before &&
+        state_->tracker.ShouldSpill()) {
       if (Status st =
               TransitionBuildToSpill(&build_jsonb_scratch_, &build_spill_buf_);
           !st.ok()) {
         state_->Cleanup();
         return st;
       }
+    }
+  }
+
+  // End-of-chunk check so external concurrent memory pressure is observed at
+  // chunk boundaries whenever rows were appended in memory.
+  if (appended_in_memory && !state_->spilled && !state_->spill_dir.empty() &&
+      state_->build_tuples->RowCount() > 0 && state_->tracker.ShouldSpill()) {
+    if (Status st =
+            TransitionBuildToSpill(&build_jsonb_scratch_, &build_spill_buf_);
+        !st.ok()) {
+      state_->Cleanup();
+      return st;
     }
   }
 
@@ -1056,17 +1150,21 @@ Status HashJoinState::CombineBuildStates(
           }
         }
 
-        if (!spill_dir.empty() && build_tuples->RowCount() > 0 &&
-            tracker.ShouldSpill(build_ht.NextGrowthBytes() + 32)) {
-          if (Status st = ensure_global_spill_ready(); !st.ok()) {
-            cleanup_all();
-            return st;
+        if (!spill_dir.empty() && build_tuples->RowCount() > 0) {
+          const uint64_t growth = NextJoinBuildGrowthBytes(*this);
+          if ((growth > 0u || (row_id & kJoinSpillCheckStrideMask) == 0u) &&
+              tracker.ShouldSpill(growth)) {
+            if (Status st = ensure_global_spill_ready(); !st.ok()) {
+              cleanup_all();
+              return st;
+            }
+            // Re-process this `row_id` via the spilled branch above.
+            --row_id;
+            continue;
           }
-          // Re-process this `row_id` via the spilled branch above.
-          --row_id;
-          continue;
         }
 
+        const uint64_t used_before = tracker.UsedBytes();
         const uint64_t new_id = build_tuples->AppendCompactRow(src_ptr);
         next_in_chain.push_back(kNoNext);
         if (!has_null) {
@@ -1077,6 +1175,14 @@ Status HashJoinState::CombineBuildStates(
           }
         }
         SyncAuxTrackedBytes();
+
+        if (!spill_dir.empty() && tracker.UsedBytes() != used_before &&
+            tracker.ShouldSpill()) {
+          if (Status st = ensure_global_spill_ready(); !st.ok()) {
+            cleanup_all();
+            return st;
+          }
+        }
       }
     }
 
