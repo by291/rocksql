@@ -36,14 +36,14 @@ using hash_agg_detail::ComputeParallelWorkerWorkMem;
 using hash_agg_detail::CopyHashAggStateMetadata;
 using hash_agg_detail::DeserializeAndCombinePartialAggs;
 using hash_agg_detail::FinalizeActiveGroupsToResults;
-using hash_agg_detail::HasDynamicBytesAgg;
 using hash_agg_detail::HashSeedForDepth;
+using hash_agg_detail::HasUnboundedDynamicBytesAgg;
 using hash_agg_detail::InitGroupAggBuffer;
 using hash_agg_detail::kCancelCheckStride;
 using hash_agg_detail::NextNewGroupGrowthBytes;
 using hash_agg_detail::PartitionOfHash;
 using hash_agg_detail::ReadLenPrefixedBytes;
-using hash_agg_detail::RowPassesAggFilter;
+using hash_agg_detail::RunAggUpdateBatchWithTracking;
 using hash_agg_detail::UpdateGroupAggregate;
 
 // =============================================================================
@@ -228,7 +228,8 @@ Status LoadSingleHashAggPartition(
       return reader.status();
     }
 
-    const bool has_dynamic_agg = HasDynamicBytesAgg(state->agg_specs);
+    const bool has_unbounded_dynamic_agg =
+        HasUnboundedDynamicBytesAgg(state->agg_specs);
     std::string spill_buf;
     std::vector<uint64_t> batch_hashes;
     std::vector<uint32_t> batch_active_rows;
@@ -292,7 +293,7 @@ Status LoadSingleHashAggPartition(
 
       constexpr size_t kPrefetchDist = 16;
 
-      if (has_dynamic_agg) {
+      if (has_unbounded_dynamic_agg) {
         for (size_t r = 0; r < batch_rows; ++r) {
           if (r + kPrefetchDist < batch_rows) {
             state->group_ht.PrefetchGroup(batch_hashes[r + kPrefetchDist]);
@@ -438,37 +439,13 @@ Status LoadSingleHashAggPartition(
         for (size_t j = 0; j < agg_count; ++j) {
           const AggregateExecSpec& spec = state->agg_specs[j];
           if (!spec.is_distinct && spec.func->update_batch != nullptr) {
-            if (agg_filter_ptrs[j] == nullptr) {
-              if (Status st = spec.func->update_batch(
-                      spec, agg_arg_ptrs[j], batch_rows,
-                      batch_active_rows.data(), active_count,
-                      batch_active_states.data(), /*single_state=*/nullptr,
-                      spec.state_offset);
-                  !st.ok()) {
-                return st;
-              }
-            } else {
-              batch_filtered_rows.clear();
-              batch_filtered_states.clear();
-              batch_filtered_rows.reserve(active_count);
-              batch_filtered_states.reserve(active_count);
-              for (size_t idx = 0; idx < active_count; ++idx) {
-                const uint32_t r = batch_active_rows[idx];
-                if (RowPassesAggFilter(agg_filter_ptrs[j], r)) {
-                  batch_filtered_rows.push_back(r);
-                  batch_filtered_states.push_back(batch_active_states[idx]);
-                }
-              }
-              if (!batch_filtered_rows.empty()) {
-                if (Status st = spec.func->update_batch(
-                        spec, agg_arg_ptrs[j], batch_rows,
-                        batch_filtered_rows.data(), batch_filtered_rows.size(),
-                        batch_filtered_states.data(), /*single_state=*/nullptr,
-                        spec.state_offset);
-                    !st.ok()) {
-                  return st;
-                }
-              }
+            if (Status st = RunAggUpdateBatchWithTracking(
+                    state, spec, agg_arg_ptrs[j], agg_filter_ptrs[j],
+                    batch_rows, batch_active_rows.data(), active_count,
+                    batch_active_states.data(), /*single_state=*/nullptr,
+                    &batch_filtered_rows, &batch_filtered_states);
+                !st.ok()) {
+              return st;
             }
           } else {
             for (size_t idx = 0; idx < active_count; ++idx) {

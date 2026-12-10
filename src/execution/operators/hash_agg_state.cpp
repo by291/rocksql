@@ -68,11 +68,11 @@ Status UpdateAggSlotWithTracking(HashAggState* state,
                                  const AggregateExecSpec& spec,
                                  const std::vector<const Vector*>& arg_ptrs,
                                  size_t r, uint8_t* slot) {
-  const uint64_t before = (spec.func->dynamic_bytes != nullptr)
-                              ? spec.func->dynamic_bytes(spec, slot)
-                              : 0;
+  const bool track_dyn = SpecNeedsDynamicBytesTracking(spec);
+  const uint64_t before =
+      track_dyn ? spec.func->dynamic_bytes(spec, slot) : 0;
   Status st = spec.func->update(spec, arg_ptrs, r, slot);
-  if (spec.func->dynamic_bytes != nullptr) {
+  if (track_dyn) {
     const uint64_t after = spec.func->dynamic_bytes(spec, slot);
     state->AdjustTrackedAggDynamicBytes(before, after);
   }
@@ -548,12 +548,13 @@ Status MergeGroupStates(HashAggState* dst_state,
           "HashAgg: aggregate function missing combine callback");
     }
     uint8_t* dst_slot = dst->state_buf + spec.state_offset;
-    const uint64_t before = (spec.func->dynamic_bytes != nullptr)
-                                ? spec.func->dynamic_bytes(spec, dst_slot)
-                                : 0;
+    const bool track_dyn =
+        dst_state != nullptr && SpecNeedsDynamicBytesTracking(spec);
+    const uint64_t before =
+        track_dyn ? spec.func->dynamic_bytes(spec, dst_slot) : 0;
     Status st =
         spec.func->combine(spec, src.state_buf + spec.state_offset, dst_slot);
-    if (spec.func->dynamic_bytes != nullptr && dst_state != nullptr) {
+    if (track_dyn) {
       const uint64_t after = spec.func->dynamic_bytes(spec, dst_slot);
       dst_state->AdjustTrackedAggDynamicBytes(before, after);
     }
@@ -602,11 +603,11 @@ Status DeserializeAndCombinePartialAggs(HashAggState* state,
     }
 
     uint8_t* dst_slot = dst_grp->state_buf + spec.state_offset;
-    const uint64_t before = (spec.func->dynamic_bytes != nullptr)
-                                ? spec.func->dynamic_bytes(spec, dst_slot)
-                                : 0;
+    const bool track_dyn = SpecNeedsDynamicBytesTracking(spec);
+    const uint64_t before =
+        track_dyn ? spec.func->dynamic_bytes(spec, dst_slot) : 0;
     Status cst = spec.func->combine(spec, tmp_slot, dst_slot);
-    if (spec.func->dynamic_bytes != nullptr) {
+    if (track_dyn) {
       const uint64_t after = spec.func->dynamic_bytes(spec, dst_slot);
       state->AdjustTrackedAggDynamicBytes(before, after);
     }
@@ -1011,6 +1012,19 @@ void HashAggState::AdjustTrackedAggDynamicBytes(uint64_t before,
     const uint64_t delta = std::min(before - after, tracked_agg_dynamic_bytes);
     tracked_agg_dynamic_bytes -= delta;
     tracker.Release(delta);
+  }
+}
+
+void HashAggState::ApplyTrackedAggDynamicBytesDelta(int64_t delta) noexcept {
+  if (delta > 0) {
+    const uint64_t udelta = static_cast<uint64_t>(delta);
+    tracked_agg_dynamic_bytes += udelta;
+    tracker.Reserve(udelta);
+  } else if (delta < 0) {
+    const uint64_t udelta = uint64_t{0} - static_cast<uint64_t>(delta);
+    const uint64_t release = std::min(udelta, tracked_agg_dynamic_bytes);
+    tracked_agg_dynamic_bytes -= release;
+    tracker.Release(release);
   }
 }
 

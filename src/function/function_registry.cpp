@@ -423,6 +423,7 @@ Status FunctionRegistry::TryAttachAggregateKernel(
   dst->serialize = kernel.serialize;
   dst->deserialize = kernel.deserialize;
   dst->dynamic_bytes = kernel.dynamic_bytes;
+  dst->dynamic_growth = kernel.dynamic_growth;
   dst->update_batch = kernel.update_batch;
   dst->combine_batch = kernel.combine_batch;
   return Status::Ok();

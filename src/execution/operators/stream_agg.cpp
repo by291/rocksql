@@ -285,11 +285,11 @@ void PhysicalStreamAgg::Close() noexcept {
 Status PhysicalStreamAgg::UpdateSlotWithTracking(
     const AggregateExecSpec& spec, const std::vector<const Vector*>& arg_ptrs,
     size_t row_idx, uint8_t* slot) {
-  const uint64_t before = (spec.func->dynamic_bytes != nullptr)
-                              ? spec.func->dynamic_bytes(spec, slot)
-                              : 0;
+  const bool track_dyn = SpecNeedsDynamicBytesTracking(spec);
+  const uint64_t before =
+      track_dyn ? spec.func->dynamic_bytes(spec, slot) : 0;
   Status st = spec.func->update(spec, arg_ptrs, row_idx, slot);
-  if (spec.func->dynamic_bytes != nullptr) {
+  if (track_dyn) {
     const uint64_t after = spec.func->dynamic_bytes(spec, slot);
     AdjustTrackedAggDynamicBytes(before, after);
   }
@@ -824,15 +824,16 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
       if (!spec.is_distinct && spec.func->update_batch != nullptr) {
         uint8_t* slot =
             (state_buf_ != nullptr) ? (state_buf_ + spec.state_offset) : nullptr;
-        const uint64_t before = (spec.func->dynamic_bytes != nullptr)
-                                    ? spec.func->dynamic_bytes(spec, slot)
-                                    : 0;
+        const bool track_dyn = SpecNeedsDynamicBytesTracking(spec);
+        const uint64_t before =
+            track_dyn ? spec.func->dynamic_bytes(spec, slot) : 0;
         Status st = Status::Ok();
         if (filter_ptr == nullptr && run_start == 0 && run_end == row_count) {
           st = spec.func->update_batch(spec, agg_arg_ptrs[j], row_count,
                                        /*row_indices=*/nullptr, row_count,
                                        /*group_states=*/nullptr, state_buf_,
-                                       spec.state_offset);
+                                       spec.state_offset,
+                                       /*out_dynamic_bytes_delta=*/nullptr);
         } else {
           run_row_indices_.clear();
           run_row_indices_.reserve(run_end - run_start);
@@ -845,10 +846,10 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
             st = spec.func->update_batch(
                 spec, agg_arg_ptrs[j], row_count, run_row_indices_.data(),
                 run_row_indices_.size(), /*group_states=*/nullptr, state_buf_,
-                spec.state_offset);
+                spec.state_offset, /*out_dynamic_bytes_delta=*/nullptr);
           }
         }
-        if (spec.func->dynamic_bytes != nullptr) {
+        if (track_dyn) {
           const uint64_t after = spec.func->dynamic_bytes(spec, slot);
           AdjustTrackedAggDynamicBytes(before, after);
         }

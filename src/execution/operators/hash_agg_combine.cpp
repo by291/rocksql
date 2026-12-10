@@ -347,12 +347,17 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
     }
 
     if (combine_modes.has_batch_combine && !batch_src_states.empty()) {
-      if (Status st =
-              RunBatchCombines(*state_, batch_src_states, batch_dst_states);
+      if (Status st = RunBatchCombines(state_.get(), batch_src_states,
+                                       batch_dst_states);
           !st.ok()) {
         local->Cleanup();
         state_->Cleanup();
         return st;
+      }
+      if (!state_->spilled && !state_->spill_dir.empty() &&
+          state_->group_keys->RowCount() > 0 && state_->tracker.ShouldSpill()) {
+        EnsurePartialAggPartitions(state_.get());
+        state_->spilled = true;
       }
     }
 
@@ -791,8 +796,8 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
           }
 
           if (combine_modes.has_batch_combine && !batch_src_states.empty()) {
-            if (Status st =
-                    RunBatchCombines(*ps, batch_src_states, batch_dst_states);
+            if (Status st = RunBatchCombines(ps.get(), batch_src_states,
+                                             batch_dst_states);
                 !st.ok()) {
               ps->Cleanup();
               return st;

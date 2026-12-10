@@ -47,8 +47,22 @@ class Value;
 class Vector;
 
 // -----------------------------------------------------------------------------
-// Per-Aggregate Execution Specification
+// Aggregate Dynamic Heap Growth Classification & Execution Specification
 // -----------------------------------------------------------------------------
+
+// Classifies how an aggregate accumulator's out-of-line dynamic heap memory
+// grows across rows so `HashAgg` and `PhysicalStreamAgg` can schedule
+// vectorized batch updates/combines and type-aware memory accounting:
+//   - `NONE`: fixed-size state (`count`, `sum`, `avg`, `bool_and`, `bool_or`).
+//   - `BOUNDED_PER_GROUP`: at most 1 owned value per group (`min`, `max`,
+//     `any_value`; zero dynamic heap bytes for all fixed-width SQL types).
+//   - `UNBOUNDED_PER_ROW`: grows unboundedly per input row (`string_agg`,
+//     `array_agg`), requiring per-row hot-group spill checks.
+enum class AggDynamicGrowthKind : uint8_t {
+  NONE = 0,
+  BOUNDED_PER_GROUP = 1,
+  UNBOUNDED_PER_ROW = 2,
+};
 
 // Describes one bound aggregate slot inside an aggregation operator (`HashAgg`)
 // including its resolved argument/return types and byte offset inside a group's
@@ -101,13 +115,17 @@ using AggStateUpdateFn = Status (*)(const AggregateExecSpec& spec,
 // `input_row_count` is the logical cardinality of `arg_vecs` so
 // `Vector::ToUnifiedFormat(input_row_count, &fmt)` safely covers any sparse
 // index in `row_indices[0..count)`. When `row_indices == nullptr`, logical row
-// indices are contiguous `[0 .. count)`. When `count == 0`, returns `Ok()`
-// immediately without touching any pointer. May be `nullptr` for scalar
-// fallback.
+// indices are contiguous `[0 .. count)`. When `out_dynamic_bytes_delta !=
+// nullptr`, accumulates the exact signed net change in `dynamic_bytes` across
+// all mutated states into `*out_dynamic_bytes_delta` (caller initializes
+// `*out_dynamic_bytes_delta` before calling; fixed-size aggregates ignore it).
+// When `count == 0`, returns `Ok()` immediately without touching any pointer.
+// May be `nullptr` for scalar fallback.
 using AggStateUpdateBatchFn = Status (*)(
     const AggregateExecSpec& spec, const std::vector<const Vector*>& arg_vecs,
     size_t input_row_count, const uint32_t* row_indices, size_t count,
-    uint8_t* const* group_states, uint8_t* single_state, size_t state_offset);
+    uint8_t* const* group_states, uint8_t* single_state, size_t state_offset,
+    int64_t* out_dynamic_bytes_delta);
 
 // Merges a partial source aggregate state `src_state` into `dst_state`
 // (supporting future parallel / partitioned aggregation and verified by unit
@@ -118,11 +136,14 @@ using AggStateCombineFn = Status (*)(const AggregateExecSpec& spec,
 
 // Vectorized batch counterpart of `AggStateCombineFn`: merges `count` partial
 // aggregate states from `src_group_states[i] + state_offset` into
-// `dst_group_states[i] + state_offset`. When `count == 0`, returns `Ok()`
-// immediately. May be `nullptr` for scalar fallback.
+// `dst_group_states[i] + state_offset`. When `out_dynamic_bytes_delta !=
+// nullptr`, accumulates the exact signed net change in `dynamic_bytes` across
+// all mutated destination states into `*out_dynamic_bytes_delta`. When `count ==
+// 0`, returns `Ok()` immediately. May be `nullptr` for scalar fallback.
 using AggStateCombineBatchFn = Status (*)(
     const AggregateExecSpec& spec, const uint8_t* const* src_group_states,
-    uint8_t* const* dst_group_states, size_t count, size_t state_offset);
+    uint8_t* const* dst_group_states, size_t count, size_t state_offset,
+    int64_t* out_dynamic_bytes_delta);
 
 // Extracts the final SQL `Value` from `state` without mutating it (empty-group
 // state yields `0` for `COUNT` and `Value::Null(spec.return_type)` for all
@@ -197,9 +218,10 @@ struct AggregateFunction {
   AggStateSerializeFn serialize = nullptr;
   AggStateDeserializeFn deserialize = nullptr;
 
-  // Optional dynamic heap-byte estimator for `OperatorMemoryPool` accounting and
-  // hot-group partial spill flushing in `HashAgg`.
+  // Optional dynamic heap-byte estimator and growth classification for
+  // `OperatorMemoryPool` accounting and spill scheduling in `HashAgg`.
   AggStateDynamicBytesFn dynamic_bytes = nullptr;
+  AggDynamicGrowthKind dynamic_growth = AggDynamicGrowthKind::NONE;
 
   // Optional vectorized batch update & combine callbacks. When
   // `nullptr`, `HashAgg` and `PhysicalStreamAgg` automatically fall back to
@@ -222,8 +244,39 @@ struct AggregateKernelSpec {
   AggStateSerializeFn serialize = nullptr;
   AggStateDeserializeFn deserialize = nullptr;
   AggStateDynamicBytesFn dynamic_bytes = nullptr;
+  AggDynamicGrowthKind dynamic_growth = AggDynamicGrowthKind::NONE;
   AggStateUpdateBatchFn update_batch = nullptr;
   AggStateCombineBatchFn combine_batch = nullptr;
 };
+
+// Returns true iff `id` stores out-of-line variable-length or nested heap
+// payloads (`TEXT`, `BYTEA`, `JSONB`, `ARRAY`, `STRUCT`). Fixed-width scalar
+// types always incur 0 dynamic heap bytes in `BOUNDED_PER_GROUP` accumulators.
+[[nodiscard]] constexpr bool TypeHasDynamicHeapBytes(TypeId id) noexcept {
+  switch (id) {
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Returns true iff `spec`'s accumulator can allocate dynamic heap bytes for
+// its resolved `return_type`, requiring `OperatorMemoryPool` delta accounting.
+[[nodiscard]] inline bool SpecNeedsDynamicBytesTracking(
+    const AggregateExecSpec& spec) noexcept {
+  if (spec.func == nullptr || spec.func->dynamic_bytes == nullptr ||
+      spec.func->dynamic_growth == AggDynamicGrowthKind::NONE) {
+    return false;
+  }
+  if (spec.func->dynamic_growth == AggDynamicGrowthKind::BOUNDED_PER_GROUP) {
+    return TypeHasDynamicHeapBytes(spec.return_type.id);
+  }
+  return true;
+}
 
 }  // namespace rocksql

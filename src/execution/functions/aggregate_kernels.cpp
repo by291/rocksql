@@ -51,6 +51,18 @@ LogicalType NormalizeNumericSpec(LogicalType t) noexcept {
   return t;
 }
 
+// Reads a non-NULL scalar/composite `Value` at logical row `row_idx`,
+// normalizing unparameterized `NUMERIC(0, 0)` strictly before calling
+// `Value::MakeNumeric` so Debug-build `precision >= 1` assertions hold.
+Value ReadNormalizedVectorValue(const Vector& vec, size_t row_idx) {
+  if (vec.type().id == TypeId::NUMERIC && vec.type().precision == 0) {
+    const LogicalType num_t = NormalizeNumericSpec(vec.type());
+    return Value::MakeNumeric(vec.GetNumeric(row_idx), num_t.precision,
+                              num_t.scale);
+  }
+  return vec.GetValue(row_idx);
+}
+
 constexpr void SplitSignedNumeric(Int128 val, bool* out_neg,
                                   UInt128* out_mag) noexcept {
   *out_neg = (val < 0);
@@ -443,7 +455,9 @@ Status UpdateCountBatch(const AggregateExecSpec& spec,
                         const std::vector<const Vector*>& arg_vecs,
                         size_t input_row_count, const uint32_t* row_indices,
                         size_t count, uint8_t* const* group_states,
-                        uint8_t* single_state, size_t state_offset) {
+                        uint8_t* single_state, size_t state_offset,
+                        int64_t* out_dynamic_bytes_delta) {
+  (void)out_dynamic_bytes_delta;
   if (count == 0) {
     return Status::Ok();
   }
@@ -523,7 +537,9 @@ Status UpdateCountBatch(const AggregateExecSpec& spec,
 Status CombineCountBatch(const AggregateExecSpec& /*spec*/,
                          const uint8_t* const* src_group_states,
                          uint8_t* const* dst_group_states, size_t count,
-                         size_t state_offset) {
+                         size_t state_offset,
+                         int64_t* out_dynamic_bytes_delta) {
+  (void)out_dynamic_bytes_delta;
   for (size_t i = 0; i < count; ++i) {
     const auto* src =
         reinterpret_cast<const CountState*>(src_group_states[i] + state_offset);
@@ -742,7 +758,9 @@ Status UpdateSumBatch(const AggregateExecSpec& spec,
                       const std::vector<const Vector*>& arg_vecs,
                       size_t input_row_count, const uint32_t* row_indices,
                       size_t count, uint8_t* const* group_states,
-                      uint8_t* single_state, size_t state_offset) {
+                      uint8_t* single_state, size_t state_offset,
+                      int64_t* out_dynamic_bytes_delta) {
+  (void)out_dynamic_bytes_delta;
   if (count == 0) {
     return Status::Ok();
   }
@@ -923,7 +941,8 @@ Status UpdateSumBatch(const AggregateExecSpec& spec,
 Status CombineSumBatch(const AggregateExecSpec& spec,
                        const uint8_t* const* src_group_states,
                        uint8_t* const* dst_group_states, size_t count,
-                       size_t state_offset) {
+                       size_t state_offset, int64_t* out_dynamic_bytes_delta) {
+  (void)out_dynamic_bytes_delta;
   if (count == 0) {
     return Status::Ok();
   }
@@ -1295,7 +1314,9 @@ Status UpdateAvgBatch(const AggregateExecSpec& spec,
                       const std::vector<const Vector*>& arg_vecs,
                       size_t input_row_count, const uint32_t* row_indices,
                       size_t count, uint8_t* const* group_states,
-                      uint8_t* single_state, size_t state_offset) {
+                      uint8_t* single_state, size_t state_offset,
+                      int64_t* out_dynamic_bytes_delta) {
+  (void)out_dynamic_bytes_delta;
   if (count == 0) {
     return Status::Ok();
   }
@@ -1484,7 +1505,8 @@ Status UpdateAvgBatch(const AggregateExecSpec& spec,
 Status CombineAvgBatch(const AggregateExecSpec& spec,
                        const uint8_t* const* src_group_states,
                        uint8_t* const* dst_group_states, size_t count,
-                       size_t state_offset) {
+                       size_t state_offset, int64_t* out_dynamic_bytes_delta) {
+  (void)out_dynamic_bytes_delta;
   if (count == 0) {
     return Status::Ok();
   }
@@ -1639,18 +1661,7 @@ Status UpdateMinMaxState(const AggregateExecSpec& /*spec*/,
   }
 
   auto* st = reinterpret_cast<MinMaxState*>(state);
-  const Vector& arg_vec = *arg_vecs[0];
-  Value v = [&]() {
-    if (arg_vec.type().id == TypeId::NUMERIC && arg_vec.type().precision == 0) {
-      // Normalize unparameterized `NUMERIC(0, 0)` strictly before calling
-      // `Value::MakeNumeric` so Debug-build `precision >= 1` assertions hold
-      // identically to `UpdateMinMaxBatch`.
-      const LogicalType num_t = NormalizeNumericSpec(arg_vec.type());
-      return Value::MakeNumeric(arg_vec.GetNumeric(row_idx), num_t.precision,
-                                num_t.scale);
-    }
-    return arg_vec.GetValue(row_idx);
-  }();
+  Value v = ReadNormalizedVectorValue(*arg_vecs[0], row_idx);
   if (!st->val.has_value()) {
     st->val = std::move(v);
     return Status::Ok();
@@ -1728,7 +1739,8 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
                          const std::vector<const Vector*>& arg_vecs,
                          size_t input_row_count, const uint32_t* row_indices,
                          size_t count, uint8_t* const* group_states,
-                         uint8_t* single_state, size_t state_offset) {
+                         uint8_t* single_state, size_t state_offset,
+                         int64_t* out_dynamic_bytes_delta) {
   if (count == 0) {
     return Status::Ok();
   }
@@ -1753,8 +1765,11 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
 
   // Generic primitive kernel: scans single-target batches purely in registers
   // (constructing at most ONE `Value` per batch) and avoids constructing
-  // `Value` on non-improving rows in grouped scatter mode.
-  auto minmax_primitive = [&]<typename ElemT, typename CmpFn, typename ExtractFn,
+  // `Value` on non-improving rows in grouped scatter mode. When `TrackBytes`
+  // is true (`TEXT`, `BYTEA`, `JSONB`), accumulates the signed net byte delta
+  // into `*out_dynamic_bytes_delta` without touching fixed-width paths.
+  auto minmax_primitive = [&]<typename ElemT, bool TrackBytes = false,
+                              typename CmpFn, typename ExtractFn,
                               typename MakeValFn>(
                               CmpFn cmp_fn, ExtractFn extract_fn,
                               MakeValFn make_val_fn) -> Status {
@@ -1781,12 +1796,24 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
             reinterpret_cast<MinMaxState*>(single_state + state_offset);
         if (!st->val.has_value() ||
             is_better(cmp_fn(best, extract_fn(*st->val)))) {
+          if constexpr (TrackBytes) {
+            if (out_dynamic_bytes_delta != nullptr) {
+              const uint64_t old_bytes =
+                  st->val.has_value()
+                      ? static_cast<uint64_t>(extract_fn(*st->val).size())
+                      : 0;
+              const uint64_t new_bytes = static_cast<uint64_t>(best.size());
+              *out_dynamic_bytes_delta += static_cast<int64_t>(new_bytes) -
+                                          static_cast<int64_t>(old_bytes);
+            }
+          }
           st->val = make_val_fn(best);
         }
       }
       return Status::Ok();
     }
 
+    int64_t batch_delta = 0;
     for (size_t i = 0; i < count; ++i) {
       const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
       const uint32_t phys = sel[r];
@@ -1797,7 +1824,23 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
           reinterpret_cast<MinMaxState*>(group_states[i] + state_offset);
       const ElemT v = data[phys];
       if (!st->val.has_value() || is_better(cmp_fn(v, extract_fn(*st->val)))) {
+        if constexpr (TrackBytes) {
+          if (out_dynamic_bytes_delta != nullptr) {
+            const uint64_t old_bytes =
+                st->val.has_value()
+                    ? static_cast<uint64_t>(extract_fn(*st->val).size())
+                    : 0;
+            const uint64_t new_bytes = static_cast<uint64_t>(v.size());
+            batch_delta += static_cast<int64_t>(new_bytes) -
+                           static_cast<int64_t>(old_bytes);
+          }
+        }
         st->val = make_val_fn(v);
+      }
+    }
+    if constexpr (TrackBytes) {
+      if (out_dynamic_bytes_delta != nullptr && batch_delta != 0) {
+        *out_dynamic_bytes_delta += batch_delta;
       }
     }
     return Status::Ok();
@@ -1873,13 +1916,13 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
           [](const PgUuid& x) { return Value::MakeUuid(x); });
 
     case TypeId::TEXT:
-      return minmax_primitive.template operator()<std::string_view>(
+      return minmax_primitive.template operator()<std::string_view, true>(
           CompareUnsignedBytesSafe,
           [](const Value& v) -> std::string_view { return v.GetText(); },
           [](std::string_view sv) { return Value::MakeText(std::string(sv)); });
 
     case TypeId::BYTEA:
-      return minmax_primitive.template operator()<std::string_view>(
+      return minmax_primitive.template operator()<std::string_view, true>(
           CompareUnsignedBytesSafe,
           [](const Value& v) -> std::string_view { return v.GetBytea(); },
           [](std::string_view sv) {
@@ -1887,7 +1930,7 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
           });
 
     case TypeId::JSONB:
-      return minmax_primitive.template operator()<std::string_view>(
+      return minmax_primitive.template operator()<std::string_view, true>(
           jsonb::CompareBinary,
           [](const Value& v) -> std::string_view { return v.GetJsonb(); },
           [](std::string_view sv) {
@@ -1898,6 +1941,8 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
     case TypeId::STRUCT: {
       // Composite `GetValue` takes the *logical* row index `r` (not `phys`) so
       // `DICTIONARY` selections apply once.
+      const bool track_delta = (out_dynamic_bytes_delta != nullptr);
+      int64_t batch_delta = 0;
       for (size_t i = 0; i < count; ++i) {
         const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
         if (!all_valid && !fmt.IsValid(sel[r])) {
@@ -1909,8 +1954,18 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
         Value v = vec.GetValue(r);
         if (!st->val.has_value() ||
             is_better(CompareNonNullPgValues(v, *st->val))) {
+          if (track_delta) {
+            const uint64_t old_bytes =
+                st->val.has_value() ? EstimateValueHeapBytes(*st->val) : 0;
+            const uint64_t new_bytes = EstimateValueHeapBytes(v);
+            batch_delta += static_cast<int64_t>(new_bytes) -
+                           static_cast<int64_t>(old_bytes);
+          }
           st->val = std::move(v);
         }
+      }
+      if (track_delta && batch_delta != 0) {
+        *out_dynamic_bytes_delta += batch_delta;
       }
       return Status::Ok();
     }
@@ -1926,7 +1981,14 @@ template <bool IsMin>
 Status CombineMinMaxBatch(const AggregateExecSpec& /*spec*/,
                           const uint8_t* const* src_group_states,
                           uint8_t* const* dst_group_states, size_t count,
-                          size_t state_offset) {
+                          size_t state_offset,
+                          int64_t* out_dynamic_bytes_delta) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+  const bool track_delta = (out_dynamic_bytes_delta != nullptr);
+  int64_t batch_delta = 0;
+
   for (size_t i = 0; i < count; ++i) {
     const auto* src = reinterpret_cast<const MinMaxState*>(
         src_group_states[i] + state_offset);
@@ -1936,13 +1998,27 @@ Status CombineMinMaxBatch(const AggregateExecSpec& /*spec*/,
     auto* dst =
         reinterpret_cast<MinMaxState*>(dst_group_states[i] + state_offset);
     if (!dst->val.has_value()) {
+      if (track_delta) {
+        batch_delta +=
+            static_cast<int64_t>(EstimateValueHeapBytes(*src->val));
+      }
       dst->val = src->val;
       continue;
     }
     const int cmp = CompareNonNullPgValues(*src->val, *dst->val);
     if ((IsMin && cmp < 0) || (!IsMin && cmp > 0)) {
+      if (track_delta) {
+        const uint64_t old_bytes = EstimateValueHeapBytes(*dst->val);
+        const uint64_t new_bytes = EstimateValueHeapBytes(*src->val);
+        batch_delta += static_cast<int64_t>(new_bytes) -
+                       static_cast<int64_t>(old_bytes);
+      }
       dst->val = src->val;
     }
+  }
+
+  if (track_delta && batch_delta != 0) {
+    *out_dynamic_bytes_delta += batch_delta;
   }
   return Status::Ok();
 }
@@ -2170,7 +2246,9 @@ Status UpdateBoolAggBatch(const AggregateExecSpec& /*spec*/,
                           const std::vector<const Vector*>& arg_vecs,
                           size_t input_row_count, const uint32_t* row_indices,
                           size_t count, uint8_t* const* group_states,
-                          uint8_t* single_state, size_t state_offset) {
+                          uint8_t* single_state, size_t state_offset,
+                          int64_t* out_dynamic_bytes_delta) {
+  (void)out_dynamic_bytes_delta;
   if (count == 0) {
     return Status::Ok();
   }
@@ -2243,7 +2321,9 @@ template <bool IsAnd>
 Status CombineBoolAggBatch(const AggregateExecSpec& /*spec*/,
                            const uint8_t* const* src_group_states,
                            uint8_t* const* dst_group_states, size_t count,
-                           size_t state_offset) {
+                           size_t state_offset,
+                           int64_t* out_dynamic_bytes_delta) {
+  (void)out_dynamic_bytes_delta;
   for (size_t i = 0; i < count; ++i) {
     const auto* src = reinterpret_cast<const BoolAggState*>(
         src_group_states[i] + state_offset);
@@ -2449,11 +2529,12 @@ Status UpdateAnyValueState(const AggregateExecSpec& /*spec*/,
   }
 
   auto* st = reinterpret_cast<AnyValueState*>(state);
-  if (st->has_value || arg_vecs[0]->IsNull(row_idx)) {
+  const Vector& arg_vec = *arg_vecs[0];
+  if (st->has_value || arg_vec.IsNull(row_idx)) {
     return Status::Ok();
   }
 
-  st->val = arg_vecs[0]->GetValue(row_idx);
+  st->val = ReadNormalizedVectorValue(arg_vec, row_idx);
   st->payload_bytes = EstimateValueHeapBytes(st->val);
   st->has_value = true;
   return Status::Ok();
@@ -2523,6 +2604,234 @@ uint64_t DynamicBytesAnyValueState(const AggregateExecSpec& /*spec*/,
   return st->has_value ? st->payload_bytes : 0;
 }
 
+Status UpdateAnyValueBatch(const AggregateExecSpec& /*spec*/,
+                           const std::vector<const Vector*>& arg_vecs,
+                           size_t input_row_count, const uint32_t* row_indices,
+                           size_t count, uint8_t* const* group_states,
+                           uint8_t* single_state, size_t state_offset,
+                           int64_t* out_dynamic_bytes_delta) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ANY_VALUE aggregate missing argument vector");
+  }
+
+  const Vector& vec = *arg_vecs[0];
+  if (IsAllNullArgVector(vec)) {
+    return Status::Ok();
+  }
+
+  // Single-target mode: O(1) short-circuit if already populated; otherwise scan
+  // only up to the first non-NULL row without touching subsequent elements.
+  if (group_states == nullptr) {
+    auto* st = reinterpret_cast<AnyValueState*>(single_state + state_offset);
+    if (st->has_value) {
+      return Status::Ok();
+    }
+
+    UnifiedVectorFormat fmt;
+    vec.ToUnifiedFormat(input_row_count, &fmt);
+    const uint32_t* sel = fmt.sel;
+    const bool all_valid = fmt.all_valid;
+
+    for (size_t i = 0; i < count; ++i) {
+      const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+      if (!all_valid && !fmt.IsValid(sel[r])) {
+        continue;
+      }
+      st->val = ReadNormalizedVectorValue(vec, r);
+      st->payload_bytes = EstimateValueHeapBytes(st->val);
+      st->has_value = true;
+      if (out_dynamic_bytes_delta != nullptr && st->payload_bytes > 0) {
+        *out_dynamic_bytes_delta += static_cast<int64_t>(st->payload_bytes);
+      }
+      return Status::Ok();
+    }
+    return Status::Ok();
+  }
+
+  UnifiedVectorFormat fmt;
+  vec.ToUnifiedFormat(input_row_count, &fmt);
+  const uint32_t* sel = fmt.sel;
+  const bool all_valid = fmt.all_valid;
+
+  // Fixed-width grouped scatter: check `st->has_value` strictly BEFORE
+  // touching `sel[r]` / `IsValid` / `data[phys]` so duplicate rows per group
+  // skip vector memory accesses entirely.
+  auto any_fixed = [&]<typename ElemT, typename MakeValFn>(
+                       MakeValFn make_val_fn) -> Status {
+    const auto* data = fmt.GetData<ElemT>();
+    for (size_t i = 0; i < count; ++i) {
+      auto* st =
+          reinterpret_cast<AnyValueState*>(group_states[i] + state_offset);
+      if (st->has_value) {
+        continue;
+      }
+      const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+      const uint32_t phys = sel[r];
+      if (!all_valid && !fmt.IsValid(phys)) {
+        continue;
+      }
+      st->val = make_val_fn(data[phys]);
+      st->payload_bytes = 0;
+      st->has_value = true;
+    }
+    return Status::Ok();
+  };
+
+  auto any_varlen = [&]<typename MakeValFn>(MakeValFn make_val_fn) -> Status {
+    const auto* data = fmt.GetData<std::string_view>();
+    int64_t delta = 0;
+    for (size_t i = 0; i < count; ++i) {
+      auto* st =
+          reinterpret_cast<AnyValueState*>(group_states[i] + state_offset);
+      if (st->has_value) {
+        continue;
+      }
+      const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+      const uint32_t phys = sel[r];
+      if (!all_valid && !fmt.IsValid(phys)) {
+        continue;
+      }
+      const std::string_view sv = data[phys];
+      st->val = make_val_fn(sv);
+      st->payload_bytes = static_cast<uint64_t>(sv.size());
+      st->has_value = true;
+      delta += static_cast<int64_t>(st->payload_bytes);
+    }
+    if (out_dynamic_bytes_delta != nullptr && delta != 0) {
+      *out_dynamic_bytes_delta += delta;
+    }
+    return Status::Ok();
+  };
+
+  switch (vec.type().id) {
+    case TypeId::BOOLEAN:
+      return any_fixed.template operator()<uint8_t>(
+          [](uint8_t b) { return Value::MakeBool(b != 0); });
+
+    case TypeId::INT4:
+      return any_fixed.template operator()<int32_t>(
+          [](int32_t x) { return Value::MakeInt4(x); });
+
+    case TypeId::DATE:
+      return any_fixed.template operator()<int32_t>(
+          [](int32_t x) { return Value::MakeDate(x); });
+
+    case TypeId::INT8:
+      return any_fixed.template operator()<int64_t>(
+          [](int64_t x) { return Value::MakeInt8(x); });
+
+    case TypeId::TIMESTAMP:
+      return any_fixed.template operator()<int64_t>(
+          [](int64_t x) { return Value::MakeTimestamp(x); });
+
+    case TypeId::TIMESTAMPTZ:
+      return any_fixed.template operator()<int64_t>(
+          [](int64_t x) { return Value::MakeTimestampTz(x); });
+
+    case TypeId::FLOAT8:
+      return any_fixed.template operator()<double>(
+          [](double x) { return Value::MakeFloat8(x); });
+
+    case TypeId::NUMERIC: {
+      const LogicalType num_t = NormalizeNumericSpec(vec.type());
+      return any_fixed.template operator()<Int128>(
+          [num_t](Int128 x) {
+            return Value::MakeNumeric(x, num_t.precision, num_t.scale);
+          });
+    }
+
+    case TypeId::INTERVAL:
+      return any_fixed.template operator()<PgInterval>(
+          [](const PgInterval& x) { return Value::MakeInterval(x); });
+
+    case TypeId::UUID:
+      return any_fixed.template operator()<PgUuid>(
+          [](const PgUuid& x) { return Value::MakeUuid(x); });
+
+    case TypeId::TEXT:
+      return any_varlen([](std::string_view sv) {
+        return Value::MakeText(std::string(sv));
+      });
+
+    case TypeId::BYTEA:
+      return any_varlen([](std::string_view sv) {
+        return Value::MakeBytea(std::string(sv));
+      });
+
+    case TypeId::JSONB:
+      return any_varlen([](std::string_view sv) {
+        return Value::MakeJsonb(std::string(sv));
+      });
+
+    case TypeId::ARRAY:
+    case TypeId::STRUCT: {
+      // Composite `GetValue` takes the *logical* row index `r` (not `phys`) so
+      // `DICTIONARY` selections apply once.
+      int64_t delta = 0;
+      for (size_t i = 0; i < count; ++i) {
+        auto* st =
+            reinterpret_cast<AnyValueState*>(group_states[i] + state_offset);
+        if (st->has_value) {
+          continue;
+        }
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        if (!all_valid && !fmt.IsValid(sel[r])) {
+          continue;
+        }
+        st->val = vec.GetValue(r);
+        st->payload_bytes = EstimateValueHeapBytes(st->val);
+        st->has_value = true;
+        delta += static_cast<int64_t>(st->payload_bytes);
+      }
+      if (out_dynamic_bytes_delta != nullptr && delta != 0) {
+        *out_dynamic_bytes_delta += delta;
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Ok();
+  }
+  return Status::Ok();
+}
+
+Status CombineAnyValueBatch(const AggregateExecSpec& /*spec*/,
+                            const uint8_t* const* src_group_states,
+                            uint8_t* const* dst_group_states, size_t count,
+                            size_t state_offset,
+                            int64_t* out_dynamic_bytes_delta) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+
+  int64_t delta = 0;
+  for (size_t i = 0; i < count; ++i) {
+    auto* dst =
+        reinterpret_cast<AnyValueState*>(dst_group_states[i] + state_offset);
+    if (dst->has_value) {
+      continue;
+    }
+    const auto* src = reinterpret_cast<const AnyValueState*>(
+        src_group_states[i] + state_offset);
+    if (!src->has_value) {
+      continue;
+    }
+    dst->val = src->val;
+    dst->payload_bytes = src->payload_bytes;
+    dst->has_value = true;
+    delta += static_cast<int64_t>(dst->payload_bytes);
+  }
+  if (out_dynamic_bytes_delta != nullptr && delta != 0) {
+    *out_dynamic_bytes_delta += delta;
+  }
+  return Status::Ok();
+}
+
 }  // namespace
 
 void AttachAggregateKernels(FunctionRegistry& registry) {
@@ -2537,6 +2846,7 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                    .destroy = nullptr,
                    .serialize = &SerializeCountState,
                    .deserialize = &DeserializeCountState,
+                   .dynamic_growth = AggDynamicGrowthKind::NONE,
                    .update_batch = &UpdateCountBatch,
                    .combine_batch = &CombineCountBatch,
                });
@@ -2552,6 +2862,7 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                  .destroy = nullptr,
                  .serialize = &SerializeSumState,
                  .deserialize = &DeserializeSumState,
+                 .dynamic_growth = AggDynamicGrowthKind::NONE,
                  .update_batch = &UpdateSumBatch,
                  .combine_batch = &CombineSumBatch,
              });
@@ -2567,6 +2878,7 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                  .destroy = nullptr,
                  .serialize = &SerializeAvgState,
                  .deserialize = &DeserializeAvgState,
+                 .dynamic_growth = AggDynamicGrowthKind::NONE,
                  .update_batch = &UpdateAvgBatch,
                  .combine_batch = &CombineAvgBatch,
              });
@@ -2583,6 +2895,7 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                  .serialize = &SerializeMinMaxState,
                  .deserialize = &DeserializeMinMaxState,
                  .dynamic_bytes = &DynamicBytesMinMaxState,
+                 .dynamic_growth = AggDynamicGrowthKind::BOUNDED_PER_GROUP,
                  .update_batch = &UpdateMinMaxBatch</*IsMin=*/true>,
                  .combine_batch = &CombineMinMaxBatch</*IsMin=*/true>,
              });
@@ -2599,6 +2912,7 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                  .serialize = &SerializeMinMaxState,
                  .deserialize = &DeserializeMinMaxState,
                  .dynamic_bytes = &DynamicBytesMinMaxState,
+                 .dynamic_growth = AggDynamicGrowthKind::BOUNDED_PER_GROUP,
                  .update_batch = &UpdateMinMaxBatch</*IsMin=*/false>,
                  .combine_batch = &CombineMinMaxBatch</*IsMin=*/false>,
              });
@@ -2615,6 +2929,8 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                         .serialize = &SerializeStringAggState,
                         .deserialize = &DeserializeStringAggState,
                         .dynamic_bytes = &DynamicBytesStringAggState,
+                        .dynamic_growth =
+                            AggDynamicGrowthKind::UNBOUNDED_PER_ROW,
                     });
 
   registry.AttachAggregateKernel(
@@ -2628,6 +2944,7 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                       .destroy = nullptr,
                       .serialize = &SerializeBoolAggState,
                       .deserialize = &DeserializeBoolAggState,
+                      .dynamic_growth = AggDynamicGrowthKind::NONE,
                       .update_batch = &UpdateBoolAggBatch</*IsAnd=*/true>,
                       .combine_batch = &CombineBoolAggBatch</*IsAnd=*/true>,
                   });
@@ -2643,6 +2960,7 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                      .destroy = nullptr,
                      .serialize = &SerializeBoolAggState,
                      .deserialize = &DeserializeBoolAggState,
+                     .dynamic_growth = AggDynamicGrowthKind::NONE,
                      .update_batch = &UpdateBoolAggBatch</*IsAnd=*/false>,
                      .combine_batch = &CombineBoolAggBatch</*IsAnd=*/false>,
                  });
@@ -2659,6 +2977,8 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                        .serialize = &SerializeArrayAggState,
                        .deserialize = &DeserializeArrayAggState,
                        .dynamic_bytes = &DynamicBytesArrayAggState,
+                       .dynamic_growth =
+                           AggDynamicGrowthKind::UNBOUNDED_PER_ROW,
                    });
 
   registry.AttachAggregateKernel(
@@ -2673,6 +2993,10 @@ void AttachAggregateKernels(FunctionRegistry& registry) {
                        .serialize = &SerializeAnyValueState,
                        .deserialize = &DeserializeAnyValueState,
                        .dynamic_bytes = &DynamicBytesAnyValueState,
+                       .dynamic_growth =
+                           AggDynamicGrowthKind::BOUNDED_PER_GROUP,
+                       .update_batch = &UpdateAnyValueBatch,
+                       .combine_batch = &CombineAnyValueBatch,
                    });
 }
 

@@ -33,6 +33,7 @@
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
@@ -104,19 +105,31 @@ void ExpectValuesEqual(const Value& actual, const Value& expected,
 TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
   const auto& reg = FunctionRegistry::Instance();
 
-  // Verify the 7 core aggregates expose non-null `update_batch` and
-  // `combine_batch`, while dynamic/complex aggregates leave them `nullptr` for
-  // automatic scalar fallback.
+  // Verify `NONE` fixed-size aggregates and `BOUNDED_PER_GROUP` aggregates
+  // (`min`, `max`, `any_value`) expose non-null `update_batch` and
+  // `combine_batch`, while `UNBOUNDED_PER_ROW` aggregates (`string_agg`,
+  // `array_agg`) leave them `nullptr` for per-row hot-group spill fallback.
   for (std::string_view name :
-       {"count", "sum", "avg", "min", "max", "bool_and", "every", "bool_or"}) {
+       {"count", "sum", "avg", "bool_and", "every", "bool_or"}) {
     const AggregateFunction* fn = reg.LookupAggregate(name);
     ASSERT_NE(fn, nullptr) << "Missing aggregate: " << name;
+    EXPECT_EQ(fn->dynamic_growth, AggDynamicGrowthKind::NONE) << name;
     EXPECT_NE(fn->update_batch, nullptr) << "Missing update_batch: " << name;
     EXPECT_NE(fn->combine_batch, nullptr) << "Missing combine_batch: " << name;
   }
-  for (std::string_view name : {"string_agg", "array_agg", "any_value"}) {
+  for (std::string_view name : {"min", "max", "any_value"}) {
     const AggregateFunction* fn = reg.LookupAggregate(name);
     ASSERT_NE(fn, nullptr) << "Missing aggregate: " << name;
+    EXPECT_EQ(fn->dynamic_growth, AggDynamicGrowthKind::BOUNDED_PER_GROUP)
+        << name;
+    EXPECT_NE(fn->update_batch, nullptr) << "Missing update_batch: " << name;
+    EXPECT_NE(fn->combine_batch, nullptr) << "Missing combine_batch: " << name;
+  }
+  for (std::string_view name : {"string_agg", "array_agg"}) {
+    const AggregateFunction* fn = reg.LookupAggregate(name);
+    ASSERT_NE(fn, nullptr) << "Missing aggregate: " << name;
+    EXPECT_EQ(fn->dynamic_growth, AggDynamicGrowthKind::UNBOUNDED_PER_ROW)
+        << name;
     EXPECT_EQ(fn->update_batch, nullptr) << "Expected scalar fallback: " << name;
   }
 
@@ -132,10 +145,13 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
     {
       ScopedAggSlot empty_slot(spec);
       ASSERT_TRUE(spec.func->update_batch(spec, arg_ptrs, n, nullptr, 0, nullptr,
-                                          empty_slot.ptr, 0)
+                                          empty_slot.ptr, 0,
+                                          /*out_dynamic_bytes_delta=*/nullptr)
                       .ok());
-      ASSERT_TRUE(
-          spec.func->combine_batch(spec, nullptr, nullptr, 0, 0).ok());
+      ASSERT_TRUE(spec.func
+                      ->combine_batch(spec, nullptr, nullptr, 0, 0,
+                                      /*out_dynamic_bytes_delta=*/nullptr)
+                      .ok());
     }
 
     // 2. Single-target full batch (`row_indices == nullptr`).
@@ -146,7 +162,8 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
         ASSERT_TRUE(spec.func->update(spec, arg_ptrs, r, scalar_st.ptr).ok());
       }
       ASSERT_TRUE(spec.func->update_batch(spec, arg_ptrs, n, nullptr, n, nullptr,
-                                          batch_st.ptr, 0)
+                                          batch_st.ptr, 0,
+                                          /*out_dynamic_bytes_delta=*/nullptr)
                       .ok());
       auto sv = spec.func->finalize(spec, scalar_st.ptr);
       auto bv = spec.func->finalize(spec, batch_st.ptr);
@@ -163,7 +180,8 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
       }
       ASSERT_TRUE(spec.func->update_batch(spec, arg_ptrs, n, sparse.data(),
                                           sparse.size(), nullptr, batch_st.ptr,
-                                          0)
+                                          0,
+                                          /*out_dynamic_bytes_delta=*/nullptr)
                       .ok());
       auto sv = spec.func->finalize(spec, scalar_st.ptr);
       auto bv = spec.func->finalize(spec, batch_st.ptr);
@@ -219,7 +237,8 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
 
       ASSERT_TRUE(spec.func->update_batch(spec, arg_ptrs, n, sparse.data(),
                                           sparse.size(), row_states.data(),
-                                          nullptr, kOffset)
+                                          nullptr, kOffset,
+                                          /*out_dynamic_bytes_delta=*/nullptr)
                       .ok());
 
       // Pre-seed destination groups with 1 row, then test `combine_batch` vs
@@ -245,7 +264,8 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
       ASSERT_TRUE(spec.func
                       ->combine_batch(spec, src_const.data(),
                                       combine_dst_bases.data(), kGroups,
-                                      kOffset)
+                                      kOffset,
+                                      /*out_dynamic_bytes_delta=*/nullptr)
                       .ok());
 
       for (size_t g = 0; g < kGroups; ++g) {
@@ -513,14 +533,16 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
     Vector c1(LogicalType{TypeId::INT8}, 1);
     c1.SetInt8(0, std::numeric_limits<int64_t>::max());
     ASSERT_TRUE(
-        sum_fn->update_batch(sum_i8, {&c1}, 1, nullptr, 1, nullptr, st_i8.ptr, 0)
+        sum_fn->update_batch(sum_i8, {&c1}, 1, nullptr, 1, nullptr, st_i8.ptr, 0,
+                             /*out_dynamic_bytes_delta=*/nullptr)
             .ok());
 
     Vector c2(LogicalType{TypeId::INT8}, 2);
     c2.SetInt8(0, 1);
     c2.SetInt8(1, -1);
     Status ov_st =
-        sum_fn->update_batch(sum_i8, {&c2}, 2, nullptr, 2, nullptr, st_i8.ptr, 0);
+        sum_fn->update_batch(sum_i8, {&c2}, 2, nullptr, 2, nullptr, st_i8.ptr, 0,
+                             /*out_dynamic_bytes_delta=*/nullptr);
     EXPECT_FALSE(ov_st.ok());
     EXPECT_EQ(ov_st.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
@@ -531,14 +553,16 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
     n1.SetInt8(0, -1);
     ASSERT_TRUE(sum_fn
                     ->update_batch(sum_i8, {&n1}, 1, nullptr, 1, nullptr,
-                                   st_no_ov.ptr, 0)
+                                   st_no_ov.ptr, 0,
+                                   /*out_dynamic_bytes_delta=*/nullptr)
                     .ok());
     Vector n2(LogicalType{TypeId::INT8}, 2);
     n2.SetInt8(0, std::numeric_limits<int64_t>::max());
     n2.SetInt8(1, 1);
     ASSERT_TRUE(sum_fn
                     ->update_batch(sum_i8, {&n2}, 2, nullptr, 2, nullptr,
-                                   st_no_ov.ptr, 0)
+                                   st_no_ov.ptr, 0,
+                                   /*out_dynamic_bytes_delta=*/nullptr)
                     .ok());
     auto fin = sum_fn->finalize(sum_i8, st_no_ov.ptr);
     ASSERT_TRUE(fin.ok());
@@ -552,7 +576,8 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
     v_neg0.SetFloat8(0, -0.0);
     ASSERT_TRUE(sum_fn
                     ->update_batch(sum_f8, {&v_neg0}, 1, nullptr, 1, nullptr,
-                                   st_neg0.ptr, 0)
+                                   st_neg0.ptr, 0,
+                                   /*out_dynamic_bytes_delta=*/nullptr)
                     .ok());
     auto fin_neg0 = sum_fn->finalize(sum_f8, st_neg0.ptr);
     ASSERT_TRUE(fin_neg0.ok());
@@ -1584,6 +1609,1108 @@ TEST(AggRadixSortTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
       EXPECT_EQ(gathered.data(0).GetInt4(i), static_cast<int32_t>(i));
       EXPECT_EQ(gathered.data(1).GetText(i), "row_" + std::to_string(i));
     }
+  }
+}
+
+// =============================================================================
+// Task 2: `ANY_VALUE` Batch Kernels (All 15 Types), `MIN`/`MAX` Delta
+//         Tracking & Tight-`work_mem` `BOUNDED_PER_GROUP` Spill Reclamation
+// =============================================================================
+
+TEST(AggRadixSortTest, AnyValueBatchAndCombineParityAll15TypesAndDeltaTracking) {
+  const auto& reg = FunctionRegistry::Instance();
+  const AggregateFunction* any_fn = reg.LookupAggregate("any_value");
+  ASSERT_NE(any_fn, nullptr);
+  ASSERT_NE(any_fn->update_batch, nullptr);
+  ASSERT_NE(any_fn->combine_batch, nullptr);
+  ASSERT_NE(any_fn->dynamic_bytes, nullptr);
+  EXPECT_EQ(any_fn->dynamic_growth, AggDynamicGrowthKind::BOUNDED_PER_GROUP);
+
+  auto verify_any_type = [&](const LogicalType& type, const Vector& vec,
+                             size_t n, const std::vector<uint32_t>& sparse,
+                             bool expect_dynamic_bytes) {
+    AggregateExecSpec spec;
+    spec.func = any_fn;
+    spec.arg_types = {type};
+    spec.return_type = type;
+    const std::vector<const Vector*> arg_ptrs = {&vec};
+    const bool check_float_sign = (type.id == TypeId::FLOAT8);
+
+    // 1. `count == 0` no-op safety and delta accumulation preservation.
+    {
+      ScopedAggSlot empty_slot(spec);
+      int64_t delta = 17;
+      ASSERT_TRUE(
+          any_fn
+              ->update_batch(spec, arg_ptrs, n, nullptr, 0, nullptr,
+                             empty_slot.ptr, 0, &delta)
+              .ok());
+      ASSERT_TRUE(
+          any_fn->combine_batch(spec, nullptr, nullptr, 0, 0, &delta).ok());
+      EXPECT_EQ(delta, 17);
+      EXPECT_EQ(any_fn->dynamic_bytes(spec, empty_slot.ptr), 0u);
+    }
+
+    // 2. Single-target full batch (`row_indices == nullptr`).
+    {
+      ScopedAggSlot scalar_st(spec);
+      ScopedAggSlot batch_st(spec);
+      for (size_t r = 0; r < n; ++r) {
+        ASSERT_TRUE(any_fn->update(spec, arg_ptrs, r, scalar_st.ptr).ok());
+      }
+      int64_t delta = 0;
+      ASSERT_TRUE(any_fn
+                      ->update_batch(spec, arg_ptrs, n, nullptr, n, nullptr,
+                                     batch_st.ptr, 0, &delta)
+                      .ok());
+      auto sv = any_fn->finalize(spec, scalar_st.ptr);
+      auto bv = any_fn->finalize(spec, batch_st.ptr);
+      ASSERT_TRUE(sv.ok() && bv.ok());
+      ExpectValuesEqual(bv.value(), sv.value(), check_float_sign);
+      const uint64_t dyn = any_fn->dynamic_bytes(spec, batch_st.ptr);
+      EXPECT_EQ(delta, static_cast<int64_t>(dyn));
+      if (!expect_dynamic_bytes) {
+        EXPECT_EQ(delta, 0);
+      }
+
+      // Calling `update_batch` again on an already-populated single-target
+      // slot must O(1) short-circuit with zero delta and preserve prior value.
+      int64_t second_delta = 0;
+      ASSERT_TRUE(any_fn
+                      ->update_batch(spec, arg_ptrs, n, nullptr, n, nullptr,
+                                     batch_st.ptr, 0, &second_delta)
+                      .ok());
+      EXPECT_EQ(second_delta, 0);
+      auto bv2 = any_fn->finalize(spec, batch_st.ptr);
+      ASSERT_TRUE(bv2.ok());
+      ExpectValuesEqual(bv2.value(), sv.value(), check_float_sign);
+    }
+
+    // 3. Single-target sparse `row_indices`.
+    {
+      ScopedAggSlot scalar_st(spec);
+      ScopedAggSlot batch_st(spec);
+      for (uint32_t r : sparse) {
+        ASSERT_TRUE(any_fn->update(spec, arg_ptrs, r, scalar_st.ptr).ok());
+      }
+      int64_t delta = 0;
+      ASSERT_TRUE(any_fn
+                      ->update_batch(spec, arg_ptrs, n, sparse.data(),
+                                     sparse.size(), nullptr, batch_st.ptr, 0,
+                                     &delta)
+                      .ok());
+      auto sv = any_fn->finalize(spec, scalar_st.ptr);
+      auto bv = any_fn->finalize(spec, batch_st.ptr);
+      ASSERT_TRUE(sv.ok() && bv.ok());
+      ExpectValuesEqual(bv.value(), sv.value(), check_float_sign);
+      EXPECT_EQ(delta,
+                static_cast<int64_t>(any_fn->dynamic_bytes(spec, batch_st.ptr)));
+    }
+
+    // 4. 5-group scatter `update_batch` + `combine_batch` with offset slot and
+    //    exact `out_dynamic_bytes_delta` reconciliation (including pre-populated
+    //    and empty destination groups).
+    {
+      constexpr size_t kGroups = 5;
+      constexpr size_t kOffset = 32;
+      const size_t align = std::max<size_t>(
+          {any_fn->state_align, alignof(std::max_align_t), 32});
+      const size_t padded_size =
+          ((kOffset + any_fn->state_size + align - 1) / align) * align;
+
+      std::vector<uint8_t*> scalar_bases(kGroups);
+      std::vector<uint8_t*> batch_bases(kGroups);
+      std::vector<uint8_t*> combine_dst_bases(kGroups);
+      std::vector<uint8_t*> scalar_dst_bases(kGroups);
+
+      auto alloc_init = [&]() {
+        auto* p = static_cast<uint8_t*>(
+            ::operator new(padded_size, std::align_val_t{align}));
+        std::memset(p, 0, padded_size);
+        any_fn->init(spec, p + kOffset);
+        return p;
+      };
+      auto free_destroy = [&](uint8_t* p) {
+        any_fn->destroy(spec, p + kOffset);
+        ::operator delete(p, std::align_val_t{align});
+      };
+
+      for (size_t g = 0; g < kGroups; ++g) {
+        scalar_bases[g] = alloc_init();
+        batch_bases[g] = alloc_init();
+        combine_dst_bases[g] = alloc_init();
+        scalar_dst_bases[g] = alloc_init();
+      }
+
+      std::vector<uint8_t*> row_states(sparse.size());
+      for (size_t i = 0; i < sparse.size(); ++i) {
+        const size_t g = i % kGroups;
+        row_states[i] = batch_bases[g];
+        ASSERT_TRUE(
+            any_fn->update(spec, arg_ptrs, sparse[i], scalar_bases[g] + kOffset)
+                .ok());
+      }
+
+      int64_t update_delta = 0;
+      ASSERT_TRUE(any_fn
+                      ->update_batch(spec, arg_ptrs, n, sparse.data(),
+                                     sparse.size(), row_states.data(), nullptr,
+                                     kOffset, &update_delta)
+                      .ok());
+
+      int64_t expected_update_dyn = 0;
+      for (size_t g = 0; g < kGroups; ++g) {
+        expected_update_dyn += static_cast<int64_t>(
+            any_fn->dynamic_bytes(spec, batch_bases[g] + kOffset));
+      }
+      EXPECT_EQ(update_delta, expected_update_dyn);
+
+      // Pre-seed even destination groups with 1 row (leaving odd groups empty
+      // to cover both `dst->has_value` and `!dst->has_value` in combine).
+      int64_t dst_before = 0;
+      for (size_t g = 0; g < kGroups; ++g) {
+        if ((g % 2) == 0 && g < n) {
+          ASSERT_TRUE(
+              any_fn->update(spec, arg_ptrs, g, scalar_dst_bases[g] + kOffset)
+                  .ok());
+          ASSERT_TRUE(
+              any_fn->update(spec, arg_ptrs, g, combine_dst_bases[g] + kOffset)
+                  .ok());
+        }
+        dst_before += static_cast<int64_t>(
+            any_fn->dynamic_bytes(spec, combine_dst_bases[g] + kOffset));
+        ASSERT_TRUE(any_fn
+                        ->combine(spec, scalar_bases[g] + kOffset,
+                                  scalar_dst_bases[g] + kOffset)
+                        .ok());
+      }
+
+      std::vector<const uint8_t*> src_const(batch_bases.begin(),
+                                            batch_bases.end());
+      int64_t combine_delta = 0;
+      ASSERT_TRUE(any_fn
+                      ->combine_batch(spec, src_const.data(),
+                                      combine_dst_bases.data(), kGroups,
+                                      kOffset, &combine_delta)
+                      .ok());
+
+      int64_t dst_after = 0;
+      for (size_t g = 0; g < kGroups; ++g) {
+        auto sv = any_fn->finalize(spec, scalar_dst_bases[g] + kOffset);
+        auto bv = any_fn->finalize(spec, combine_dst_bases[g] + kOffset);
+        ASSERT_TRUE(sv.ok() && bv.ok());
+        ExpectValuesEqual(bv.value(), sv.value(), check_float_sign);
+        dst_after += static_cast<int64_t>(
+            any_fn->dynamic_bytes(spec, combine_dst_bases[g] + kOffset));
+
+        free_destroy(scalar_bases[g]);
+        free_destroy(batch_bases[g]);
+        free_destroy(combine_dst_bases[g]);
+        free_destroy(scalar_dst_bases[g]);
+      }
+      EXPECT_EQ(combine_delta, dst_after - dst_before);
+      if (!expect_dynamic_bytes) {
+        EXPECT_EQ(update_delta, 0);
+        EXPECT_EQ(combine_delta, 0);
+      }
+    }
+  };
+
+  constexpr size_t kN = 32;
+  const std::vector<uint32_t> sparse = {0, 1, 4, 7, 10, 13, 15, 19, 22, 25, 31};
+
+  // All 10 fixed-width PG types (+ unparameterized NUMERIC(0,0)).
+  {
+    Vector v(LogicalType{TypeId::BOOLEAN}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i < 3 || i % 7 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetBool(i, (i % 2) == 0);
+      }
+    }
+    verify_any_type(LogicalType{TypeId::BOOLEAN}, v, kN, sparse, false);
+  }
+  {
+    Vector v(LogicalType{TypeId::INT4}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i < 2 || i % 6 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetInt4(i, static_cast<int32_t>(i) * 17 - 100);
+      }
+    }
+    verify_any_type(LogicalType{TypeId::INT4}, v, kN, sparse, false);
+
+    // DICTIONARY layout over INT4
+    SelectionVector dict_sel;
+    dict_sel.indices.resize(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      dict_sel.indices[i] = static_cast<uint32_t>((i * 5 + 1) % kN);
+    }
+    Vector dict_i4(LogicalType{TypeId::INT4}, 1);
+    dict_i4.ReferenceAndSlice(v, dict_sel, kN);
+    verify_any_type(LogicalType{TypeId::INT4}, dict_i4, kN, sparse, false);
+  }
+  {
+    Vector v(LogicalType{TypeId::DATE}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i == 0 || i % 5 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetDate(i, 9000 + static_cast<int32_t>(i));
+      }
+    }
+    verify_any_type(LogicalType{TypeId::DATE}, v, kN, sparse, false);
+  }
+  {
+    Vector v(LogicalType{TypeId::INT8}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i < 2 || i % 9 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetInt8(i, static_cast<int64_t>(i) * 1000000LL - 500);
+      }
+    }
+    verify_any_type(LogicalType{TypeId::INT8}, v, kN, sparse, false);
+  }
+  {
+    Vector v(LogicalType{TypeId::TIMESTAMP}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 4 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetTimestamp(i, static_cast<int64_t>(i) * 123456789LL);
+      }
+    }
+    verify_any_type(LogicalType{TypeId::TIMESTAMP}, v, kN, sparse, false);
+  }
+  {
+    Vector v(LogicalType{TypeId::TIMESTAMPTZ}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 4 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetTimestampTz(i, -1000000LL + static_cast<int64_t>(i) * 987654321LL);
+      }
+    }
+    verify_any_type(LogicalType{TypeId::TIMESTAMPTZ}, v, kN, sparse, false);
+  }
+  {
+    Vector v(LogicalType{TypeId::FLOAT8}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i == 0 || i % 8 == 0) {
+        v.SetNull(i);
+      } else if (i == 1) {
+        v.SetFloat8(i, -0.0);
+      } else if (i == 4) {
+        v.SetFloat8(i, std::numeric_limits<double>::quiet_NaN());
+      } else {
+        v.SetFloat8(i, static_cast<double>(i) * 1.5 - 12.25);
+      }
+    }
+    verify_any_type(LogicalType{TypeId::FLOAT8}, v, kN, sparse, false);
+  }
+  {
+    const LogicalType num_t = LogicalType::Numeric(18, 4);
+    Vector v(num_t, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 5 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetNumeric(i, static_cast<Int128>(i) * 12345 - 777);
+      }
+    }
+    verify_any_type(num_t, v, kN, sparse, false);
+
+    // Unparameterized NUMERIC(0, 0)
+    const LogicalType raw_num{TypeId::NUMERIC};
+    Vector v_raw(raw_num, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i == 0 || i == 7) {
+        v_raw.SetNull(i);
+      } else {
+        v_raw.SetNumeric(i, static_cast<Int128>(i) * -999 + 42);
+      }
+    }
+    verify_any_type(raw_num, v_raw, kN, sparse, false);
+  }
+  {
+    Vector v(LogicalType{TypeId::INTERVAL}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 6 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetInterval(i, PgInterval{static_cast<int32_t>(i % 4),
+                                    static_cast<int32_t>(i % 9),
+                                    static_cast<int64_t>(i) * 5000LL});
+      }
+    }
+    verify_any_type(LogicalType{TypeId::INTERVAL}, v, kN, sparse, false);
+  }
+  {
+    Vector v(LogicalType{TypeId::UUID}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 5 == 0) {
+        v.SetNull(i);
+      } else {
+        PgUuid u{};
+        u.bytes.fill(static_cast<uint8_t>(i));
+        u.bytes[15] = static_cast<uint8_t>(255 - i);
+        v.SetUuid(i, u);
+      }
+    }
+    verify_any_type(LogicalType{TypeId::UUID}, v, kN, sparse, false);
+  }
+
+  // Varlen types: TEXT (with empty + embedded '\0' + DICTIONARY), BYTEA, JSONB.
+  {
+    Vector v(LogicalType{TypeId::TEXT}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i == 0 || i % 7 == 0) {
+        v.SetNull(i);
+      } else if (i == 1) {
+        v.SetText(i, "");
+      } else if (i == 4) {
+        std::string s = "nul";
+        s.push_back('\0');
+        s += "tail";
+        v.SetText(i, s);
+      } else {
+        v.SetText(i, "any_text_payload_" + std::to_string(i * 19));
+      }
+    }
+    verify_any_type(LogicalType{TypeId::TEXT}, v, kN, sparse, true);
+
+    SelectionVector dict_sel;
+    dict_sel.indices.resize(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      dict_sel.indices[i] = static_cast<uint32_t>((i * 7 + 4) % kN);
+    }
+    Vector dict_txt(LogicalType{TypeId::TEXT}, 1);
+    dict_txt.ReferenceAndSlice(v, dict_sel, kN);
+    verify_any_type(LogicalType{TypeId::TEXT}, dict_txt, kN, sparse, true);
+  }
+  {
+    Vector v(LogicalType{TypeId::BYTEA}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 5 == 0) {
+        v.SetNull(i);
+      } else {
+        std::string b(i + 1, static_cast<char>(0xA0 + (i % 16)));
+        b[0] = '\0';
+        v.SetBytea(i, b);
+      }
+    }
+    verify_any_type(LogicalType{TypeId::BYTEA}, v, kN, sparse, true);
+  }
+  {
+    Vector v(LogicalType{TypeId::JSONB}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 4 == 0) {
+        v.SetNull(i);
+      } else {
+        const std::string json =
+            "{\"k\":" + std::to_string(i) + ",\"s\":\"val_" +
+            std::to_string(i) + "\"}";
+        v.SetJsonb(i, Value::ParseFromText(TypeId::JSONB, json).value().GetJsonb());
+      }
+    }
+    verify_any_type(LogicalType{TypeId::JSONB}, v, kN, sparse, true);
+  }
+
+  // Composite types: ARRAY<TEXT> (FLAT + DICTIONARY) and STRUCT<id: INT4, name: TEXT>.
+  {
+    const LogicalType arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
+    Vector v(arr_t, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 5 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetArray(i, {Value::MakeText("elem_" + std::to_string(i)),
+                       Value::MakeText("extra_" + std::string(i, 'x'))});
+      }
+    }
+    verify_any_type(arr_t, v, kN, sparse, true);
+
+    SelectionVector dict_sel;
+    dict_sel.indices.resize(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      dict_sel.indices[i] = static_cast<uint32_t>((kN - 1 - i));
+    }
+    Vector dict_arr(arr_t, 1);
+    dict_arr.ReferenceAndSlice(v, dict_sel, kN);
+    verify_any_type(arr_t, dict_arr, kN, sparse, true);
+  }
+  {
+    const LogicalType st_t = LogicalType::Struct(
+        {{"id", LogicalType{TypeId::INT4}}, {"name", LogicalType{TypeId::TEXT}}});
+    Vector v(st_t, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 6 == 0) {
+        v.SetNull(i);
+      } else {
+        v.SetStruct(i, {Value::MakeInt4(static_cast<int32_t>(i)),
+                        Value::MakeText("struct_name_" + std::to_string(i))});
+      }
+    }
+    verify_any_type(st_t, v, kN, sparse, true);
+  }
+
+  // All-NULL (CONSTANT NULL, FLAT all-NULL, SQL_NULL).
+  {
+    Vector const_null(Value::Null(LogicalType{TypeId::TEXT}));
+    verify_any_type(LogicalType{TypeId::TEXT}, const_null, kN, sparse, true);
+
+    Vector flat_null(LogicalType{TypeId::TEXT}, kN);
+    for (size_t i = 0; i < kN; ++i) {
+      flat_null.SetNull(i);
+    }
+    verify_any_type(LogicalType{TypeId::TEXT}, flat_null, kN, sparse, true);
+
+    Vector sql_null_vec(LogicalType{TypeId::SQL_NULL}, kN);
+    verify_any_type(LogicalType{TypeId::SQL_NULL}, sql_null_vec, kN, sparse,
+                    false);
+  }
+}
+
+TEST(AggRadixSortTest, MinMaxBatchDeltaTrackingMatchesDynamicBytes) {
+  const auto& reg = FunctionRegistry::Instance();
+  const AggregateFunction* min_fn = reg.LookupAggregate("min");
+  const AggregateFunction* max_fn = reg.LookupAggregate("max");
+  ASSERT_NE(min_fn, nullptr);
+  ASSERT_NE(max_fn, nullptr);
+
+  // 1. Single-target TEXT replacements (`new_bytes < old_bytes` and
+  //    `new_bytes > old_bytes`) + accumulation offset check.
+  {
+    AggregateExecSpec min_txt{min_fn, false, {LogicalType{TypeId::TEXT}},
+                              LogicalType{TypeId::TEXT}};
+    ScopedAggSlot slot(min_txt);
+
+    // Chunk 1: insert 20-byte minimum `"zzzzzzzzzzzzzzzzzzzz"`.
+    Vector v1(LogicalType{TypeId::TEXT}, 2);
+    v1.SetText(0, "zzzzzzzzzzzzzzzzzzzz");
+    v1.SetNull(1);
+    int64_t delta = 100;  // Must accumulate onto caller's value.
+    ASSERT_TRUE(
+        min_fn->update_batch(min_txt, {&v1}, 2, nullptr, 2, nullptr, slot.ptr, 0,
+                             &delta)
+            .ok());
+    EXPECT_EQ(delta, 120);
+    EXPECT_EQ(min_fn->dynamic_bytes(min_txt, slot.ptr), 20u);
+
+    // Chunk 2: replace with smaller-length minimum `"bbbbb"` (delta = -15).
+    Vector v2(LogicalType{TypeId::TEXT}, 2);
+    v2.SetText(0, "zzzzzzzzzzzzzzzzzzzzzzzzz");  // non-improving
+    v2.SetText(1, "bbbbb");                      // improving (5B < 20B)
+    delta = 0;
+    ASSERT_TRUE(
+        min_fn->update_batch(min_txt, {&v2}, 2, nullptr, 2, nullptr, slot.ptr, 0,
+                             &delta)
+            .ok());
+    EXPECT_EQ(delta, -15);
+    EXPECT_EQ(min_fn->dynamic_bytes(min_txt, slot.ptr), 5u);
+
+    // Chunk 3: replace with larger-length minimum `"aaa..."` (30B, 'a' < 'b',
+    // delta = +25).
+    Vector v3(LogicalType{TypeId::TEXT}, 1);
+    v3.SetText(0, std::string(30, 'a'));
+    delta = 0;
+    ASSERT_TRUE(
+        min_fn->update_batch(min_txt, {&v3}, 1, nullptr, 1, nullptr, slot.ptr, 0,
+                             &delta)
+            .ok());
+    EXPECT_EQ(delta, 25);
+    EXPECT_EQ(min_fn->dynamic_bytes(min_txt, slot.ptr), 30u);
+  }
+
+  // 2. Grouped scatter `UpdateMinMaxBatch` + `CombineMinMaxBatch` across TEXT
+  //    and ARRAY<TEXT> (covering multiple in-batch replacements & negative deltas).
+  auto verify_grouped_minmax = [&](const AggregateFunction* fn,
+                                   const LogicalType& type, const Vector& v_b1,
+                                   const Vector& v_b2, size_t n) {
+    AggregateExecSpec spec{fn, false, {type}, type};
+    constexpr size_t kGroups = 3;
+    std::vector<std::unique_ptr<ScopedAggSlot>> src_slots;
+    std::vector<std::unique_ptr<ScopedAggSlot>> dst_slots;
+    std::vector<uint8_t*> src_ptrs(kGroups);
+    std::vector<uint8_t*> dst_ptrs(kGroups);
+    for (size_t g = 0; g < kGroups; ++g) {
+      src_slots.push_back(std::make_unique<ScopedAggSlot>(spec));
+      dst_slots.push_back(std::make_unique<ScopedAggSlot>(spec));
+      src_ptrs[g] = src_slots.back()->ptr;
+      dst_ptrs[g] = dst_slots.back()->ptr;
+    }
+
+    std::vector<uint8_t*> row_states(n);
+    for (size_t i = 0; i < n; ++i) {
+      row_states[i] = src_ptrs[i % kGroups];
+    }
+
+    int64_t d1 = 0;
+    ASSERT_TRUE(fn->update_batch(spec, {&v_b1}, n, nullptr, n, row_states.data(),
+                                 nullptr, 0, &d1)
+                    .ok());
+    uint64_t sum_src_1 = 0;
+    for (size_t g = 0; g < kGroups; ++g) {
+      sum_src_1 += fn->dynamic_bytes(spec, src_ptrs[g]);
+    }
+    EXPECT_EQ(d1, static_cast<int64_t>(sum_src_1));
+
+    int64_t d2 = 0;
+    ASSERT_TRUE(fn->update_batch(spec, {&v_b2}, n, nullptr, n, row_states.data(),
+                                 nullptr, 0, &d2)
+                    .ok());
+    uint64_t sum_src_2 = 0;
+    for (size_t g = 0; g < kGroups; ++g) {
+      sum_src_2 += fn->dynamic_bytes(spec, src_ptrs[g]);
+    }
+    EXPECT_EQ(d2, static_cast<int64_t>(sum_src_2) -
+                      static_cast<int64_t>(sum_src_1));
+
+    // Seed dst_slots[0] with a huge value and dst_slots[1] with a tiny value;
+    // leave dst_slots[2] empty.
+    Vector seed_vec(type, 2);
+    seed_vec.SetValue(0, v_b1.GetValue(0));
+    seed_vec.SetValue(1, v_b2.GetValue(1));
+    ASSERT_TRUE(fn->update(spec, {&seed_vec}, 0, dst_ptrs[0]).ok());
+    ASSERT_TRUE(fn->update(spec, {&seed_vec}, 1, dst_ptrs[1]).ok());
+
+    uint64_t dst_before = 0;
+    for (size_t g = 0; g < kGroups; ++g) {
+      dst_before += fn->dynamic_bytes(spec, dst_ptrs[g]);
+    }
+
+    std::vector<const uint8_t*> src_const(src_ptrs.begin(), src_ptrs.end());
+    int64_t comb_delta = 0;
+    ASSERT_TRUE(fn->combine_batch(spec, src_const.data(), dst_ptrs.data(),
+                                  kGroups, 0, &comb_delta)
+                    .ok());
+
+    uint64_t dst_after = 0;
+    for (size_t g = 0; g < kGroups; ++g) {
+      dst_after += fn->dynamic_bytes(spec, dst_ptrs[g]);
+    }
+    EXPECT_EQ(comb_delta, static_cast<int64_t>(dst_after) -
+                              static_cast<int64_t>(dst_before));
+  };
+
+  {
+    Vector t1(LogicalType{TypeId::TEXT}, 6);
+    t1.SetText(0, std::string(40, 'm'));
+    t1.SetText(1, "k_medium_123");
+    t1.SetText(2, std::string(50, 'z'));
+    t1.SetText(3, "c_shorter");
+    t1.SetText(4, "b_even_shorter");
+    t1.SetText(5, "a");  // 1 byte replaces 50 bytes -> strong negative delta!
+
+    Vector t2(LogicalType{TypeId::TEXT}, 6);
+    t2.SetText(0, "a_" + std::string(60, 'x'));  // min improves & grows
+    t2.SetText(1, "aa");                         // min improves & shrinks
+    t2.SetText(2, "zzz_" + std::string(70, 'y'));  // max improves & grows
+    t2.SetText(3, "z");                          // max improves & shrinks
+    t2.SetText(4, "m");
+    t2.SetText(5, "b");
+
+    verify_grouped_minmax(min_fn, LogicalType{TypeId::TEXT}, t1, t2, 6);
+    verify_grouped_minmax(max_fn, LogicalType{TypeId::TEXT}, t1, t2, 6);
+  }
+
+  {
+    const LogicalType arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
+    Vector a1(arr_t, 6);
+    a1.SetArray(0, {Value::MakeText("m_long_" + std::string(30, 'a'))});
+    a1.SetArray(1, {Value::MakeText("k_mid")});
+    a1.SetArray(2, {Value::MakeText("z_long_" + std::string(40, 'z'))});
+    a1.SetArray(3, {Value::MakeText("c_short")});
+    a1.SetArray(4, {Value::MakeText("b_s")});
+    a1.SetArray(5, {Value::MakeText("a")});
+
+    Vector a2(arr_t, 6);
+    a2.SetArray(0, {Value::MakeText("a_" + std::string(50, 'x'))});
+    a2.SetArray(1, {Value::MakeText("aa")});
+    a2.SetArray(2, {Value::MakeText("zzz_" + std::string(60, 'y'))});
+    a2.SetArray(3, {Value::MakeText("z")});
+    a2.SetArray(4, {Value::MakeText("m")});
+    a2.SetArray(5, {Value::MakeText("b")});
+
+    verify_grouped_minmax(min_fn, arr_t, a1, a2, 6);
+    verify_grouped_minmax(max_fn, arr_t, a1, a2, 6);
+  }
+
+  // 3. Fixed-width INT8 leaves delta untouched (`0`).
+  {
+    AggregateExecSpec min_i8{min_fn, false, {LogicalType{TypeId::INT8}},
+                             LogicalType{TypeId::INT8}};
+    ScopedAggSlot s1(min_i8);
+    ScopedAggSlot s2(min_i8);
+    Vector v(LogicalType{TypeId::INT8}, 2);
+    v.SetInt8(0, 100);
+    v.SetInt8(1, 5);
+    int64_t delta = 0;
+    ASSERT_TRUE(
+        min_fn->update_batch(min_i8, {&v}, 2, nullptr, 2, nullptr, s1.ptr, 0,
+                             &delta)
+            .ok());
+    const uint8_t* srcs[1] = {s1.ptr};
+    uint8_t* dsts[1] = {s2.ptr};
+    ASSERT_TRUE(
+        min_fn->combine_batch(min_i8, srcs, dsts, 1, 0, &delta).ok());
+    EXPECT_EQ(delta, 0);
+  }
+}
+
+TEST(AggRadixSortTest, HashAggBoundedPerGroupMixedSpillAndMemoryReclamation) {
+  const auto& reg = FunctionRegistry::Instance();
+  const AggregateFunction* sum_fn = reg.LookupAggregate("sum");
+  const AggregateFunction* any_fn = reg.LookupAggregate("any_value");
+  const AggregateFunction* min_fn = reg.LookupAggregate("min");
+  const AggregateFunction* max_fn = reg.LookupAggregate("max");
+  ASSERT_NE(sum_fn, nullptr);
+  ASSERT_NE(any_fn, nullptr);
+  ASSERT_NE(min_fn, nullptr);
+  ASSERT_NE(max_fn, nullptr);
+
+  const std::filesystem::path spill_root =
+      std::filesystem::temp_directory_path() /
+      "rocksql_bounded_per_group_spill_test";
+  std::error_code ec;
+  std::filesystem::remove_all(spill_root, ec);
+  std::filesystem::create_directories(spill_root, ec);
+  struct SpillDirGuard {
+    std::filesystem::path dir;
+    ~SpillDirGuard() noexcept {
+      std::error_code rm_ec;
+      std::filesystem::remove_all(dir, rm_ec);
+    }
+  } spill_guard{spill_root};
+
+  auto count_spill_files = [&]() -> size_t {
+    size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(spill_root)) {
+      if (entry.is_regular_file()) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  // Input schema: `(INT4 k, INT8 v_i8, TEXT s)`
+  const std::vector<LogicalType> kInTypes = {
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
+      LogicalType{TypeId::TEXT}};
+  const std::vector<LogicalType> kOutTypes = {
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
+      LogicalType{TypeId::TEXT}, LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::INT8}};
+
+  auto make_mixed_sink = [&](std::shared_ptr<HashAggState> state,
+                             const ExecContext* ctx) {
+    state->output_types = kOutTypes;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
+    gb.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+
+    std::vector<PhysicalAggSpec> aggs;
+    {
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = any_fn;
+      s.return_type = LogicalType{TypeId::TEXT};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          2u, LogicalType{TypeId::TEXT}));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = min_fn;
+      s.return_type = LogicalType{TypeId::TEXT};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          2u, LogicalType{TypeId::TEXT}));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = max_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::move(s));
+    }
+
+    return std::make_unique<HashAggSink>(std::move(state), std::move(gb),
+                                         std::move(aggs), ctx);
+  };
+
+  struct GroupTruth {
+    int64_t sum = 0;
+    int64_t max = std::numeric_limits<int64_t>::min();
+    std::string min;
+    bool has_min = false;
+    std::vector<std::string> observed_strs;
+  };
+
+  auto record_truth = [](std::map<int32_t, GroupTruth>* truth, int32_t k,
+                         int64_t v, const std::string& s, bool s_is_null) {
+    GroupTruth& gt = (*truth)[k];
+    gt.sum += v;
+    if (v > gt.max) {
+      gt.max = v;
+    }
+    if (!s_is_null) {
+      if (!gt.has_min || s < gt.min) {
+        gt.min = s;
+        gt.has_min = true;
+      }
+      gt.observed_strs.push_back(s);
+    }
+  };
+
+  auto verify_source_results =
+      [&](std::shared_ptr<HashAggState> state,
+          const std::map<int32_t, GroupTruth>& truth) {
+        EXPECT_GT(state->tracker.SpillCount(), 0u);
+        HashAggSource src(state, state->output_types);
+        DataChunk out;
+        out.Initialize(state->output_types, kStandardVectorSize);
+        std::map<int32_t, bool> seen;
+        while (true) {
+          auto sr = src.GetData(&out);
+          ASSERT_TRUE(sr.ok()) << sr.status().message();
+          if (sr.value() == SourceResult::FINISHED) {
+            break;
+          }
+          for (size_t r = 0; r < out.size(); ++r) {
+            const int32_t k = out.data(0).GetInt4(r);
+            ASSERT_TRUE(truth.contains(k)) << "Unexpected group key " << k;
+            EXPECT_FALSE(seen[k]) << "Duplicate group key " << k;
+            seen[k] = true;
+
+            const GroupTruth& gt = truth.at(k);
+            EXPECT_EQ(out.data(1).GetInt8(r), gt.sum);
+            EXPECT_EQ(out.data(4).GetInt8(r), gt.max);
+            if (!gt.has_min) {
+              EXPECT_TRUE(out.data(2).IsNull(r));
+              EXPECT_TRUE(out.data(3).IsNull(r));
+            } else {
+              ASSERT_FALSE(out.data(2).IsNull(r));
+              ASSERT_FALSE(out.data(3).IsNull(r));
+              EXPECT_EQ(out.data(3).GetText(r), gt.min);
+              const std::string got_any(out.data(2).GetText(r));
+              EXPECT_NE(std::find(gt.observed_strs.begin(),
+                                  gt.observed_strs.end(), got_any),
+                        gt.observed_strs.end());
+            }
+          }
+        }
+        EXPECT_EQ(seen.size(), truth.size());
+        src.Close();
+      };
+
+  // 1. Serial Partition-Freeze path (high cardinality, short strings under 64 KiB).
+  {
+    RootMemoryPool mm(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.config.work_mem_bytes = 64 * 1024;
+    ctx.config.spill_dir = spill_root.string();
+
+    auto state = std::make_shared<HashAggState>(&ctx);
+    auto sink = make_mixed_sink(state, &ctx);
+    std::map<int32_t, GroupTruth> truth;
+
+    constexpr size_t kTotalRows = 4000;
+    for (size_t start = 0; start < kTotalRows; start += 512) {
+      const size_t n = std::min<size_t>(512, kTotalRows - start);
+      DataChunk chunk;
+      chunk.Initialize(kInTypes, n);
+      for (size_t i = 0; i < n; ++i) {
+        const size_t idx = start + i;
+        const int32_t k = static_cast<int32_t>(idx % 2400);
+        const int64_t v = static_cast<int64_t>(idx * 3 - 500);
+        const std::string s = "short_" + std::to_string((idx * 13) % 997);
+        chunk.data(0).SetInt4(i, k);
+        chunk.data(1).SetInt8(i, v);
+        chunk.data(2).SetText(i, s);
+        record_truth(&truth, k, v, s, false);
+      }
+      chunk.SetCardinality(n);
+      ASSERT_TRUE(sink->Consume(chunk).ok());
+    }
+    EXPECT_TRUE(state->spilled);
+    EXPECT_FALSE(state->resident_flushed_to_partial);
+    ASSERT_TRUE(sink->Finalize().ok());
+    verify_source_results(state, truth);
+    sink.reset();
+    state.reset();
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
+  }
+
+  // 2. Serial partial-agg flush path: large 32 KiB strings arriving for
+  //    already-resident groups push `tracked_agg_dynamic_bytes >= work_mem / 2`
+  //    in Stage 3 and reclaim RAM cleanly via `SpillResidentGroupsToPartialPartitions`.
+  {
+    RootMemoryPool mm(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.config.work_mem_bytes = 64 * 1024;
+    ctx.config.spill_dir = spill_root.string();
+
+    auto state = std::make_shared<HashAggState>(&ctx);
+    auto sink = make_mixed_sink(state, &ctx);
+    std::map<int32_t, GroupTruth> truth;
+
+    // Chunk 1: seed 10 groups with short strings (stays well below 64 KiB).
+    {
+      DataChunk chunk;
+      chunk.Initialize(kInTypes, 10);
+      for (size_t i = 0; i < 10; ++i) {
+        const int32_t k = static_cast<int32_t>(i);
+        const int64_t v = static_cast<int64_t>(i + 1);
+        const std::string s = "zzzz_seed_" + std::to_string(i);
+        chunk.data(0).SetInt4(i, k);
+        chunk.data(1).SetInt8(i, v);
+        chunk.data(2).SetText(i, s);
+        record_truth(&truth, k, v, s, false);
+      }
+      chunk.SetCardinality(10);
+      ASSERT_TRUE(sink->Consume(chunk).ok());
+      EXPECT_FALSE(state->spilled);
+    }
+
+    // Chunk 2: large 32 KiB strings arrive for existing groups `[0..3]`.
+    {
+      DataChunk chunk;
+      chunk.Initialize(kInTypes, 4);
+      for (size_t i = 0; i < 4; ++i) {
+        const int32_t k = static_cast<int32_t>(i);
+        const int64_t v = static_cast<int64_t>(100 + i);
+        const std::string s = "aaaa_" + std::to_string(i) + "_" +
+                              std::string(32 * 1024, static_cast<char>('a' + i));
+        chunk.data(0).SetInt4(i, k);
+        chunk.data(1).SetInt8(i, v);
+        chunk.data(2).SetText(i, s);
+        record_truth(&truth, k, v, s, false);
+      }
+      chunk.SetCardinality(4);
+      ASSERT_TRUE(sink->Consume(chunk).ok());
+      EXPECT_TRUE(state->spilled);
+      EXPECT_TRUE(state->resident_flushed_to_partial);
+      EXPECT_EQ(state->tracked_agg_dynamic_bytes, 0u);
+    }
+
+    // Chunk 3: follow-up updates to flushed & brand-new groups (also with a
+    // 32 KiB string and NULL string).
+    {
+      DataChunk chunk;
+      chunk.Initialize(kInTypes, 15);
+      for (size_t i = 0; i < 15; ++i) {
+        const int32_t k = static_cast<int32_t>(i);
+        const int64_t v = static_cast<int64_t>(200 + i);
+        chunk.data(0).SetInt4(i, k);
+        chunk.data(1).SetInt8(i, v);
+        if (i == 12) {
+          chunk.data(2).SetNull(i);
+          record_truth(&truth, k, v, "", true);
+        } else {
+          const std::string s =
+              (i == 7) ? ("aa_" + std::string(32 * 1024, 'q'))
+                       : ("mid_" + std::to_string(i));
+          chunk.data(2).SetText(i, s);
+          record_truth(&truth, k, v, s, false);
+        }
+      }
+      chunk.SetCardinality(15);
+      ASSERT_TRUE(sink->Consume(chunk).ok());
+    }
+
+    ASSERT_TRUE(sink->Finalize().ok());
+    verify_source_results(state, truth);
+    sink.reset();
+    state.reset();
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
+  }
+
+  // 3. Parallel DOP=4 (`CombineAndFinalizeParallel` with mixed short + 32 KiB
+  //    strings under `work_mem = 64 KiB`, plus Case 2b `CombineWorkerSinks`).
+  {
+    CooperativeScheduler pool(CooperativeSchedulerConfig{
+        .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
+    RootMemoryPool mm(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.services.scheduler = &pool;
+    ctx.config.work_mem_bytes = 64 * 1024;
+    ctx.config.spill_dir = spill_root.string();
+    ctx.config.max_parallel_workers = 4;
+
+    // 3a. Parallel Radix Finalize with 2,400 groups + sporadic 32 KiB strings.
+    {
+      auto par_state = std::make_shared<HashAggState>(&ctx);
+      auto par_sink = make_mixed_sink(par_state, &ctx);
+      std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+      std::map<int32_t, GroupTruth> truth;
+
+      for (size_t w = 0; w < 4; ++w) {
+        workers[w] = par_sink->CreateWorkerSink();
+        constexpr size_t kRowsPerWorker = 1200;
+        DataChunk chunk;
+        chunk.Initialize(kInTypes, kRowsPerWorker);
+        for (size_t i = 0; i < kRowsPerWorker; ++i) {
+          const size_t seq = w * kRowsPerWorker + i;
+          const int32_t k = static_cast<int32_t>(seq % 2400);
+          const int64_t v = static_cast<int64_t>(seq * 5 - 1000);
+          std::string s;
+          if (seq % 401 == 0) {
+            s = "aa_big_" + std::to_string(seq) + "_" +
+                std::string(32 * 1024, static_cast<char>('a' + w));
+          } else {
+            s = "p_" + std::to_string(w) + "_" + std::to_string(seq % 100);
+          }
+          chunk.data(0).SetInt4(i, k);
+          chunk.data(1).SetInt8(i, v);
+          chunk.data(2).SetText(i, s);
+          record_truth(&truth, k, v, s, false);
+        }
+        chunk.SetCardinality(kRowsPerWorker);
+        ASSERT_TRUE(workers[w]->Consume(chunk).ok());
+      }
+
+      auto handled = par_sink->CombineAndFinalizeParallel(&workers, 4);
+      ASSERT_TRUE(handled.ok()) << handled.status().message();
+      if (!handled.value()) {
+        ASSERT_TRUE(par_sink->CombineWorkerSinks(&workers).ok());
+        workers.clear();
+        ASSERT_TRUE(par_sink->Finalize().ok());
+      } else {
+        workers.clear();
+      }
+
+      verify_source_results(par_state, truth);
+      par_sink.reset();
+      par_state.reset();
+      EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+      EXPECT_EQ(count_spill_files(), 0u);
+    }
+
+    // 3b. Serial `CombineWorkerSinks` Case 2b with large `ANY_VALUE`/`MIN`
+    //     strings triggering post-`RunBatchCombines` spill guard.
+    {
+      auto global_state = std::make_shared<HashAggState>(&ctx);
+      auto global_sink = make_mixed_sink(global_state, &ctx);
+      std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+      std::map<int32_t, GroupTruth> truth;
+
+      for (size_t w = 0; w < 4; ++w) {
+        workers[w] = global_sink->CreateWorkerSink();
+        // Each worker holds just 1 group with a 32 KiB string (< 64 KiB per
+        // worker, so workers stay unspilled), while combining all 4 workers
+        // pushes coordinator over 64 KiB via `RunBatchCombines`.
+        DataChunk chunk;
+        chunk.Initialize(kInTypes, 1);
+        const int32_t k = static_cast<int32_t>(w);
+        const int64_t v = static_cast<int64_t>(w + 10);
+        const std::string s = "w" + std::to_string(w) + "_" +
+                              std::string(32 * 1024, static_cast<char>('b' + w));
+        chunk.data(0).SetInt4(0, k);
+        chunk.data(1).SetInt8(0, v);
+        chunk.data(2).SetText(0, s);
+        chunk.SetCardinality(1);
+        ASSERT_TRUE(workers[w]->Consume(chunk).ok());
+        record_truth(&truth, k, v, s, false);
+      }
+
+      ASSERT_TRUE(global_sink->CombineWorkerSinks(&workers).ok());
+      workers.clear();
+      EXPECT_TRUE(global_state->spilled);
+      ASSERT_TRUE(global_sink->Finalize().ok());
+      verify_source_results(global_state, truth);
+      global_sink.reset();
+      global_state.reset();
+      EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+      EXPECT_EQ(count_spill_files(), 0u);
+    }
+  }
+
+  // 4. Ungrouped global path with large 40 KiB `ANY_VALUE(text)` / `MIN(text)`
+  //    under tight `work_mem = 64 KiB` triggering `SpillUngroupedGlobalToPartial`.
+  {
+    RootMemoryPool mm(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.config.work_mem_bytes = 64 * 1024;
+    ctx.config.spill_dir = spill_root.string();
+
+    auto state = std::make_shared<HashAggState>(&ctx);
+    state->output_types = {LogicalType{TypeId::INT8}, LogicalType{TypeId::TEXT},
+                           LogicalType{TypeId::TEXT}};
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
+    std::vector<PhysicalAggSpec> aggs;
+    {
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = any_fn;
+      s.return_type = LogicalType{TypeId::TEXT};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          2u, LogicalType{TypeId::TEXT}));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = min_fn;
+      s.return_type = LogicalType{TypeId::TEXT};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          2u, LogicalType{TypeId::TEXT}));
+      aggs.push_back(std::move(s));
+    }
+
+    HashAggSink sink(state, std::move(gb), std::move(aggs), &ctx);
+    const std::string s1 = "zzzz_" + std::string(40 * 1024, 'z');
+    const std::string s2 = "aaaa_" + std::string(40 * 1024, 'a');
+    for (int step = 0; step < 2; ++step) {
+      DataChunk chunk;
+      chunk.Initialize(kInTypes, 1);
+      chunk.data(0).SetInt4(0, 0);
+      chunk.data(1).SetInt8(0, step + 1);
+      chunk.data(2).SetText(0, step == 0 ? s1 : s2);
+      chunk.SetCardinality(1);
+      ASSERT_TRUE(sink.Consume(chunk).ok());
+    }
+    EXPECT_TRUE(state->spilled);
+    EXPECT_TRUE(state->resident_flushed_to_partial);
+    ASSERT_TRUE(sink.Finalize().ok());
+    EXPECT_GT(state->tracker.SpillCount(), 0u);
+
+    HashAggSource src(state, state->output_types);
+    DataChunk out;
+    out.Initialize(state->output_types, kStandardVectorSize);
+    auto sr = src.GetData(&out);
+    ASSERT_TRUE(sr.ok()) << sr.status().message();
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.data(0).GetInt8(0), 3);
+    EXPECT_EQ(out.data(1).GetText(0), s1);
+    EXPECT_EQ(out.data(2).GetText(0), s2);
+    src.Close();
+    state.reset();
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
   }
 }
 

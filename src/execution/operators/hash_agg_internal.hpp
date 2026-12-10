@@ -53,18 +53,22 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
 // Shared Spill-Budget, Metadata & Combine-Classification Helpers
 // =============================================================================
 
-// Returns true iff any registered aggregate reports variable-sized dynamic heap
-// bytes (e.g. `STRING_AGG`, `ARRAY_AGG`), requiring per-row hot-group spill
-// checks rather than chunk-deferred column-major `update_batch`.
-[[nodiscard]] inline bool HasDynamicBytesAgg(
+// Returns true iff any registered aggregate has unbounded per-row dynamic heap
+// growth (`STRING_AGG`, `ARRAY_AGG`), requiring per-row hot-group spill checks
+// rather than chunk-deferred column-major `update_batch`.
+[[nodiscard]] inline bool HasUnboundedDynamicBytesAgg(
     const std::vector<AggregateExecSpec>& specs) noexcept {
   for (const AggregateExecSpec& spec : specs) {
-    if (spec.func != nullptr && spec.func->dynamic_bytes != nullptr) {
+    if (spec.func != nullptr &&
+        spec.func->dynamic_growth == AggDynamicGrowthKind::UNBOUNDED_PER_ROW) {
       return true;
     }
   }
   return false;
 }
+
+using rocksql::SpecNeedsDynamicBytesTracking;
+using rocksql::TypeHasDynamicHeapBytes;
 
 // Returns true iff row `r` passes an aggregate's optional `FILTER (WHERE ...)`
 // boolean vector (`nullptr` means no filter clause is present).
@@ -74,6 +78,68 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
     return true;
   }
   return !filter_vec->IsNull(r) && filter_vec->GetBool(r);
+}
+
+// Executes `spec.func->update_batch` (applying optional `filter_vec` row
+// selection) across either grouped (`active_states != nullptr`) or
+// single-target (`single_state != nullptr`) accumulators, reconciling any
+// varlen/composite `out_dynamic_bytes_delta` with `state->tracker` and
+// accumulating into `*out_delta` when provided.
+[[nodiscard]] inline Status RunAggUpdateBatchWithTracking(
+    HashAggState* state, const AggregateExecSpec& spec,
+    const std::vector<const Vector*>& arg_ptrs, const Vector* filter_vec,
+    size_t input_row_count, const uint32_t* active_rows, size_t active_count,
+    uint8_t* const* active_states, uint8_t* single_state,
+    std::vector<uint32_t>* filtered_rows,
+    std::vector<uint8_t*>* filtered_states, int64_t* out_delta = nullptr) {
+  int64_t delta = 0;
+  int64_t* delta_ptr = SpecNeedsDynamicBytesTracking(spec) ? &delta : nullptr;
+
+  if (filter_vec == nullptr) {
+    if (Status st = spec.func->update_batch(
+            spec, arg_ptrs, input_row_count, active_rows, active_count,
+            active_states, single_state, spec.state_offset, delta_ptr);
+        !st.ok()) {
+      return st;
+    }
+  } else {
+    filtered_rows->clear();
+    filtered_rows->reserve(active_count);
+    if (active_states != nullptr) {
+      filtered_states->clear();
+      filtered_states->reserve(active_count);
+    }
+    for (size_t idx = 0; idx < active_count; ++idx) {
+      const uint32_t r = (active_rows != nullptr)
+                             ? active_rows[idx]
+                             : static_cast<uint32_t>(idx);
+      if (RowPassesAggFilter(filter_vec, r)) {
+        filtered_rows->push_back(r);
+        if (active_states != nullptr) {
+          filtered_states->push_back(active_states[idx]);
+        }
+      }
+    }
+    if (!filtered_rows->empty()) {
+      uint8_t* const* dst_states =
+          (active_states != nullptr) ? filtered_states->data() : nullptr;
+      if (Status st = spec.func->update_batch(
+              spec, arg_ptrs, input_row_count, filtered_rows->data(),
+              filtered_rows->size(), dst_states, single_state,
+              spec.state_offset, delta_ptr);
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  if (delta != 0) {
+    state->ApplyTrackedAggDynamicBytesDelta(delta);
+    if (out_delta != nullptr) {
+      *out_delta += delta;
+    }
+  }
+  return Status::Ok();
 }
 
 // Computes the worst-case incremental RAM growth required to insert one new
@@ -143,24 +209,32 @@ inline void CopyHashAggStateMetadata(const HashAggState& src,
 
 // Summary of aggregate combine dispatch modes for `HashAggState::agg_specs`.
 //
-// Mixed `dynamic_bytes` Spill Visibility Invariant:
-//   Aggregates with `combine_batch == nullptr || dynamic_bytes != nullptr`
-//   must merge immediately inside the group-insert loop so variable-sized heap
-//   growth (`STRING_AGG`, `ARRAY_AGG`) is visible to post-insert
-//   `ShouldSpill()`. Fixed-size aggregates with `combine_batch != nullptr &&
-//   dynamic_bytes == nullptr` batch pointer-stable `(src, dst)` pairs and run
-//   column-major via `RunBatchCombines` strictly before source arenas reset.
+// 3-Tier `AggDynamicGrowthKind` Combine Invariant:
+//   - `UNBOUNDED_PER_ROW` aggregates (`STRING_AGG`, `ARRAY_AGG`) and custom
+//     aggregates lacking `combine_batch` must merge immediately inside the
+//     group-insert loop (`MergeImmediateAggs`) so unbounded heap growth is
+//     visible to post-insert `ShouldSpill()`.
+//   - `NONE` fixed-size and `BOUNDED_PER_GROUP` (`MIN`, `MAX`, `ANY_VALUE`)
+//     aggregates with `combine_batch != nullptr` batch pointer-stable
+//     `(src, dst)` pairs and run column-major via `RunBatchCombines` strictly
+//     before source arenas reset, reconciling varlen/composite byte deltas once
+//     per batch.
 struct CombineModeFlags {
   bool has_batch_combine = false;
   bool has_immediate_combine = false;
 };
 
+[[nodiscard]] inline bool IsBatchCombinableAgg(
+    const AggregateExecSpec& spec) noexcept {
+  return spec.func != nullptr && spec.func->combine_batch != nullptr &&
+         spec.func->dynamic_growth != AggDynamicGrowthKind::UNBOUNDED_PER_ROW;
+}
+
 [[nodiscard]] inline CombineModeFlags ClassifyCombineModes(
     const HashAggState& state) noexcept {
   CombineModeFlags flags;
   for (const AggregateExecSpec& spec : state.agg_specs) {
-    if (spec.func != nullptr && spec.func->combine_batch != nullptr &&
-        spec.func->dynamic_bytes == nullptr) {
+    if (IsBatchCombinableAgg(spec)) {
       flags.has_batch_combine = true;
     } else {
       flags.has_immediate_combine = true;
@@ -169,16 +243,15 @@ struct CombineModeFlags {
   return flags;
 }
 
-// Combines all immediate-mode aggregates (`combine_batch == nullptr ||
-// dynamic_bytes != nullptr`) from `src` into `dst`, reconciling any dynamic
-// heap delta with `dst_state->tracker`.
+// Combines all immediate-mode aggregates (`combine_batch == nullptr` or
+// `UNBOUNDED_PER_ROW`) from `src` into `dst`, reconciling any dynamic heap
+// delta with `dst_state->tracker`.
 [[nodiscard]] inline Status MergeImmediateAggs(HashAggState* dst_state,
                                                const HashAggGroupState& src,
                                                HashAggGroupState* dst) {
   for (size_t j = 0; j < dst_state->agg_specs.size(); ++j) {
     const AggregateExecSpec& spec = dst_state->agg_specs[j];
-    if (spec.func != nullptr && spec.func->combine_batch != nullptr &&
-        spec.func->dynamic_bytes == nullptr) {
+    if (IsBatchCombinableAgg(spec)) {
       continue;
     }
     if (spec.func == nullptr || spec.func->combine == nullptr) {
@@ -188,12 +261,12 @@ struct CombineModeFlags {
     }
 
     uint8_t* dst_slot = dst->state_buf + spec.state_offset;
-    const uint64_t before = (spec.func->dynamic_bytes != nullptr)
-                                ? spec.func->dynamic_bytes(spec, dst_slot)
-                                : 0;
+    const bool track_dyn = SpecNeedsDynamicBytesTracking(spec);
+    const uint64_t before =
+        track_dyn ? spec.func->dynamic_bytes(spec, dst_slot) : 0;
     Status st =
         spec.func->combine(spec, src.state_buf + spec.state_offset, dst_slot);
-    if (spec.func->dynamic_bytes != nullptr) {
+    if (track_dyn) {
       const uint64_t after = spec.func->dynamic_bytes(spec, dst_slot);
       dst_state->AdjustTrackedAggDynamicBytes(before, after);
     }
@@ -204,26 +277,32 @@ struct CombineModeFlags {
   return Status::Ok();
 }
 
-// Executes column-major `combine_batch` across all fixed-size batchable
-// aggregates for accumulated `(src_states[i], dst_states[i])` pairs.
+// Executes column-major `combine_batch` across all `NONE` and
+// `BOUNDED_PER_GROUP` batchable aggregates for accumulated `(src_states[i],
+// dst_states[i])` pairs, reconciling any varlen/composite dynamic heap delta
+// once per aggregate column.
 [[nodiscard]] inline Status RunBatchCombines(
-    const HashAggState& state, std::span<const uint8_t* const> src_states,
+    HashAggState* dst_state, std::span<const uint8_t* const> src_states,
     std::span<uint8_t* const> dst_states) {
-  if (src_states.empty()) {
+  if (dst_state == nullptr || src_states.empty()) {
     return Status::Ok();
   }
 
-  for (size_t j = 0; j < state.agg_specs.size(); ++j) {
-    const AggregateExecSpec& spec = state.agg_specs[j];
-    if (spec.func == nullptr || spec.func->combine_batch == nullptr ||
-        spec.func->dynamic_bytes != nullptr) {
+  for (size_t j = 0; j < dst_state->agg_specs.size(); ++j) {
+    const AggregateExecSpec& spec = dst_state->agg_specs[j];
+    if (!IsBatchCombinableAgg(spec)) {
       continue;
     }
+    int64_t delta = 0;
+    int64_t* delta_ptr = SpecNeedsDynamicBytesTracking(spec) ? &delta : nullptr;
     if (Status st = spec.func->combine_batch(
             spec, src_states.data(), dst_states.data(), src_states.size(),
-            spec.state_offset);
+            spec.state_offset, delta_ptr);
         !st.ok()) {
       return st;
+    }
+    if (delta != 0) {
+      dst_state->ApplyTrackedAggDynamicBytesDelta(delta);
     }
   }
   return Status::Ok();

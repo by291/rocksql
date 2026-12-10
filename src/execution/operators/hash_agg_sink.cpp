@@ -26,14 +26,14 @@ namespace rocksql {
 using hash_agg_detail::AlignUp;
 using hash_agg_detail::EnsureSinkPartitions;
 using hash_agg_detail::FinalizeActiveGroupsToResults;
-using hash_agg_detail::HasDynamicBytesAgg;
 using hash_agg_detail::HashSeedForDepth;
+using hash_agg_detail::HasUnboundedDynamicBytesAgg;
 using hash_agg_detail::InitGroupAggBuffer;
 using hash_agg_detail::IsPowerOfTwo;
 using hash_agg_detail::NextNewGroupGrowthBytes;
 using hash_agg_detail::PartitionOfHash;
 using hash_agg_detail::ReplayUngroupedPartialFile;
-using hash_agg_detail::RowPassesAggFilter;
+using hash_agg_detail::RunAggUpdateBatchWithTracking;
 using hash_agg_detail::SpillResidentGroupsToPartialPartitions;
 using hash_agg_detail::SpillUngroupedGlobalToPartial;
 using hash_agg_detail::UpdateGroupAggregate;
@@ -423,13 +423,16 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   };
 
   const bool has_distinct_agg = HasDistinctAgg();
-  const bool has_dynamic_agg = HasDynamicBytesAgg(state_->agg_specs);
+  const bool has_unbounded_dynamic_agg =
+      HasUnboundedDynamicBytesAgg(state_->agg_specs);
 
   // 3. Ungrouped global aggregate fast path (`GROUP BY` absent and no explicit
   //    grouping sets): single group; any `agg(DISTINCT ...)` spills
   //    independently via `DistinctAggTracker`, while unbounded variable-size
   //    accumulators (`array_agg`, `string_agg`) flush partial states to disk
-  //    whenever `work_mem` is exceeded.
+  //    whenever `work_mem` is exceeded. `BOUNDED_PER_GROUP` accumulators
+  //    (`min`, `max`, `any_value`) execute via `update_batch` and track
+  //    signed varlen/composite heap deltas for post-chunk spill flushing.
   if (!state_->has_set_id_col && state_->num_group_cols == 0) {
     if (state_->groups.empty()) {
       state_->groups.emplace_back();
@@ -442,39 +445,19 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       }
     }
 
-    if (!has_distinct_agg && !has_dynamic_agg) {
+    if (!has_distinct_agg && !has_unbounded_dynamic_agg) {
       uint8_t* single_state = state_->groups[0].state_buf;
       for (size_t j = 0; j < agg_count; ++j) {
         const AggregateExecSpec& spec = state_->agg_specs[j];
         if (spec.func->update_batch != nullptr) {
-          if (agg_filter_ptrs[j] == nullptr) {
-            if (Status st = spec.func->update_batch(
-                    spec, agg_arg_ptrs[j], row_count, /*row_indices=*/nullptr,
-                    row_count, /*group_states=*/nullptr, single_state,
-                    spec.state_offset);
-                !st.ok()) {
-              state_->Cleanup();
-              return st;
-            }
-          } else {
-            batch_filtered_rows_.clear();
-            batch_filtered_rows_.reserve(row_count);
-            for (size_t r = 0; r < row_count; ++r) {
-              if (RowPassesAggFilter(agg_filter_ptrs[j], r)) {
-                batch_filtered_rows_.push_back(static_cast<uint32_t>(r));
-              }
-            }
-            if (!batch_filtered_rows_.empty()) {
-              if (Status st = spec.func->update_batch(
-                      spec, agg_arg_ptrs[j], row_count,
-                      batch_filtered_rows_.data(), batch_filtered_rows_.size(),
-                      /*group_states=*/nullptr, single_state,
-                      spec.state_offset);
-                  !st.ok()) {
-                state_->Cleanup();
-                return st;
-              }
-            }
+          if (Status st = RunAggUpdateBatchWithTracking(
+                  state_.get(), spec, agg_arg_ptrs[j], agg_filter_ptrs[j],
+                  row_count, /*active_rows=*/nullptr, row_count,
+                  /*active_states=*/nullptr, single_state,
+                  &batch_filtered_rows_, /*filtered_states=*/nullptr);
+              !st.ok()) {
+            state_->Cleanup();
+            return st;
           }
         } else {
           for (size_t r = 0; r < row_count; ++r) {
@@ -488,6 +471,27 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
             }
           }
         }
+      }
+
+      if (!state_->spill_dir.empty() && state_->tracked_agg_dynamic_bytes > 0 &&
+          state_->tracker.ShouldSpill()) {
+        if (Status st = SpillUngroupedGlobalToPartial(
+                state_.get(), state_.get(), &agg_buf_, &rec_buf_);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->DestroyActiveGroups();
+        state_->groups.emplace_back();
+        state_->SyncGroupVecTrackedBytes();
+        if (Status init_st =
+                InitGroupAggBuffer(state_.get(), &state_->groups[0]);
+            !init_st.ok()) {
+          state_->Cleanup();
+          return init_st;
+        }
+        state_->spilled = true;
+        state_->resident_flushed_to_partial = true;
       }
       return SinkResult::NEED_MORE_INPUT;
     }
@@ -567,11 +571,11 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
 
     constexpr size_t kPrefetchDist = 16;
 
-    // Stage 2 (Dynamic-bytes aggregates path): retain per-row hot-group
-    // partial flush guards because `DestroyActiveGroups()` can reclaim RAM
-    // mid-chunk while still benefitting from batch hashing, prefetching, and
-    // arena state slots.
-    if (has_dynamic_agg) {
+    // Stage 2 (Unbounded per-row dynamic-bytes path): retain per-row hot-group
+    // partial flush guards because `STRING_AGG` / `ARRAY_AGG` can OOM a single
+    // hot group mid-chunk while still benefitting from batch hashing,
+    // prefetching, and arena state slots.
+    if (has_unbounded_dynamic_agg) {
       for (size_t r = 0; r < row_count; ++r) {
         if (r + kPrefetchDist < row_count) {
           state_->group_ht.PrefetchGroup(batch_hashes_[r + kPrefetchDist]);
@@ -747,39 +751,18 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       return Status::Ok();
     }
 
+    int64_t chunk_dynamic_delta = 0;
     for (size_t j = 0; j < agg_count; ++j) {
       const AggregateExecSpec& spec = state_->agg_specs[j];
       if (!spec.is_distinct && spec.func->update_batch != nullptr) {
-        if (agg_filter_ptrs[j] == nullptr) {
-          if (Status st = spec.func->update_batch(
-                  spec, agg_arg_ptrs[j], row_count, batch_active_rows_.data(),
-                  active_count, batch_active_states_.data(),
-                  /*single_state=*/nullptr, spec.state_offset);
-              !st.ok()) {
-            return st;
-          }
-        } else {
-          batch_filtered_rows_.clear();
-          batch_filtered_states_.clear();
-          batch_filtered_rows_.reserve(active_count);
-          batch_filtered_states_.reserve(active_count);
-          for (size_t idx = 0; idx < active_count; ++idx) {
-            const uint32_t r = batch_active_rows_[idx];
-            if (RowPassesAggFilter(agg_filter_ptrs[j], r)) {
-              batch_filtered_rows_.push_back(r);
-              batch_filtered_states_.push_back(batch_active_states_[idx]);
-            }
-          }
-          if (!batch_filtered_rows_.empty()) {
-            if (Status st = spec.func->update_batch(
-                    spec, agg_arg_ptrs[j], row_count,
-                    batch_filtered_rows_.data(), batch_filtered_rows_.size(),
-                    batch_filtered_states_.data(), /*single_state=*/nullptr,
-                    spec.state_offset);
-                !st.ok()) {
-              return st;
-            }
-          }
+        if (Status st = RunAggUpdateBatchWithTracking(
+                state_.get(), spec, agg_arg_ptrs[j], agg_filter_ptrs[j],
+                row_count, batch_active_rows_.data(), active_count,
+                batch_active_states_.data(), /*single_state=*/nullptr,
+                &batch_filtered_rows_, &batch_filtered_states_,
+                &chunk_dynamic_delta);
+            !st.ok()) {
+          return st;
         }
       } else {
         for (size_t idx = 0; idx < active_count; ++idx) {
@@ -794,11 +777,34 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       }
     }
 
-    // Re-check Partition-Freeze after Stage 3 in case `agg(DISTINCT ...)`
-    // trackers grew RAM past `work_mem` during this chunk.
-    if (state_->sink_partitions.empty() && !state_->spill_dir.empty() &&
-        state_->group_keys->RowCount() > 0 && state_->tracker.ShouldSpill()) {
-      init_sink_partitions();
+    // Deterministic post-Stage-3 spill policy:
+    //   1. If varlen/composite `BOUNDED_PER_GROUP` payloads (`ANY_VALUE`,
+    //      `MIN`, `MAX` on `TEXT`/`BYTEA`/`JSONB`/`ARRAY`/`STRUCT`) grew RAM
+    //      past `dyn_flush_threshold` (`eff_wm / 2`, or `UsedBytes / 2` under
+    //      global pool pressure) during this chunk, flush resident groups to
+    //      `partial_agg_partitions` and destroy active groups to reclaim RAM.
+    //   2. Otherwise (cardinality-driven spill or `DISTINCT` tracker growth),
+    //      open `sink_partitions` once via Partition-Freeze.
+    if (!state_->spill_dir.empty() && state_->group_keys->RowCount() > 0 &&
+        state_->tracker.ShouldSpill()) {
+      const uint64_t eff_wm = state_->tracker.EffectiveWorkMemBytes();
+      const uint64_t dyn_flush_threshold =
+          (eff_wm > 0u) ? (eff_wm / 2u) : (state_->tracker.UsedBytes() / 2u);
+      if (!has_distinct_agg && chunk_dynamic_delta > 0 &&
+          state_->tracked_agg_dynamic_bytes > 0 &&
+          state_->tracked_agg_dynamic_bytes >= dyn_flush_threshold) {
+        if (Status st = SpillResidentGroupsToPartialPartitions(
+                state_.get(), state_.get(), &jsonb_scratch_, &key_buf_,
+                &agg_buf_, &rec_buf_);
+            !st.ok()) {
+          return st;
+        }
+        state_->DestroyActiveGroups();
+        state_->spilled = true;
+        state_->resident_flushed_to_partial = true;
+      } else if (state_->sink_partitions.empty()) {
+        init_sink_partitions();
+      }
     }
 
     return Status::Ok();

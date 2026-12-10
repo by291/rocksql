@@ -326,6 +326,10 @@ struct HashAggState {
   // `string_agg`).
   void AdjustTrackedAggDynamicBytes(uint64_t before, uint64_t after) noexcept;
 
+  // Applies a signed net dynamic heap-byte delta against `tracker` (used by
+  // batch aggregate kernels reporting `out_dynamic_bytes_delta`).
+  void ApplyTrackedAggDynamicBytesDelta(int64_t delta) noexcept;
+
   // Destroys every initialized aggregate state across active groups and
   // releases over-aligned buffers, `group_ht`, `group_keys`, and all active
   // `distinct_trackers`.
