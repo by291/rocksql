@@ -23,13 +23,13 @@
 
 ## Task Checklist
 
-- [ ] **Task 1**: Catalog `ColumnarReplicaSpec`, Unified `TableEpochPair`, `DeferredDropQueue` Columnar Reclaim, Storage `ForEachRawDataDeltaInRange` & Txn Hooks
-- [ ] **Task 2**: 15th CMake Library `rocksql_columnar`, `TableScanSession`, Native PAX Codec & Segment Writer/Reader
-- [ ] **Task 3**: `SegmentDeleteMap`, `DeltaStore`, Atomic `ColumnarManifest`, `ColumnarManager`, `ReplicaSyncWorker`, `ColumnarScanSession`, Zero-WAL Recovery & Compactor
-- [ ] **Task 4**: PostgreSQL-Native Manual DDL (`CREATE TABLE ... WITH (...)`, `ALTER TABLE SET/RESET (...)`) & Full Schema Evolution / Rewrite / `TRUNCATE` / `DROP` Wiring
-- [ ] **Task 5**: `RowStoreScanSession`, Unified `PhysicalSeqScan`, Dual-Path `PhysicalOptimizer` / DPhyp Routing, `enable_columnar_scan` GUC & `EXPLAIN` Observability
-- [ ] **Task 6**: Differential MVCC/RYOW/DDL Parity Suite, `SIGKILL` Columnar Crash-Recovery Scenario, Wide-Table HTAP Benchmark Gate & Live Wire E2E Suite
-- [ ] **Task 7**: Final Whole-Branch Review, Multi-Sanitizer Verification (`build`/`build-asan`/`build-tsan`), Full CTest + E2E Gate & Spec/Plan/Roadmap Closure
+- [x] **Task 1**: Catalog `ColumnarReplicaSpec`, Unified `TableEpochPair`, `DeferredDropQueue` Columnar Reclaim, Storage `ForEachRawDataDeltaInRange` & Txn Hooks
+- [x] **Task 2**: 15th CMake Library `rocksql_columnar`, `TableScanSession`, Native PAX Codec & Segment Writer/Reader
+- [x] **Task 3**: `SegmentDeleteMap`, `DeltaStore`, Atomic `ColumnarManifest`, `ColumnarManager`, `ReplicaSyncWorker`, `ColumnarScanSession`, Zero-WAL Recovery & Compactor
+- [x] **Task 4**: PostgreSQL-Native Manual DDL (`CREATE TABLE ... WITH (...)`, `ALTER TABLE SET/RESET (...)`) & Full Schema Evolution / Rewrite / `TRUNCATE` / `DROP` Wiring
+- [x] **Task 5**: `RowStoreScanSession`, Unified `PhysicalSeqScan`, Dual-Path `PhysicalOptimizer` / DPhyp Routing, `enable_columnar_scan` GUC & `EXPLAIN` Observability
+- [x] **Task 6**: Differential MVCC/RYOW/DDL Parity Suite, `SIGKILL` Columnar Crash-Recovery Scenario, Wide-Table HTAP Benchmark Gate & Live Wire E2E Suite
+- [x] **Task 7**: Final Whole-Branch Review, Multi-Sanitizer Verification (`build`/`build-asan`/`build-tsan`), Full CTest + E2E Gate & Spec/Plan/Roadmap Closure
 
 ---
 

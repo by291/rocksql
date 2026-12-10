@@ -1,6 +1,6 @@
 # Stage 8.6: Vectorized `TableScanSession` Boundary & Native PAX Per-Table Columnar Replica (`rocksql_columnar`)
 
-**Status:** Approved  
+**Status:** Completed  
 **Date:** 2026-12-09  
 **Roadmap Reference:** [Phase 8 HTAP Dual-Engine Roadmap](2026-12-08-phase8-htap-dual-engine-roadmap.md) (Stage 8.6)  
 **Design Selection:** Approach `1A` (Explicit Manual PostgreSQL-Native DDL: `CREATE TABLE ... WITH (columnar_replica = on)` / `ALTER TABLE ... SET/RESET (columnar_replica ...)`) + Approach `2B` (Pure C++20 Lightweight Native PAX Columnar Engine `rocksql_columnar` — 15th strictly acyclic CMake library, zero new third-party dependencies, absorbing Vortex-style mini-block O(1) Late Materialization, lightweight encodings, ZoneMaps, timestamped `DeletionVector`, `DeltaStore`, atomic Protobuf Manifest, and Zero-WAL RocksDB UDT tail recovery).
