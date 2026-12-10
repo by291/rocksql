@@ -21,6 +21,7 @@
     "fmt",
     "cli11",
     "asio",
-    "gtest"
+    "gtest",
+    "benchmark"
   ]
 }

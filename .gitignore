@@ -25,3 +25,7 @@ __pycache__/
 compile_commands.json
 .DS_Store
 *.swp
+
+# Local benchmark runs, temporary DB caches, and machine-specific baselines
+benchmarks/results/
+benchmarks/baselines/*.json

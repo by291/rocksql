@@ -866,3 +866,12 @@ if(BUILD_TESTING)
     LABELS "e2e"
   )
 endif()
+
+# =============================================================================
+# Formal Benchmark Framework (`rocksql_benchmarks`, Excluded from CTest)
+# =============================================================================
+option(ROCKSQL_BUILD_BENCHMARKS "Build RockSQL benchmark executables" ON)
+if(ROCKSQL_BUILD_BENCHMARKS)
+  find_package(benchmark CONFIG REQUIRED)
+  add_custom_target(rocksql_benchmarks DEPENDS rocksql-server)
+endif()
