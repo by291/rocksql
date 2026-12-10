@@ -2101,6 +2101,118 @@ TEST(HashJoinSwissTableTest,
     EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
     std::filesystem::remove_all(spill_dir, ec);
   }
+
+  // 5. Skewed duplicate hot-key short-circuit (`RIGHT_SEMI` / `RIGHT_ANTI`,
+  //    parallel probe with 1,000 duplicate hot-key outer build rows matched
+  //    against 16,384 identical hot-key probe rows + unmatched & NULL keys).
+  {
+    RootMemoryPool mgr(0);
+    CooperativeScheduler pool(CooperativeSchedulerConfig{
+        .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
+    for (JoinType jt : {JoinType::SEMI, JoinType::ANTI}) {
+      ExecContext ctx;
+      ctx.services.memory_pool = &mgr;
+      ctx.services.scheduler = &pool;
+      ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+      ctx.config.max_parallel_workers = 4;
+
+      auto state = std::make_shared<HashJoinState>(&ctx);
+      state->join_type = jt;
+      state->output_build_first = true;
+      state->build_types = row_types;
+      state->probe_types = row_types;
+      state->output_types = row_types;
+      state->null_safe_keys = {false};
+
+      DataChunk build;
+      build.Initialize(row_types, 1024);
+      for (size_t r = 0; r < 1000; ++r) {
+        build.data(0).SetInt4(r, 42);
+        build.data(1).SetInt4(r, static_cast<int32_t>(r));
+      }
+      for (size_t r = 1000; r < 1010; ++r) {
+        build.data(0).SetInt4(r, 99);
+        build.data(1).SetInt4(r, static_cast<int32_t>(r));
+      }
+      for (size_t r = 1010; r < 1015; ++r) {
+        build.data(0).SetNull(r);
+        build.data(1).SetInt4(r, static_cast<int32_t>(r));
+      }
+      build.SetCardinality(1015);
+
+      std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+      bkeys.push_back(make_col(0, row_types[0]));
+      HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+      ASSERT_TRUE(sink.Consume(build).ok());
+      ASSERT_TRUE(sink.Finalize().ok());
+      EXPECT_EQ(state->build_tuples->RowCount(),
+                (jt == JoinType::SEMI) ? 1010U : 1015U);
+
+      std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+      pkeys.push_back(make_col(0, row_types[0]));
+      HashJoinProbeOp coord_probe(state, std::move(pkeys), nullptr, &ctx);
+
+      std::vector<std::unique_ptr<PhysicalOperator>> probe_workers;
+      for (size_t w = 0; w < 4; ++w) {
+        probe_workers.push_back(coord_probe.CloneForWorker());
+      }
+
+      Status par_st = pool.RunParallel(
+          4, WorkloadTier::L2_OLAP, []() { return Status::Ok(); },
+          [&](uint32_t wid) -> Status {
+            DataChunk pc;
+            pc.Initialize(row_types, kStandardVectorSize);
+            for (size_t r = 0; r < kStandardVectorSize; ++r) {
+              pc.data(0).SetInt4(r, 42);
+              pc.data(1).SetInt4(r, static_cast<int32_t>(r));
+            }
+            pc.SetCardinality(kStandardVectorSize);
+            DataChunk out;
+            out.Initialize(row_types, kStandardVectorSize);
+            for (int iter = 0; iter < 2; ++iter) {
+              auto res = probe_workers[wid]->Execute(pc, &out);
+              if (!res.ok()) {
+                return res.status();
+              }
+              EXPECT_EQ(out.size(), 0U);
+              out.Reset();
+            }
+            probe_workers[wid]->Close();
+            return Status::Ok();
+          });
+      ASSERT_TRUE(par_st.ok()) << par_st.message();
+      probe_workers.clear();
+
+      std::vector<int32_t> payloads;
+      DataChunk out;
+      out.Initialize(row_types, kStandardVectorSize);
+      while (true) {
+        auto dres = coord_probe.Drain(&out);
+        ASSERT_TRUE(dres.ok()) << dres.status().message();
+        for (size_t r = 0; r < out.size(); ++r) {
+          payloads.push_back(out.data(1).GetInt4(r));
+        }
+        out.Reset();
+        if (dres.value() == OperatorResult::FINISHED) {
+          break;
+        }
+      }
+      coord_probe.Close();
+
+      std::sort(payloads.begin(), payloads.end());
+      if (jt == JoinType::SEMI) {
+        ASSERT_EQ(payloads.size(), 1000U);
+        EXPECT_EQ(payloads.front(), 0);
+        EXPECT_EQ(payloads.back(), 999);
+      } else {
+        ASSERT_EQ(payloads.size(), 15U);
+        EXPECT_EQ(payloads.front(), 1000);
+        EXPECT_EQ(payloads.back(), 1014);
+      }
+      state.reset();
+      EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+    }
+  }
 }
 
 }  // namespace

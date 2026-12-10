@@ -1274,6 +1274,7 @@ struct HypergraphDpSolver {
           const double max_deductible = std::max(0.0, hj_est.cost - min_cost);
           applied_savings = std::min(rf.savings, max_deductible);
           hj_est.cost -= applied_savings;
+          hj_est.startup_cost = std::min(hj_est.startup_cost, hj_est.cost);
           rf.savings = applied_savings;
         }
 

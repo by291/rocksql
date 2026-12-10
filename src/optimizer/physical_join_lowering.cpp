@@ -1223,9 +1223,6 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
 
   const bool hash_right_build_pinned =
       (join.join_type == JoinType::MARK || join.join_type == JoinType::SINGLE);
-  const bool is_right_build_pinned =
-      (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI ||
-       hash_right_build_pinned);
 
   // Determine the default build orientation first so tie-breaks remain
   // deterministic, then compete both legal orientations (`left=build` and
@@ -1261,8 +1258,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     const JoinType cand_phys_jt =
         actual_build_is_left
             ? join.join_type
-            : (is_right_build_pinned ? join.join_type
-                                     : FlipOuterJoinType(join.join_type));
+            : (hash_right_build_pinned ? join.join_type
+                                       : FlipOuterJoinType(join.join_type));
     const PhysicalPlanNode& cand_build_node =
         actual_build_is_left ? *left_base.node : *right_base.node;
     const PhysicalPlanNode& cand_probe_node =
@@ -1764,8 +1761,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     probe_child = std::move(left_phys);
     build_keys = std::move(hash_right_keys);
     probe_keys = std::move(hash_left_keys);
-    phys_jt = is_right_build_pinned ? join.join_type
-                                    : FlipOuterJoinType(join.join_type);
+    phys_jt = hash_right_build_pinned ? join.join_type
+                                      : FlipOuterJoinType(join.join_type);
     output_build_first = false;
   }
 

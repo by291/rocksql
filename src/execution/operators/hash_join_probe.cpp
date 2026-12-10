@@ -16,6 +16,7 @@
 #include "execution/operators/hash_join_internal.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -246,9 +247,20 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
     if (residual_condition == nullptr) {
       for (size_t r = 0; r < input_count; ++r) {
         uint64_t cur = local->probe_heads[r];
-        while (cur != kNoNext) {
-          MarkBuildMatched(cur);
-          cur = NextInChain(cur);
+        // Short-circuit buckets whose head is already marked: because every
+        // build node in `cur -> ... -> kNoNext` shares the identical equi-join
+        // key and `residual_condition == nullptr`, the first hit marks the whole
+        // chain, preventing O(N * M) re-traversals on skewed hot keys. Sound
+        // under concurrent parallel probe too: any worker observing
+        // `IsBuildMatched(head) == true` guarantees another worker has already
+        // entered this loop and will finish marking `head -> tail` strictly
+        // before the `RunParallel()`/`ParallelGatherState` join barrier precedes
+        // `HashJoinProbeOp::Drain()`.
+        if (cur != kNoNext && !IsBuildMatched(cur)) {
+          while (cur != kNoNext) {
+            MarkBuildMatched(cur);
+            cur = NextInChain(cur);
+          }
         }
       }
       output->SetCardinality(0);
@@ -1574,6 +1586,7 @@ HashJoinProbeOp::HashJoinProbeOp(
         state_->exec_ctx = exec_ctx_;
       }
       if (residual_condition != nullptr) {
+        assert(!state_->build_finalized || state_->has_residual_condition);
         state_->has_residual_condition = true;
         state_->residual_condition = std::move(residual_condition);
       }

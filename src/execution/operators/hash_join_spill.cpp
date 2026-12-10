@@ -492,12 +492,19 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
             break;
           }
 
-          auto id_res = build_tuples->AppendSerializedRow(payload);
-          if (!id_res.ok()) {
-            Cleanup();
-            return id_res.status();
+          uint64_t row_id = 0;
+          if (dedup_build_keys) {
+            // Reuse the already-validated/unpacked `dedup_row_buf` instead of
+            // parsing and decoding `payload` a second time.
+            row_id = build_tuples->AppendCompactRow(dedup_row_buf.Data());
+          } else {
+            auto id_res = build_tuples->AppendSerializedRow(payload);
+            if (!id_res.ok()) {
+              Cleanup();
+              return id_res.status();
+            }
+            row_id = id_res.value();
           }
-          const uint64_t row_id = id_res.value();
           next_in_chain.push_back(kNoNext);
 
           const uint8_t* row_ptr = build_tuples->RowPtr(row_id);
