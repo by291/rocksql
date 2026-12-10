@@ -29,7 +29,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -40,6 +42,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -2682,6 +2685,100 @@ void CloseClientCleanlyAndWaitEof(FdGuard* client) {
   client->reset();
 }
 
+struct ScopedShortUnixDir {
+  fs::path path;
+
+  explicit ScopedShortUnixDir(const std::string& suffix)
+      : path(fs::path("/tmp") /
+             ("rsql_t_" + std::to_string(::getpid()) + "_" + suffix)) {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    fs::create_directories(path);
+  }
+
+  ~ScopedShortUnixDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+uint16_t ReserveFreeLoopbackTcpPort() {
+  FdGuard sock(::socket(AF_INET, SOCK_STREAM, 0));
+  if (sock.fd < 0) {
+    return 0;
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = 0;
+  if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
+    return 0;
+  }
+  if (::bind(sock.fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
+      0) {
+    return 0;
+  }
+  socklen_t len = sizeof(addr);
+  if (::getsockname(sock.fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+    return 0;
+  }
+  return ntohs(addr.sin_port);
+}
+
+bool CanBindLoopbackTcpPort(uint16_t port) {
+  FdGuard sock(::socket(AF_INET, SOCK_STREAM, 0));
+  if (sock.fd < 0) {
+    return false;
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
+    return false;
+  }
+  return ::bind(sock.fd, reinterpret_cast<const sockaddr*>(&addr),
+                sizeof(addr)) == 0;
+}
+
+int ConnectUnixDomainSocket(std::string_view sock_path) {
+  sockaddr_un addr{};
+  if (sock_path.size() >= sizeof(addr.sun_path)) {
+    return -1;
+  }
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return -1;
+  }
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, sock_path.data(), sock_path.size() + 1);
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
+      0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+FdGuard BindUnixSocket(std::string_view sock_path, bool listen_socket) {
+  sockaddr_un addr{};
+  if (sock_path.size() >= sizeof(addr.sun_path)) {
+    return FdGuard{};
+  }
+  FdGuard sock(::socket(AF_UNIX, SOCK_STREAM, 0));
+  if (sock.fd < 0) {
+    return FdGuard{};
+  }
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, sock_path.data(), sock_path.size() + 1);
+  if (::bind(sock.fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
+      0) {
+    return FdGuard{};
+  }
+  if (listen_socket && ::listen(sock.fd, 4) != 0) {
+    return FdGuard{};
+  }
+  return sock;
+}
+
 }  // namespace
 
 TEST(AsioServerTest, PgServerIoThreadsResolution) {
@@ -3015,6 +3112,267 @@ TEST(AsioServerTest, PgServerMultiReactorStopRaceChurn) {
   auto res = verify->Execute("SELECT 123");
   ASSERT_TRUE(res.ok()) << res.status().message();
   EXPECT_EQ(res.value().back().rows[0][0].GetInt4(), 123);
+}
+
+TEST(AsioServerTest, PgServerUnixSocketQueriesAndCleanup) {
+  ScopedTempDir tmp("uds_queries_cleanup");
+  ScopedShortUnixDir short_dir("uds_q");
+  ASSERT_LT(short_dir.path.string().size() + 20u, sizeof(sockaddr_un::sun_path));
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/16, /*max_worker_threads=*/0,
+                  /*io_threads=*/2, short_dir.path.string());
+  ASSERT_TRUE(server.Start().ok());
+  ASSERT_TRUE(server.is_running());
+
+  const uint16_t port = server.bound_port();
+  ASSERT_GT(port, 0u);
+  const std::string expected_sock =
+      short_dir.path.string() + "/.s.PGSQL." + std::to_string(port);
+  EXPECT_EQ(server.unix_socket_path(), expected_sock);
+
+  struct stat st {};
+  ASSERT_EQ(::lstat(expected_sock.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISSOCK(st.st_mode));
+  EXPECT_EQ(st.st_mode & 0777, 0700);
+
+  // Exercise Simple Query and Extended Query over AF_UNIX across 2 clients.
+  for (int c = 0; c < 2; ++c) {
+    FdGuard client(ConnectUnixDomainSocket(expected_sock));
+    ASSERT_GE(client.fd, 0) << "failed to connect to UDS " << expected_sock;
+
+    SendStartupV3(client.fd, "uds_user_" + std::to_string(c));
+    DrainHandshakeCaptureKey(client.fd, nullptr, nullptr);
+
+    // 1. Simple Query: SELECT 42
+    SendSimpleQuery(client.fd, "SELECT 42");
+    bool saw_simple_row = false;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(client.fd, &pkt));
+      if (pkt.type == 'D') {
+        auto vals = DecodeDataRowValues(pkt.body);
+        ASSERT_EQ(vals.size(), 1u);
+        EXPECT_EQ(vals[0], std::optional<std::string>("42"));
+        saw_simple_row = true;
+      } else if (pkt.type == 'E') {
+        auto fields = DecodeErrorFields(pkt.body);
+        FAIL() << "unexpected Simple UDS error sqlstate=" << fields['C']
+               << " msg=" << fields['M'];
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        EXPECT_EQ(static_cast<char>(pkt.body[0]), 'I');
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_simple_row);
+
+    // 2. Extended Query: Parse + Bind + Execute + Sync
+    SendParseFrame(client.fd, "s_uds_add", "SELECT $1::INT + 8", {23u});
+    SendBindFrame(client.fd, "", "s_uds_add", {0}, {"34"}, {0});
+    SendExecuteFrame(client.fd, "", 0);
+    SendSyncFrame(client.fd);
+
+    bool saw_ext_row = false;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(client.fd, &pkt));
+      if (pkt.type == 'D') {
+        auto vals = DecodeDataRowValues(pkt.body);
+        ASSERT_EQ(vals.size(), 1u);
+        EXPECT_EQ(vals[0], std::optional<std::string>("42"));
+        saw_ext_row = true;
+      } else if (pkt.type == 'E') {
+        auto fields = DecodeErrorFields(pkt.body);
+        FAIL() << "unexpected Extended UDS error sqlstate=" << fields['C']
+               << " msg=" << fields['M'];
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        EXPECT_EQ(static_cast<char>(pkt.body[0]), 'I');
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_ext_row);
+
+    CloseClientCleanlyAndWaitEof(&client);
+  }
+
+  server.Stop();
+  EXPECT_FALSE(server.is_running());
+  EXPECT_TRUE(server.unix_socket_path().empty());
+  EXPECT_FALSE(fs::exists(expected_sock));
+}
+
+TEST(AsioServerTest, PgServerUnixSocketStaleLiveAndNonSocketSafety) {
+  ScopedTempDir tmp("uds_safety");
+  ScopedShortUnixDir short_dir("uds_safe");
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // 1. Stale dead socket recovery: bind and close an AF_UNIX socket inode,
+  //    then verify PgServer unlinks it, rebinds, and serves clients cleanly.
+  {
+    const uint16_t port = ReserveFreeLoopbackTcpPort();
+    ASSERT_GT(port, 0u);
+    const std::string sock_path =
+        short_dir.path.string() + "/.s.PGSQL." + std::to_string(port);
+
+    {
+      FdGuard stale = BindUnixSocket(sock_path, /*listen_socket=*/false);
+      ASSERT_GE(stale.fd, 0);
+    }
+    struct stat st {};
+    ASSERT_EQ(::lstat(sock_path.c_str(), &st), 0);
+    ASSERT_TRUE(S_ISSOCK(st.st_mode));
+
+    PgServer server(db.get(), "127.0.0.1", port, /*worker_threads=*/2,
+                    /*max_connections=*/16, /*max_worker_threads=*/0,
+                    /*io_threads=*/2, short_dir.path.string());
+    const Status start_st = server.Start();
+    ASSERT_TRUE(start_st.ok()) << start_st.message();
+    EXPECT_EQ(server.unix_socket_path(), sock_path);
+
+    FdGuard client(ConnectUnixDomainSocket(sock_path));
+    ASSERT_GE(client.fd, 0);
+    SendStartupV3(client.fd, "stale_recovery_user");
+    DrainHandshakeCaptureKey(client.fd, nullptr, nullptr);
+    SendSimpleQuery(client.fd, "SELECT 99");
+    char txn_status = '\0';
+    DrainQueryCheckingNoError(client.fd, &txn_status);
+    EXPECT_EQ(txn_status, 'I');
+    CloseClientCleanlyAndWaitEof(&client);
+
+    server.Stop();
+    EXPECT_FALSE(fs::exists(sock_path));
+  }
+
+  // 2. Live socket collision: bind and listen on a raw AF_UNIX socket at
+  //    `<short_dir>/.s.PGSQL.<free_tcp_port>`, assert PgServer::Start() fails
+  //    AND leaves the live socket intact and accepting connections.
+  {
+    const uint16_t port = ReserveFreeLoopbackTcpPort();
+    ASSERT_GT(port, 0u);
+    const std::string sock_path =
+        short_dir.path.string() + "/.s.PGSQL." + std::to_string(port);
+
+    FdGuard live_listener = BindUnixSocket(sock_path, /*listen_socket=*/true);
+    ASSERT_GE(live_listener.fd, 0);
+
+    PgServer server(db.get(), "127.0.0.1", port, /*worker_threads=*/2,
+                    /*max_connections=*/16, /*max_worker_threads=*/0,
+                    /*io_threads=*/2, short_dir.path.string());
+    const Status start_st = server.Start();
+    EXPECT_FALSE(start_st.ok());
+    EXPECT_FALSE(server.is_running());
+    EXPECT_EQ(server.bound_port(), 0u);
+    EXPECT_TRUE(server.unix_socket_path().empty());
+
+    // Live socket file must still exist and accept incoming connections.
+    struct stat st {};
+    ASSERT_EQ(::lstat(sock_path.c_str(), &st), 0);
+    EXPECT_TRUE(S_ISSOCK(st.st_mode));
+    FdGuard probe_client(ConnectUnixDomainSocket(sock_path));
+    ASSERT_GE(probe_client.fd, 0);
+    const char ping = 'Z';
+    ASSERT_EQ(::send(probe_client.fd, &ping, 1, 0), 1);
+    bool received_ping = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      FdGuard accepted(::accept(live_listener.fd, nullptr, nullptr));
+      ASSERT_GE(accepted.fd, 0);
+      char ch = '\0';
+      const ssize_t n = ::recv(accepted.fd, &ch, 1, 0);
+      if (n == 1 && ch == ping) {
+        received_ping = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(received_ping);
+
+    // TCP port bound before UDS failed must have been rolled back cleanly.
+    EXPECT_TRUE(CanBindLoopbackTcpPort(port));
+  }
+
+  // 3. Non-socket regular file safety: create a regular file at
+  //    `<short_dir>/.s.PGSQL.<free_tcp_port>`, assert Start() fails AND the
+  //    file is NOT deleted and its content remains intact.
+  {
+    const uint16_t port = ReserveFreeLoopbackTcpPort();
+    ASSERT_GT(port, 0u);
+    const std::string file_path =
+        short_dir.path.string() + "/.s.PGSQL." + std::to_string(port);
+    const std::string sentinel = "keep-regular-file-intact\n";
+    {
+      std::ofstream ofs(file_path, std::ios::binary);
+      ASSERT_TRUE(ofs.is_open());
+      ofs << sentinel;
+    }
+
+    PgServer server(db.get(), "127.0.0.1", port, /*worker_threads=*/2,
+                    /*max_connections=*/16, /*max_worker_threads=*/0,
+                    /*io_threads=*/2, short_dir.path.string());
+    const Status start_st = server.Start();
+    EXPECT_FALSE(start_st.ok());
+    EXPECT_FALSE(server.is_running());
+    EXPECT_EQ(server.bound_port(), 0u);
+    EXPECT_TRUE(server.unix_socket_path().empty());
+
+    ASSERT_TRUE(fs::is_regular_file(file_path));
+    std::ifstream ifs(file_path, std::ios::binary);
+    std::string actual((std::istreambuf_iterator<char>(ifs)),
+                       std::istreambuf_iterator<char>());
+    EXPECT_EQ(actual, sentinel);
+    EXPECT_TRUE(CanBindLoopbackTcpPort(port));
+  }
+}
+
+TEST(AsioServerTest, PgServerUnixSocketSunPathOverflowRollback) {
+  ScopedTempDir tmp("uds_sun_path_overflow");
+  const fs::path long_dir = tmp.path / std::string(110, 'u');
+  ASSERT_TRUE(fs::create_directories(long_dir));
+  ASSERT_GT(long_dir.string().size(), 110u);
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  const uint16_t free_port = ReserveFreeLoopbackTcpPort();
+  ASSERT_GT(free_port, 0u);
+
+  PgServer server(db.get(), "127.0.0.1", free_port, /*worker_threads=*/2,
+                  /*max_connections=*/16, /*max_worker_threads=*/0,
+                  /*io_threads=*/2, long_dir.string());
+  const Status st = server.Start();
+  EXPECT_FALSE(st.ok());
+  EXPECT_FALSE(server.is_running());
+  EXPECT_EQ(server.bound_port(), 0u);
+  EXPECT_TRUE(server.unix_socket_path().empty());
+
+  // TCP port opened prior to UDS path validation must be released on rollback.
+  EXPECT_TRUE(CanBindLoopbackTcpPort(free_port));
 }
 
 }  // namespace

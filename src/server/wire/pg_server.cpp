@@ -7,10 +7,10 @@
 //     a single-threaded `asio::io_context(1)`, `work_guard`, lock-free
 //     `InflightWireTaskTracker`, `alignas(128)` `WireIoCounters`, OS thread
 //     (`rsql-io-<idx>`), and zero-lock `active_sockets_` map.
-//   - Reactor 0 (`reactors_[0]`) runs `TcpAcceptLoop()` (and optional UDS accept
-//     in Task 4), accepts sockets directly onto round-robin target shard
-//     `io_context`s, enforces the global `max_connections_` cap atomically via
-//     `active_connections_`, and posts connection startup onto the target
+//   - Reactor 0 (`reactors_[0]`) runs `TcpAcceptLoop()` and optional
+//     `UnixAcceptLoop()`, accepts sockets directly onto round-robin target
+//     shard `io_context`s, enforces the global `max_connections_` cap atomically
+//     via `active_connections_`, and posts connection startup onto the target
 //     shard via `DispatchAcceptedSocket(...)`.
 //   - Borrows `Database`'s single unified `CooperativeScheduler` directly
 //     (zero duplicate thread pools) to execute offloaded `Session` work under
@@ -31,19 +31,25 @@
 #include <asio/generic/stream_protocol.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/local/stream_protocol.hpp>
 #include <asio/post.hpp>
 #include <asio/use_awaitable.hpp>
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <pthread.h>
 #include <spdlog/spdlog.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -291,10 +297,186 @@ struct PgServer::Impl {
     return Status::Ok();
   }
 
+  // Opens the optional PostgreSQL-compatible Unix domain socket listener at
+  // `<unix_socket_dir_>/.s.PGSQL.<bound_port_>` on Reactor 0. Must be called
+  // after `OpenTcpAcceptor()` so `bound_port_` is already resolved.
+  Status OpenUnixAcceptor() {
+    if (unix_socket_dir_.empty()) {
+      return Status::Ok();
+    }
+
+    std::error_code fs_ec;
+    const std::filesystem::path dir_path(unix_socket_dir_);
+    const std::filesystem::file_status dir_status =
+        std::filesystem::status(dir_path, fs_ec);
+    if (fs_ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "unix_socket_dir '{}' is not accessible: {}",
+                            unix_socket_dir_, fs_ec.message());
+    }
+    if (!std::filesystem::exists(dir_status) ||
+        !std::filesystem::is_directory(dir_status)) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "unix_socket_dir '{}' does not exist or is not a directory",
+          unix_socket_dir_);
+    }
+
+    const std::string socket_path =
+        (dir_path / fmt::format(".s.PGSQL.{}", bound_port_)).string();
+
+    // POSIX `sockaddr_un::sun_path` is a fixed buffer (104 bytes on macOS,
+    // 108 on Linux) that must include a trailing NUL byte. Reject oversized
+    // paths upfront instead of allowing silent truncation.
+    if (socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "unix socket path '{}' ({} bytes) exceeds OS sun_path limit ({} "
+          "bytes)",
+          socket_path, socket_path.size(),
+          sizeof(sockaddr_un::sun_path) - 1);
+    }
+
+    // Use `lstat()` so symlinks are never followed or misclassified as sockets.
+    struct stat st {};
+    if (::lstat(socket_path.c_str(), &st) == 0) {
+      if (!S_ISSOCK(st.st_mode)) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "existing non-socket file at '{}'; refusing to overwrite",
+            socket_path);
+      }
+
+      // Probe the existing socket inode with a non-blocking `AF_UNIX`
+      // `connect()` to distinguish a live listening server from a stale socket
+      // file left behind after an ungraceful exit.
+      const int probe_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      if (probe_fd < 0) {
+        const int err = errno;
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "failed to create AF_UNIX probe socket for '{}': {}", socket_path,
+            std::strerror(err));
+      }
+      ScopeExit close_probe([probe_fd]() noexcept { ::close(probe_fd); });
+      BestEffortSetCloexec(probe_fd);
+
+      const int flags = ::fcntl(probe_fd, F_GETFL, 0);
+      if (flags < 0 || ::fcntl(probe_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        const int err = errno;
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "failed to configure non-blocking probe socket for '{}': {}",
+            socket_path, std::strerror(err));
+      }
+
+      sockaddr_un probe_addr{};
+      probe_addr.sun_family = AF_UNIX;
+      std::memcpy(probe_addr.sun_path, socket_path.data(),
+                  socket_path.size() + 1);
+
+      int rc = 0;
+      do {
+        rc = ::connect(probe_fd, reinterpret_cast<const sockaddr*>(&probe_addr),
+                       sizeof(probe_addr));
+      } while (rc != 0 && errno == EINTR);
+
+      if (rc == 0) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "unix socket '{}' is already in use ({})", socket_path,
+            asio::error_code(asio::error::address_in_use).message());
+      }
+
+      const int connect_err = errno;
+      if (connect_err == EAGAIN || connect_err == EWOULDBLOCK ||
+          connect_err == EINPROGRESS || connect_err == EALREADY ||
+          connect_err == EISCONN) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "unix socket '{}' is already in use ({})", socket_path,
+            asio::error_code(asio::error::address_in_use).message());
+      }
+
+      if (connect_err != ECONNREFUSED) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "failed to probe existing unix socket '{}': {}", socket_path,
+            std::strerror(connect_err));
+      }
+
+      // `ECONNREFUSED` proves no live process is listening on this socket;
+      // safe to unlink the stale inode before rebinding.
+      if (::unlink(socket_path.c_str()) != 0) {
+        const int unlink_err = errno;
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "failed to unlink stale unix socket '{}': {}", socket_path,
+            std::strerror(unlink_err));
+      }
+    } else {
+      const int lstat_err = errno;
+      if (lstat_err != ENOENT) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "failed to stat unix socket path '{}': {}", socket_path,
+            std::strerror(lstat_err));
+      }
+    }
+
+    asio::local::stream_protocol::acceptor candidate(*reactors_[0]->io_ctx);
+    asio::error_code step_ec;
+    candidate.open(asio::local::stream_protocol(), step_ec);
+    if (step_ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "failed to open unix socket acceptor: {}",
+                            step_ec.message());
+    }
+    BestEffortSetCloexec(candidate.native_handle());
+
+    candidate.bind(asio::local::stream_protocol::endpoint(socket_path),
+                   step_ec);
+    if (step_ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "failed to bind unix socket '{}': {}", socket_path,
+                            step_ec.message());
+    }
+
+    // Record `created_unix_socket_path_` immediately after `bind()` creates the
+    // socket inode so any failure in `chmod`/`listen`/thread spawn unlinks it.
+    {
+      std::lock_guard<std::mutex> path_lock(unix_socket_path_mu_);
+      created_unix_socket_path_ = socket_path;
+    }
+
+    // Restrict socket access to the owning OS user (`0700`): RockSQL relies on
+    // trust auth (`AuthenticationOk`), so owner-only permissions prevent other
+    // local users on shared hosts from connecting via `/tmp/.s.PGSQL.<port>`.
+    if (::chmod(socket_path.c_str(), 0700) != 0) {
+      const int chmod_err = errno;
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "failed to chmod(0700) unix socket '{}': {}", socket_path,
+          std::strerror(chmod_err));
+    }
+
+    candidate.listen(asio::socket_base::max_listen_connections, step_ec);
+    if (step_ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "failed to listen on unix socket '{}': {}",
+                            socket_path, step_ec.message());
+    }
+
+    unix_acceptor_ = std::move(candidate);
+    return Status::Ok();
+  }
+
   // Cleans up partially initialized `Start()` state on failure (closing any
   // opened acceptors, unlinking any created UDS path, and releasing shards).
   void CleanupStartFailure() noexcept {
     tcp_acceptor_.reset();
+    unix_acceptor_.reset();
+    bound_port_ = 0;
 
     std::string sock_to_unlink;
     {
@@ -376,7 +558,38 @@ struct PgServer::Impl {
       asio::error_code ec;
       tcp_acceptor_->close(ec);
     }
+    if (unix_acceptor_.has_value() && unix_acceptor_->is_open()) {
+      asio::error_code ec;
+      unix_acceptor_->close(ec);
+    }
     MaybeDispatchClientShutdownFromReactor0();
+  }
+
+  ReactorShard& NextTargetShard() noexcept {
+    return *reactors_[next_reactor_idx_.fetch_add(1, std::memory_order_relaxed) %
+                      reactors_.size()];
+  }
+
+  // Runs exclusively on Reactor 0. Applies common socket options (`FD_CLOEXEC`,
+  // `SO_NOSIGPIPE`), enforces `max_connections_`, wraps the socket in
+  // `AsyncStream`, and dispatches it onto `shard`.
+  template <typename SocketType>
+  void FinishAcceptedSocket(ReactorShard& shard, SocketType& sock,
+                            std::string peer_addr) {
+    BestEffortSetCloexec(sock.native_handle());
+    (void)PgWire::DisableSigpipe(sock.native_handle());
+
+    if (!TryReserveConnectionSlot()) {
+      spdlog::warn(
+          "connection_rejected_max_limit peer={} active={} max={}", peer_addr,
+          active_connections_.load(std::memory_order_relaxed),
+          max_connections_);
+      (void)ShutdownAndCloseSocket(sock);
+      return;
+    }
+
+    auto stream = std::make_shared<wire_async::AsyncStream>(std::move(sock));
+    DispatchAcceptedSocket(shard, std::move(stream), std::move(peer_addr));
   }
 
   // Runs exclusively on Reactor 0 (shared by TCP and UDS accept loops).
@@ -466,9 +679,7 @@ struct PgServer::Impl {
 
     while (!stop_requested_.load(std::memory_order_acquire) &&
            tcp_acceptor_.has_value() && tcp_acceptor_->is_open()) {
-      ReactorShard& shard =
-          *reactors_[next_reactor_idx_.fetch_add(1, std::memory_order_relaxed) %
-                     reactors_.size()];
+      ReactorShard& shard = NextTargetShard();
       asio::ip::tcp::socket tcp_sock(*shard.io_ctx);
       auto [ec] = co_await tcp_acceptor_->async_accept(tcp_sock, kAsTuple);
 
@@ -489,9 +700,6 @@ struct PgServer::Impl {
         continue;
       }
 
-      BestEffortSetCloexec(tcp_sock.native_handle());
-      (void)PgWire::DisableSigpipe(tcp_sock.native_handle());
-
       asio::error_code opt_ec;
       tcp_sock.set_option(asio::ip::tcp::no_delay(true), opt_ec);
 
@@ -500,18 +708,40 @@ struct PgServer::Impl {
       std::string peer_addr =
           ep_ec ? std::string("unknown") : FormatTcpEndpoint(remote_ep);
 
-      if (!TryReserveConnectionSlot()) {
-        spdlog::warn(
-            "connection_rejected_max_limit peer={} active={} max={}",
-            peer_addr, active_connections_.load(std::memory_order_relaxed),
-            max_connections_);
-        (void)ShutdownAndCloseSocket(tcp_sock);
+      FinishAcceptedSocket(shard, tcp_sock, std::move(peer_addr));
+    }
+  }
+
+  // Runs exclusively on Reactor 0 (`reactors_[0]`).
+  asio::awaitable<void> UnixAcceptLoop() {
+    ScopeExit on_exit([this]() noexcept {
+      unix_accept_running_ = false;
+      MaybeDispatchClientShutdownFromReactor0();
+    });
+
+    while (!stop_requested_.load(std::memory_order_acquire) &&
+           unix_acceptor_.has_value() && unix_acceptor_->is_open()) {
+      ReactorShard& shard = NextTargetShard();
+      asio::local::stream_protocol::socket unix_sock(*shard.io_ctx);
+      auto [ec] = co_await unix_acceptor_->async_accept(unix_sock, kAsTuple);
+
+      // Re-check `stop_requested_` immediately upon resumption so a socket
+      // accepted concurrently with `Stop()` is closed instead of spawned.
+      if (stop_requested_.load(std::memory_order_acquire)) {
+        (void)ShutdownAndCloseSocket(unix_sock);
+        break;
+      }
+
+      if (ec) {
+        if (ec == asio::error::operation_aborted ||
+            ec == asio::error::bad_descriptor) {
+          break;
+        }
+        spdlog::warn("unix_accept_error msg=\"{}\"", ec.message());
         continue;
       }
 
-      auto stream =
-          std::make_shared<wire_async::AsyncStream>(std::move(tcp_sock));
-      DispatchAcceptedSocket(shard, std::move(stream), std::move(peer_addr));
+      FinishAcceptedSocket(shard, unix_sock, "unix");
     }
   }
 
@@ -558,9 +788,10 @@ struct PgServer::Impl {
   CooperativeScheduler* scheduler_ = nullptr;
 
   // Lifecycle-scoped Multi-Reactor shard array recreated per `Start()`/`Stop()`
-  // cycle. Reactor 0 also owns `tcp_acceptor_` (and optional UDS acceptor).
+  // cycle. Reactor 0 also owns `tcp_acceptor_` and optional `unix_acceptor_`.
   std::vector<std::unique_ptr<ReactorShard>> reactors_;
   std::optional<asio::ip::tcp::acceptor> tcp_acceptor_;
+  std::optional<asio::local::stream_protocol::acceptor> unix_acceptor_;
 
   // Runs exclusively on Reactor 0. Generates a non-zero 32-bit secret key
   // for `BackendKeyData` ('K') so wire `CancelRequest` probes cannot succeed
@@ -608,6 +839,7 @@ Status PgServer::Start() {
   impl_->stop_requested_.store(false, std::memory_order_release);
   impl_->active_connections_.store(0, std::memory_order_release);
   impl_->next_reactor_idx_.store(0, std::memory_order_relaxed);
+  impl_->bound_port_ = 0;
   impl_->tcp_accept_running_ = false;
   impl_->unix_accept_running_ = false;
   impl_->client_shutdown_dispatched_ = false;
@@ -629,6 +861,11 @@ Status PgServer::Start() {
   }
 
   if (Status st = impl_->OpenTcpAcceptor(); !st.ok()) {
+    impl_->CleanupStartFailure();
+    return st;
+  }
+
+  if (Status st = impl_->OpenUnixAcceptor(); !st.ok()) {
     impl_->CleanupStartFailure();
     return st;
   }
@@ -659,14 +896,20 @@ Status PgServer::Start() {
     }
   }
 
-  // Set `tcp_accept_running_ = true` BEFORE spawning `TcpAcceptLoop` so an
-  // immediate `Stop()` cannot dispatch shard shutdown before `TcpAcceptLoop`
-  // begins unwinding on Reactor 0.
+  // Set `tcp_accept_running_ = true` (and `unix_accept_running_ = true` when
+  // UDS is open) BEFORE spawning the accept coroutines so an immediate `Stop()`
+  // cannot dispatch shard shutdown before an accept loop unwinds on Reactor 0.
   impl_->tcp_accept_running_ = true;
+  impl_->unix_accept_running_ =
+      impl_->unix_acceptor_.has_value() && impl_->unix_acceptor_->is_open();
   impl_->running_.store(true, std::memory_order_release);
 
   asio::co_spawn(*impl_->reactors_[0]->io_ctx, impl_->TcpAcceptLoop(),
                  asio::detached);
+  if (impl_->unix_accept_running_) {
+    asio::co_spawn(*impl_->reactors_[0]->io_ctx, impl_->UnixAcceptLoop(),
+                   asio::detached);
+  }
 
   try {
     for (const auto& shard_ptr : impl_->reactors_) {
@@ -793,6 +1036,7 @@ void PgServer::Stop() {
 
   impl_->scheduler_ = nullptr;
   impl_->tcp_acceptor_.reset();
+  impl_->unix_acceptor_.reset();
   impl_->tcp_accept_running_ = false;
   impl_->unix_accept_running_ = false;
   impl_->client_shutdown_dispatched_ = false;

@@ -27,9 +27,14 @@
 from __future__ import annotations
 
 import socket
+import stat
+import subprocess
+import tempfile
 from collections.abc import Callable
+from pathlib import Path
 
-from conftest import PgRawClient, RockSqlServer
+import psycopg
+from conftest import PgRawClient, RockSqlServer, find_psql_binary
 
 
 def test_ready_for_query_status_and_non_printable_message_type(
@@ -337,3 +342,85 @@ def test_max_connections_graceful_sigterm_and_restart(
             "SELECT id, note FROM shutdown_probe WHERE id = 42"
         ).fetchone() == (42, "durable")
     assert srv_restarted.stop(timeout=10.0) == 0
+
+
+def test_unix_domain_socket_default_and_custom(
+    server_factory: Callable[..., RockSqlServer],
+) -> None:
+    """Verify default `/tmp` UDS, custom `--unix-socket-dir`, and `--unix-socket-dir ""`."""
+    # 1. Default CLI args enable UDS in `/tmp/.s.PGSQL.<port>` with mode 0700.
+    srv_default = server_factory()
+    default_sock = Path(f"/tmp/.s.PGSQL.{srv_default.port}")
+    assert default_sock.exists(), f"missing default UDS {default_sock}"
+    default_mode = default_sock.lstat().st_mode
+    assert stat.S_ISSOCK(default_mode)
+    assert (default_mode & 0o777) == 0o700
+    assert f'unix_socket="{default_sock}"' in srv_default.stderr_log()
+
+    with psycopg.connect(
+        host="/tmp",
+        port=srv_default.port,
+        user="rocksql",
+        dbname="rocksql",
+        autocommit=True,
+    ) as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+
+    assert srv_default.stop(timeout=10.0) == 0
+    assert not default_sock.exists()
+
+    # 2. Custom short `--unix-socket-dir` works with both `psycopg` and `psql`,
+    #    and unlinks the socket file cleanly on stop.
+    with tempfile.TemporaryDirectory(prefix="rsql_uds_", dir="/tmp") as uds_dir:
+        srv_custom = server_factory("--unix-socket-dir", uds_dir)
+        custom_sock = Path(uds_dir) / f".s.PGSQL.{srv_custom.port}"
+        assert custom_sock.exists(), f"missing custom UDS {custom_sock}"
+        custom_mode = custom_sock.lstat().st_mode
+        assert stat.S_ISSOCK(custom_mode)
+        assert (custom_mode & 0o777) == 0o700
+        assert not Path(f"/tmp/.s.PGSQL.{srv_custom.port}").exists()
+
+        with psycopg.connect(
+            host=uds_dir,
+            port=srv_custom.port,
+            user="rocksql",
+            dbname="rocksql",
+            autocommit=True,
+        ) as conn:
+            assert conn.execute("SELECT 42").fetchone() == (42,)
+
+        psql_bin = find_psql_binary()
+        proc = subprocess.run(
+            [
+                str(psql_bin),
+                "-X",
+                "-h",
+                uds_dir,
+                "-p",
+                str(srv_custom.port),
+                "-At",
+                "-c",
+                "SELECT 123;",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout
+        assert proc.stdout.strip() == "123"
+
+        assert srv_custom.stop(timeout=10.0) == 0
+        assert not custom_sock.exists()
+
+    # 3. `--unix-socket-dir ""` disables UDS completely while keeping TCP active.
+    srv_disabled = server_factory("--unix-socket-dir", "")
+    disabled_port = srv_disabled.port
+    assert not Path(f"/tmp/.s.PGSQL.{disabled_port}").exists()
+    assert 'unix_socket=""' in srv_disabled.stderr_log()
+    with srv_disabled.connect(autocommit=True) as conn:
+        assert conn.execute("SELECT 7").fetchone() == (7,)
+    assert srv_disabled.stop(timeout=10.0) == 0
