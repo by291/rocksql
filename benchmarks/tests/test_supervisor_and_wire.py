@@ -223,3 +223,83 @@ def test_second_sigint_escalates_to_sigkill_without_grace_wait(
     assert elapsed < 1.8, f"Expected immediate SIGKILL escalation, took {elapsed:.2f}s"
     pid = int(pid_file.read_text(encoding="utf-8").strip())
     _assert_pid_dead(pid)
+
+
+def test_wire_skips_pgbench_gracefully_when_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Missing pgbench emits an actionable warning and skips pgbench cases cleanly."""
+    import benchmarks.lib.wire_runner as wire_runner_mod
+
+    monkeypatch.setattr(wire_runner_mod, "find_pgbench_binary", lambda: None)
+
+    dummy_server = tmp_path / "rocksql-server"
+    dummy_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dummy_server.chmod(0o755)
+
+    results = wire_runner_mod.run_wire_suite(
+        server_bin=dummy_server,
+        scale="quick",
+        resource_profile="full",
+        guardrails=GuardrailConfig(timeout_sec=10.0),
+        data_dir=None,
+        reuse_data=False,
+        filter_regex=r"^wire/pgbench_",
+    )
+
+    assert results == []
+    captured = capsys.readouterr()
+    combined = f"{captured.out}\n{captured.err}".lower()
+    assert "pgbench" in combined
+    assert "skip" in combined
+
+
+def test_parse_pgbench_output_extracts_schema_v1_metrics() -> None:
+    """Verify pgbench stdout, -P 1 progress samples, and log latencies normalize cleanly."""
+    from benchmarks.lib.wire_runner import parse_pgbench_output
+
+    stdout = """pgbench (18.7 (Homebrew), server 16.0 (RockSQL))
+transaction type: pgbench_pk_select.sql
+scaling factor: 1
+query mode: prepared
+number of clients: 4
+number of threads: 2
+maximum number of tries: 1
+duration: 3 s
+number of transactions actually processed: 171054
+number of failed transactions: 0 (0.000%)
+latency average = 0.069 ms
+latency stddev = 0.018 ms
+initial connection time = 1.826 ms
+tps = 56884.227259 (without initial connection time)
+"""
+    stderr = """progress: 1.0 s, 56000.0 tps, lat 0.071 ms stddev 0.019, 0 failed
+progress: 2.0 s, 57000.0 tps, lat 0.069 ms stddev 0.017, 0 failed
+progress: 3.0 s, 58000.0 tps, lat 0.068 ms stddev 0.018, 0 failed
+"""
+
+    entry = parse_pgbench_output(
+        stdout,
+        stderr,
+        bench_id="wire/pgbench_pk_select_prepared_c4",
+        log_latencies_ms=[0.05, 0.06, 0.07, 0.09, 0.12],
+    )
+    assert entry["id"] == "wire/pgbench_pk_select_prepared_c4"
+    assert entry["layer"] == "wire"
+    assert entry["suite"] == "wire"
+    assert entry["unit"] == "tps"
+    assert entry["primary_metric"] == "mean"
+    assert entry["lower_is_better"] is False
+    assert entry["stats"]["mean"] == pytest.approx(56884.227259)
+    assert entry["stats"]["median"] == pytest.approx(57000.0)
+    assert entry["stats"]["iterations"] == 3
+    assert entry["stats"]["cv_pct"] > 0.0
+    assert entry["counters"]["latency_avg_ms"] == pytest.approx(0.069)
+    assert entry["counters"]["latency_stddev_ms"] == pytest.approx(0.018)
+    assert entry["counters"]["p50_ms"] == pytest.approx(0.07)
+    assert entry["counters"]["p99_ms"] == pytest.approx(0.12)
+    assert entry["counters"]["transactions"] == pytest.approx(171054.0)
+    assert entry["counters"]["error_count"] == pytest.approx(0.0)
+    assert entry["explain_top_ops"] == []
