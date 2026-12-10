@@ -419,5 +419,79 @@ TEST(InljTest, RepeatableReadSnapshotGatesPostSnapshotInljIndex) {
   EXPECT_EQ(r2.rows[0][1].GetInt4(), 100);
 }
 
+TEST(InljTest,
+     CompositePkPrefixJoinSwitchesToHashJoinAtMediumOuterAndKeepsInljAtSmallOuter) {
+  P23InljDb env("composite_pk_prefix_crossover");
+  env.MustExec("CREATE TABLE orders (o_orderkey INT PRIMARY KEY, o_tag INT)");
+  env.MustExec(
+      "CREATE TABLE lineitem ("
+      "l_orderkey INT, l_linenumber INT, l_qty INT, l_pad TEXT, "
+      "PRIMARY KEY (l_orderkey, l_linenumber))");
+
+  env.MustExec(
+      "INSERT INTO orders "
+      "SELECT g, g FROM generate_series(1, 6000) AS g");
+  env.MustExec(
+      "INSERT INTO lineitem "
+      "SELECT ((g - 1) / 4) + 1, ((g - 1) % 4) + 1, ((g - 1) % 10) + 1, "
+      "repeat('x', 144) "
+      "FROM generate_series(1, 24000) AS g");
+  env.MustExec("ANALYZE orders");
+  env.MustExec("ANALYZE lineitem");
+
+  // 1. Selective outer on non-join attribute (`WHERE o.o_tag <= 10`, preventing
+  //    EC range pushdown onto `l.l_orderkey`): keeps IndexNestedLoopJoin.
+  {
+    const std::string sql =
+        "SELECT o.o_orderkey, SUM(l.l_qty) "
+        "FROM orders o JOIN lineitem l ON l.l_orderkey = o.o_orderkey "
+        "WHERE o.o_tag <= 10 "
+        "GROUP BY o.o_orderkey ORDER BY o.o_orderkey";
+    const std::string plan = env.MustExplain(sql);
+    EXPECT_NE(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 10u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(res.rows[0][1].GetInt8(), 10);
+  }
+
+  // 2. Medium non-EC outer (`WHERE o.o_tag <= 2000`, ~33% of orders, 8k
+  //    lineitems): 3-regime range-probe cost switches from INLJ to HashJoin.
+  {
+    const std::string sql =
+        "SELECT COUNT(*), SUM(l.l_qty) "
+        "FROM orders o JOIN lineitem l ON l.l_orderkey = o.o_orderkey "
+        "WHERE o.o_tag <= 2000";
+    const std::string plan = env.MustExplain(sql);
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt8(), 8000);
+    EXPECT_EQ(res.rows[0][1].GetInt8(), 44000);
+  }
+
+  // 3. Broad Q18-shaped outer (`WHERE o.o_orderkey <= 3000`, ~50% of orders,
+  //    12k lineitems): switches to HashJoin (NOT IndexNestedLoopJoin) and
+  //    produces exact results.
+  {
+    const std::string sql =
+        "SELECT COUNT(*), SUM(l.l_qty) "
+        "FROM orders o JOIN lineitem l ON l.l_orderkey = o.o_orderkey "
+        "WHERE o.o_orderkey <= 3000";
+    const std::string plan = env.MustExplain(sql);
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("IndexNestedLoopJoin"), std::string::npos) << plan;
+
+    QueryResult res = env.MustExec(sql);
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt8(), 12000);
+    // 12,000 lineitems cycle l_qty in 1..10 (avg 5.5) -> 1200 * 55 = 66,000.
+    EXPECT_EQ(res.rows[0][1].GetInt8(), 66000);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

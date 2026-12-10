@@ -670,5 +670,92 @@ TEST(AdaptiveQueryExecTest,
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
+TEST(AdaptiveQueryExecTest, Aqe2SwitchesCompositePkPrefixInljToHashJoin) {
+  auto db = OpenFreshDb("rocksql_aqe2_composite_pk_prefix");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE aqe2_comp_outer (id INT PRIMARY KEY, k1 INT NOT NULL, "
+         "k2 INT NOT NULL)");
+  ExecOk(sess,
+         "CREATE TABLE aqe2_comp_inner ("
+         "k1 INT NOT NULL, k2 INT NOT NULL, v INT NOT NULL, "
+         "pad TEXT NOT NULL, PRIMARY KEY (k1, k2))");
+
+  // Seed 1 row in outer and 2,000 rows in composite-PK inner (500 k1 values x
+  // 4 k2 values) so compile-time optimizer sees est_outer=1 and chooses INLJ.
+  ExecOk(sess, "INSERT INTO aqe2_comp_outer VALUES (1, 1, 1)");
+  ExecOk(sess,
+         "INSERT INTO aqe2_comp_inner "
+         "SELECT ((g - 1) / 4) + 1, ((g - 1) % 4) + 1, g, repeat('x', 80) "
+         "FROM generate_series(1, 2000) AS g");
+  ExecOk(sess, "ANALYZE aqe2_comp_outer");
+  ExecOk(sess, "ANALYZE aqe2_comp_inner");
+
+  // Grow outer to 300 rows WITHOUT re-running ANALYZE and reset online deltas
+  // so compile-time stats stay stale (`est_outer = 1`).
+  ExecOk(sess,
+         "INSERT INTO aqe2_comp_outer "
+         "SELECT g, (g % 500) + 1, (g % 4) + 1 FROM generate_series(2, 300) AS g");
+  db->catalog()->ResetTableMutations(
+      db->catalog()->GetTable("public", "aqe2_comp_outer").value()->table_id);
+  ExecOk(sess, "SET enable_mergejoin = off");
+
+  // 1. Composite-PK prefix probe (`o.k1 = i.k1` on `(k1, k2)`):
+  //    `is_unique_point` MUST be `false` (prefix, not full key), charging range
+  //    setup + multi-match row cost and switching to HashJoin with exact parity.
+  {
+    const std::string prefix_sql =
+        "WITH o AS MATERIALIZED (SELECT id, k1 FROM aqe2_comp_outer) "
+        "SELECT o.id, i.k2, i.v FROM o JOIN aqe2_comp_inner i ON o.k1 = i.k1";
+    ExecOk(sess, "SET enable_aqe = on");
+    const std::string plan_on = ExplainText(sess, prefix_sql, /*analyze=*/true);
+    EXPECT_NE(plan_on.find("IndexNestedLoopJoin"), std::string::npos)
+        << plan_on;
+    EXPECT_NE(plan_on.find("aqe=[inlj-to-hashjoin]"), std::string::npos)
+        << plan_on;
+    const auto rows_on = NormalizeRows(ExecQuery(sess, prefix_sql));
+
+    ExecOk(sess, "SET enable_aqe = off");
+    const std::string plan_off =
+        ExplainText(sess, prefix_sql, /*analyze=*/true);
+    EXPECT_EQ(plan_off.find("inlj-to-hashjoin"), std::string::npos)
+        << plan_off;
+    const auto rows_off = NormalizeRows(ExecQuery(sess, prefix_sql));
+    ExecOk(sess, "SET enable_aqe = on");
+
+    EXPECT_EQ(rows_on.size(), 1200u);
+    EXPECT_EQ(rows_on, rows_off);
+  }
+
+  // 2. Full composite-PK point lookup (`o.k1 = i.k1 AND o.k2 = i.k2`):
+  //    `is_unique_point` IS `true` (`no_extra_lookup = true`), so 300 point
+  //    probes (`300 * 11.2 = 3360`) stay on BKA INLJ rather than building a
+  //    2,000-row hash table (`5300`).
+  {
+    const std::string full_pk_sql =
+        "WITH o AS MATERIALIZED (SELECT id, k1, k2 FROM aqe2_comp_outer) "
+        "SELECT o.id, i.v FROM o JOIN aqe2_comp_inner i "
+        "ON o.k1 = i.k1 AND o.k2 = i.k2";
+    ExecOk(sess, "SET enable_aqe = on");
+    const std::string plan_on =
+        ExplainText(sess, full_pk_sql, /*analyze=*/true);
+    EXPECT_NE(plan_on.find("IndexNestedLoopJoin"), std::string::npos)
+        << plan_on;
+    EXPECT_EQ(plan_on.find("inlj-to-hashjoin"), std::string::npos) << plan_on;
+    const auto rows_on = NormalizeRows(ExecQuery(sess, full_pk_sql));
+
+    ExecOk(sess, "SET enable_aqe = off");
+    const auto rows_off = NormalizeRows(ExecQuery(sess, full_pk_sql));
+    ExecOk(sess, "SET enable_aqe = on");
+
+    EXPECT_EQ(rows_on.size(), 300u);
+    EXPECT_EQ(rows_on, rows_off);
+  }
+
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

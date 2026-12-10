@@ -65,6 +65,10 @@ struct CostParameters {
   double index_covering_row_cost = 1.2;  // PK & covering secondary IndexScan/INLJ
   double index_seek_cost = 2.0;          // Per-range seek overhead & startup
   double inlj_probe_setup_cost = 10.0;   // Per-probe INLJ seek setup overhead
+  // Per-probe setup overhead for non-BKA INLJ range/prefix seeks (no RocksDB
+  // Bloom filter, no batched MultiGet, per-outer-row TxnIterator seek across
+  // overlapping LSM levels).
+  double inlj_range_probe_setup_cost = 30.0;
   double inlj_residual_row_cost = 0.5;   // Per-inner-row INLJ residual filter cost
   double hash_build_row_cost = 1.5;
   double hash_probe_row_cost = 1.0;

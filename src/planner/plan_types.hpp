@@ -166,11 +166,12 @@ struct AdaptiveJoinCostSpec {
   double default_table_rows = 1000.0;
   double seq_page_cost = 1.0;
   double random_page_cost = 4.0;
-  double index_covering_row_cost = 0.05;
-  double inlj_probe_setup_cost = 0.25;
-  double hash_build_row_cost = 0.04;
-  double hash_probe_row_cost = 0.02;
-  double spill_io_penalty = 0.15;
+  double index_covering_row_cost = 1.2;
+  double inlj_probe_setup_cost = 10.0;
+  double inlj_range_probe_setup_cost = 30.0;
+  double hash_build_row_cost = 1.5;
+  double hash_probe_row_cost = 1.0;
+  double spill_io_penalty = 3.0;
 };
 
 // -----------------------------------------------------------------------------

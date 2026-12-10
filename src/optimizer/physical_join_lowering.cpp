@@ -702,6 +702,8 @@ Result<LoweredPlan> MaterializeInljWinner(
   adaptive_cost_spec.random_page_cost = cp.random_page_cost;
   adaptive_cost_spec.index_covering_row_cost = cp.index_covering_row_cost;
   adaptive_cost_spec.inlj_probe_setup_cost = cp.inlj_probe_setup_cost;
+  adaptive_cost_spec.inlj_range_probe_setup_cost =
+      cp.inlj_range_probe_setup_cost;
   adaptive_cost_spec.hash_build_row_cost = cp.hash_build_row_cost;
   adaptive_cost_spec.hash_probe_row_cost = cp.hash_probe_row_cost;
   adaptive_cost_spec.spill_io_penalty = cp.spill_io_penalty;

@@ -1367,9 +1367,12 @@ CostEstimate CostModel::EstimatePhysicalNode(
           EstimateTableRowWidthBytes(*inner_scan.table, inner_tbl_stats);
       const double inner_index_width = EstimateIndexKeyWidthBytes(
           *inner_scan.table, inner_scan.spec, inner_tbl_stats);
+      const bool is_bka_point_lookup =
+          IsInljBkaPointLookup(*inner_scan.table, inner_scan.spec);
       const double cost = EstimateInljCost(
           outer_est, per_probe_rows, no_extra, inner_scan.spec.ranges.size(),
-          out_rows, has_residual, params, inner_table_width, inner_index_width);
+          out_rows, has_residual, params, inner_table_width, inner_index_width,
+          is_bka_point_lookup);
       return CostEstimate{out_rows, cost, outer_est.startup_cost};
     }
 

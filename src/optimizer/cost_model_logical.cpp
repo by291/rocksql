@@ -778,6 +778,26 @@ double EstimateInljPerProbeRowsT(const TableCatalogEntry& table,
   return std::max(0.0, per_probe);
 }
 
+template <typename ExprT>
+[[nodiscard]] bool IsBkaPointLookupSpecT(
+    const TableCatalogEntry& table,
+    const IndexScanSpecT<ExprT>& spec) noexcept {
+  if (spec.ranges.size() != 1u) {
+    return false;
+  }
+  const IndexScanRangeT<ExprT>& rng = spec.ranges[0];
+  if (!rng.is_point_lookup || rng.range_low.has_value() ||
+      rng.range_high.has_value() || rng.eq_prefix_exprs.empty()) {
+    return false;
+  }
+  if (!spec.index.has_value()) {
+    return !table.has_hidden_rowid && !table.pk_col_indices.empty() &&
+           rng.eq_prefix_exprs.size() == table.pk_col_indices.size();
+  }
+  return spec.index->is_unique && !spec.index->key_columns.empty() &&
+         rng.eq_prefix_exprs.size() == spec.index->key_columns.size();
+}
+
 }  // namespace
 
 double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
@@ -809,24 +829,62 @@ double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
   return EstimateInljPerProbeRowsT<PhysicalExpr>(table, spec, catalog, sel_cfg);
 }
 
+bool CostModel::IsInljBkaPointLookup(const TableCatalogEntry& table,
+                                     const IndexScanSpec& spec) noexcept {
+  return IsBkaPointLookupSpecT<BoundExpr>(table, spec);
+}
+
+bool CostModel::IsInljBkaPointLookup(
+    const TableCatalogEntry& table,
+    const PhysicalIndexScanSpec& spec) noexcept {
+  return IsBkaPointLookupSpecT<PhysicalExpr>(table, spec);
+}
+
 double CostModel::EstimateInljCost(
     const CostEstimate& outer_est, double per_probe_inner_rows,
     bool inner_no_extra_lookup, size_t inner_range_count, double out_rows,
     bool has_residual_filter, const CostParameters& params,
-    double inner_table_width_bytes, double inner_index_width_bytes) noexcept {
+    double inner_table_width_bytes, double inner_index_width_bytes,
+    bool is_bka_point_lookup) noexcept {
   const double outer_rows = std::max(0.0, outer_est.rows);
   const double clamped_inner = std::max(0.0, per_probe_inner_rows);
   const double seeks =
       static_cast<double>(std::max<size_t>(1, inner_range_count));
-  const double row_factor =
-      (inner_no_extra_lookup
-           ? (params.index_covering_row_cost *
-              WidthFactor(inner_index_width_bytes, params))
-           : (params.random_page_cost *
-              WidthFactor(inner_table_width_bytes, params))) +
-      (has_residual_filter ? params.inlj_residual_row_cost : 0.0);
-  const double per_probe_cost =
-      clamped_inner * row_factor + params.inlj_probe_setup_cost * seeks;
+  const double residual_extra =
+      has_residual_filter ? params.inlj_residual_row_cost : 0.0;
+
+  double inner_rows_cost = 0.0;
+  if (!inner_no_extra_lookup) {
+    // Non-covering secondary index lookup: random PK lookup per matched row.
+    const double row_factor =
+        params.random_page_cost * WidthFactor(inner_table_width_bytes, params) +
+        residual_extra;
+    inner_rows_cost = clamped_inner * row_factor;
+  } else if (is_bka_point_lookup) {
+    // Full-key BKA point lookup (PK or covering unique secondary index):
+    // batched sorted MultiGet + Bloom filter — unchanged from baseline.
+    const double row_factor =
+        params.index_covering_row_cost *
+            WidthFactor(inner_index_width_bytes, params) +
+        residual_extra;
+    inner_rows_cost = clamped_inner * row_factor;
+  } else {
+    // Non-BKA clustered-PK prefix or covering secondary-index range seek:
+    // the first matched row per seek pays random SST block read/decompression
+    // (`random_page_cost * WidthFactor`), while subsequent contiguous rows
+    // within the same seek pay `index_covering_row_cost * WidthFactor`.
+    const double wf = WidthFactor(inner_index_width_bytes, params);
+    const double first_rows = std::min(clamped_inner, seeks);
+    const double cont_rows = std::max(0.0, clamped_inner - first_rows);
+    inner_rows_cost =
+        first_rows * (params.random_page_cost * wf + residual_extra) +
+        cont_rows * (params.index_covering_row_cost * wf + residual_extra);
+  }
+
+  const double setup_per_seek = is_bka_point_lookup
+                                    ? params.inlj_probe_setup_cost
+                                    : params.inlj_range_probe_setup_cost;
+  const double per_probe_cost = inner_rows_cost + setup_per_seek * seeks;
   return outer_est.cost + outer_rows * per_probe_cost +
          std::max(0.0, out_rows) * params.join_output_row_cost;
 }

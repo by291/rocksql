@@ -236,17 +236,35 @@ class CostModel {
       const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
       const CatalogView& catalog, SelectivityConfig sel_cfg = {});
 
+  // Returns true iff `spec` qualifies for chunk-level BKA `MultiGet` point
+  // lookup (`PhysicalIndexScan::IsSinglePointLookupSpec()`): single range,
+  // `is_point_lookup == true`, no range bounds, and full key-column arity
+  // on a non-hidden-rowid PK or unique secondary index.
+  [[nodiscard]] static bool IsInljBkaPointLookup(
+      const TableCatalogEntry& table, const IndexScanSpec& spec) noexcept;
+  [[nodiscard]] static bool IsInljBkaPointLookup(
+      const TableCatalogEntry& table,
+      const PhysicalIndexScanSpec& spec) noexcept;
+
   // Estimates total INLJ cost (`outer_est.cost + outer_rows * per_probe_cost +
-  // out_rows * join_output_row_cost`) given outer cardinality/cost, per-probe
-  // inner rows, and whether probed inner rows undergo per-row residual filter
-  // evaluation.
+  // out_rows * join_output_row_cost`) across 3 RocksDB LSM probe regimes:
+  //   1. Non-covering secondary index lookup (`!inner_no_extra_lookup`):
+  //      random PK lookup per matched row (`random_page_cost * WF`).
+  //   2. Full-key BKA point lookup (`is_bka_point_lookup == true`):
+  //      batched sorted MultiGet + Bloom filter (`index_covering_row_cost * WF`
+  //      and `inlj_probe_setup_cost`).
+  //   3. Non-BKA prefix / range seek (`is_bka_point_lookup == false`):
+  //      `inlj_range_probe_setup_cost` per seek, `random_page_cost * WF` on the
+  //      first matched row per seek, and `index_covering_row_cost * WF` on
+  //      subsequent contiguous rows within the seek.
   [[nodiscard]] static double EstimateInljCost(
       const CostEstimate& outer_est, double per_probe_inner_rows,
       bool inner_no_extra_lookup, size_t inner_range_count, double out_rows,
       bool has_residual_filter = false,
       const CostParameters& params = kDefaultCostParameters,
       double inner_table_width_bytes = 64.0,
-      double inner_index_width_bytes = 64.0) noexcept;
+      double inner_index_width_bytes = 64.0,
+      bool is_bka_point_lookup = true) noexcept;
 
   // Estimates per-probe inner row count for an INLJ lookup spec on `table`.
   [[nodiscard]] static double EstimateInljPerProbeRows(

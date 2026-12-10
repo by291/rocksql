@@ -802,4 +802,135 @@ TEST(OptimizerContextRewriteLoopTest,
   }
 }
 
+TEST(OptimizerContextRewriteLoopTest,
+     InljCostDistinguishesBkaPointLookupFromRangeSeek) {
+  const CostParameters def;
+  EXPECT_DOUBLE_EQ(def.inlj_probe_setup_cost, 10.0);
+  EXPECT_DOUBLE_EQ(def.inlj_range_probe_setup_cost, 30.0);
+
+  const CostEstimate outer{10.0, 20.0, 2.0};
+  const double per_probe = 4.0;
+  const double out_rows = 40.0;
+  const double width_180 = 180.0;
+  const double wf_180 = CostModel::WidthFactor(width_180, def);
+
+  // Regime 2: Full-key BKA point lookup (`is_bka_point_lookup = true`,
+  // `inner_no_extra_lookup = true`) preserves exact baseline cost.
+  const double bka_cost = CostModel::EstimateInljCost(
+      outer, per_probe, /*inner_no_extra_lookup=*/true,
+      /*inner_range_count=*/1, out_rows, /*has_residual_filter=*/false, def,
+      width_180, width_180, /*is_bka_point_lookup=*/true);
+  EXPECT_DOUBLE_EQ(
+      bka_cost,
+      outer.cost + outer.rows * (10.0 + per_probe * 1.2 * wf_180) +
+          out_rows * 0.2);
+
+  // Default 9-arg call stays bit-identical to `is_bka_point_lookup = true`.
+  EXPECT_DOUBLE_EQ(
+      CostModel::EstimateInljCost(
+          outer, per_probe, /*inner_no_extra_lookup=*/true,
+          /*inner_range_count=*/1, out_rows, /*has_residual_filter=*/false, def,
+          width_180, width_180),
+      bka_cost);
+
+  // Regime 3: Non-BKA clustered-PK prefix or covering secondary-index range
+  // seek (`is_bka_point_lookup = false`, `inner_no_extra_lookup = true`)
+  // charges `inlj_range_probe_setup_cost` (30.0) + 1st-row random SST block
+  // cost (`random_page_cost * WF`) + contiguous rows (`index_covering_row_cost
+  // * WF`), yielding ~44.52 per probe on ~180 B rows with per_probe = 4.0.
+  const double range_cost = CostModel::EstimateInljCost(
+      outer, per_probe, /*inner_no_extra_lookup=*/true,
+      /*inner_range_count=*/1, out_rows, /*has_residual_filter=*/false, def,
+      width_180, width_180, /*is_bka_point_lookup=*/false);
+  const double expected_range_per_probe =
+      def.inlj_range_probe_setup_cost +
+      1.0 * def.random_page_cost * wf_180 +
+      (per_probe - 1.0) * def.index_covering_row_cost * wf_180;
+  EXPECT_DOUBLE_EQ(
+      range_cost,
+      outer.cost + outer.rows * expected_range_per_probe + out_rows * 0.2);
+  EXPECT_NEAR(expected_range_per_probe, 44.52, 0.05);
+
+  // Regime 1: Non-covering secondary index lookup (`inner_no_extra_lookup =
+  // false`) charges random PK lookup per matched row plus range setup when
+  // `!is_bka_point_lookup`.
+  const double non_covering_cost = CostModel::EstimateInljCost(
+      outer, per_probe, /*inner_no_extra_lookup=*/false,
+      /*inner_range_count=*/1, out_rows, /*has_residual_filter=*/false, def,
+      width_180, 64.0, /*is_bka_point_lookup=*/false);
+  EXPECT_DOUBLE_EQ(
+      non_covering_cost,
+      outer.cost +
+          outer.rows *
+              (def.inlj_range_probe_setup_cost +
+               per_probe * def.random_page_cost * wf_180) +
+          out_rows * 0.2);
+
+  // Verify `CostModel::IsInljBkaPointLookup` on composite PK and unique
+  // secondary index specs (full-key point vs prefix/range).
+  TableCatalogEntry tbl;
+  tbl.table_id = 1;
+  tbl.table_name = "lineitem";
+  tbl.has_hidden_rowid = false;
+  tbl.columns = {
+      ColumnDef(0, "l_orderkey", LogicalType{TypeId::INT4}, false),
+      ColumnDef(1, "l_linenumber", LogicalType{TypeId::INT4}, false),
+      ColumnDef(2, "l_sku", LogicalType{TypeId::INT4}, false),
+  };
+  tbl.pk_col_indices = {0, 1};
+
+  IndexCatalogEntry uniq_idx;
+  uniq_idx.index_id = 10;
+  uniq_idx.index_name = "idx_uniq_sku";
+  uniq_idx.is_unique = true;
+  uniq_idx.key_columns = {IndexColumnDef{0, false}, IndexColumnDef{2, false}};
+  tbl.indexes.push_back(uniq_idx);
+
+  auto make_col = [](uint32_t col_idx) {
+    return std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{1, col_idx}, LogicalType{TypeId::INT4}, "k");
+  };
+
+  // Full composite PK (2 eq keys, is_point_lookup = true) -> BKA point lookup.
+  {
+    IndexScanSpec spec;
+    IndexScanRange rng;
+    rng.is_point_lookup = true;
+    rng.eq_prefix_exprs.push_back(make_col(0));
+    rng.eq_prefix_exprs.push_back(make_col(1));
+    spec.ranges.push_back(std::move(rng));
+    EXPECT_TRUE(CostModel::IsInljBkaPointLookup(tbl, spec));
+  }
+  // Composite PK prefix (1 eq key < 2) -> NOT BKA point lookup.
+  {
+    IndexScanSpec spec;
+    IndexScanRange rng;
+    rng.is_point_lookup = false;
+    rng.eq_prefix_exprs.push_back(make_col(0));
+    spec.ranges.push_back(std::move(rng));
+    EXPECT_FALSE(CostModel::IsInljBkaPointLookup(tbl, spec));
+  }
+  // Full unique secondary index -> BKA point lookup.
+  {
+    IndexScanSpec spec;
+    spec.index = uniq_idx;
+    IndexScanRange rng;
+    rng.is_point_lookup = true;
+    rng.eq_prefix_exprs.push_back(make_col(0));
+    rng.eq_prefix_exprs.push_back(make_col(2));
+    spec.ranges.push_back(std::move(rng));
+    EXPECT_TRUE(CostModel::IsInljBkaPointLookup(tbl, spec));
+  }
+  // Unique secondary index prefix -> NOT BKA point lookup.
+  {
+    IndexScanSpec spec;
+    spec.index = uniq_idx;
+    IndexScanRange rng;
+    rng.is_point_lookup = false;
+    rng.eq_prefix_exprs.push_back(make_col(0));
+    spec.ranges.push_back(std::move(rng));
+    EXPECT_FALSE(CostModel::IsInljBkaPointLookup(tbl, spec));
+  }
+}
+
 }  // namespace

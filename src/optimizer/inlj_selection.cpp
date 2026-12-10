@@ -413,10 +413,12 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
         CostModel::EstimateTableRowWidthBytes(*inner.table, inner_tbl_stats);
     const double inner_index_width = CostModel::EstimateIndexKeyWidthBytes(
         *inner.table, spec, inner_tbl_stats);
+    const bool is_bka_point_lookup =
+        CostModel::IsInljBkaPointLookup(*inner.table, spec);
     const double cost = CostModel::EstimateInljCost(
         outer_est, per_probe_rows, no_extra_lookup, spec.ranges.size(),
         out_rows, has_residual, cost_params, inner_table_width,
-        inner_index_width);
+        inner_index_width, is_bka_point_lookup);
 
     if (!best.has_value() || cost < best->estimated_cost) {
       InljCandidateResult cand;

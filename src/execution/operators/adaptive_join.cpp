@@ -138,19 +138,46 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
                                                   inner_live.base);
 
         const AdaptiveJoinCostSpec& cp = cost_spec_;
+        const PhysicalIndexScanRange& rng = inner_spec_.ranges[0];
         const bool is_unique_point =
-            !inner_spec_.index.has_value() ||
-            (inner_spec_.index->is_unique &&
-             inner_spec_.ranges[0].eq_prefix_exprs.size() ==
-                 inner_spec_.index->key_columns.size());
+            rng.is_point_lookup && !rng.range_low.has_value() &&
+            !rng.range_high.has_value() &&
+            (!inner_spec_.index.has_value()
+                 ? (!inner_table_->has_hidden_rowid &&
+                    !inner_table_->pk_col_indices.empty() &&
+                    rng.eq_prefix_exprs.size() ==
+                        inner_table_->pk_col_indices.size())
+                 : (inner_spec_.index->is_unique &&
+                    !inner_spec_.index->key_columns.empty() &&
+                    rng.eq_prefix_exprs.size() ==
+                        inner_spec_.index->key_columns.size()));
+        const bool no_extra_lookup =
+            !inner_spec_.index.has_value() || inner_spec_.is_covering;
         const double est_matches_per_probe =
             is_unique_point ? 1.0 : std::max(1.0, inner_rows * 0.01);
-        const double inner_row_cost = inner_spec_.is_covering
-                                          ? cp.index_covering_row_cost
-                                          : cp.random_page_cost;
-        const double inlj_cost =
-            actual_outer *
-            (cp.inlj_probe_setup_cost + est_matches_per_probe * inner_row_cost);
+
+        // Mirror `CostModel::EstimateInljCost` 3-regime probe pricing:
+        //   1. Non-covering secondary index lookup: random PK lookup per row.
+        //   2. Full-key BKA point lookup: batched MultiGet + Bloom filter.
+        //   3. Non-BKA prefix/range seek: random SST block cost on first row
+        //      plus covering row cost on subsequent contiguous rows, and
+        //      `inlj_range_probe_setup_cost` setup overhead.
+        double inner_rows_cost = 0.0;
+        if (!no_extra_lookup) {
+          inner_rows_cost = est_matches_per_probe * cp.random_page_cost;
+        } else if (is_unique_point) {
+          inner_rows_cost = est_matches_per_probe * cp.index_covering_row_cost;
+        } else {
+          const double first_rows = std::min(est_matches_per_probe, 1.0);
+          const double cont_rows =
+              std::max(0.0, est_matches_per_probe - first_rows);
+          inner_rows_cost = first_rows * cp.random_page_cost +
+                            cont_rows * cp.index_covering_row_cost;
+        }
+        const double setup_cost = is_unique_point
+                                      ? cp.inlj_probe_setup_cost
+                                      : cp.inlj_range_probe_setup_cost;
+        const double inlj_cost = actual_outer * (setup_cost + inner_rows_cost);
 
         const uint64_t work_mem_bytes =
             (exec_ctx_ != nullptr) ? exec_ctx_->config.work_mem_bytes
