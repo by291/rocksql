@@ -170,6 +170,20 @@ def _missing_binaries(build_dir: Path, required_bins: Sequence[str]) -> list[str
     return [name for name in required_bins if not _is_executable(build_dir / name)]
 
 
+def _satisfies_binaries(
+    build_dir: Path,
+    required_bins: Sequence[str],
+    *,
+    require_all: bool,
+) -> bool:
+    """Return True if `build_dir` has all (or any, when `require_all=False`) bins."""
+    if not required_bins:
+        return True
+    if require_all:
+        return not _missing_binaries(build_dir, required_bins)
+    return any(_is_executable(build_dir / name) for name in required_bins)
+
+
 def _build_benchmarks(
     preset: str, build_dir: Path, guardrails: GuardrailConfig
 ) -> None:
@@ -226,6 +240,7 @@ def _resolve_build_context(
     required_bins: Sequence[str],
     do_build: bool,
     guardrails: GuardrailConfig,
+    require_all: bool = True,
 ) -> tuple[str, Path]:
     """Resolve effective CMake preset and build directory, optionally building first."""
     preset = requested_preset or "bench"
@@ -233,22 +248,23 @@ def _resolve_build_context(
 
     if do_build:
         _build_benchmarks(preset, build_dir, guardrails)
-        missing = _missing_binaries(build_dir, required_bins)
-        if missing:
+        if not _satisfies_binaries(build_dir, required_bins, require_all=require_all):
+            missing = _missing_binaries(build_dir, required_bins)
             raise FileNotFoundError(
                 f"Target build completed in {build_dir}, but binaries are still "
                 f"missing: {', '.join(missing)}"
             )
         return preset, build_dir
 
-    missing = _missing_binaries(build_dir, required_bins)
-    if not missing:
+    if _satisfies_binaries(build_dir, required_bins, require_all=require_all):
         return preset, build_dir
+
+    missing = _missing_binaries(build_dir, required_bins)
 
     # When `--preset` was not explicitly forced, fall back to `build/` if built.
     if requested_preset is None:
         fallback_dir = _PRESET_BUILD_DIRS["default"]
-        if not _missing_binaries(fallback_dir, required_bins):
+        if _satisfies_binaries(fallback_dir, required_bins, require_all=require_all):
             print(
                 f"WARNING: Preset 'bench' ({build_dir.name}/) is missing "
                 f"[{', '.join(missing)}]; falling back to 'default' "
@@ -939,11 +955,14 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         else ["rocksql_bench_macro"]
     )
     try:
+        # Micro profiling accepts partial single-target builds; `profile_benchmark`
+        # validates that `--filter` matches one of the compiled binaries.
         _preset, build_dir = _resolve_build_context(
             requested_preset=args.preset,
             required_bins=required_bins,
             do_build=False,
             guardrails=guardrails,
+            require_all=args.layer != "micro",
         )
         report = profile_benchmark(
             layer=args.layer,

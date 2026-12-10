@@ -608,3 +608,108 @@ def test_profiler_handles_perf_report_failure(
 
     captured = capsys.readouterr()
     assert "perf.data corrupted or unsupported" in captured.err
+
+
+def test_measure_pgid_rss_uses_posix_ps_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_measure_pgid_rss_mb` uses POSIX `ps -A -o pid=,pgid=,rss=` flags."""
+    import subprocess
+
+    import benchmarks.lib.supervisor as supervisor_mod
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout="  101   101  2048\n  102   101  4096\n  200   200  9999\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(supervisor_mod.subprocess, "run", _fake_run)
+    rss_mb = supervisor_mod._measure_pgid_rss_mb(101)
+    assert seen_cmds == [["ps", "-A", "-o", "pid=,pgid=,rss="]]
+    assert rss_mb == pytest.approx(6.0)
+
+
+def test_profile_micro_allows_partial_bench_build_without_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Partial single-target `build-bench/` micro build must not fall back to `build/`."""
+    import benchmarks.bench as bench_mod
+    import benchmarks.lib.profiler as profiler_mod
+
+    bench_dir = tmp_path / "build-bench"
+    default_dir = tmp_path / "build"
+    results_dir = tmp_path / "results"
+    bench_dir.mkdir()
+    default_dir.mkdir()
+    results_dir.mkdir()
+
+    # Create all 3 micro binaries in `build/` (default -O2), but only 1 in `build-bench/`.
+    for name in (
+        "rocksql_bench_storage_runtime",
+        "rocksql_bench_columnar_exec",
+        "rocksql_bench_txn_engine",
+    ):
+        script = default_dir / name
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if '--benchmark_list_tests=true' in sys.argv:\n"
+            "    print('FallbackDefault/ShouldNotBeUsed')\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+
+    partial_bin = bench_dir / "rocksql_bench_columnar_exec"
+    partial_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "if '--benchmark_list_tests=true' in sys.argv:\n"
+        "    filt = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--benchmark_filter=')][0]\n"
+        "    if 'ColumnarFilter' in filt:\n"
+        "        print('ColumnarExec/ColumnarFilter')\n",
+        encoding="utf-8",
+    )
+    partial_bin.chmod(0o755)
+
+    monkeypatch.setattr(
+        bench_mod,
+        "_PRESET_BUILD_DIRS",
+        {"bench": bench_dir, "default": default_dir},
+    )
+    monkeypatch.setattr(bench_mod, "_RESULTS_DIR", results_dir)
+    monkeypatch.setattr(profiler_mod, "find_profiler_tool", lambda: None)
+
+    recorded_build_dirs: list[Path] = []
+    real_profile = profiler_mod.profile_benchmark
+
+    def _spy_profile(**kwargs: object) -> dict[str, object]:
+        build_arg = kwargs["build_dir"]
+        assert isinstance(build_arg, Path)
+        recorded_build_dirs.append(build_arg)
+        return real_profile(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bench_mod, "profile_benchmark", _spy_profile)
+
+    rc = bench_mod.main(["profile", "micro", "ColumnarFilter", "--duration", "1"])
+    assert rc == 0
+    assert recorded_build_dirs == [bench_dir]
+    captured = capsys.readouterr()
+    assert "falling back" not in captured.err.lower()
+
+    # Unmatched filter still fails clearly against `build-bench/` instead of falling back.
+    rc_miss = bench_mod.main(["profile", "micro", "MissingTxnBench", "--duration", "1"])
+    assert rc_miss == 1
+    assert recorded_build_dirs == [bench_dir, bench_dir]
+    captured_miss = capsys.readouterr()
+    assert "No micro benchmark matched filter" in captured_miss.err
+    assert "falling back" not in captured_miss.err.lower()

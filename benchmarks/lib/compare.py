@@ -181,9 +181,13 @@ def _collect_counter_notes(
     ]
     p99_noted = False
     for key, pct_limit in counter_thresholds:
-        if key not in base_counters or key not in cand_counters:
+        if key not in cand_counters:
             continue
-        b_val = _as_float(base_counters[key])
+        # `macro_harness.cpp` omits `spill_bytes` when zero; treat an absent
+        # baseline key as 0.0 so unexpected candidate spills are flagged.
+        if key not in base_counters and key != "spill_bytes":
+            continue
+        b_val = _as_float(base_counters.get(key, 0.0))
         c_val = _as_float(cand_counters[key])
         if b_val > 0.0:
             pct = ((c_val - b_val) / b_val) * 100.0

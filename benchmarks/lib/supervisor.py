@@ -267,7 +267,7 @@ def _measure_pgid_rss_mb(pgid: int) -> float:
     """Measure aggregate RSS in MiB across all processes belonging to `pgid`."""
     try:
         proc = subprocess.run(
-            ["ps", "-o", "pid=,pgid=,rss=", "-ax"],
+            ["ps", "-A", "-o", "pid=,pgid=,rss="],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,

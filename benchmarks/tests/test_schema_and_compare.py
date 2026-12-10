@@ -719,3 +719,52 @@ def test_compare_filter_regex_and_extra_counter_notes() -> None:
 
     with pytest.raises(ValueError, match="suite_layer"):
         adapt_macro_json({"suite_layer": "micro", "results": []})
+
+
+def test_compare_flags_unexpected_spill_absent_in_baseline() -> None:
+    """Absent `spill_bytes` in baseline is treated as 0.0 when candidate spills."""
+    base_doc = _make_doc(
+        [
+            _make_bench_entry(
+                "olap/tpch_q06/columnar",
+                val=10.0,
+                cv_pct=1.0,
+                counters={"pax_bytes": 1000.0, "peak_mem_bytes": 4096.0},
+            ),
+            _make_bench_entry(
+                "olap/tpch_q01/columnar",
+                val=15.0,
+                cv_pct=1.0,
+                counters={"pax_bytes": 2000.0, "peak_mem_bytes": 4096.0},
+            ),
+        ]
+    )
+    cand_doc = _make_doc(
+        [
+            _make_bench_entry(
+                "olap/tpch_q06/columnar",
+                val=10.1,
+                cv_pct=1.0,
+                counters={
+                    "pax_bytes": 1000.0,
+                    "peak_mem_bytes": 4096.0,
+                    "spill_bytes": 65536.0,
+                },
+            ),
+            _make_bench_entry(
+                "olap/tpch_q01/columnar",
+                val=15.1,
+                cv_pct=1.0,
+                counters={
+                    "pax_bytes": 2000.0,
+                    "peak_mem_bytes": 4096.0,
+                    "spill_bytes": 0.0,
+                },
+            ),
+        ]
+    )
+
+    report = compare_runs(base_doc, cand_doc)
+    rows_by_id = {row.id: row for row in report.rows}
+    assert "spill_bytes 0->65536" in rows_by_id["olap/tpch_q06/columnar"].counter_notes
+    assert rows_by_id["olap/tpch_q01/columnar"].counter_notes == []
