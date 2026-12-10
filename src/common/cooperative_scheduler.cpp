@@ -10,6 +10,7 @@
 #include "common/cooperative_scheduler.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cstdint>
 #include <exception>
@@ -272,6 +273,8 @@ CooperativeScheduler::ResolvedLimits CooperativeScheduler::ResolveConfig(
 
   out.max_queued_tasks =
       (cfg.max_queued_tasks > 0) ? cfg.max_queued_tasks : 4096u;
+  out.spin_before_park_us =
+      std::min<uint32_t>(cfg.spin_before_park_us, kMaxSpinBeforeParkUs);
   out.idle_shrink_timeout = ResolveIdleTimeout(cfg.idle_shrink_timeout_ms);
   return out;
 }
@@ -285,9 +288,11 @@ CooperativeScheduler::CooperativeScheduler(CooperativeSchedulerConfig cfg) {
   l0_control_reserved_threads_ = lim.l0_control_reserved_threads;
   control_max_threads_ = lim.control_max_threads;
   max_queued_tasks_ = lim.max_queued_tasks;
+  spin_before_park_us_ = lim.spin_before_park_us;
   idle_shrink_timeout_ = lim.idle_shrink_timeout;
 
-  SyncHotCountersLocked();
+  SyncColdConfigLocked();
+  SyncSlowPathHintsLocked();
 
   if (!cfg.lazy_start) {
     EnsureStarted();
@@ -325,7 +330,7 @@ void CooperativeScheduler::Stop() {
   {
     std::unique_lock<std::mutex> lk(mu_);
     stopping_ = true;
-    stopping_atomic_.store(true, std::memory_order_release);
+    slow_hints_.stopping.store(true, std::memory_order_seq_cst);
 
     // Wait for any in-flight spawns or worker-side reaps started before
     // `stopping_ = true` so `workers_` contains every live or retiring handle.
@@ -333,6 +338,7 @@ void CooperativeScheduler::Stop() {
       return pending_spawns_ == 0 && pending_reaps_ == 0;
     });
     exited_worker_ids_.clear();
+    slow_hints_.exited_workers_pending.store(0u, std::memory_order_seq_cst);
   }
 
   // Wake all sleeping workers AND all cooperatively yielded workers so every
@@ -374,9 +380,14 @@ void CooperativeScheduler::ReconfigureLimits(
     l0_control_reserved_threads_ = lim.l0_control_reserved_threads;
     control_max_threads_ = lim.control_max_threads;
     max_queued_tasks_ = lim.max_queued_tasks;
+    spin_before_park_us_ = lim.spin_before_park_us;
     idle_shrink_timeout_ = lim.idle_shrink_timeout;
 
-    SyncHotCountersLocked();
+    SyncColdConfigLocked();
+    SyncSlowPathHintsLocked();
+    // Publish the epoch increment after `SyncColdConfigLocked()` so woken
+    // workers observe updated limits and re-evaluate `stay_permanent`.
+    cold_config_.reconfigure_epoch.fetch_add(1, std::memory_order_seq_cst);
 
     if (started_ && live_core_threads_ < compute_cores_) {
       const uint32_t needed = compute_cores_ - live_core_threads_;
@@ -410,7 +421,7 @@ uint32_t CooperativeScheduler::RecommendedParallelWorkers(
     WorkloadTier tier, uint32_t requested_max) const noexcept {
   (void)tier;
   const uint32_t olap_cap = std::max<uint32_t>(
-      1u, hot_state_.olap_max_cores.load(std::memory_order_relaxed));
+      1u, cold_config_.olap_max_cores.load(std::memory_order_relaxed));
   if (requested_max <= 1u) {
     return 1u;
   }
@@ -424,25 +435,25 @@ bool CooperativeScheduler::IsOverCoreCapFast(
   }
 
   const uint32_t active_compute =
-      hot_state_.active_compute.load(std::memory_order_relaxed);
+      handoff_hot_.active_compute.load(std::memory_order_relaxed);
   const uint32_t compute_cores =
-      hot_state_.compute_cores.load(std::memory_order_relaxed);
+      cold_config_.compute_cores.load(std::memory_order_relaxed);
   if (active_compute > compute_cores) {
     return true;
   }
 
   const uint32_t active_l2 =
-      hot_state_.active_l2.load(std::memory_order_relaxed);
+      slow_hints_.active_l2.load(std::memory_order_relaxed);
   if (current_tier == WorkloadTier::L2_OLAP) {
     const uint32_t olap_max =
-        hot_state_.olap_max_cores.load(std::memory_order_relaxed);
+        cold_config_.olap_max_cores.load(std::memory_order_relaxed);
     return active_l2 > olap_max;
   }
 
   const uint32_t active_l1 =
-      hot_state_.active_l1.load(std::memory_order_relaxed);
+      slow_hints_.active_l1.load(std::memory_order_relaxed);
   const uint32_t interactive_max =
-      hot_state_.interactive_max_cores.load(std::memory_order_relaxed);
+      cold_config_.interactive_max_cores.load(std::memory_order_relaxed);
   return (active_l1 + active_l2) > interactive_max;
 }
 
@@ -452,7 +463,7 @@ bool CooperativeScheduler::ShouldYieldFast(
     return false;
   }
 
-  if (hot_state_.l0_waiting_count.load(std::memory_order_relaxed) > 0u) {
+  if (slow_hints_.l0_waiting_count.load(std::memory_order_relaxed) > 0u) {
     return true;
   }
 
@@ -474,13 +485,19 @@ void CooperativeScheduler::SyncCurrentThreadTier(
 
 CooperativeSchedulerStats CooperativeScheduler::GetStats() const noexcept {
   std::lock_guard<std::mutex> lk(mu_);
+  uint64_t total_direct_handoffs = 0;
+  for (const CoreWorkerSlot& slot : handoff_slots_) {
+    total_direct_handoffs +=
+        slot.direct_handoffs.load(std::memory_order_relaxed);
+  }
   return CooperativeSchedulerStats{
       .compute_cores = compute_cores_,
       .olap_max_cores = olap_max_cores_,
       .interactive_max_cores = interactive_max_cores_,
       .max_threads = max_threads_,
       .l0_control_reserved_threads = l0_control_reserved_threads_,
-      .active_compute_threads = active_compute_,
+      .active_compute_threads =
+          handoff_hot_.active_compute.load(std::memory_order_acquire),
       .active_l1_threads = active_l1_,
       .active_l2_threads = active_l2_,
       .blocked_threads = blocked_general_threads_ + blocked_control_threads_,
@@ -496,6 +513,8 @@ CooperativeSchedulerStats CooperativeScheduler::GetStats() const noexcept {
       .rejected_submissions = rejected_submissions_,
       .elastic_spawns = elastic_spawns_,
       .idle_retirements = idle_retirements_,
+      .direct_handoffs = total_direct_handoffs,
+      .wakeup_suppressions = wakeup_suppressions_,
   };
 }
 
@@ -549,7 +568,7 @@ CooperativeScheduler::SubmitStatus CooperativeScheduler::TrySubmit(
         break;
     }
 
-    SyncHotCountersLocked();
+    SyncSlowPathHintsLocked();
 
     if (core_tickets.empty()) {
       const bool general_saturated = PlanGeneralWakeOrSpawnLocked(
@@ -692,7 +711,7 @@ Status CooperativeScheduler::RunParallel(
           }
         }
 
-        SyncHotCountersLocked();
+        SyncSlowPathHintsLocked();
 
         // If permanent core threads were already started and some are blocked
         // or yielded, spawn elastic general threads up to eligible demand.
@@ -832,15 +851,16 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
     // if `l0_oltp_queue_` is non-empty, parking the sole remaining runnable
     // general thread with zero available idle threads and zero spawn headroom
     // would strand `l0_oltp_queue_` forever.
-    if (!is_control && !l0_oltp_queue_.empty() && general_running_ <= 1u &&
-        AvailableGeneralLocked() == 0u && general_threads_ >= max_threads_) {
+    const uint32_t general_running =
+        handoff_hot_.general_running.load(std::memory_order_acquire);
+    if (!is_control && !l0_oltp_queue_.empty() && general_running <= 1u &&
+        AvailableGeneralWithRunningLocked(general_running) == 0u &&
+        general_threads_ >= max_threads_) {
       return;
     }
 
     // Release our compute token before parking.
     g_tls_state.holding_token = false;
-    assert(active_compute_ > 0u);
-    --active_compute_;
     DecrementTierCounterLocked(effective_tier);
 
     if (is_control) {
@@ -848,10 +868,23 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
       --control_running_;
       ++yielded_control_threads_;
     } else {
-      assert(general_running_ > 0u);
-      --general_running_;
+      // Decrement `general_running` BEFORE incrementing
+      // `yielded_general_threads_` so `running + blocked + yielded <=
+      // general_threads_` holds at every single instruction.
+      const uint32_t prev_running =
+          handoff_hot_.general_running.fetch_sub(1, std::memory_order_release);
+      assert(prev_running > 0u);
+      (void)prev_running;
       ++yielded_general_threads_;
     }
+
+    // Release the compute token with `seq_cst` strictly before
+    // `SyncSlowPathHintsLocked()` and `PlanGeneralWakeOrSpawnLocked()` so
+    // Dekker handshakes see both the freed token and updated queue/yield hints.
+    const uint32_t prev_active =
+        handoff_hot_.active_compute.fetch_sub(1, std::memory_order_seq_cst);
+    assert(prev_active > 0u);
+    (void)prev_active;
 
     if (effective_tier == WorkloadTier::L1_INTERACTIVE) {
       ++yielded_l1_threads_;
@@ -860,7 +893,7 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
     }
 
     ++cooperative_yields_;
-    SyncHotCountersLocked();
+    SyncSlowPathHintsLocked();
 
     // Wake an idle worker or spawn an elastic compensation worker strictly
     // outside `mu_` so queued `L0` work immediately takes our freed token.
@@ -889,39 +922,43 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
 
   {
     std::unique_lock<std::mutex> lk(mu_);
+    // `can_wake` must remain strictly pure (side-effect-free) because
+    // `while (!can_wake()) resume_cv_.wait_for(lk, 2ms, can_wake)` invokes
+    // `can_wake()` twice on wakeup.
     auto can_wake = [&]() {
       if (stopping_ || is_cancelled()) {
         return true;
       }
-      // Stranding-prevention invariant: any in-flight spawn already holds a
-      // slot in `general_threads_` / `control_threads_`, so
-      // `Available*Locked() == 0u` guarantees zero idle and zero spawning
-      // threads — whether due to `max_threads_` or any `FinishSpawnWorker`
-      // rollback.
-      if (!is_control && general_running_ == 0u &&
-          AvailableGeneralLocked() == 0u) {
-        if (!l0_oltp_queue_.empty() ||
-            (!l0_control_queue_.empty() && control_running_ == 0u &&
-             AvailableControlLocked() == 0u)) {
-          return true;
-        }
-      }
-      if (is_control && !l0_control_queue_.empty() && control_running_ == 0u &&
-          AvailableControlLocked() == 0u) {
+      const uint32_t general_running =
+          handoff_hot_.general_running.load(std::memory_order_acquire);
+      if (IsStrandingPreventionTriggeredLocked(is_control, general_running)) {
         return true;
       }
       return CanResumeLocked(effective_tier);
     };
 
-    if (cancel_flag != nullptr || activity != nullptr) {
-      while (!can_wake()) {
-        resume_cv_.wait_for(lk, std::chrono::milliseconds(2), can_wake);
+    for (;;) {
+      if (cancel_flag != nullptr || activity != nullptr) {
+        while (!can_wake()) {
+          resume_cv_.wait_for(lk, std::chrono::milliseconds(2), can_wake);
+        }
+      } else {
+        resume_cv_.wait(lk, can_wake);
       }
-    } else {
-      resume_cv_.wait(lk, can_wake);
+
+      const uint32_t general_running =
+          handoff_hot_.general_running.load(std::memory_order_acquire);
+      if (stopping_ || is_cancelled() ||
+          IsStrandingPreventionTriggeredLocked(is_control, general_running)) {
+        handoff_hot_.active_compute.fetch_add(1, std::memory_order_acq_rel);
+        break;
+      }
+      if (TryAcquireComputeToken(compute_cores_)) {
+        break;
+      }
     }
 
-    // Re-acquire our compute token atomically under `mu_`.
+    // Re-acquire our compute token and counters under `mu_`.
     if (effective_tier == WorkloadTier::L1_INTERACTIVE) {
       assert(yielded_l1_threads_ > 0u);
       --yielded_l1_threads_;
@@ -935,15 +972,17 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
       --yielded_control_threads_;
       ++control_running_;
     } else {
+      // Always decrement `yielded_general_threads_` before incrementing
+      // `general_running` so `busy <= general_threads_` holds at every
+      // instruction.
       assert(yielded_general_threads_ > 0u);
       --yielded_general_threads_;
-      ++general_running_;
+      handoff_hot_.general_running.fetch_add(1, std::memory_order_release);
     }
 
-    ++active_compute_;
     IncrementTierCounterLocked(effective_tier);
     g_tls_state.holding_token = true;
-    SyncHotCountersLocked();
+    SyncSlowPathHintsLocked();
   }
 }
 
@@ -980,22 +1019,41 @@ void CooperativeScheduler::HandleEnterBlocking() noexcept {
   {
     std::lock_guard<std::mutex> lk(mu_);
     g_tls_state.holding_token = false;
-    assert(active_compute_ > 0u);
-    --active_compute_;
     DecrementTierCounterLocked(tier);
 
     if (is_control) {
       assert(control_running_ > 0u);
       --control_running_;
       ++blocked_control_threads_;
+    } else {
+      // Decrement `general_running` BEFORE incrementing
+      // `blocked_general_threads_` so `running + blocked + yielded <=
+      // general_threads_` holds at every single instruction.
+      const uint32_t prev_running =
+          handoff_hot_.general_running.fetch_sub(1, std::memory_order_release);
+      assert(prev_running > 0u);
+      (void)prev_running;
+      ++blocked_general_threads_;
+    }
 
+    // Release the compute token with `seq_cst` and publish slow-path hints
+    // strictly BEFORE `PlanGeneralWakeOrSpawnLocked()` so Dekker handshakes
+    // see updated `slow_eligible_count` / `slow_tier_runnable_count` before
+    // reading `spinning_mask`.
+    const uint32_t prev_active =
+        handoff_hot_.active_compute.fetch_sub(1, std::memory_order_seq_cst);
+    assert(prev_active > 0u);
+    (void)prev_active;
+    SyncSlowPathHintsLocked();
+
+    if (is_control) {
       if (!l0_control_queue_.empty()) {
         PlanControlWakeOrSpawnLocked(/*allow_spawn=*/!stopping_,
                                      &notify_control, &spawn_ticket);
       }
 
       // Blocking on a control-lane worker also releases a shared
-      // `active_compute_` token. When no control worker was woken/spawned (or
+      // `active_compute` token. When no control worker was woken/spawned (or
       // extra compute headroom remains for general-lane queues), wake or
       // elastically spawn a general worker so queued `L0_OLTP`/`L1`/`L2` tasks
       // are never stranded while control threads wait on locks or I/O.
@@ -1004,15 +1062,12 @@ void CooperativeScheduler::HandleEnterBlocking() noexcept {
       if (!spawn_ticket.active && HasEligibleGeneralTaskLocked() &&
           (!notify_control ||
            (has_general_queue_work &&
-            (active_compute_ + 1u) < compute_cores_))) {
+            (handoff_hot_.active_compute.load(std::memory_order_acquire) + 1u) <
+                compute_cores_))) {
         (void)PlanGeneralWakeOrSpawnLocked(/*allow_spawn=*/!stopping_,
                                            &notify_general, &spawn_ticket);
       }
     } else {
-      assert(general_running_ > 0u);
-      --general_running_;
-      ++blocked_general_threads_;
-
       if (TotalQueuedLocked() > 0) {
         const bool general_saturated = PlanGeneralWakeOrSpawnLocked(
             /*allow_spawn=*/!stopping_, &notify_general, &spawn_ticket);
@@ -1024,7 +1079,6 @@ void CooperativeScheduler::HandleEnterBlocking() noexcept {
       }
     }
 
-    SyncHotCountersLocked();
     notify_resume = ShouldWakeYieldedLocked();
   }
 
@@ -1064,35 +1118,74 @@ void CooperativeScheduler::HandleExitBlocking() noexcept {
     --blocked_control_threads_;
     ++control_running_;
   } else {
+    // Decrement `blocked_general_threads_` strictly before incrementing
+    // `general_running` so `running + blocked + yielded <= general_threads_`
+    // holds at every single instruction.
     assert(blocked_general_threads_ > 0u);
     --blocked_general_threads_;
-    ++general_running_;
+    handoff_hot_.general_running.fetch_add(1, std::memory_order_release);
   }
 
-  ++active_compute_;
+  handoff_hot_.active_compute.fetch_add(1, std::memory_order_acq_rel);
   IncrementTierCounterLocked(tier);
   g_tls_state.holding_token = true;
-  SyncHotCountersLocked();
+  SyncSlowPathHintsLocked();
 }
 
 // -----------------------------------------------------------------------------
 // Internal Accounting, Eligibility & Elastic Spawn Planning (Under `mu_`)
 // -----------------------------------------------------------------------------
 
-void CooperativeScheduler::SyncHotCountersLocked() noexcept {
-  const uint64_t l0_waiting =
-      static_cast<uint64_t>(l0_control_queue_.size() + l0_oltp_queue_.size());
-  const uint32_t clamped_l0 = static_cast<uint32_t>(
-      std::min<uint64_t>(l0_waiting, std::numeric_limits<uint32_t>::max()));
+bool CooperativeScheduler::TryAcquireComputeToken(uint32_t limit) noexcept {
+  uint32_t cur = handoff_hot_.active_compute.load(std::memory_order_acquire);
+  while (cur < limit) {
+    if (handoff_hot_.active_compute.compare_exchange_weak(
+            cur, cur + 1u, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+      return true;
+    }
+  }
+  return false;
+}
 
-  hot_state_.l0_waiting_count.store(clamped_l0, std::memory_order_relaxed);
-  hot_state_.active_compute.store(active_compute_, std::memory_order_relaxed);
-  hot_state_.active_l1.store(active_l1_, std::memory_order_relaxed);
-  hot_state_.active_l2.store(active_l2_, std::memory_order_relaxed);
-  hot_state_.compute_cores.store(compute_cores_, std::memory_order_relaxed);
-  hot_state_.interactive_max_cores.store(interactive_max_cores_,
-                                         std::memory_order_relaxed);
-  hot_state_.olap_max_cores.store(olap_max_cores_, std::memory_order_relaxed);
+void CooperativeScheduler::SyncColdConfigLocked() noexcept {
+  cold_config_.compute_cores.store(compute_cores_, std::memory_order_release);
+  cold_config_.interactive_max_cores.store(interactive_max_cores_,
+                                           std::memory_order_release);
+  cold_config_.olap_max_cores.store(olap_max_cores_, std::memory_order_release);
+  cold_config_.max_queued_tasks.store(max_queued_tasks_,
+                                      std::memory_order_release);
+  cold_config_.spin_before_park_us.store(spin_before_park_us_,
+                                         std::memory_order_release);
+}
+
+void CooperativeScheduler::SyncSlowPathHintsLocked() noexcept {
+  auto clamp_u32 = [](size_t v) noexcept -> uint32_t {
+    return static_cast<uint32_t>(
+        std::min<size_t>(v, std::numeric_limits<uint32_t>::max()));
+  };
+
+  const uint32_t l0_waiting =
+      clamp_u32(l0_control_queue_.size() + l0_oltp_queue_.size());
+  const uint32_t total_queued = clamp_u32(TotalQueuedLocked());
+  const uint32_t slow_tier_runnable = clamp_u32(TierRunnableDemandLocked());
+  const uint32_t slow_eligible = clamp_u32(EligibleGeneralDemandLocked());
+
+  // Publish coordination hints with `seq_cst` so every slow-path <->
+  // lock-free fast-path Dekker handshake observes a total order.
+  slow_hints_.l0_waiting_count.store(l0_waiting, std::memory_order_seq_cst);
+  slow_hints_.total_queued.store(total_queued, std::memory_order_seq_cst);
+  slow_hints_.slow_tier_runnable_count.store(slow_tier_runnable,
+                                             std::memory_order_seq_cst);
+  slow_hints_.slow_eligible_count.store(slow_eligible,
+                                        std::memory_order_seq_cst);
+  slow_hints_.active_l1.store(active_l1_, std::memory_order_relaxed);
+  slow_hints_.active_l2.store(active_l2_, std::memory_order_relaxed);
+  slow_hints_.yielded_total.store(
+      yielded_general_threads_ + yielded_control_threads_,
+      std::memory_order_seq_cst);
+  slow_hints_.exited_workers_pending.store(
+      exited_worker_ids_.empty() ? 0u : 1u, std::memory_order_seq_cst);
 }
 
 void CooperativeScheduler::IncrementTierCounterLocked(
@@ -1124,7 +1217,38 @@ void CooperativeScheduler::SyncThreadTierLocked(
   DecrementTierCounterLocked(cur);
   IncrementTierCounterLocked(target_tier);
   g_tls_state.current_tier = target_tier;
-  SyncHotCountersLocked();
+  SyncSlowPathHintsLocked();
+}
+
+uint32_t CooperativeScheduler::AllocateHandoffSlotLocked() noexcept {
+  if (allocated_handoff_slots_mask_ == ~uint64_t{0}) {
+    return kNoHandoffSlot;
+  }
+  const uint32_t idx =
+      static_cast<uint32_t>(std::countr_one(allocated_handoff_slots_mask_));
+  if (idx >= kMaxHandoffSlots) {
+    return kNoHandoffSlot;
+  }
+  allocated_handoff_slots_mask_ |= (uint64_t{1} << idx);
+  assert((handoff_hot_.spinning_mask.load(std::memory_order_relaxed) &
+          (uint64_t{1} << idx)) == 0u);
+  handoff_slots_[idx].state.store(static_cast<uint8_t>(HandoffSlotState::IDLE),
+                                  std::memory_order_relaxed);
+  return idx;
+}
+
+void CooperativeScheduler::ReleaseHandoffSlotLocked(
+    uint32_t slot_idx) noexcept {
+  if (slot_idx >= kMaxHandoffSlots) {
+    return;
+  }
+  const uint64_t bit = uint64_t{1} << slot_idx;
+  assert((allocated_handoff_slots_mask_ & bit) != 0u);
+  assert((handoff_hot_.spinning_mask.load(std::memory_order_relaxed) & bit) ==
+         0u);
+  handoff_slots_[slot_idx].state.store(
+      static_cast<uint8_t>(HandoffSlotState::IDLE), std::memory_order_relaxed);
+  allocated_handoff_slots_mask_ &= ~bit;
 }
 
 size_t CooperativeScheduler::TotalQueuedLocked() const noexcept {
@@ -1132,30 +1256,10 @@ size_t CooperativeScheduler::TotalQueuedLocked() const noexcept {
          l1_ring_.queued_count + l2_ring_.queued_count;
 }
 
-uint32_t CooperativeScheduler::AvailableGeneralLocked() const noexcept {
-  const uint32_t busy =
-      general_running_ + blocked_general_threads_ + yielded_general_threads_;
-  assert(busy <= general_threads_);
-  return general_threads_ - busy;
-}
-
-uint32_t CooperativeScheduler::AvailableControlLocked() const noexcept {
-  const uint32_t busy =
-      control_running_ + blocked_control_threads_ + yielded_control_threads_;
-  assert(busy <= control_threads_);
-  return control_threads_ - busy;
-}
-
-size_t CooperativeScheduler::EligibleGeneralDemandLocked() const noexcept {
-  if (active_compute_ >= compute_cores_) {
-    return 0;
-  }
-
-  const size_t compute_headroom =
-      static_cast<size_t>(compute_cores_ - active_compute_);
+size_t CooperativeScheduler::TierRunnableDemandLocked() const noexcept {
   const size_t l0_queued = l0_control_queue_.size() + l0_oltp_queue_.size();
   if (l0_queued > 0) {
-    return std::min(compute_headroom, l0_queued);
+    return l0_queued;
   }
 
   const uint32_t l1_l2_claimed =
@@ -1173,7 +1277,43 @@ size_t CooperativeScheduler::EligibleGeneralDemandLocked() const noexcept {
           : 0;
   const size_t l2_runnable = std::min(l2_headroom, l2_ring_.queued_count);
 
-  return std::min(compute_headroom, l1_runnable + l2_runnable);
+  return l1_runnable + l2_runnable;
+}
+
+uint32_t CooperativeScheduler::AvailableGeneralWithRunningLocked(
+    uint32_t running) const noexcept {
+  const uint32_t busy =
+      running + blocked_general_threads_ + yielded_general_threads_;
+  assert(busy <= general_threads_);
+  return general_threads_ - busy;
+}
+
+uint32_t CooperativeScheduler::AvailableGeneralLocked() const noexcept {
+  return AvailableGeneralWithRunningLocked(
+      handoff_hot_.general_running.load(std::memory_order_acquire));
+}
+
+uint32_t CooperativeScheduler::AvailableControlLocked() const noexcept {
+  const uint32_t busy =
+      control_running_ + blocked_control_threads_ + yielded_control_threads_;
+  assert(busy <= control_threads_);
+  return control_threads_ - busy;
+}
+
+size_t CooperativeScheduler::EligibleGeneralDemandLocked(
+    uint32_t active_compute) const noexcept {
+  if (active_compute >= compute_cores_) {
+    return 0;
+  }
+
+  const size_t compute_headroom =
+      static_cast<size_t>(compute_cores_ - active_compute);
+  return std::min(compute_headroom, TierRunnableDemandLocked());
+}
+
+size_t CooperativeScheduler::EligibleGeneralDemandLocked() const noexcept {
+  return EligibleGeneralDemandLocked(
+      handoff_hot_.active_compute.load(std::memory_order_seq_cst));
 }
 
 bool CooperativeScheduler::HasEligibleGeneralTaskLocked() const noexcept {
@@ -1190,7 +1330,8 @@ bool CooperativeScheduler::ShouldYieldLocked(WorkloadTier tier) const noexcept {
   if (!l0_control_queue_.empty() || !l0_oltp_queue_.empty()) {
     return true;
   }
-  if (active_compute_ > compute_cores_) {
+  if (handoff_hot_.active_compute.load(std::memory_order_acquire) >
+      compute_cores_) {
     return true;
   }
   if (tier == WorkloadTier::L2_OLAP) {
@@ -1206,13 +1347,33 @@ bool CooperativeScheduler::CanResumeLocked(WorkloadTier tier) const noexcept {
   if (!l0_control_queue_.empty() || !l0_oltp_queue_.empty()) {
     return false;
   }
-  if (active_compute_ >= compute_cores_) {
+  // Load `active_compute` with `seq_cst` to pair with fast-finish's `seq_cst`
+  // decrement before checking `yielded_total`.
+  if (handoff_hot_.active_compute.load(std::memory_order_seq_cst) >=
+      compute_cores_) {
     return false;
   }
   if (tier == WorkloadTier::L2_OLAP) {
     return active_l2_ < olap_max_cores_;
   }
   return (active_l1_ + active_l2_) < interactive_max_cores_;
+}
+
+bool CooperativeScheduler::IsStrandingPreventionTriggeredLocked(
+    bool is_control, uint32_t general_running) const noexcept {
+  // Any in-flight spawn already holds a slot in `general_threads_` /
+  // `control_threads_`, so `Available*Locked() == 0u` guarantees zero idle and
+  // zero spawning threads (whether capped at `max_threads_` or after any
+  // `FinishSpawnWorker` failure rollback).
+  if (!is_control) {
+    return general_running == 0u &&
+           AvailableGeneralWithRunningLocked(general_running) == 0u &&
+           (!l0_oltp_queue_.empty() ||
+            (!l0_control_queue_.empty() && control_running_ == 0u &&
+             AvailableControlLocked() == 0u));
+  }
+  return !l0_control_queue_.empty() && control_running_ == 0u &&
+         AvailableControlLocked() == 0u;
 }
 
 bool CooperativeScheduler::ShouldWakeYieldedLocked() const noexcept {
@@ -1225,25 +1386,21 @@ bool CooperativeScheduler::ShouldWakeYieldedLocked() const noexcept {
   // Normal wake: higher-priority `L0` queues drained and compute tokens are
   // available for yielded `L1`/`L2` workers.
   if (l0_control_queue_.empty() && l0_oltp_queue_.empty() &&
-      active_compute_ < compute_cores_) {
+      handoff_hot_.active_compute.load(std::memory_order_seq_cst) <
+          compute_cores_) {
     return true;
   }
 
-  // Stranding-prevention wake (exact mirror of `YieldIfHigherPriorityWaiting`
-  // `can_wake()`): because in-flight spawns already hold a slot in
-  // `general_threads_` / `control_threads_`, `Available*Locked() == 0u`
-  // guarantees zero idle and zero spawning workers (whether capped at
-  // `max_threads_` or after any `FinishSpawnWorker` failure rollback).
-  if (yielded_general_threads_ > 0u && general_running_ == 0u &&
-      AvailableGeneralLocked() == 0u) {
-    if (!l0_oltp_queue_.empty() ||
-        (!l0_control_queue_.empty() && control_running_ == 0u &&
-         AvailableControlLocked() == 0u)) {
-      return true;
-    }
+  const uint32_t general_running =
+      handoff_hot_.general_running.load(std::memory_order_acquire);
+  if (yielded_general_threads_ > 0u &&
+      IsStrandingPreventionTriggeredLocked(/*is_control=*/false,
+                                           general_running)) {
+    return true;
   }
-  if (yielded_control_threads_ > 0u && !l0_control_queue_.empty() &&
-      control_running_ == 0u && AvailableControlLocked() == 0u) {
+  if (yielded_control_threads_ > 0u &&
+      IsStrandingPreventionTriggeredLocked(/*is_control=*/true,
+                                           general_running)) {
     return true;
   }
 
@@ -1257,68 +1414,80 @@ bool CooperativeScheduler::TryPopGeneralTaskLocked(
       *out_task = std::move(l0_control_queue_.front());
       l0_control_queue_.pop_front();
       *out_tier = WorkloadTier::L0_TXN_CONTROL;
-      return true;
-    }
-    if (!l0_oltp_queue_.empty()) {
+    } else if (!l0_oltp_queue_.empty()) {
       *out_task = std::move(l0_oltp_queue_.front());
       l0_oltp_queue_.pop_front();
       *out_tier = WorkloadTier::L0_OLTP;
-      return true;
-    }
-    if (l1_ring_.Pop(out_task)) {
+    } else if (l1_ring_.Pop(out_task)) {
       *out_tier = WorkloadTier::L1_INTERACTIVE;
-      return true;
-    }
-    if (l2_ring_.Pop(out_task)) {
+    } else if (l2_ring_.Pop(out_task)) {
       *out_tier = WorkloadTier::L2_OLAP;
-      return true;
+    } else {
+      return false;
     }
-    return false;
+    handoff_hot_.active_compute.fetch_add(1, std::memory_order_acq_rel);
+    handoff_hot_.general_running.fetch_add(1, std::memory_order_release);
+    return true;
   }
 
-  if (active_compute_ >= compute_cores_) {
-    return false;
-  }
-
+  WorkloadTier eligible_tier = WorkloadTier::L0_OLTP;
   if (!l0_control_queue_.empty()) {
-    *out_task = std::move(l0_control_queue_.front());
-    l0_control_queue_.pop_front();
-    *out_tier = WorkloadTier::L0_TXN_CONTROL;
-    return true;
-  }
-
-  if (!l0_oltp_queue_.empty()) {
-    *out_task = std::move(l0_oltp_queue_.front());
-    l0_oltp_queue_.pop_front();
-    *out_tier = WorkloadTier::L0_OLTP;
-    return true;
-  }
-
-  // `l0_waiting_count == 0`: admit `L1_INTERACTIVE` or `L2_OLAP` strictly
-  // within their core caps while reserving room for already-yielded tasks.
-  const uint32_t l1_l2_claimed =
-      active_l1_ + active_l2_ + yielded_l1_threads_ + yielded_l2_threads_;
-  if (!l1_ring_.Empty() && l1_l2_claimed < interactive_max_cores_) {
-    if (l1_ring_.Pop(out_task)) {
-      *out_tier = WorkloadTier::L1_INTERACTIVE;
-      return true;
+    eligible_tier = WorkloadTier::L0_TXN_CONTROL;
+  } else if (!l0_oltp_queue_.empty()) {
+    eligible_tier = WorkloadTier::L0_OLTP;
+  } else {
+    // `l0_waiting_count == 0`: admit `L1_INTERACTIVE` or `L2_OLAP` strictly
+    // within their core caps while reserving room for already-yielded tasks.
+    const uint32_t l1_l2_claimed =
+        active_l1_ + active_l2_ + yielded_l1_threads_ + yielded_l2_threads_;
+    const uint32_t l2_claimed = active_l2_ + yielded_l2_threads_;
+    if (!l1_ring_.Empty() && l1_l2_claimed < interactive_max_cores_) {
+      eligible_tier = WorkloadTier::L1_INTERACTIVE;
+    } else if (!l2_ring_.Empty() && l2_claimed < olap_max_cores_) {
+      eligible_tier = WorkloadTier::L2_OLAP;
+    } else {
+      return false;
     }
   }
 
-  const uint32_t l2_claimed = active_l2_ + yielded_l2_threads_;
-  if (!l2_ring_.Empty() && l2_claimed < olap_max_cores_) {
-    if (l2_ring_.Pop(out_task)) {
-      *out_tier = WorkloadTier::L2_OLAP;
-      return true;
+  // Acquire the compute token BEFORE popping so a concurrent fast-path
+  // `L0_OLTP` handoff taking the last core never leaves a popped task orphaned.
+  if (!TryAcquireComputeToken(compute_cores_)) {
+    return false;
+  }
+
+  switch (eligible_tier) {
+    case WorkloadTier::L0_TXN_CONTROL:
+      *out_task = std::move(l0_control_queue_.front());
+      l0_control_queue_.pop_front();
+      break;
+    case WorkloadTier::L0_OLTP:
+      *out_task = std::move(l0_oltp_queue_.front());
+      l0_oltp_queue_.pop_front();
+      break;
+    case WorkloadTier::L1_INTERACTIVE: {
+      const bool popped = l1_ring_.Pop(out_task);
+      assert(popped);
+      (void)popped;
+      break;
+    }
+    case WorkloadTier::L2_OLAP: {
+      const bool popped = l2_ring_.Pop(out_task);
+      assert(popped);
+      (void)popped;
+      break;
     }
   }
 
-  return false;
+  *out_tier = eligible_tier;
+  handoff_hot_.general_running.fetch_add(1, std::memory_order_release);
+  return true;
 }
 
 void CooperativeScheduler::ReserveInitialCoreThreadsLocked(
     std::vector<SpawnTicket>* out_tickets) {
   started_ = true;
+  slow_hints_.started.store(true, std::memory_order_release);
   out_tickets->reserve(compute_cores_);
   while (live_core_threads_ < compute_cores_) {
     out_tickets->push_back(ReserveWorkerSlotLocked(
@@ -1330,13 +1499,17 @@ void CooperativeScheduler::ReserveInitialCoreThreadsLocked(
 bool CooperativeScheduler::PlanGeneralWakeOrSpawnLocked(
     bool allow_spawn, bool* notify_general,
     SpawnTicket* spawn_ticket) noexcept {
-  if (active_compute_ >= compute_cores_) {
+  // Single-snapshot read of `active_compute` ensures saturation detection and
+  // `EligibleGeneralDemandLocked(active_compute)` cannot diverge across calls.
+  const uint32_t active_compute =
+      handoff_hot_.active_compute.load(std::memory_order_seq_cst);
+  if (active_compute >= compute_cores_) {
     // All `compute_cores_` slots are busy; allow `L0_TXN_CONTROL` to spill to
     // the isolated control-reserved lane immediately.
     return true;
   }
 
-  const size_t eligible = EligibleGeneralDemandLocked();
+  const size_t eligible = EligibleGeneralDemandLocked(active_compute);
   if (eligible == 0) {
     return false;
   }
@@ -1399,6 +1572,8 @@ CooperativeScheduler::SpawnTicket CooperativeScheduler::ReserveWorkerSlotLocked(
   ticket.worker_id = next_worker_id_++;
   ticket.is_control = is_control;
   ticket.is_core = is_core;
+  ticket.handoff_slot_idx =
+      (!is_control && is_core) ? AllocateHandoffSlotLocked() : kNoHandoffSlot;
   ticket.prev_peak = peak_os_threads_;
   ticket.active = true;
 
@@ -1446,7 +1621,7 @@ bool CooperativeScheduler::FinishSpawnWorker(
     } else {
       staged.front().thread = std::thread(
           &CooperativeScheduler::GeneralWorkerLoop, this, ticket.worker_id,
-          ticket.is_core);
+          ticket.is_core, ticket.handoff_slot_idx);
     }
 
     {
@@ -1471,8 +1646,11 @@ bool CooperativeScheduler::FinishSpawnWorker(
         --control_threads_;
       } else {
         --general_threads_;
-        if (ticket.is_core && live_core_threads_ > 0u) {
-          --live_core_threads_;
+        if (ticket.is_core) {
+          if (live_core_threads_ > 0u) {
+            --live_core_threads_;
+          }
+          ReleaseHandoffSlotLocked(ticket.handoff_slot_idx);
         }
       }
       if (!ticket.is_core && elastic_spawns_ > 0) {
@@ -1513,6 +1691,7 @@ void CooperativeScheduler::ReapExitedThreads() {
       return;
     }
     exited_ids.swap(exited_worker_ids_);
+    slow_hints_.exited_workers_pending.store(0u, std::memory_order_seq_cst);
     ++pending_reaps_;
   }
 
@@ -1527,6 +1706,9 @@ void CooperativeScheduler::ReapExitedThreads() {
         if (unfound != nullptr && !unfound->empty() && !sched->stopping_) {
           sched->exited_worker_ids_.insert(sched->exited_worker_ids_.end(),
                                            unfound->begin(), unfound->end());
+          sched->slow_hints_.exited_workers_pending.store(
+              sched->exited_worker_ids_.empty() ? 0u : 1u,
+              std::memory_order_seq_cst);
         }
         assert(sched->pending_reaps_ > 0u);
         --sched->pending_reaps_;
@@ -1579,7 +1761,8 @@ void CooperativeScheduler::ReapExitedThreads() {
 // Worker Loops
 // -----------------------------------------------------------------------------
 
-void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core) {
+void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
+                                             uint32_t handoff_slot_idx) {
   ScopedWorkerTlsGuard tls_guard(this, /*is_control=*/false);
   ScopedBlockingWaitHooks hooks_guard(BlockingWaitHooks{
       &CooperativeScheduler::OnEnterBlocking,
@@ -1587,14 +1770,21 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core) {
       this,
   });
 
-  auto pred = [this]() {
+  std::unique_lock<std::mutex> lk(mu_);
+  uint32_t local_reconfig_epoch =
+      cold_config_.reconfigure_epoch.load(std::memory_order_relaxed);
+
+  auto pred = [this, &local_reconfig_epoch]() {
     if (stopping_) {
+      return true;
+    }
+    if (cold_config_.reconfigure_epoch.load(std::memory_order_relaxed) !=
+        local_reconfig_epoch) {
       return true;
     }
     return HasEligibleGeneralTaskLocked();
   };
 
-  std::unique_lock<std::mutex> lk(mu_);
   for (;;) {
     bool woke_ready = true;
     const bool stay_permanent = is_core && (live_core_threads_ <= compute_cores_);
@@ -1608,14 +1798,26 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core) {
       --sleeping_general_workers_;
     }
 
+    // Refresh `local_reconfig_epoch` immediately on wakeup without treating a
+    // `ReconfigureLimits()` notification as an idle retirement timeout; excess
+    // core workers re-evaluate `stay_permanent` on the next loop iteration.
+    const uint32_t cur_epoch =
+        cold_config_.reconfigure_epoch.load(std::memory_order_relaxed);
+    if (cur_epoch != local_reconfig_epoch) {
+      local_reconfig_epoch = cur_epoch;
+      continue;
+    }
+
     if (!woke_ready && !stopping_ &&
         (!is_core || live_core_threads_ > compute_cores_)) {
       --general_threads_;
       if (is_core) {
         --live_core_threads_;
       }
+      ReleaseHandoffSlotLocked(handoff_slot_idx);
       ++idle_retirements_;
       exited_worker_ids_.push_back(worker_id);
+      slow_hints_.exited_workers_pending.store(1u, std::memory_order_seq_cst);
       return;
     }
 
@@ -1624,6 +1826,7 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core) {
       if (is_core && live_core_threads_ > 0u) {
         --live_core_threads_;
       }
+      ReleaseHandoffSlotLocked(handoff_slot_idx);
       return;
     }
 
@@ -1633,17 +1836,16 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core) {
       continue;
     }
 
-    ++general_running_;
-    ++active_compute_;
     IncrementTierCounterLocked(tier);
     g_tls_state.current_tier = tier;
     g_tls_state.holding_token = true;
-    SyncHotCountersLocked();
+    SyncSlowPathHintsLocked();
 
     const bool wake_resume_on_l0_drain =
         (yielded_general_threads_ + yielded_control_threads_) > 0u &&
         l0_control_queue_.empty() && l0_oltp_queue_.empty() &&
-        active_compute_ < compute_cores_;
+        handoff_hot_.active_compute.load(std::memory_order_acquire) <
+            compute_cores_;
 
     lk.unlock();
 
@@ -1667,12 +1869,16 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core) {
     g_tls_state.holding_token = false;
     g_tls_state.current_tier = WorkloadTier::L0_OLTP;
 
-    assert(general_running_ > 0u);
-    assert(active_compute_ > 0u);
-    --general_running_;
-    --active_compute_;
+    const uint32_t prev_running =
+        handoff_hot_.general_running.fetch_sub(1, std::memory_order_release);
+    assert(prev_running > 0u);
+    (void)prev_running;
+    const uint32_t prev_active =
+        handoff_hot_.active_compute.fetch_sub(1, std::memory_order_seq_cst);
+    assert(prev_active > 0u);
+    (void)prev_active;
     DecrementTierCounterLocked(finish_tier);
-    SyncHotCountersLocked();
+    SyncSlowPathHintsLocked();
 
     const bool notify_resume = ShouldWakeYieldedLocked();
     const bool need_reap = !stopping_ && !exited_worker_ids_.empty();
@@ -1718,6 +1924,7 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
       --control_threads_;
       ++idle_retirements_;
       exited_worker_ids_.push_back(worker_id);
+      slow_hints_.exited_workers_pending.store(1u, std::memory_order_seq_cst);
       return;
     }
 
@@ -1736,10 +1943,10 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
     std::function<void()> task = std::move(l0_control_queue_.front());
     l0_control_queue_.pop_front();
     ++control_running_;
-    ++active_compute_;
+    handoff_hot_.active_compute.fetch_add(1, std::memory_order_acq_rel);
     g_tls_state.current_tier = WorkloadTier::L0_TXN_CONTROL;
     g_tls_state.holding_token = true;
-    SyncHotCountersLocked();
+    SyncSlowPathHintsLocked();
 
     lk.unlock();
 
@@ -1757,18 +1964,20 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
     g_tls_state.current_tier = WorkloadTier::L0_TXN_CONTROL;
 
     assert(control_running_ > 0u);
-    assert(active_compute_ > 0u);
     --control_running_;
-    --active_compute_;
+    const uint32_t prev_active =
+        handoff_hot_.active_compute.fetch_sub(1, std::memory_order_seq_cst);
+    assert(prev_active > 0u);
+    (void)prev_active;
     DecrementTierCounterLocked(finish_tier);
-    SyncHotCountersLocked();
+    SyncSlowPathHintsLocked();
 
     const bool notify_resume = ShouldWakeYieldedLocked();
     bool notify_general = false;
     SpawnTicket spawn_ticket;
 
     // Control workers only pop `l0_control_queue_` on their next loop
-    // iteration. When releasing `active_compute_` opens compute headroom for
+    // iteration. When releasing `active_compute` opens compute headroom for
     // general-lane work (and all existing general workers may be sleeping or
     // blocked inside `ScopedBlockingWait`), wake or elastically spawn a
     // general worker so queued `L0_OLTP`/`L1`/`L2` work is never stranded.
@@ -1780,7 +1989,8 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
     if (HasEligibleGeneralTaskLocked() &&
         (!control_will_self_drain ||
          (has_general_queue_work &&
-          (active_compute_ + 1u) < compute_cores_))) {
+          (handoff_hot_.active_compute.load(std::memory_order_acquire) + 1u) <
+              compute_cores_))) {
       (void)PlanGeneralWakeOrSpawnLocked(/*allow_spawn=*/!stopping_,
                                          &notify_general, &spawn_ticket);
     }

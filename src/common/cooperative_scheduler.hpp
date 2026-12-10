@@ -49,6 +49,7 @@
 //      in `Stop()`, never on `TrySubmit()` callers (e.g., Asio I/O reactor).
 // =============================================================================
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -112,6 +113,11 @@ struct CooperativeSchedulerConfig {
   // When `true`, zero OS worker threads are spawned until the first
   // `EnsureStarted()`, `TrySubmit()`, `SubmitAsync()`, or `RunParallel()` call.
   bool lazy_start = true;
+
+  // Bounded spin duration (microseconds) before a permanent core worker parks
+  // on `general_cv_`. `0` disables direct-handoff spinning completely.
+  // Clamped to `[0, 1000]` in `ResolveConfig()`.
+  uint32_t spin_before_park_us = 40;
 };
 
 // Point-in-time live telemetry snapshot exported to diagnostics and
@@ -142,6 +148,9 @@ struct CooperativeSchedulerStats {
 
   uint64_t elastic_spawns = 0;
   uint64_t idle_retirements = 0;
+
+  uint64_t direct_handoffs = 0;
+  uint64_t wakeup_suppressions = 0;
 };
 
 class CooperativeScheduler {
@@ -171,13 +180,14 @@ class CooperativeScheduler {
 
   // Lock-free check returning true once `Stop()` has commenced.
   [[nodiscard]] bool IsStopping() const noexcept {
-    return stopping_atomic_.load(std::memory_order_acquire);
+    return slow_hints_.stopping.load(std::memory_order_acquire);
   }
 
   // Live-updates concurrency limits (`compute_cores`, `max_threads`,
   // `olap_max_cores`, `interactive_max_cores`, `l0_control_reserved_threads`,
-  // `max_queued_tasks`, `idle_shrink_timeout_ms`), spawning any additional
-  // permanent core threads strictly outside `mu_` if already started.
+  // `max_queued_tasks`, `idle_shrink_timeout_ms`, `spin_before_park_us`),
+  // spawning any additional permanent core threads strictly outside `mu_` if
+  // already started.
   void ReconfigureLimits(const CooperativeSchedulerConfig& cfg);
 
   // Enqueues `task` onto the requested MLFQ tier without ever constructing or
@@ -220,9 +230,9 @@ class CooperativeScheduler {
   [[nodiscard]] uint32_t RecommendedParallelWorkers(
       WorkloadTier tier, uint32_t requested_max) const noexcept;
 
-  // Lock-free hot-path yield probe paying only relaxed atomic loads on a single
-  // cache line. Returns `false` for `L0_TXN_CONTROL` / `L0_OLTP`, and returns
-  // `true` for `L1_INTERACTIVE` / `L2_OLAP` whenever `L0` work is waiting or
+  // Lock-free hot-path yield probe paying only relaxed atomic loads.
+  // Returns `false` for `L0_TXN_CONTROL` / `L0_OLTP`, and returns `true` for
+  // `L1_INTERACTIVE` / `L2_OLAP` whenever `L0` work is waiting or
   // `compute_cores` / `interactive_max_cores` / `olap_max_cores` is exceeded.
   [[nodiscard]] bool ShouldYieldFast(WorkloadTier current_tier) const noexcept;
 
@@ -257,6 +267,11 @@ class CooperativeScheduler {
   [[nodiscard]] CooperativeSchedulerStats GetStats() const noexcept;
 
  private:
+  static constexpr uint32_t kMaxHandoffSlots = 64;
+  static constexpr uint32_t kNoHandoffSlot = UINT32_MAX;
+  static constexpr size_t kSlotAlignment = 128;  // Isolates both 64B L1 and 128B Apple Silicon L2 lines
+  static constexpr uint32_t kMaxSpinBeforeParkUs = 1000;
+
   struct FairSlot {
     uint64_t fair_key = 0;
     std::deque<std::function<void()>> tasks;
@@ -281,21 +296,61 @@ class CooperativeScheduler {
     uint64_t worker_id = 0;
     bool is_control = false;
     bool is_core = false;
+    uint32_t handoff_slot_idx = kNoHandoffSlot;
     uint32_t prev_peak = 0;
     uint32_t reserved_peak = 0;
     bool active = false;
   };
 
-  // Single 64-byte cache line holding relaxed mirrors read by `ShouldYieldFast`
-  // and `RecommendedParallelWorkers` with zero mutex contention.
-  struct alignas(64) HotAtomicState {
-    std::atomic<uint32_t> l0_waiting_count{0};
-    std::atomic<uint32_t> active_compute{0};
-    std::atomic<uint32_t> active_l1{0};
-    std::atomic<uint32_t> active_l2{0};
-    std::atomic<uint32_t> compute_cores{0};
-    std::atomic<uint32_t> interactive_max_cores{0};
-    std::atomic<uint32_t> olap_max_cores{0};
+  // 1. Read-mostly config limits: written ONLY in ctor and `ReconfigureLimits()`.
+  //    Stays in Shared (S) MESI state on every core during steady-state OLTP.
+  struct alignas(64) ColdConfigAtomics {
+    std::atomic<uint32_t> compute_cores{4};
+    std::atomic<uint32_t> interactive_max_cores{3};
+    std::atomic<uint32_t> olap_max_cores{2};
+    std::atomic<uint32_t> max_queued_tasks{4096};
+    std::atomic<uint32_t> spin_before_park_us{40};
+    std::atomic<uint32_t> reconfigure_epoch{0};
+  };
+
+  // 2. Slow-path & MLFQ coordination hints: written ONLY under `mu_` (or `Stop()`).
+  //    Stays 100% Read-Only (Shared MESI state) during steady-state `L0_OLTP`.
+  //    `SyncSlowPathHintsLocked()` publishes coordination counters with
+  //    `seq_cst` so slow-path <-> lock-free fast-path Dekker handshakes are
+  //    total-order.
+  struct alignas(64) SlowPathHintAtomics {
+    std::atomic<uint32_t> l0_waiting_count{0};          // l0_control + l0_oltp queued (seq_cst)
+    std::atomic<uint32_t> total_queued{0};              // all 4 queues (seq_cst)
+    std::atomic<uint32_t> slow_tier_runnable_count{0};  // L0 + cap-eligible L1/L2 ignoring compute_cores (seq_cst)
+    std::atomic<uint32_t> slow_eligible_count{0};       // EligibleGeneralDemandLocked() (seq_cst)
+    std::atomic<uint32_t> active_l1{0};                 // relaxed mirror for ShouldYieldFast
+    std::atomic<uint32_t> active_l2{0};                 // relaxed mirror for ShouldYieldFast
+    std::atomic<uint32_t> yielded_total{0};             // yielded_general + yielded_control (seq_cst)
+    std::atomic<uint32_t> exited_workers_pending{0};    // 1 iff !exited_worker_ids_.empty() (seq_cst)
+    std::atomic<bool> started{false};
+    std::atomic<bool> stopping{false};                  // seq_cst on Stop()
+  };
+
+  // 3. Hot `L0_OLTP` handoff coordination line: the ONLY shared modified
+  //    cache line on the lock-free `L0_OLTP` fast path.
+  struct alignas(64) HandoffHotAtomics {
+    std::atomic<uint64_t> spinning_mask{0};   // bit i == 1 iff core slot i is spinning
+    std::atomic<uint32_t> active_compute{0};  // authoritative compute-token count
+    std::atomic<uint32_t> general_running{0}; // authoritative running general workers
+  };
+
+  enum class HandoffSlotState : uint8_t {
+    IDLE = 0,       // Not spinning / executing task (bit in spinning_mask == 0)
+    SPINNING = 1,   // Waiting for handoff (bit == 1, or producer just claimed bit)
+    READY = 2,      // Producer wrote `task` & published with release
+    CANCELLED = 3,  // Producer claimed bit but aborted (token full / stopping)
+  };
+
+  // 4. Per-core-worker isolated direct handoff slot (64 * 128B = 8 KiB).
+  struct alignas(kSlotAlignment) CoreWorkerSlot {
+    std::atomic<uint8_t> state{static_cast<uint8_t>(HandoffSlotState::IDLE)};
+    std::function<void()> task;
+    std::atomic<uint64_t> direct_handoffs{0};  // Per-slot counter, summed in GetStats()
   };
 
   struct ResolvedLimits {
@@ -306,6 +361,7 @@ class CooperativeScheduler {
     uint32_t l0_control_reserved_threads = 2;
     uint32_t control_max_threads = 8;
     uint32_t max_queued_tasks = 4096;
+    uint32_t spin_before_park_us = 40;
     std::chrono::milliseconds idle_shrink_timeout{30'000};
   };
 
@@ -318,18 +374,29 @@ class CooperativeScheduler {
   void HandleEnterBlocking() noexcept;
   void HandleExitBlocking() noexcept;
 
-  void SyncHotCountersLocked() noexcept;
+  [[nodiscard]] bool TryAcquireComputeToken(uint32_t limit) noexcept;
+  void SyncColdConfigLocked() noexcept;
+  void SyncSlowPathHintsLocked() noexcept;
   void IncrementTierCounterLocked(WorkloadTier tier) noexcept;
   void DecrementTierCounterLocked(WorkloadTier tier) noexcept;
   void SyncThreadTierLocked(WorkloadTier target_tier) noexcept;
+  [[nodiscard]] uint32_t AllocateHandoffSlotLocked() noexcept;
+  void ReleaseHandoffSlotLocked(uint32_t slot_idx) noexcept;
 
   [[nodiscard]] size_t TotalQueuedLocked() const noexcept;
+  [[nodiscard]] size_t TierRunnableDemandLocked() const noexcept;
+  [[nodiscard]] uint32_t AvailableGeneralWithRunningLocked(
+      uint32_t running) const noexcept;
   [[nodiscard]] uint32_t AvailableGeneralLocked() const noexcept;
   [[nodiscard]] uint32_t AvailableControlLocked() const noexcept;
+  [[nodiscard]] size_t EligibleGeneralDemandLocked(
+      uint32_t active_compute) const noexcept;
   [[nodiscard]] size_t EligibleGeneralDemandLocked() const noexcept;
   [[nodiscard]] bool HasEligibleGeneralTaskLocked() const noexcept;
   [[nodiscard]] bool ShouldYieldLocked(WorkloadTier tier) const noexcept;
   [[nodiscard]] bool CanResumeLocked(WorkloadTier tier) const noexcept;
+  [[nodiscard]] bool IsStrandingPreventionTriggeredLocked(
+      bool is_control, uint32_t general_running) const noexcept;
   [[nodiscard]] bool ShouldWakeYieldedLocked() const noexcept;
   [[nodiscard]] bool TryPopGeneralTaskLocked(std::function<void()>* out_task,
                                              WorkloadTier* out_tier);
@@ -346,14 +413,19 @@ class CooperativeScheduler {
   bool FinishSpawnWorker(const SpawnTicket& ticket) noexcept;
   void ReapExitedThreads();
 
-  void GeneralWorkerLoop(uint64_t worker_id, bool is_core);
+  void GeneralWorkerLoop(uint64_t worker_id, bool is_core,
+                         uint32_t handoff_slot_idx);
   void ControlWorkerLoop(uint64_t worker_id);
 
-  // Cache-line-aligned lock-free hot-path mirror.
-  HotAtomicState hot_state_;
+  // Cache-line-isolated state groups (`cold_config_` and `slow_hints_` stay
+  // read-only in Shared MESI state during steady-state `L0_OLTP`;
+  // `handoff_hot_` sits at a dedicated 128B boundary before `handoff_slots_`).
+  ColdConfigAtomics cold_config_;
+  SlowPathHintAtomics slow_hints_;
+  HandoffHotAtomics handoff_hot_;
+  std::array<CoreWorkerSlot, kMaxHandoffSlots> handoff_slots_{};
 
   std::atomic<uint64_t> next_fair_key_{1};
-  std::atomic<bool> stopping_atomic_{false};
 
   // Serializes `Stop()` calls so concurrent/repeated callers wait until every
   // worker thread has joined.
@@ -376,6 +448,7 @@ class CooperativeScheduler {
   uint32_t l0_control_reserved_threads_ = 2;
   uint32_t control_max_threads_ = 8;
   uint32_t max_queued_tasks_ = 4096;
+  uint32_t spin_before_park_us_ = 40;
   std::chrono::milliseconds idle_shrink_timeout_{30'000};
 
   std::deque<std::function<void()>> l0_control_queue_;
@@ -387,12 +460,11 @@ class CooperativeScheduler {
   bool stopping_ = false;
   uint64_t next_worker_id_ = 1;
   uint32_t live_core_threads_ = 0;
+  uint64_t allocated_handoff_slots_mask_ = 0;
 
   uint32_t general_threads_ = 0;
   uint32_t control_threads_ = 0;
-  uint32_t general_running_ = 0;
   uint32_t control_running_ = 0;
-  uint32_t active_compute_ = 0;
   uint32_t active_l1_ = 0;
   uint32_t active_l2_ = 0;
   uint32_t blocked_general_threads_ = 0;
@@ -413,6 +485,7 @@ class CooperativeScheduler {
   uint64_t rejected_submissions_ = 0;
   uint64_t elastic_spawns_ = 0;
   uint64_t idle_retirements_ = 0;
+  uint64_t wakeup_suppressions_ = 0;
   std::vector<uint64_t> exited_worker_ids_;
 
   // Separate leaf mutex strictly for registering/extracting `std::thread`
