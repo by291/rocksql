@@ -27,11 +27,18 @@
 #include <vector>
 
 #include "planner/physical_expr.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/text_utils.hpp"
 #include "common/type.hpp"
+#include "execution/functions/builtin_kernels.hpp"
+#include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
+#include "execution/operators/stream_agg_distinct_operators.hpp"
+#include "function/aggregate_function.hpp"
+#include "function/function_registry.hpp"
+#include "function/scalar_function.hpp"
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
@@ -819,6 +826,808 @@ TEST(ExprStateEngineTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) 
     ASSERT_TRUE(topn_sink.Consume(src).ok());
     EXPECT_FALSE(src.data(0).HasSharedBuffer());
     EXPECT_FALSE(src.data(1).HasSharedBuffer());
+  }
+}
+
+// =============================================================================
+// Task 3 (E3): ExpressionExecutor Multi-Output DAG CSE & Operator Wiring
+// =============================================================================
+
+// Instrumented pure (`IMMUTABLE`) and `VOLATILE` scalar functions used to count
+// exact per-chunk kernel invocations across DAG CSE tests.
+std::atomic<uint64_t> g_pure_f_calls{0};
+std::atomic<uint64_t> g_pure_g_calls{0};
+std::atomic<uint64_t> g_volatile_calls{0};
+
+Status EvalPureF(LogicalType /*return_type*/,
+                 const std::vector<Vector>& arg_vecs, bool all_const,
+                 size_t count, Vector* out, const ExecContext* /*ctx*/) {
+  g_pure_f_calls.fetch_add(1, std::memory_order_relaxed);
+  if (all_const) {
+    if (arg_vecs[0].IsNull(0)) {
+      out->SetConstant(Value::Null(TypeId::INT8));
+    } else {
+      out->SetConstant(Value::MakeInt8(arg_vecs[0].GetInt8(0) * 3 + 7));
+    }
+    return Status::Ok();
+  }
+  out->Reset(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (arg_vecs[0].IsNull(i)) {
+      out->SetNull(i);
+    } else {
+      out->SetInt8(i, arg_vecs[0].GetInt8(i) * 3 + 7);
+    }
+  }
+  return Status::Ok();
+}
+
+Status EvalPureG(LogicalType /*return_type*/,
+                 const std::vector<Vector>& arg_vecs, bool all_const,
+                 size_t count, Vector* out, const ExecContext* /*ctx*/) {
+  g_pure_g_calls.fetch_add(1, std::memory_order_relaxed);
+  if (all_const) {
+    if (arg_vecs[0].IsNull(0)) {
+      out->SetConstant(Value::Null(TypeId::INT8));
+    } else {
+      out->SetConstant(Value::MakeInt8(arg_vecs[0].GetInt8(0) * 5 - 1));
+    }
+    return Status::Ok();
+  }
+  out->Reset(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (arg_vecs[0].IsNull(i)) {
+      out->SetNull(i);
+    } else {
+      out->SetInt8(i, arg_vecs[0].GetInt8(i) * 5 - 1);
+    }
+  }
+  return Status::Ok();
+}
+
+Status EvalVolatileV(LogicalType /*return_type*/,
+                     const std::vector<Vector>& arg_vecs, bool /*all_const*/,
+                     size_t count, Vector* out, const ExecContext* /*ctx*/) {
+  const uint64_t call_id =
+      g_volatile_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  out->Reset(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (arg_vecs[0].IsNull(i)) {
+      out->SetNull(i);
+    } else {
+      out->SetInt8(i, arg_vecs[0].GetInt8(i) +
+                          static_cast<int64_t>(call_id * 100));
+    }
+  }
+  return Status::Ok();
+}
+
+const ScalarFunction kTestPureF{
+    "test_pure_f", "TEST_PURE_F", {}, 1, 1, FunctionVolatility::IMMUTABLE,
+    nullptr,       &EvalPureF,    false, true};
+
+const ScalarFunction kTestPureG{
+    "test_pure_g", "TEST_PURE_G", {}, 1, 1, FunctionVolatility::IMMUTABLE,
+    nullptr,       &EvalPureG,    false, true};
+
+const ScalarFunction kTestVolatileV{
+    "test_volatile_v", "TEST_VOLATILE_V", {}, 1, 1, FunctionVolatility::VOLATILE,
+    nullptr,           &EvalVolatileV,    false, false};
+
+std::unique_ptr<PhysicalExpr> MakeColI8(size_t idx) {
+  return std::make_unique<PhysicalColumnRefExpr>(idx, LogicalType{TypeId::INT8});
+}
+
+std::unique_ptr<PhysicalExpr> MakeConstI8(int64_t v) {
+  return std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(v));
+}
+
+std::unique_ptr<PhysicalExpr> MakeBinI8(BinaryOp op,
+                                        std::unique_ptr<PhysicalExpr> l,
+                                        std::unique_ptr<PhysicalExpr> r) {
+  return std::make_unique<PhysicalBinaryExpr>(op, LogicalType{TypeId::INT8},
+                                              std::move(l), std::move(r));
+}
+
+std::unique_ptr<PhysicalExpr> MakeUnaryFunc(const ScalarFunction* fn,
+                                            std::unique_ptr<PhysicalExpr> arg) {
+  std::vector<std::unique_ptr<PhysicalExpr>> args;
+  args.push_back(std::move(arg));
+  return std::make_unique<PhysicalScalarFuncExpr>(fn, LogicalType{TypeId::INT8},
+                                                  std::move(args));
+}
+
+TEST(ExpressionExecutorTest, MultiOutputCseQ01NumericAndInstrumentedCallCount) {
+  // 1. Q01-style multi-output NUMERIC expressions sharing `a * (1 - b)`:
+  //    Expr0 = a * (1 - CAST(b AS NUMERIC(12, 2)))
+  //    Expr1 = a * (1 - CAST(b AS NUMERIC(12, 2))) * (1 + CAST(c AS NUMERIC(12, 2)))
+  const LogicalType num12_2 = LogicalType::Numeric(12, 2);
+  const LogicalType num4_2 = LogicalType::Numeric(4, 2);
+  const LogicalType num24_4 = LogicalType::Numeric(24, 4);
+  const LogicalType num36_6 = LogicalType::Numeric(36, 6);
+
+  auto make_disc_price = [&]() -> std::unique_ptr<PhysicalExpr> {
+    auto cast_b = std::make_unique<PhysicalCastExpr>(
+        std::make_unique<PhysicalColumnRefExpr>(1, num4_2), num12_2);
+    auto one_minus_b = std::make_unique<PhysicalBinaryExpr>(
+        BinaryOp::SUB, num12_2,
+        std::make_unique<PhysicalConstantExpr>(
+            Value::MakeNumeric(Int128{100}, 12, 2)),
+        std::move(cast_b));
+    return std::make_unique<PhysicalBinaryExpr>(
+        BinaryOp::MUL, num24_4,
+        std::make_unique<PhysicalColumnRefExpr>(0, num12_2),
+        std::move(one_minus_b));
+  };
+
+  auto expr0 = make_disc_price();
+  auto cast_c = std::make_unique<PhysicalCastExpr>(
+      std::make_unique<PhysicalColumnRefExpr>(2, num4_2), num12_2);
+  auto one_plus_c = std::make_unique<PhysicalBinaryExpr>(
+      BinaryOp::ADD, num12_2,
+      std::make_unique<PhysicalConstantExpr>(
+          Value::MakeNumeric(Int128{100}, 12, 2)),
+      std::move(cast_c));
+  auto expr1 = std::make_unique<PhysicalBinaryExpr>(
+      BinaryOp::MUL, num36_6, make_disc_price(), std::move(one_plus_c));
+
+  ExpressionExecutor exec;
+  exec.AddExpression(*expr0);
+  exec.AddExpression(*expr1);
+
+  DataChunk input;
+  input.Initialize(std::vector<LogicalType>{num12_2, num4_2, num4_2}, 4);
+  // Row 0: 100.00, 0.05, 0.08 -> disc = 95.0000, charge = 102.600000
+  // Row 1: 250.50, 0.10, 0.04 -> disc = 225.4500, charge = 234.468000
+  // Row 2: NULL,   0.05, 0.02 -> NULL, NULL
+  input.data(0).SetNumeric(0, Int128{10000});
+  input.data(1).SetNumeric(0, Int128{5});
+  input.data(2).SetNumeric(0, Int128{8});
+  input.data(0).SetNumeric(1, Int128{25050});
+  input.data(1).SetNumeric(1, Int128{10});
+  input.data(2).SetNumeric(1, Int128{4});
+  input.data(0).SetNull(2);
+  input.data(1).SetNumeric(2, Int128{5});
+  input.data(2).SetNumeric(2, Int128{2});
+  input.SetCardinality(3);
+
+  DataChunk result;
+  result.Initialize(std::vector<LogicalType>{num24_4, num36_6}, 4);
+  ASSERT_TRUE(exec.Evaluate(input, &result).ok());
+  EXPECT_EQ(exec.cse_slot_count(), 1u);
+  ASSERT_EQ(result.size(), 3u);
+  EXPECT_EQ(result.data(0).GetNumeric(0), Int128{950000});
+  EXPECT_EQ(result.data(1).GetNumeric(0), Int128{102600000});
+  EXPECT_EQ(result.data(0).GetNumeric(1), Int128{2254500});
+  EXPECT_EQ(result.data(1).GetNumeric(1), Int128{234468000});
+  EXPECT_TRUE(result.data(0).IsNull(2));
+  EXPECT_TRUE(result.data(1).IsNull(2));
+
+  // Second chunk with different values verifies epoch advances cleanly.
+  input.data(0).SetNumeric(0, Int128{20000});
+  input.data(1).SetNumeric(0, Int128{25});
+  input.data(2).SetNumeric(0, Int128{10});
+  input.SetCardinality(1);
+  ASSERT_TRUE(exec.Evaluate(input, &result).ok());
+  ASSERT_EQ(result.size(), 1u);
+  EXPECT_EQ(result.data(0).GetNumeric(0), Int128{1500000});
+  EXPECT_EQ(result.data(1).GetNumeric(0), Int128{165000000});
+
+  // 2. Instrumented pure `ScalarFunction` shared across two outputs:
+  //    `f(x) + 1` and `f(x) * 2` must invoke `f` ONCE per chunk, not twice!
+  g_pure_f_calls.store(0, std::memory_order_relaxed);
+  auto f_plus_1 =
+      MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                MakeConstI8(1));
+  auto f_times_2 =
+      MakeBinI8(BinaryOp::MUL, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                MakeConstI8(2));
+
+  ExpressionExecutor f_exec;
+  f_exec.AddExpression(*f_plus_1);
+  f_exec.AddExpression(*f_times_2);
+
+  DataChunk i_chunk;
+  i_chunk.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8}}, 4);
+  i_chunk.data(0).SetInt8(0, 10);
+  i_chunk.data(0).SetInt8(1, -4);
+  i_chunk.data(0).SetNull(2);
+  i_chunk.SetCardinality(3);
+
+  DataChunk f_res;
+  f_res.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                            LogicalType{TypeId::INT8}},
+                   4);
+  ASSERT_TRUE(f_exec.Evaluate(i_chunk, &f_res).ok());
+  EXPECT_EQ(f_exec.cse_slot_count(), 1u);
+  EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+  // f(10) = 37 -> (38, 74); f(-4) = -5 -> (-4, -10)
+  EXPECT_EQ(f_res.data(0).GetInt8(0), 38);
+  EXPECT_EQ(f_res.data(1).GetInt8(0), 74);
+  EXPECT_EQ(f_res.data(0).GetInt8(1), -4);
+  EXPECT_EQ(f_res.data(1).GetInt8(1), -10);
+  EXPECT_TRUE(f_res.data(0).IsNull(2));
+  EXPECT_TRUE(f_res.data(1).IsNull(2));
+}
+
+TEST(ExpressionExecutorTest, NestedCseAndIntraExpressionCse) {
+  // 1. Nested CSE ladder:
+  //    Expr0 = f(x)
+  //    Expr1 = f(x) + 1
+  //    Expr2 = g(f(x) + 1)
+  //    Expr3 = g(f(x) + 1) + 3
+  //    BOTH `f(x)` AND `g(f(x) + 1)` (plus `f(x) + 1`) must evaluate ONCE!
+  g_pure_f_calls.store(0, std::memory_order_relaxed);
+  g_pure_g_calls.store(0, std::memory_order_relaxed);
+
+  auto e0 = MakeUnaryFunc(&kTestPureF, MakeColI8(0));
+  auto e1 = MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                      MakeConstI8(1));
+  auto e2 = MakeUnaryFunc(
+      &kTestPureG,
+      MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                MakeConstI8(1)));
+  auto e3 = MakeBinI8(
+      BinaryOp::ADD,
+      MakeUnaryFunc(
+          &kTestPureG,
+          MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                    MakeConstI8(1))),
+      MakeConstI8(3));
+
+  ExpressionExecutor exec;
+  exec.AddExpression(*e0);
+  exec.AddExpression(*e1);
+  exec.AddExpression(*e2);
+  exec.AddExpression(*e3);
+
+  DataChunk chunk;
+  chunk.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8}}, 4);
+  chunk.data(0).SetInt8(0, 2);
+  chunk.data(0).SetInt8(1, 5);
+  chunk.SetCardinality(2);
+
+  DataChunk out;
+  out.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                          LogicalType{TypeId::INT8},
+                                          LogicalType{TypeId::INT8},
+                                          LogicalType{TypeId::INT8}},
+                 4);
+  ASSERT_TRUE(exec.Evaluate(chunk, &out).ok());
+  EXPECT_EQ(exec.cse_slot_count(), 3u);
+  EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+  EXPECT_EQ(g_pure_g_calls.load(std::memory_order_relaxed), 1u);
+  // x = 2: f = 13, f+1 = 14, g(14) = 69, g(14)+3 = 72
+  EXPECT_EQ(out.data(0).GetInt8(0), 13);
+  EXPECT_EQ(out.data(1).GetInt8(0), 14);
+  EXPECT_EQ(out.data(2).GetInt8(0), 69);
+  EXPECT_EQ(out.data(3).GetInt8(0), 72);
+  // x = 5: f = 22, f+1 = 23, g(23) = 114, g(23)+3 = 117
+  EXPECT_EQ(out.data(0).GetInt8(1), 22);
+  EXPECT_EQ(out.data(1).GetInt8(1), 23);
+  EXPECT_EQ(out.data(2).GetInt8(1), 114);
+  EXPECT_EQ(out.data(3).GetInt8(1), 117);
+
+  // 2. Intra-expression nested CSE: `(f(x) + f(x)) * (f(x) + f(x))` ->
+  //    `f(x)` evaluated ONCE and `f(x) + f(x)` evaluated ONCE (2 CSE slots).
+  g_pure_f_calls.store(0, std::memory_order_relaxed);
+  auto make_f_plus_f = [&]() {
+    return MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                     MakeUnaryFunc(&kTestPureF, MakeColI8(0)));
+  };
+  auto intra =
+      MakeBinI8(BinaryOp::MUL, make_f_plus_f(), make_f_plus_f());
+  ExpressionExecutor intra_exec(*intra);
+  Vector intra_out(LogicalType{TypeId::INT8}, 4);
+  ASSERT_TRUE(intra_exec.EvaluateExpression(chunk, &intra_out).ok());
+  EXPECT_EQ(intra_exec.cse_slot_count(), 2u);
+  EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+  // x = 2: f = 13 -> (26 * 26) = 676; x = 5: f = 22 -> (44 * 44) = 1936
+  EXPECT_EQ(intra_out.GetInt8(0), 676);
+  EXPECT_EQ(intra_out.GetInt8(1), 1936);
+
+  // 3. `Select()` with intra-expression CSE: `f(x) + 1 > f(x)`.
+  g_pure_f_calls.store(0, std::memory_order_relaxed);
+  auto sel_pred = std::make_unique<PhysicalBinaryExpr>(
+      BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+      MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                MakeConstI8(1)),
+      MakeUnaryFunc(&kTestPureF, MakeColI8(0)));
+  ExpressionExecutor sel_exec(*sel_pred);
+  SelectionVector sel;
+  auto sel_res = sel_exec.Select(chunk, &sel);
+  ASSERT_TRUE(sel_res.ok());
+  EXPECT_EQ(sel_res.value(), 2u);
+  EXPECT_EQ(sel_exec.cse_slot_count(), 1u);
+  EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+}
+
+TEST(ExpressionExecutorTest,
+     IncrementalAddExpressionOutOfOrderEvalAndBatchScope) {
+  g_pure_f_calls.store(0, std::memory_order_relaxed);
+
+  auto e0 = MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                      MakeConstI8(1));
+  auto e1 = MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                      MakeConstI8(2));
+  auto e2 = MakeBinI8(
+      BinaryOp::ADD,
+      MakeBinI8(BinaryOp::ADD, MakeUnaryFunc(&kTestPureF, MakeColI8(0)),
+                MakeConstI8(1)),
+      MakeConstI8(10));
+
+  ExpressionExecutor exec;
+  exec.AddExpression(*e0);
+  exec.AddExpression(*e1);
+
+  DataChunk chunk;
+  chunk.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8}}, 4);
+  chunk.data(0).SetInt8(0, 4);  // f(4) = 19
+  chunk.SetCardinality(1);
+
+  // Out-of-order single evaluation of index 1 lazily populates the CSE slot.
+  Vector out1(LogicalType{TypeId::INT8}, 4);
+  ASSERT_TRUE(exec.EvaluateExpression(1, chunk, &out1).ok());
+  EXPECT_EQ(exec.cse_slot_count(), 1u);
+  EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+  EXPECT_EQ(out1.GetInt8(0), 21);
+
+  // Explicit `BeginBatch()` with move-construct / move-assign sharing epoch
+  // across reverse-order `EvaluateExpression(1)` then `EvaluateExpression(0)`.
+  g_pure_f_calls.store(0, std::memory_order_relaxed);
+  {
+    auto scope1 = exec.BeginBatch();
+    ExpressionExecutor::BatchScope scope2 = std::move(scope1);
+    ExpressionExecutor::BatchScope scope3;
+    scope3 = std::move(scope2);
+
+    Vector out_b(LogicalType{TypeId::INT8}, 4);
+    Vector out_a(LogicalType{TypeId::INT8}, 4);
+    ASSERT_TRUE(exec.EvaluateExpression(1, chunk, &out_b).ok());
+    ASSERT_TRUE(exec.EvaluateExpression(0, chunk, &out_a).ok());
+    EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+    EXPECT_EQ(out_b.GetInt8(0), 21);
+    EXPECT_EQ(out_a.GetInt8(0), 20);
+
+    // Passing a different `DataChunk` inside the same `BatchScope` returns
+    // `INTERNAL_ERROR`.
+    DataChunk other_chunk;
+    other_chunk.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8}},
+                           4);
+    other_chunk.data(0).SetInt8(0, 9);
+    other_chunk.SetCardinality(1);
+    Status mismatch = exec.EvaluateExpression(0, other_chunk, &out_a);
+    EXPECT_FALSE(mismatch.ok());
+    EXPECT_EQ(mismatch.sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // Incremental `AddExpression()` after an earlier CSE build pruned duplicate
+  // subtrees must cleanly reset and rebuild all CSEs (`f(x)` + `f(x)+1`).
+  g_pure_f_calls.store(0, std::memory_order_relaxed);
+  exec.AddExpression(*e2);
+
+  DataChunk out_all;
+  out_all.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                              LogicalType{TypeId::INT8},
+                                              LogicalType{TypeId::INT8}},
+                     4);
+  ASSERT_TRUE(exec.Evaluate(chunk, &out_all).ok());
+  EXPECT_EQ(exec.cse_slot_count(), 2u);
+  EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+  EXPECT_EQ(out_all.data(0).GetInt8(0), 20);
+  EXPECT_EQ(out_all.data(1).GetInt8(0), 21);
+  EXPECT_EQ(out_all.data(2).GetInt8(0), 30);
+
+  exec.ClearExpressions();
+  EXPECT_EQ(exec.cse_slot_count(), 0u);
+  EXPECT_EQ(exec.expression_count(), 0u);
+}
+
+TEST(ExpressionExecutorTest, VolatileNeverDeduplicatedAndHardBarriersSafe) {
+  DataChunk chunk;
+  chunk.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                            LogicalType{TypeId::INT8}},
+                   4);
+  // Row 0: x = 0, a = 42  (1 / x would fault if hoisted!)
+  // Row 1: x = 2, a = NULL
+  chunk.data(0).SetInt8(0, 0);
+  chunk.data(1).SetInt8(0, 42);
+  chunk.data(0).SetInt8(1, 2);
+  chunk.data(1).SetNull(1);
+  chunk.SetCardinality(2);
+
+  // 1. `VOLATILE` scalar function is NEVER deduplicated across outputs or
+  //    within a single expression.
+  {
+    g_volatile_calls.store(0, std::memory_order_relaxed);
+    auto v0 = MakeBinI8(BinaryOp::ADD,
+                        MakeUnaryFunc(&kTestVolatileV, MakeColI8(0)),
+                        MakeConstI8(1));
+    auto v1 = MakeBinI8(BinaryOp::ADD,
+                        MakeUnaryFunc(&kTestVolatileV, MakeColI8(0)),
+                        MakeConstI8(2));
+    ExpressionExecutor exec;
+    exec.AddExpression(*v0);
+    exec.AddExpression(*v1);
+
+    DataChunk out;
+    out.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                            LogicalType{TypeId::INT8}},
+                   4);
+    ASSERT_TRUE(exec.Evaluate(chunk, &out).ok());
+    EXPECT_EQ(exec.cse_slot_count(), 0u);
+    EXPECT_EQ(g_volatile_calls.load(std::memory_order_relaxed), 2u);
+    // Call 1 adds 100 (+1 = 101); Call 2 adds 200 (+2 = 202) -> distinct!
+    EXPECT_EQ(out.data(0).GetInt8(0), 101);
+    EXPECT_EQ(out.data(1).GetInt8(0), 202);
+  }
+
+  // 2. Hard barrier `CASE WHEN x <> 0 THEN 10 / x ELSE 0 END` repeated twice
+  //    must NEVER hoist or fault on `x = 0`.
+  {
+    auto make_safe_case = [&]() -> std::unique_ptr<PhysicalExpr> {
+      std::vector<PhysicalCaseWhen> whens;
+      whens.push_back(PhysicalCaseWhen{
+          std::make_unique<PhysicalBinaryExpr>(
+              BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN}, MakeColI8(0),
+              MakeConstI8(0)),
+          MakeBinI8(BinaryOp::DIV, MakeConstI8(10), MakeColI8(0))});
+      return std::make_unique<PhysicalCaseExpr>(LogicalType{TypeId::INT8},
+                                                std::move(whens),
+                                                MakeConstI8(0));
+    };
+    auto c0 = make_safe_case();
+    auto c1 = make_safe_case();
+    ExpressionExecutor exec;
+    exec.AddExpression(*c0);
+    exec.AddExpression(*c1);
+
+    DataChunk out;
+    out.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                            LogicalType{TypeId::INT8}},
+                   4);
+    ASSERT_TRUE(exec.Evaluate(chunk, &out).ok());
+    EXPECT_EQ(exec.cse_slot_count(), 0u);
+    EXPECT_EQ(out.data(0).GetInt8(0), 0);
+    EXPECT_EQ(out.data(0).GetInt8(1), 5);
+    EXPECT_EQ(out.data(1).GetInt8(0), 0);
+    EXPECT_EQ(out.data(1).GetInt8(1), 5);
+  }
+
+  // 3. Hard barrier `COALESCE(a, 10 / x)` repeated twice must NEVER hoist or
+  //    fault on row 0 where `a = 42` and `x = 0`.
+  {
+    auto make_safe_coalesce = [&]() -> std::unique_ptr<PhysicalExpr> {
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
+      args.push_back(MakeColI8(1));
+      args.push_back(MakeBinI8(BinaryOp::DIV, MakeConstI8(10), MakeColI8(0)));
+      return std::make_unique<PhysicalCoalesceExpr>(LogicalType{TypeId::INT8},
+                                                    std::move(args));
+    };
+    auto co0 = make_safe_coalesce();
+    auto co1 = make_safe_coalesce();
+    ExpressionExecutor exec;
+    exec.AddExpression(*co0);
+    exec.AddExpression(*co1);
+
+    DataChunk out;
+    out.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                            LogicalType{TypeId::INT8}},
+                   4);
+    ASSERT_TRUE(exec.Evaluate(chunk, &out).ok());
+    EXPECT_EQ(exec.cse_slot_count(), 0u);
+    EXPECT_EQ(out.data(0).GetInt8(0), 42);
+    EXPECT_EQ(out.data(0).GetInt8(1), 5);
+    EXPECT_EQ(out.data(1).GetInt8(0), 42);
+    EXPECT_EQ(out.data(1).GetInt8(1), 5);
+  }
+
+  // 4. Hard barrier `BOOL` (`x <> 0 AND (10 / x) > 0` and
+  //    `x = 0 OR (10 / x) > 0`) must NEVER hoist or fault in `Evaluate()` or
+  //    `Select()`.
+  {
+    auto make_safe_and = [&]() -> std::unique_ptr<PhysicalExpr> {
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
+      args.push_back(std::make_unique<PhysicalBinaryExpr>(
+          BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN}, MakeColI8(0),
+          MakeConstI8(0)));
+      args.push_back(std::make_unique<PhysicalBinaryExpr>(
+          BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+          MakeBinI8(BinaryOp::DIV, MakeConstI8(10), MakeColI8(0)),
+          MakeConstI8(0)));
+      return std::make_unique<PhysicalBoolExpr>(BoolOp::AND, std::move(args));
+    };
+    auto make_safe_or = [&]() -> std::unique_ptr<PhysicalExpr> {
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
+      args.push_back(std::make_unique<PhysicalBinaryExpr>(
+          BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, MakeColI8(0),
+          MakeConstI8(0)));
+      args.push_back(std::make_unique<PhysicalBinaryExpr>(
+          BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+          MakeBinI8(BinaryOp::DIV, MakeConstI8(10), MakeColI8(0)),
+          MakeConstI8(0)));
+      return std::make_unique<PhysicalBoolExpr>(BoolOp::OR, std::move(args));
+    };
+
+    auto b_and = make_safe_and();
+    auto b_or = make_safe_or();
+    ExpressionExecutor eval_exec;
+    eval_exec.AddExpression(*b_and);
+    eval_exec.AddExpression(*b_or);
+
+    DataChunk out;
+    out.Initialize(std::vector<LogicalType>{LogicalType{TypeId::BOOLEAN},
+                                            LogicalType{TypeId::BOOLEAN}},
+                   4);
+    ASSERT_TRUE(eval_exec.Evaluate(chunk, &out).ok());
+    EXPECT_EQ(eval_exec.cse_slot_count(), 0u);
+    EXPECT_FALSE(out.data(0).GetBool(0));
+    EXPECT_TRUE(out.data(0).GetBool(1));
+    EXPECT_TRUE(out.data(1).GetBool(0));
+    EXPECT_TRUE(out.data(1).GetBool(1));
+
+    ExpressionExecutor sel_exec(*b_and);
+    SelectionVector sel;
+    auto sel_res = sel_exec.Select(chunk, &sel);
+    ASSERT_TRUE(sel_res.ok());
+    EXPECT_EQ(sel_res.value(), 1u);
+    EXPECT_EQ(sel.get_index(0), 1u);
+  }
+}
+
+TEST(ExpressionExecutorTest, MultiOutputCowSafetyAndZeroUpstreamBufferPinning) {
+  // 1. Multi-output `SELECT a + b, a + b` CoW safety (`DetachForWrite` &
+  //    `Slice`) plus zero upstream buffer pinning.
+  {
+    auto e0 = MakeBinI8(BinaryOp::ADD, MakeColI8(0), MakeColI8(1));
+    auto e1 = MakeBinI8(BinaryOp::ADD, MakeColI8(0), MakeColI8(1));
+    ExpressionExecutor exec;
+    exec.AddExpression(*e0);
+    exec.AddExpression(*e1);
+
+    DataChunk input;
+    input.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                              LogicalType{TypeId::INT8}},
+                     4);
+    input.data(0).SetInt8(0, 10);
+    input.data(1).SetInt8(0, 20);
+    input.data(0).SetInt8(1, 30);
+    input.data(1).SetInt8(1, 40);
+    input.SetCardinality(2);
+
+    DataChunk result;
+    result.Initialize(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                               LogicalType{TypeId::INT8}},
+                      4);
+    ASSERT_TRUE(exec.Evaluate(input, &result).ok());
+    EXPECT_EQ(exec.cse_slot_count(), 1u);
+    EXPECT_FALSE(input.data(0).HasSharedBuffer());
+    EXPECT_FALSE(input.data(1).HasSharedBuffer());
+    EXPECT_EQ(result.data(0).GetInt8(0), 30);
+    EXPECT_EQ(result.data(1).GetInt8(0), 30);
+
+    // Mutate `result.data(0)` via `SetInt8` (triggers `DetachForWrite`) and
+    // slice `result.data(1)`: neither may corrupt the other or the CSE slot.
+    result.data(0).SetInt8(0, 999);
+    EXPECT_EQ(result.data(0).GetInt8(0), 999);
+    EXPECT_EQ(result.data(1).GetInt8(0), 30);
+
+    SelectionVector rev_sel{{1, 0}};
+    result.data(1).Slice(rev_sel, 2);
+    EXPECT_EQ(result.data(1).GetInt8(0), 70);
+    EXPECT_EQ(result.data(1).GetInt8(1), 30);
+
+    // Next chunk evaluation reuses cleanly with exact fresh values.
+    input.data(0).SetInt8(0, 1);
+    input.data(1).SetInt8(0, 2);
+    input.SetCardinality(1);
+    ASSERT_TRUE(exec.Evaluate(input, &result).ok());
+    EXPECT_FALSE(input.data(0).HasSharedBuffer());
+    EXPECT_FALSE(input.data(1).HasSharedBuffer());
+    EXPECT_EQ(result.data(0).GetInt8(0), 3);
+    EXPECT_EQ(result.data(1).GetInt8(0), 3);
+  }
+
+  // 2. Zero-copy widening `CAST(d AS NUMERIC(12, 2))` cached in a `CseSlot`:
+  //    `borrowed_from_input` MUST release the borrowed input buffer ref on
+  //    `BatchScope` exit so `!input.data(0).HasSharedBuffer()` holds!
+  {
+    const LogicalType num4_2 = LogicalType::Numeric(4, 2);
+    const LogicalType num12_2 = LogicalType::Numeric(12, 2);
+
+    auto make_cast = [&]() {
+      return std::make_unique<PhysicalCastExpr>(
+          std::make_unique<PhysicalColumnRefExpr>(0, num4_2), num12_2);
+    };
+    auto e0 = std::make_unique<PhysicalBinaryExpr>(
+        BinaryOp::SUB, num12_2,
+        std::make_unique<PhysicalConstantExpr>(
+            Value::MakeNumeric(Int128{100}, 12, 2)),
+        make_cast());
+    auto e1 = std::make_unique<PhysicalBinaryExpr>(
+        BinaryOp::ADD, num12_2,
+        std::make_unique<PhysicalConstantExpr>(
+            Value::MakeNumeric(Int128{100}, 12, 2)),
+        make_cast());
+
+    ExpressionExecutor exec;
+    exec.AddExpression(*e0);
+    exec.AddExpression(*e1);
+
+    DataChunk input;
+    input.Initialize(std::vector<LogicalType>{num4_2}, 4);
+    input.data(0).SetNumeric(0, Int128{5});
+    input.data(0).SetNumeric(1, Int128{12});
+    input.SetCardinality(2);
+    ASSERT_FALSE(input.data(0).HasSharedBuffer());
+
+    DataChunk result;
+    result.Initialize(std::vector<LogicalType>{num12_2, num12_2}, 4);
+    ASSERT_TRUE(exec.Evaluate(input, &result).ok());
+    EXPECT_EQ(exec.cse_slot_count(), 1u);
+    EXPECT_FALSE(input.data(0).HasSharedBuffer())
+        << "Zero-copy widening CAST CSE slot pinned upstream input buffer!";
+    EXPECT_EQ(result.data(0).GetNumeric(0), Int128{95});
+    EXPECT_EQ(result.data(1).GetNumeric(0), Int128{105});
+    EXPECT_EQ(result.data(0).GetNumeric(1), Int128{88});
+    EXPECT_EQ(result.data(1).GetNumeric(1), Int128{112});
+  }
+}
+
+TEST(ExpressionExecutorTest, HashAggAndStreamAggShareUnfilteredArgsWithFilter) {
+  execution::EnsureBuiltinFunctionKernelsRegistered();
+  const AggregateFunction* sum_fn =
+      FunctionRegistry::Instance().LookupAggregate("sum");
+  ASSERT_NE(sum_fn, nullptr);
+
+  // Input schema: `(grp INT8, x INT8, d INT8)`
+  // Aggregates:
+  //   0: `SUM(f(x))`                                (unfiltered, shares `f(x)`)
+  //   1: `SUM(f(x) + 1)`                            (unfiltered, shares `f(x)`)
+  //   2: `SUM(100 / d) FILTER (WHERE d <> 0)`       (filtered, MUST NOT fault!)
+  const std::vector<LogicalType> in_types = {
+      LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
+      LogicalType{TypeId::INT8}};
+  const std::vector<LogicalType> out_types = {
+      LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
+      LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8}};
+
+  auto make_aggs = [&]() -> std::vector<PhysicalAggSpec> {
+    std::vector<PhysicalAggSpec> aggs;
+    {
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(MakeUnaryFunc(&kTestPureF, MakeColI8(1)));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(MakeBinI8(BinaryOp::ADD,
+                                 MakeUnaryFunc(&kTestPureF, MakeColI8(1)),
+                                 MakeConstI8(1)));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(MakeBinI8(BinaryOp::DIV, MakeConstI8(100), MakeColI8(2)));
+      s.filter_expr = std::make_unique<PhysicalBinaryExpr>(
+          BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN}, MakeColI8(2),
+          MakeConstI8(0));
+      aggs.push_back(std::move(s));
+    }
+    return aggs;
+  };
+
+  auto make_chunk = [&](int64_t grp, const std::vector<std::pair<int64_t, int64_t>>& rows) {
+    DataChunk c;
+    c.Initialize(in_types, rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      c.data(0).SetInt8(i, grp);
+      c.data(1).SetInt8(i, rows[i].first);
+      c.data(2).SetInt8(i, rows[i].second);
+    }
+    c.SetCardinality(rows.size());
+    return c;
+  };
+
+  // Chunk 1 (grp=1): (x=1, d=0), (x=2, d=5) -> f={10,13}, sum_f=23, sum_f1=25, sum_filt=20
+  // Chunk 2 (grp=2): (x=3, d=4), (x=4, d=0) -> f={16,19}, sum_f=35, sum_f1=37, sum_filt=25
+  DataChunk c1 = make_chunk(1, {{1, 0}, {2, 5}});
+  DataChunk c2 = make_chunk(2, {{3, 4}, {4, 0}});
+
+  // 1. `HashAggSink` + `HashAggSource`
+  {
+    g_pure_f_calls.store(0, std::memory_order_relaxed);
+    RootMemoryPool mm(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+
+    auto state = std::make_shared<HashAggState>(&ctx);
+    state->output_types = out_types;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
+    gb.push_back(MakeColI8(0));
+
+    HashAggSink sink(state, std::move(gb), make_aggs(), &ctx);
+    ASSERT_TRUE(sink.Consume(c1).ok());
+    EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+    EXPECT_FALSE(c1.data(0).HasSharedBuffer());
+    EXPECT_FALSE(c1.data(1).HasSharedBuffer());
+    EXPECT_FALSE(c1.data(2).HasSharedBuffer());
+
+    ASSERT_TRUE(sink.Consume(c2).ok());
+    EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 2u);
+    EXPECT_FALSE(c2.data(0).HasSharedBuffer());
+    EXPECT_FALSE(c2.data(1).HasSharedBuffer());
+    EXPECT_FALSE(c2.data(2).HasSharedBuffer());
+
+    ASSERT_TRUE(sink.Finalize().ok());
+    HashAggSource src(state, out_types);
+    DataChunk out;
+    out.Initialize(out_types, 8);
+    ASSERT_TRUE(src.GetData(&out).ok());
+    ASSERT_EQ(out.size(), 2u);
+
+    for (size_t r = 0; r < out.size(); ++r) {
+      const int64_t g = out.data(0).GetInt8(r);
+      if (g == 1) {
+        EXPECT_EQ(out.data(1).GetInt8(r), 23);
+        EXPECT_EQ(out.data(2).GetInt8(r), 25);
+        EXPECT_EQ(out.data(3).GetInt8(r), 20);
+      } else {
+        EXPECT_EQ(g, 2);
+        EXPECT_EQ(out.data(1).GetInt8(r), 35);
+        EXPECT_EQ(out.data(2).GetInt8(r), 37);
+        EXPECT_EQ(out.data(3).GetInt8(r), 25);
+      }
+    }
+  }
+
+  // 2. `PhysicalStreamAgg`
+  {
+    g_pure_f_calls.store(0, std::memory_order_relaxed);
+    RootMemoryPool mm(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
+    gb.push_back(MakeColI8(0));
+    PhysicalStreamAgg stream_agg(std::move(gb), make_aggs(), out_types, &ctx);
+
+    DataChunk out;
+    out.Initialize(out_types, 8);
+    auto r1 = stream_agg.Execute(c1, &out);
+    ASSERT_TRUE(r1.ok()) << r1.status().message();
+    EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 1u);
+    EXPECT_FALSE(c1.data(0).HasSharedBuffer());
+    EXPECT_FALSE(c1.data(1).HasSharedBuffer());
+    EXPECT_FALSE(c1.data(2).HasSharedBuffer());
+
+    auto r2 = stream_agg.Execute(c2, &out);
+    ASSERT_TRUE(r2.ok()) << r2.status().message();
+    EXPECT_EQ(g_pure_f_calls.load(std::memory_order_relaxed), 2u);
+    EXPECT_FALSE(c2.data(0).HasSharedBuffer());
+    EXPECT_FALSE(c2.data(1).HasSharedBuffer());
+    EXPECT_FALSE(c2.data(2).HasSharedBuffer());
+    // Group 1 emitted when Group 2 started:
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.data(0).GetInt8(0), 1);
+    EXPECT_EQ(out.data(1).GetInt8(0), 23);
+    EXPECT_EQ(out.data(2).GetInt8(0), 25);
+    EXPECT_EQ(out.data(3).GetInt8(0), 20);
+
+    // Drain emits Group 2:
+    auto r3 = stream_agg.Drain(&out);
+    ASSERT_TRUE(r3.ok()) << r3.status().message();
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.data(0).GetInt8(0), 2);
+    EXPECT_EQ(out.data(1).GetInt8(0), 35);
+    EXPECT_EQ(out.data(2).GetInt8(0), 37);
+    EXPECT_EQ(out.data(3).GetInt8(0), 25);
   }
 }
 

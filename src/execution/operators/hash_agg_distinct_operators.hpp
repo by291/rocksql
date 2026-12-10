@@ -455,6 +455,7 @@ class HashAggSink final
   struct AggExprSlots {
     ExpressionExecutor filter_exec;
     ExpressionExecutor arg_exec;
+    std::vector<size_t> unfiltered_arg_indices;
     bool arg_exec_valid = true;
     std::optional<Vector> filter_vec;
     std::vector<Vector> arg_vecs;
@@ -463,6 +464,7 @@ class HashAggSink final
   };
 
   ExpressionExecutor gb_exec_;
+  ExpressionExecutor unfiltered_arg_exec_;
   bool gb_exec_valid_ = true;
   std::vector<Vector> gb_vecs_;
   std::vector<AggExprSlots> agg_slots_;

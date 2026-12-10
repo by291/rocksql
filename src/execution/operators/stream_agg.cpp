@@ -85,7 +85,8 @@ PhysicalStreamAgg::PhysicalStreamAgg(
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),
       output_types_(std::move(output_types)),
-      gb_exec_(exec_ctx) {
+      gb_exec_(exec_ctx),
+      unfiltered_arg_exec_(exec_ctx) {
   execution::EnsureBuiltinFunctionKernelsRegistered();
 
   std::vector<LogicalType> group_types;
@@ -127,21 +128,43 @@ PhysicalStreamAgg::PhysicalStreamAgg(
       slot.filter_exec.AddExpression(*agg.filter_expr);
       slot.filter_vec.emplace(LogicalType{TypeId::BOOLEAN},
                               kStandardVectorSize);
-    }
-
-    slot.arg_vecs.reserve(agg.args.size());
-    slot.eval_vecs.reserve(agg.args.size());
-    for (const auto& arg : agg.args) {
-      if (arg == nullptr) {
-        slot.arg_exec_valid = false;
-        slot.arg_exec.ClearExpressions();
-        slot.arg_vecs.clear();
-        slot.eval_vecs.clear();
-        break;
+      slot.arg_vecs.reserve(agg.args.size());
+      slot.eval_vecs.reserve(agg.args.size());
+      for (const auto& arg : agg.args) {
+        if (arg == nullptr) {
+          slot.arg_exec_valid = false;
+          slot.arg_exec.ClearExpressions();
+          slot.arg_vecs.clear();
+          slot.eval_vecs.clear();
+          break;
+        }
+        slot.arg_exec.AddExpression(*arg);
+        slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+        slot.eval_vecs.emplace_back(arg->return_type, kStandardVectorSize);
       }
-      slot.arg_exec.AddExpression(*arg);
-      slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
-      slot.eval_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+    } else {
+      // Unfiltered aggregate: validate all argument pointers upfront before
+      // registering into the shared `unfiltered_arg_exec_` so malformed
+      // `nullptr` args never leave partial expressions registered.
+      bool all_args_valid = true;
+      for (const auto& arg : agg.args) {
+        if (arg == nullptr) {
+          all_args_valid = false;
+          break;
+        }
+      }
+      if (!all_args_valid) {
+        slot.arg_exec_valid = false;
+      } else {
+        slot.unfiltered_arg_indices.reserve(agg.args.size());
+        slot.arg_vecs.reserve(agg.args.size());
+        for (const auto& arg : agg.args) {
+          slot.unfiltered_arg_indices.push_back(
+              unfiltered_arg_exec_.expression_count());
+          unfiltered_arg_exec_.AddExpression(*arg);
+          slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+        }
+      }
     }
   }
 
@@ -668,10 +691,13 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
         SqlState::INTERNAL_ERROR,
         "PhysicalStreamAgg encountered null group_by expression");
   }
-  for (size_t i = 0; i < num_gb; ++i) {
-    if (Status st = gb_exec_.EvaluateExpression(i, input, &gb_vecs_[i]);
-        !st.ok()) {
-      return st;
+  {
+    auto gb_cse_batch = gb_exec_.BeginBatch();
+    for (size_t i = 0; i < num_gb; ++i) {
+      if (Status st = gb_exec_.EvaluateExpression(i, input, &gb_vecs_[i]);
+          !st.ok()) {
+        return st;
+      }
     }
   }
 
@@ -679,82 +705,102 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
   // evaluate `agg.args` strictly on the passing rows (matching
   // `HashAggSink::Consume` so throwing or side-effecting expressions like
   // `1 / v` or `nextval(...)` are NEVER evaluated on filtered-out rows).
+  // Unfiltered aggregates share one CSE `BatchScope` so repeated subexpressions
+  // execute once per chunk.
   const size_t num_aggs = aggregates_.size();
   std::vector<std::vector<const Vector*>> agg_arg_ptrs(num_aggs);
 
-  for (size_t j = 0; j < num_aggs; ++j) {
-    const PhysicalAggSpec& agg = aggregates_[j];
-    AggExprSlots& slot = agg_slots_[j];
+  {
+    auto arg_cse_batch = unfiltered_arg_exec_.BeginBatch();
+    for (size_t j = 0; j < num_aggs; ++j) {
+      const PhysicalAggSpec& agg = aggregates_[j];
+      AggExprSlots& slot = agg_slots_[j];
 
-    filter_sel_.indices.clear();
-    size_t pass_count = row_count;
-    bool has_selective_filter = false;
-
-    if (agg.filter_expr != nullptr) {
-      if (Status st =
-              slot.filter_exec.EvaluateExpression(0, input, &(*slot.filter_vec));
-          !st.ok()) {
-        return st;
-      }
-
-      const Vector& fvec = *slot.filter_vec;
-      filter_sel_.reserve(row_count);
-      for (size_t r = 0; r < row_count; ++r) {
-        if (!fvec.IsNull(r) && fvec.GetBool(r)) {
-          filter_sel_.indices.push_back(static_cast<uint32_t>(r));
+      if (agg.filter_expr == nullptr) {
+        if (!slot.arg_exec_valid ||
+            slot.unfiltered_arg_indices.size() != agg.args.size()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalStreamAgg: aggregate missing argument expression");
         }
-      }
-      pass_count = filter_sel_.size();
-      has_selective_filter = (pass_count < row_count);
-    }
 
-    DataChunk filtered_input;
-    if (has_selective_filter && pass_count > 0) {
-      filtered_input.Reference(input);
-      filtered_input.Slice(filter_sel_, pass_count);
-    }
-
-    if (!slot.arg_exec_valid ||
-        slot.arg_exec.expression_count() != agg.args.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalStreamAgg: aggregate missing argument expression");
-    }
-
-    agg_arg_ptrs[j].reserve(agg.args.size());
-    for (size_t a = 0; a < agg.args.size(); ++a) {
-      Vector& dst_vec = slot.arg_vecs[a];
-      if (!has_selective_filter) {
-        if (Status st = slot.arg_exec.EvaluateExpression(a, input, &dst_vec);
-            !st.ok()) {
-          return st;
-        }
-      } else {
-        dst_vec.Reset(row_count);
-        for (size_t r = 0; r < row_count; ++r) {
-          dst_vec.SetNull(r);
-        }
-        if (pass_count > 0) {
-          Vector& eval_vec = slot.eval_vecs[a];
-          if (Status st = slot.arg_exec.EvaluateExpression(a, filtered_input,
-                                                           &eval_vec);
+        agg_arg_ptrs[j].reserve(agg.args.size());
+        for (size_t a = 0; a < agg.args.size(); ++a) {
+          Vector& dst_vec = slot.arg_vecs[a];
+          if (Status st = unfiltered_arg_exec_.EvaluateExpression(
+                  slot.unfiltered_arg_indices[a], input, &dst_vec);
               !st.ok()) {
             return st;
           }
-          for (size_t idx = 0; idx < pass_count; ++idx) {
-            const size_t dst_row = filter_sel_.indices[idx];
-            if (eval_vec.type().id == TypeId::SQL_NULL || eval_vec.IsNull(idx)) {
-              dst_vec.SetNull(dst_row);
-            } else {
-              dst_vec.SetValue(dst_row, eval_vec.GetValue(idx));
+        }
+      } else {
+        filter_sel_.indices.clear();
+        if (Status st = slot.filter_exec.EvaluateExpression(
+                0, input, &(*slot.filter_vec));
+            !st.ok()) {
+          return st;
+        }
+
+        const Vector& fvec = *slot.filter_vec;
+        filter_sel_.reserve(row_count);
+        for (size_t r = 0; r < row_count; ++r) {
+          if (!fvec.IsNull(r) && fvec.GetBool(r)) {
+            filter_sel_.indices.push_back(static_cast<uint32_t>(r));
+          }
+        }
+        const size_t pass_count = filter_sel_.size();
+        const bool has_selective_filter = (pass_count < row_count);
+
+        DataChunk filtered_input;
+        if (has_selective_filter && pass_count > 0) {
+          filtered_input.Reference(input);
+          filtered_input.Slice(filter_sel_, pass_count);
+        }
+
+        if (!slot.arg_exec_valid ||
+            slot.arg_exec.expression_count() != agg.args.size()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalStreamAgg: aggregate missing argument expression");
+        }
+
+        agg_arg_ptrs[j].reserve(agg.args.size());
+        for (size_t a = 0; a < agg.args.size(); ++a) {
+          Vector& dst_vec = slot.arg_vecs[a];
+          if (!has_selective_filter) {
+            if (Status st = slot.arg_exec.EvaluateExpression(a, input, &dst_vec);
+                !st.ok()) {
+              return st;
+            }
+          } else {
+            dst_vec.Reset(row_count);
+            for (size_t r = 0; r < row_count; ++r) {
+              dst_vec.SetNull(r);
+            }
+            if (pass_count > 0) {
+              Vector& eval_vec = slot.eval_vecs[a];
+              if (Status st = slot.arg_exec.EvaluateExpression(
+                      a, filtered_input, &eval_vec);
+                  !st.ok()) {
+                return st;
+              }
+              for (size_t idx = 0; idx < pass_count; ++idx) {
+                const size_t dst_row = filter_sel_.indices[idx];
+                if (eval_vec.type().id == TypeId::SQL_NULL ||
+                    eval_vec.IsNull(idx)) {
+                  dst_vec.SetNull(dst_row);
+                } else {
+                  dst_vec.SetValue(dst_row, eval_vec.GetValue(idx));
+                }
+              }
+              eval_vec.ReleaseSharedRef();
             }
           }
-          eval_vec.ReleaseSharedRef();
         }
       }
-    }
-    for (const Vector& v : slot.arg_vecs) {
-      agg_arg_ptrs[j].push_back(&v);
+      for (const Vector& v : slot.arg_vecs) {
+        agg_arg_ptrs[j].push_back(&v);
+      }
     }
   }
 

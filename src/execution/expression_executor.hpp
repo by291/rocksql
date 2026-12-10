@@ -40,9 +40,32 @@
 namespace rocksql {
 
 struct ExpressionState;
+struct CsePlan;
 
 class ExpressionExecutor {
  public:
+  // RAII scope sharing one CSE evaluation epoch across multiple
+  // `EvaluateExpression()` calls over the SAME input `DataChunk`.
+  // Lifetime invariant: callers MUST NOT move, destroy, `ClearExpressions()`,
+  // `AddExpression()`, or nest another `BeginBatch()` on the owning
+  // `ExpressionExecutor` while a `BatchScope` is active.
+  class BatchScope {
+   public:
+    BatchScope() noexcept = default;
+    ~BatchScope() noexcept;
+
+    BatchScope(const BatchScope&) = delete;
+    BatchScope& operator=(const BatchScope&) = delete;
+    BatchScope(BatchScope&& other) noexcept;
+    BatchScope& operator=(BatchScope&& other) noexcept;
+
+   private:
+    friend class ExpressionExecutor;
+    explicit BatchScope(ExpressionExecutor* owner) noexcept;
+
+    ExpressionExecutor* owner_ = nullptr;
+  };
+
   explicit ExpressionExecutor(const ExecContext* ctx = nullptr);
   explicit ExpressionExecutor(const PhysicalExpr& expr,
                               const ExecContext* ctx = nullptr);
@@ -50,23 +73,32 @@ class ExpressionExecutor {
 
   ExpressionExecutor(const ExpressionExecutor&) = delete;
   ExpressionExecutor& operator=(const ExpressionExecutor&) = delete;
-  ExpressionExecutor(ExpressionExecutor&&) noexcept;
-  ExpressionExecutor& operator=(ExpressionExecutor&&) noexcept;
+  ExpressionExecutor(ExpressionExecutor&& other) noexcept;
+  ExpressionExecutor& operator=(ExpressionExecutor&& other) noexcept;
 
   // Registers a non-owning reference to `expr` and builds its persistent
   // `ExpressionState` tree. `expr` MUST outlive this `ExpressionExecutor` (or
-  // until `ClearExpressions()` is called).
+  // until `ClearExpressions()` is called). Marks the lazy CSE DAG dirty.
   void AddExpression(const PhysicalExpr& expr);
 
-  // Clears all registered expressions and releases cached state buffers.
+  // Clears all registered expressions and releases cached state and CSE slots.
   void ClearExpressions() noexcept;
 
   // Updates the non-owning `ExecContext*` used on subsequent evaluations.
   void SetContext(const ExecContext* ctx) noexcept { ctx_ = ctx; }
 
+  // Opens an epoch-scoped CSE batch over a single input `DataChunk` so
+  // multiple `EvaluateExpression()` calls share deduplicated pure
+  // subexpressions and release any input-borrowed buffers on scope exit.
+  [[nodiscard]] BatchScope BeginBatch() noexcept;
+
   [[nodiscard]] size_t expression_count() const noexcept {
     return expressions_.size();
   }
+
+  // Returns the number of materialized `CseSlot`s in the currently built CSE
+  // DAG (0 before evaluation or when no pure non-leaf subexpressions repeat).
+  [[nodiscard]] size_t cse_slot_count() const noexcept;
 
   // Evaluates all registered expressions `[0 .. expression_count() - 1]` over
   // `chunk` into `result->data(0 .. N - 1)` and sets `result->SetCardinality`.
@@ -103,9 +135,16 @@ class ExpressionExecutor {
                                              const ExecContext* ctx = nullptr);
 
  private:
+  void RebuildCse();
+  void EndBatch() noexcept;
+
   const ExecContext* ctx_ = nullptr;
   std::vector<const PhysicalExpr*> expressions_;
   std::vector<std::unique_ptr<ExpressionState>> states_;
+  std::unique_ptr<CsePlan> cse_plan_;
+  bool in_batch_scope_ = false;
+  bool cse_dirty_ = false;
+  bool has_pruned_state_ = false;
 };
 
 }  // namespace rocksql

@@ -16,6 +16,8 @@
 
 #include "execution/expression_executor.hpp"
 
+#include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1120,6 +1123,9 @@ Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
 // `CompiledLikePattern` / Google `RE2` (`CompiledPosixRegex`) pattern caches.
 struct ExpressionState {
   const PhysicalExpr* expr = nullptr;
+  // Non-negative index into `CsePlan::slots` when this node references a shared
+  // common subexpression slot (`-1` for normal inline evaluation).
+  int32_t cse_slot_id = -1;
   std::vector<std::unique_ptr<ExpressionState>> children;
   std::vector<Vector> child_vecs;
   std::optional<Vector> const_scratch;
@@ -1151,6 +1157,28 @@ struct ExpressionState {
   bool regex_cache_icase = false;
   std::string regex_cache_pat;
   text_utils::CompiledPosixRegex compiled_regex;
+};
+
+// Materialized common subexpression slot owned by `CsePlan` (opaque pimpl).
+// Holds the canonical `ExpressionState` subtree, a persistent reusable result
+// `Vector` (allocated once and reused in-place across chunks when privately
+// owned), the last evaluated batch epoch, and a `borrowed_from_input` flag
+// recording whether `value` currently aliases an upstream `chunk` or nested
+// `CseSlot` buffer that MUST be released on `BatchScope` exit.
+struct CseSlot {
+  const PhysicalExpr* expr = nullptr;
+  std::unique_ptr<ExpressionState> state;
+  Vector value{LogicalType{TypeId::INVALID}, 0u};
+  uint64_t eval_epoch = 0;
+  bool borrowed_from_input = false;
+};
+
+// Opaque per-`ExpressionExecutor` DAG CSE plan shared across all registered
+// expressions in one epoch-scoped batch.
+struct CsePlan {
+  std::vector<CseSlot> slots;
+  uint64_t current_epoch = 0;
+  const DataChunk* batch_chunk = nullptr;
 };
 
 namespace {
@@ -1300,10 +1328,246 @@ struct WorkingChunkClearGuard {
   }
 };
 
+// -----------------------------------------------------------------------------
+// Size-Ordered, Nested-Safe DAG CSE Collection Helpers
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] inline uint64_t HashCombine64(uint64_t seed,
+                                            uint64_t value) noexcept {
+  seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+  return seed;
+}
+
+[[nodiscard]] inline uint64_t HashLogicalTypeTag(const LogicalType& t) noexcept {
+  uint64_t h = static_cast<uint64_t>(t.id);
+  h = HashCombine64(h, static_cast<uint64_t>(t.precision));
+  h = HashCombine64(h, static_cast<uint64_t>(t.scale));
+  return h;
+}
+
+// Flat DFS pre-order record for one eligible pure non-leaf AST node.
+// `owner_slot` points to the owning `std::unique_ptr<ExpressionState>` inside
+// either `ExpressionExecutor::states_` or a parent `ExpressionState::children`
+// vector. Moving an ancestor's `std::unique_ptr` into `CseSlot::state` keeps
+// the heap-allocated `ExpressionState` (and its `children` buffer) at the exact
+// same address, so descendant `owner_slot` pointers remain valid throughout
+// `RebuildCse()` as long as they stay `active`.
+struct CseNodeRecord {
+  const PhysicalExpr* expr = nullptr;
+  std::unique_ptr<ExpressionState>* owner_slot = nullptr;
+  size_t subtree_size = 0;
+  uint64_t structural_hash = 0;
+  size_t enter = 0;
+  size_t exit = 0;
+  bool active = false;
+};
+
+struct CseWalkResult {
+  bool pure = false;
+  size_t subtree_size = 0;
+  uint64_t hash = 0;
+};
+
+// Recursively walks an unconditional expression subtree, collecting pure
+// non-leaf candidate nodes (`UNARY`, `BINARY`, `NULL_TEST`, `CAST`, non-
+// volatile `SCALAR_FUNC`) in DFS pre-order so every subtree spans `[enter,
+// exit)` in `*nodes`.
+//
+// Hard barriers (NEVER descend into or deduplicate across):
+//   - `CASE`, `COALESCE`, `BOOL` (`AND`/`OR`/`NOT`): short-circuiting and
+//     sliced `working_chunk` evaluation make hoisting unsafe.
+//   - `SUBQUERY`: may invoke subplan execution / correlated outer frames.
+//   - `SCALAR_FUNC` with `func == nullptr`, `eval == nullptr`, or
+//     `FunctionVolatility::VOLATILE` (`random()`, `nextval()`, etc.).
+//   - Any malformed null `PhysicalExpr*` or `ExpressionState*` child.
+CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
+                              std::unique_ptr<ExpressionState>* owner_slot,
+                              std::vector<CseNodeRecord>* nodes) {
+  if (expr == nullptr || owner_slot == nullptr || *owner_slot == nullptr) {
+    return CseWalkResult{false, 0, 0};
+  }
+
+  ExpressionState* state = owner_slot->get();
+  uint64_t h = HashCombine64(static_cast<uint64_t>(expr->kind),
+                             HashLogicalTypeTag(expr->return_type));
+
+  switch (expr->kind) {
+    // Leaves are O(1) zero-copy / constant and are never placed in CSE slots,
+    // but contribute to parent `subtree_size` and `structural_hash`.
+    case PhysicalExprKind::CONSTANT: {
+      const auto& c = static_cast<const PhysicalConstantExpr&>(*expr);
+      h = HashCombine64(h, c.value.IsNull() ? 1ULL : 2ULL);
+      return CseWalkResult{true, 1, h};
+    }
+    case PhysicalExprKind::PARAM: {
+      const auto& p = static_cast<const PhysicalParamExpr&>(*expr);
+      h = HashCombine64(h, static_cast<uint64_t>(p.param_idx));
+      return CseWalkResult{true, 1, h};
+    }
+    case PhysicalExprKind::COLUMN_REF: {
+      const auto& col = static_cast<const PhysicalColumnRefExpr&>(*expr);
+      h = HashCombine64(h, static_cast<uint64_t>(col.col_idx));
+      return CseWalkResult{true, 1, h};
+    }
+    case PhysicalExprKind::OUTER_COLUMN_REF: {
+      const auto& oc = static_cast<const PhysicalOuterColRefExpr&>(*expr);
+      h = HashCombine64(h, static_cast<uint64_t>(oc.outer_depth));
+      h = HashCombine64(h, static_cast<uint64_t>(oc.outer_col_idx));
+      return CseWalkResult{true, 1, h};
+    }
+
+    // Hard descent barriers: never collect or descend into short-circuiting or
+    // subquery expressions.
+    case PhysicalExprKind::BOOL:
+    case PhysicalExprKind::CASE:
+    case PhysicalExprKind::COALESCE:
+    case PhysicalExprKind::SUBQUERY:
+      return CseWalkResult{false, 0, 0};
+
+    case PhysicalExprKind::UNARY: {
+      const auto& u = static_cast<const PhysicalUnaryExpr&>(*expr);
+      if (u.arg == nullptr || state->children.size() < 1 ||
+          state->children[0] == nullptr) {
+        return CseWalkResult{false, 0, 0};
+      }
+      const size_t enter = nodes->size();
+      nodes->push_back(CseNodeRecord{});
+      const CseWalkResult child =
+          CollectCseNodes(u.arg.get(), &state->children[0], nodes);
+      const size_t exit = nodes->size();
+      if (!child.pure) {
+        return CseWalkResult{false, 0, 0};
+      }
+      h = HashCombine64(h, static_cast<uint64_t>(u.op));
+      h = HashCombine64(h, child.hash);
+      const size_t sz = 1 + child.subtree_size;
+      const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
+                             expr->return_type.id != TypeId::INVALID);
+      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
+                                      eligible};
+      return CseWalkResult{true, sz, h};
+    }
+
+    case PhysicalExprKind::BINARY: {
+      const auto& b = static_cast<const PhysicalBinaryExpr&>(*expr);
+      if (b.left == nullptr || b.right == nullptr ||
+          state->children.size() < 2 || state->children[0] == nullptr ||
+          state->children[1] == nullptr) {
+        return CseWalkResult{false, 0, 0};
+      }
+      const size_t enter = nodes->size();
+      nodes->push_back(CseNodeRecord{});
+      const CseWalkResult lhs =
+          CollectCseNodes(b.left.get(), &state->children[0], nodes);
+      const CseWalkResult rhs =
+          CollectCseNodes(b.right.get(), &state->children[1], nodes);
+      const size_t exit = nodes->size();
+      if (!lhs.pure || !rhs.pure) {
+        return CseWalkResult{false, 0, 0};
+      }
+      h = HashCombine64(h, static_cast<uint64_t>(b.op));
+      h = HashCombine64(h, lhs.hash);
+      h = HashCombine64(h, rhs.hash);
+      const size_t sz = 1 + lhs.subtree_size + rhs.subtree_size;
+      const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
+                             expr->return_type.id != TypeId::INVALID);
+      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
+                                      eligible};
+      return CseWalkResult{true, sz, h};
+    }
+
+    case PhysicalExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const PhysicalNullTestExpr&>(*expr);
+      if (nt.arg == nullptr || state->children.size() < 1 ||
+          state->children[0] == nullptr) {
+        return CseWalkResult{false, 0, 0};
+      }
+      const size_t enter = nodes->size();
+      nodes->push_back(CseNodeRecord{});
+      const CseWalkResult child =
+          CollectCseNodes(nt.arg.get(), &state->children[0], nodes);
+      const size_t exit = nodes->size();
+      if (!child.pure) {
+        return CseWalkResult{false, 0, 0};
+      }
+      h = HashCombine64(h, static_cast<uint64_t>(nt.op));
+      h = HashCombine64(h, child.hash);
+      const size_t sz = 1 + child.subtree_size;
+      const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
+                             expr->return_type.id != TypeId::INVALID);
+      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
+                                      eligible};
+      return CseWalkResult{true, sz, h};
+    }
+
+    case PhysicalExprKind::CAST: {
+      const auto& c = static_cast<const PhysicalCastExpr&>(*expr);
+      if (c.arg == nullptr || state->children.size() < 1 ||
+          state->children[0] == nullptr) {
+        return CseWalkResult{false, 0, 0};
+      }
+      const size_t enter = nodes->size();
+      nodes->push_back(CseNodeRecord{});
+      const CseWalkResult child =
+          CollectCseNodes(c.arg.get(), &state->children[0], nodes);
+      const size_t exit = nodes->size();
+      if (!child.pure) {
+        return CseWalkResult{false, 0, 0};
+      }
+      h = HashCombine64(h, child.hash);
+      const size_t sz = 1 + child.subtree_size;
+      const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
+                             expr->return_type.id != TypeId::INVALID);
+      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
+                                      eligible};
+      return CseWalkResult{true, sz, h};
+    }
+
+    case PhysicalExprKind::SCALAR_FUNC: {
+      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(*expr);
+      if (sf.func == nullptr || sf.func->eval == nullptr ||
+          sf.func->volatility == FunctionVolatility::VOLATILE ||
+          state->children.size() < sf.args.size()) {
+        return CseWalkResult{false, 0, 0};
+      }
+      const size_t enter = nodes->size();
+      nodes->push_back(CseNodeRecord{});
+      h = HashCombine64(h, reinterpret_cast<uintptr_t>(sf.func));
+      size_t sz = 1;
+      bool all_pure = true;
+      for (size_t i = 0; i < sf.args.size(); ++i) {
+        if (sf.args[i] == nullptr || state->children[i] == nullptr) {
+          all_pure = false;
+          continue;
+        }
+        const CseWalkResult arg =
+            CollectCseNodes(sf.args[i].get(), &state->children[i], nodes);
+        if (!arg.pure) {
+          all_pure = false;
+        } else {
+          sz += arg.subtree_size;
+          h = HashCombine64(h, arg.hash);
+        }
+      }
+      const size_t exit = nodes->size();
+      if (!all_pure) {
+        return CseWalkResult{false, 0, 0};
+      }
+      const bool eligible = (expr->return_type.id != TypeId::SQL_NULL &&
+                             expr->return_type.id != TypeId::INVALID);
+      (*nodes)[enter] = CseNodeRecord{expr, owner_slot, sz, h, enter, exit,
+                                      eligible};
+      return CseWalkResult{true, sz, h};
+    }
+  }
+
+  return CseWalkResult{false, 0, 0};
+}
+
 // Forward declaration for recursive stateful node dispatch.
 Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
                     const DataChunk& chunk, Vector* out,
-                    const ExecContext* ctx);
+                    const ExecContext* ctx, CsePlan* cse = nullptr);
 
 // -----------------------------------------------------------------------------
 // Per-Node Core Expression Evaluators (Stateful)
@@ -1355,7 +1619,8 @@ Status EvalParam(const PhysicalParamExpr& param, const DataChunk& chunk,
 }
 
 Status EvalUnary(const PhysicalUnaryExpr& unary, ExpressionState* state,
-                 const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
+                 const DataChunk& chunk, Vector* out, const ExecContext* ctx,
+                 CsePlan* cse) {
   if (unary.arg == nullptr || state->children.empty() ||
       state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1371,7 +1636,7 @@ Status EvalUnary(const PhysicalUnaryExpr& unary, ExpressionState* state,
   ChildVecReleaseGuard release_guard{&state->child_vecs};
   Vector& arg_vec = state->child_vecs[0];
   Status st = EvaluateNode(*unary.arg, state->children[0].get(), chunk,
-                           &arg_vec, ctx);
+                           &arg_vec, ctx, cse);
   if (!st.ok()) {
     return st;
   }
@@ -1553,7 +1818,8 @@ Status EvalTextRegexBinary(BinaryOp op, const Vector& left_vec,
 }
 
 Status EvalBinary(const PhysicalBinaryExpr& bin, ExpressionState* state,
-                  const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
+                  const DataChunk& chunk, Vector* out, const ExecContext* ctx,
+                  CsePlan* cse) {
   if (bin.left == nullptr || bin.right == nullptr ||
       state->children.size() < 2 || state->children[0] == nullptr ||
       state->children[1] == nullptr) {
@@ -1570,14 +1836,14 @@ Status EvalBinary(const PhysicalBinaryExpr& bin, ExpressionState* state,
   ChildVecReleaseGuard release_guard{&state->child_vecs};
   Vector& left_vec = state->child_vecs[0];
   Status st = EvaluateNode(*bin.left, state->children[0].get(), chunk,
-                           &left_vec, ctx);
+                           &left_vec, ctx, cse);
   if (!st.ok()) {
     return st;
   }
 
   Vector& right_vec = state->child_vecs[1];
   st = EvaluateNode(*bin.right, state->children[1].get(), chunk, &right_vec,
-                    ctx);
+                    ctx, cse);
   if (!st.ok()) {
     return st;
   }
@@ -1837,7 +2103,7 @@ Status EvalBool(const PhysicalBoolExpr& bool_expr, ExpressionState* state,
 
 Status EvalNullTest(const PhysicalNullTestExpr& nt, ExpressionState* state,
                     const DataChunk& chunk, Vector* out,
-                    const ExecContext* ctx) {
+                    const ExecContext* ctx, CsePlan* cse) {
   if (nt.arg == nullptr || state->children.empty() ||
       state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1853,7 +2119,7 @@ Status EvalNullTest(const PhysicalNullTestExpr& nt, ExpressionState* state,
   ChildVecReleaseGuard release_guard{&state->child_vecs};
   Vector& arg_vec = state->child_vecs[0];
   Status st = EvaluateNode(*nt.arg, state->children[0].get(), chunk, &arg_vec,
-                           ctx);
+                           ctx, cse);
   if (!st.ok()) {
     return st;
   }
@@ -1882,7 +2148,8 @@ Status EvalNullTest(const PhysicalNullTestExpr& nt, ExpressionState* state,
 }
 
 Status EvalCast(const PhysicalCastExpr& cast, ExpressionState* state,
-                const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
+                const DataChunk& chunk, Vector* out, const ExecContext* ctx,
+                CsePlan* cse) {
   if (cast.arg == nullptr || state->children.empty() ||
       state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1898,7 +2165,7 @@ Status EvalCast(const PhysicalCastExpr& cast, ExpressionState* state,
   ChildVecReleaseGuard release_guard{&state->child_vecs};
   Vector& arg_vec = state->child_vecs[0];
   Status st = EvaluateNode(*cast.arg, state->children[0].get(), chunk, &arg_vec,
-                           ctx);
+                           ctx, cse);
   if (!st.ok()) {
     return st;
   }
@@ -2116,7 +2383,7 @@ Status EvalCoalesce(const PhysicalCoalesceExpr& co, ExpressionState* state,
 
 Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
                     const DataChunk& chunk, Vector* out,
-                    const ExecContext* ctx) {
+                    const ExecContext* ctx, CsePlan* cse) {
   if (out == nullptr || state == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ExpressionExecutor::Evaluate: null out or state");
@@ -2135,6 +2402,51 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor::Evaluate: output vector type mismatch");
+  }
+
+  // Lazy epoch-scoped CSE lookup: evaluate each deduplicated subexpression at
+  // most once per `BatchScope` over the same `chunk` and zero-copy alias the
+  // cached result vector into every consumer.
+  if (state->cse_slot_id >= 0 && cse != nullptr) {
+    const size_t slot_idx = static_cast<size_t>(state->cse_slot_id);
+    if (slot_idx >= cse->slots.size()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ExpressionExecutor: CSE slot index out of bounds");
+    }
+    if (cse->batch_chunk == nullptr) {
+      cse->batch_chunk = &chunk;
+    } else if (cse->batch_chunk != &chunk) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ExpressionExecutor: CSE BatchScope reused across different "
+          "DataChunk instances");
+    }
+
+    CseSlot& slot = cse->slots[slot_idx];
+    if (slot.eval_epoch != cse->current_epoch) {
+      // Restore `slot.value` type if a prior chunk left it `SQL_NULL`
+      // (without discarding normalized `NUMERIC(18, 6)` buffers).
+      if (slot.value.type().id == TypeId::SQL_NULL &&
+          slot.expr->return_type.id != TypeId::SQL_NULL) {
+        slot.value = Vector(slot.expr->return_type, 0u);
+      }
+      if (Status st = EvaluateNode(*slot.expr, slot.state.get(), chunk,
+                                   &slot.value, ctx, cse);
+          !st.ok()) {
+        slot.value.ReleaseSharedRef();
+        slot.borrowed_from_input = false;
+        return st;
+      }
+      // Exact O(1) detection of input-borrowed buffers BEFORE any consumer
+      // calls `out->Reference(slot.value)`: if `HasSharedBuffer()` is true
+      // right now, `slot.value` aliases an upstream `chunk` buffer (e.g.
+      // zero-copy widening `CAST` or `UNARY PLUS`) or an inner `CseSlot`
+      // buffer and must be released on `BatchScope` exit.
+      slot.borrowed_from_input = slot.value.HasSharedBuffer();
+      slot.eval_epoch = cse->current_epoch;
+    }
+    out->Reference(slot.value);
+    return Status::Ok();
   }
 
   switch (expr.kind) {
@@ -2184,29 +2496,32 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
 
     case PhysicalExprKind::UNARY:
       return EvalUnary(static_cast<const PhysicalUnaryExpr&>(expr), state, chunk,
-                       out, ctx);
+                       out, ctx, cse);
 
     case PhysicalExprKind::BINARY:
       return EvalBinary(static_cast<const PhysicalBinaryExpr&>(expr), state, chunk,
-                        out, ctx);
+                        out, ctx, cse);
 
     case PhysicalExprKind::BOOL:
+      // Hard CSE barrier: `EvalBool` never propagates `cse` into children.
       return EvalBool(static_cast<const PhysicalBoolExpr&>(expr), state, chunk,
                       out, ctx);
 
     case PhysicalExprKind::NULL_TEST:
       return EvalNullTest(static_cast<const PhysicalNullTestExpr&>(expr), state,
-                          chunk, out, ctx);
+                          chunk, out, ctx, cse);
 
     case PhysicalExprKind::CAST:
       return EvalCast(static_cast<const PhysicalCastExpr&>(expr), state, chunk,
-                      out, ctx);
+                      out, ctx, cse);
 
     case PhysicalExprKind::CASE:
+      // Hard CSE barrier: `EvalCase` never propagates `cse` into arms.
       return EvalCase(static_cast<const PhysicalCaseExpr&>(expr), state, chunk,
                       out, ctx);
 
     case PhysicalExprKind::COALESCE:
+      // Hard CSE barrier: `EvalCoalesce` never propagates `cse` into arms.
       return EvalCoalesce(static_cast<const PhysicalCoalesceExpr&>(expr), state,
                           chunk, out, ctx);
 
@@ -2230,6 +2545,8 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
       }
 
       ChildVecReleaseGuard release_guard{&state->child_vecs};
+      CsePlan* arg_cse =
+          (sf.func->volatility == FunctionVolatility::VOLATILE) ? nullptr : cse;
       bool all_const = true;
       for (size_t i = 0; i < sf.args.size(); ++i) {
         const auto& arg_expr = sf.args[i];
@@ -2239,7 +2556,7 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
                                "PhysicalScalarFuncExpr encountered null argument");
         }
         Status st = EvaluateNode(*arg_expr, state->children[i].get(), chunk,
-                                 &state->child_vecs[i], ctx);
+                                 &state->child_vecs[i], ctx, arg_cse);
         if (!st.ok()) {
           return st;
         }
@@ -2266,8 +2583,9 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
           !state->children.empty() && state->children[0] != nullptr) {
         ChildVecReleaseGuard release_guard{&state->child_vecs};
         Vector& test_vec = state->child_vecs[0];
+        // Hard CSE barrier: never propagate `cse` inside `SUBQUERY`.
         Status st = EvaluateNode(*sub.test_expr, state->children[0].get(),
-                                 chunk, &test_vec, ctx);
+                                 chunk, &test_vec, ctx, nullptr);
         if (!st.ok()) {
           return st;
         }
@@ -2539,7 +2857,7 @@ Result<size_t> SelectTextRegexBinary(BinaryOp op, const Vector& left_vec,
 
 Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
                           const DataChunk& chunk, SelectionVector* sel,
-                          const ExecContext* ctx) {
+                          const ExecContext* ctx, CsePlan* cse = nullptr) {
   if (sel == nullptr || state == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ExpressionExecutor::Select: null sel or state");
@@ -2586,8 +2904,9 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
                              "PhysicalBoolExpr(AND) missing operand");
       }
       if (bool_expr.args.size() == 1) {
+        // Hard CSE barrier: never propagate `cse` across `BOOL`.
         return SelectNode(*bool_expr.args[0], state->children[0].get(), chunk,
-                          sel, ctx);
+                          sel, ctx, nullptr);
       }
 
       bool trailing_error_free = true;
@@ -2601,8 +2920,10 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
 
       if (trailing_error_free) {
         WorkingChunkClearGuard chunk_guard{state};
+        // Hard CSE barrier: fused `AND` slices `chunk` into `working_chunk`,
+        // so pass `cse = nullptr` to all conjuncts.
         auto r0 = SelectNode(*bool_expr.args[0], state->children[0].get(),
-                             chunk, sel, ctx);
+                             chunk, sel, ctx, nullptr);
         if (!r0.ok() || r0.value() == 0) {
           return r0;
         }
@@ -2619,7 +2940,7 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
           if (sel->size() == count) {
             auto rk = SelectNode(*bool_expr.args[arg_idx],
                                  state->children[arg_idx].get(), chunk,
-                                 &state->match_sel, ctx);
+                                 &state->match_sel, ctx, nullptr);
             if (!rk.ok()) {
               return rk.status();
             }
@@ -2634,7 +2955,8 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
           state->working_chunk.Slice(*sel, sel->size());
           auto rk = SelectNode(*bool_expr.args[arg_idx],
                                state->children[arg_idx].get(),
-                               state->working_chunk, &state->match_sel, ctx);
+                               state->working_chunk, &state->match_sel, ctx,
+                               nullptr);
           // Release shallow slices immediately so upstream buffers are never
           // pinned across iterations or on error.
           state->working_chunk.Clear();
@@ -2673,7 +2995,7 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
     ChildVecReleaseGuard release_guard{&state->child_vecs};
     Vector& arg_vec = state->child_vecs[0];
     Status st = EvaluateNode(*nt.arg, state->children[0].get(), chunk, &arg_vec,
-                             ctx);
+                             ctx, cse);
     if (!st.ok()) {
       return st;
     }
@@ -2731,14 +3053,14 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
       ChildVecReleaseGuard release_guard{&state->child_vecs};
       Vector& left_vec = state->child_vecs[0];
       Status st = EvaluateNode(*bin.left, state->children[0].get(), chunk,
-                               &left_vec, ctx);
+                               &left_vec, ctx, cse);
       if (!st.ok()) {
         return st;
       }
 
       Vector& right_vec = state->child_vecs[1];
       st = EvaluateNode(*bin.right, state->children[1].get(), chunk, &right_vec,
-                        ctx);
+                        ctx, cse);
       if (!st.ok()) {
         return st;
       }
@@ -2826,7 +3148,7 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
   } pred_guard{&*state->select_pred_vec};
 
   Vector& pred_vec = *state->select_pred_vec;
-  Status st = EvaluateNode(predicate, state, chunk, &pred_vec, ctx);
+  Status st = EvaluateNode(predicate, state, chunk, &pred_vec, ctx, cse);
   if (!st.ok()) {
     return st;
   }
@@ -2870,6 +3192,30 @@ Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
 // Public ExpressionExecutor Lifecycle & Entry Points
 // -----------------------------------------------------------------------------
 
+ExpressionExecutor::BatchScope::BatchScope(ExpressionExecutor* owner) noexcept
+    : owner_(owner) {}
+
+ExpressionExecutor::BatchScope::~BatchScope() noexcept {
+  if (owner_ != nullptr) {
+    owner_->EndBatch();
+    owner_ = nullptr;
+  }
+}
+
+ExpressionExecutor::BatchScope::BatchScope(BatchScope&& other) noexcept
+    : owner_(std::exchange(other.owner_, nullptr)) {}
+
+ExpressionExecutor::BatchScope& ExpressionExecutor::BatchScope::operator=(
+    BatchScope&& other) noexcept {
+  if (this != &other) {
+    if (owner_ != nullptr) {
+      owner_->EndBatch();
+    }
+    owner_ = std::exchange(other.owner_, nullptr);
+  }
+  return *this;
+}
+
 ExpressionExecutor::ExpressionExecutor(const ExecContext* ctx) : ctx_(ctx) {
   execution::EnsureBuiltinFunctionKernelsRegistered();
 }
@@ -2881,19 +3227,249 @@ ExpressionExecutor::ExpressionExecutor(const PhysicalExpr& expr,
   AddExpression(expr);
 }
 
-ExpressionExecutor::~ExpressionExecutor() = default;
-ExpressionExecutor::ExpressionExecutor(ExpressionExecutor&&) noexcept = default;
+ExpressionExecutor::~ExpressionExecutor() {
+  assert(!in_batch_scope_ &&
+         "ExpressionExecutor destroyed while BatchScope is active");
+}
+
+ExpressionExecutor::ExpressionExecutor(ExpressionExecutor&& other) noexcept
+    : ctx_(std::exchange(other.ctx_, nullptr)),
+      expressions_(std::move(other.expressions_)),
+      states_(std::move(other.states_)),
+      cse_plan_(std::move(other.cse_plan_)),
+      in_batch_scope_(std::exchange(other.in_batch_scope_, false)),
+      cse_dirty_(std::exchange(other.cse_dirty_, false)),
+      has_pruned_state_(std::exchange(other.has_pruned_state_, false)) {
+  assert(!in_batch_scope_ &&
+         "ExpressionExecutor moved while BatchScope is active");
+}
+
 ExpressionExecutor& ExpressionExecutor::operator=(
-    ExpressionExecutor&&) noexcept = default;
+    ExpressionExecutor&& other) noexcept {
+  if (this != &other) {
+    assert(!in_batch_scope_ &&
+           "ExpressionExecutor move-assigned while BatchScope is active");
+    assert(!other.in_batch_scope_ &&
+           "ExpressionExecutor moved from while BatchScope is active");
+    ctx_ = std::exchange(other.ctx_, nullptr);
+    expressions_ = std::move(other.expressions_);
+    states_ = std::move(other.states_);
+    cse_plan_ = std::move(other.cse_plan_);
+    in_batch_scope_ = std::exchange(other.in_batch_scope_, false);
+    cse_dirty_ = std::exchange(other.cse_dirty_, false);
+    has_pruned_state_ = std::exchange(other.has_pruned_state_, false);
+  }
+  return *this;
+}
 
 void ExpressionExecutor::AddExpression(const PhysicalExpr& expr) {
+  assert(!in_batch_scope_ &&
+         "ExpressionExecutor::AddExpression called while BatchScope is active");
   expressions_.push_back(&expr);
   states_.push_back(InitExpressionState(expr));
+  cse_dirty_ = true;
 }
 
 void ExpressionExecutor::ClearExpressions() noexcept {
+  assert(!in_batch_scope_ &&
+         "ExpressionExecutor::ClearExpressions called while BatchScope is "
+         "active");
   expressions_.clear();
   states_.clear();
+  cse_plan_.reset();
+  cse_dirty_ = false;
+  has_pruned_state_ = false;
+}
+
+size_t ExpressionExecutor::cse_slot_count() const noexcept {
+  return (cse_plan_ != nullptr) ? cse_plan_->slots.size() : 0u;
+}
+
+ExpressionExecutor::BatchScope ExpressionExecutor::BeginBatch() noexcept {
+  assert(!in_batch_scope_ &&
+         "ExpressionExecutor::BeginBatch() must not be nested");
+  if (in_batch_scope_) {
+    return BatchScope{};
+  }
+
+  in_batch_scope_ = true;
+  if (cse_plan_ != nullptr) {
+    ++cse_plan_->current_epoch;
+    if (cse_plan_->current_epoch == 0) {
+      for (CseSlot& slot : cse_plan_->slots) {
+        slot.eval_epoch = 0;
+      }
+      cse_plan_->current_epoch = 1;
+    }
+    cse_plan_->batch_chunk = nullptr;
+  }
+  return BatchScope{this};
+}
+
+void ExpressionExecutor::EndBatch() noexcept {
+  if (cse_plan_ != nullptr) {
+    for (CseSlot& slot : cse_plan_->slots) {
+      if (slot.borrowed_from_input) {
+        slot.value.ReleaseSharedRef();
+        slot.borrowed_from_input = false;
+      }
+    }
+    cse_plan_->batch_chunk = nullptr;
+  }
+  in_batch_scope_ = false;
+}
+
+void ExpressionExecutor::RebuildCse() {
+  if (has_pruned_state_) {
+    if (cse_plan_ != nullptr) {
+      cse_plan_->slots.clear();
+      cse_plan_->batch_chunk = nullptr;
+    }
+    for (size_t i = 0; i < expressions_.size(); ++i) {
+      states_[i] =
+          (expressions_[i] != nullptr) ? InitExpressionState(*expressions_[i])
+                                       : nullptr;
+    }
+    has_pruned_state_ = false;
+  }
+
+  if (expressions_.empty()) {
+    cse_plan_.reset();
+    cse_dirty_ = false;
+    return;
+  }
+
+  // 1. Walk all unconditional pure non-leaf nodes across `states_[0..N-1]`,
+  //    computing `subtree_size`, bottom-up `structural_hash`, and flat DFS
+  //    pre-order spans `[enter, exit)`.
+  std::vector<CseNodeRecord> nodes;
+  for (size_t i = 0; i < expressions_.size(); ++i) {
+    if (expressions_[i] == nullptr || states_[i] == nullptr) {
+      continue;
+    }
+    (void)CollectCseNodes(expressions_[i], &states_[i], &nodes);
+  }
+
+  // 2. Group structurally equivalent nodes (`PhysicalExprEquals`) into
+  //    equivalence classes using bottom-up structural hashes as bucket keys.
+  struct EquivClass {
+    size_t subtree_size = 0;
+    size_t first_enter = 0;
+    const PhysicalExpr* rep = nullptr;
+    std::vector<size_t> member_indices;
+  };
+  std::vector<EquivClass> classes;
+  std::unordered_map<uint64_t, std::vector<size_t>> hash_buckets;
+  hash_buckets.reserve(nodes.size());
+
+  for (size_t idx = 0; idx < nodes.size(); ++idx) {
+    const CseNodeRecord& rec = nodes[idx];
+    if (!rec.active || rec.expr == nullptr) {
+      continue;
+    }
+    auto& bucket = hash_buckets[rec.structural_hash];
+    bool matched = false;
+    for (size_t cls_idx : bucket) {
+      EquivClass& cls = classes[cls_idx];
+      if (cls.subtree_size == rec.subtree_size &&
+          PhysicalExprEquals(*cls.rep, *rec.expr)) {
+        cls.member_indices.push_back(idx);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      const size_t new_cls_idx = classes.size();
+      classes.push_back(EquivClass{rec.subtree_size, rec.enter, rec.expr,
+                                   std::vector<size_t>{idx}});
+      bucket.push_back(new_cls_idx);
+    }
+  }
+
+  // 3. Process classes with >= 2 occurrences in strictly decreasing
+  //    `subtree_size` order (tie-breaking by pre-order `first_enter`) so every
+  //    ancestor class is decided strictly before all strict descendant classes.
+  std::vector<size_t> class_order;
+  class_order.reserve(classes.size());
+  for (size_t i = 0; i < classes.size(); ++i) {
+    if (classes[i].member_indices.size() >= 2) {
+      class_order.push_back(i);
+    }
+  }
+  std::sort(class_order.begin(), class_order.end(),
+            [&](size_t a, size_t b) noexcept {
+              if (classes[a].subtree_size != classes[b].subtree_size) {
+                return classes[a].subtree_size > classes[b].subtree_size;
+              }
+              return classes[a].first_enter < classes[b].first_enter;
+            });
+
+  // 4. Materialize a `CseSlot` for each equivalence class with >= 2 still-
+  //    active occurrences. Keep occurrence `0`'s strict descendants `active`
+  //    inside `slot.state` so nested CSEs (e.g. `Expr0 = f(x)`, `Expr1 =
+  //    f(x)+1`, `Expr2 = (f(x)+1)*2`, `Expr3 = (f(x)+1)*2+3` or
+  //    `(f(x)+f(x))*(f(x)+f(x))`) are still discovered and deduplicated, while
+  //    deactivating occurrences `1..K-1` and all their `[enter, exit)`
+  //    descendants.
+  std::vector<CseSlot> built_slots;
+  std::vector<size_t> active_occ;
+  for (size_t cls_idx : class_order) {
+    const EquivClass& cls = classes[cls_idx];
+    active_occ.clear();
+    for (size_t node_idx : cls.member_indices) {
+      if (nodes[node_idx].active) {
+        active_occ.push_back(node_idx);
+      }
+    }
+    if (active_occ.size() < 2) {
+      continue;
+    }
+
+    const int32_t slot_id = static_cast<int32_t>(built_slots.size());
+    CseNodeRecord& canon = nodes[active_occ[0]];
+
+    CseSlot slot;
+    slot.expr = canon.expr;
+    slot.state = std::move(*canon.owner_slot);
+    slot.value = Vector(canon.expr->return_type, 0u);
+    slot.eval_epoch = 0;
+    slot.borrowed_from_input = false;
+    built_slots.push_back(std::move(slot));
+
+    auto make_cse_ref_state = [slot_id](const PhysicalExpr* e) {
+      auto ref = std::make_unique<ExpressionState>();
+      ref->expr = e;
+      ref->cse_slot_id = slot_id;
+      return ref;
+    };
+
+    *canon.owner_slot = make_cse_ref_state(canon.expr);
+    canon.active = false;
+
+    for (size_t k = 1; k < active_occ.size(); ++k) {
+      CseNodeRecord& dup = nodes[active_occ[k]];
+      for (size_t sub_idx = dup.enter; sub_idx < dup.exit; ++sub_idx) {
+        nodes[sub_idx].active = false;
+      }
+      *dup.owner_slot = make_cse_ref_state(dup.expr);
+    }
+  }
+
+  if (built_slots.empty()) {
+    cse_plan_.reset();
+    has_pruned_state_ = false;
+  } else {
+    if (cse_plan_ == nullptr) {
+      cse_plan_ = std::make_unique<CsePlan>();
+    }
+    cse_plan_->slots = std::move(built_slots);
+    if (cse_plan_->current_epoch == 0) {
+      cse_plan_->current_epoch = 1;
+    }
+    cse_plan_->batch_chunk = nullptr;
+    has_pruned_state_ = true;
+  }
+  cse_dirty_ = false;
 }
 
 Status ExpressionExecutor::Evaluate(const DataChunk& chunk, DataChunk* result) {
@@ -2907,11 +3483,29 @@ Status ExpressionExecutor::Evaluate(const DataChunk& chunk, DataChunk* result) {
         "ExpressionExecutor::Evaluate: result column count mismatch");
   }
 
-  result->Reset();
   const size_t row_count = chunk.size();
   if (row_count == 0) {
+    result->Reset();
     result->SetCardinality(0);
     return Status::Ok();
+  }
+
+  // Release externally shared buffers on `result` columns BEFORE opening a
+  // `BatchScope` so previous chunks' `CseSlot::value` buffers drop back to
+  // `use_count == 1` for zero-alloc in-place reuse, without `result->Reset()`
+  // eagerly CoW-allocating throwaway buffers on columns overwritten by
+  // `Reference()`.
+  for (size_t i = 0; i < expressions_.size(); ++i) {
+    result->data(i).ReleaseSharedRef();
+  }
+
+  if (cse_dirty_) {
+    RebuildCse();
+  }
+
+  BatchScope local_scope;
+  if (!in_batch_scope_) {
+    local_scope = BeginBatch();
   }
 
   for (size_t i = 0; i < expressions_.size(); ++i) {
@@ -2934,8 +3528,21 @@ Status ExpressionExecutor::EvaluateExpression(size_t expr_idx,
         "ExpressionExecutor::EvaluateExpression: expression index out of "
         "bounds");
   }
+
+  if (cse_dirty_) {
+    RebuildCse();
+  }
+
+  BatchScope local_scope;
+  if (!in_batch_scope_) {
+    local_scope = BeginBatch();
+  }
+
+  CsePlan* cse =
+      (cse_plan_ != nullptr && !cse_plan_->slots.empty()) ? cse_plan_.get()
+                                                          : nullptr;
   return EvaluateNode(*expressions_[expr_idx], states_[expr_idx].get(), chunk,
-                      out, ctx_);
+                      out, ctx_, cse);
 }
 
 Status ExpressionExecutor::EvaluateExpression(const DataChunk& chunk,
@@ -2951,7 +3558,20 @@ Result<size_t> ExpressionExecutor::Select(const DataChunk& chunk,
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor::Select requires exactly one registered predicate");
   }
-  return SelectNode(*expressions_[0], states_[0].get(), chunk, sel, ctx_);
+
+  if (cse_dirty_) {
+    RebuildCse();
+  }
+
+  BatchScope local_scope;
+  if (!in_batch_scope_) {
+    local_scope = BeginBatch();
+  }
+
+  CsePlan* cse =
+      (cse_plan_ != nullptr && !cse_plan_->slots.empty()) ? cse_plan_.get()
+                                                          : nullptr;
+  return SelectNode(*expressions_[0], states_[0].get(), chunk, sel, ctx_, cse);
 }
 
 Status ExpressionExecutor::Evaluate(const PhysicalExpr& expr,
