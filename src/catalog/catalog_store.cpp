@@ -48,6 +48,11 @@
 namespace rocksql {
 namespace {
 
+[[nodiscard]] inline uint64_t SnapshotReaderHint(
+    const Transaction* viewer_txn) noexcept {
+  return viewer_txn != nullptr ? viewer_txn->txn_id() : 0;
+}
+
 [[nodiscard]] std::string_view NormalizeSchema(
     std::string_view schema) noexcept {
   return schema.empty() ? std::string_view{CatalogStore::kDefaultSchema}
@@ -1451,7 +1456,7 @@ Status CatalogStore::LoadFromDisk() {
   }
 
   {
-    std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
+    StripedSnapshotLock::WriteGuard lock(snapshot_lock_);
     snap->ddl_epoch = 0;
     snap->schema_ddl_epoch = 0;
     committed_history_.clear();
@@ -1465,8 +1470,8 @@ Status CatalogStore::LoadFromDisk() {
   return Status::Ok();
 }
 
-std::shared_ptr<const CatalogSnapshot> CatalogStore::SnapshotForReadTsLocked(
-    uint64_t read_ts) const noexcept {
+const std::shared_ptr<const CatalogSnapshot>&
+CatalogStore::SnapshotForReadTsLocked(uint64_t read_ts) const noexcept {
   assert(!committed_history_.empty());
 
   // O(1) fast path (99.9% of queries): single snapshot or `read_ts >= latest`.
@@ -1523,12 +1528,12 @@ void CatalogStore::PruneSnapshotHistory(uint64_t safe_gc_ts) {
   if (snapshot_history_size_.load(std::memory_order_acquire) <= 1) {
     return;
   }
-  std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
+  StripedSnapshotLock::WriteGuard lock(snapshot_lock_);
   PruneSnapshotHistoryLocked(safe_gc_ts);
 }
 
 std::shared_ptr<const CatalogSnapshot> CatalogStore::CommittedSnapshot() const {
-  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_);
   return committed_history_.back().snapshot;
 }
 
@@ -1552,7 +1557,7 @@ Status CatalogStore::CheckTableWriteCompatible(uint32_t table_id,
     return Status::Ok();
   }
 
-  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_, txn.txn_id());
   const std::shared_ptr<const CatalogSnapshot>& latest =
       committed_history_.back().snapshot;
   if (txn.read_ts() < committed_history_.front().commit_ts) {
@@ -1567,7 +1572,7 @@ Status CatalogStore::CheckTableWriteCompatible(uint32_t table_id,
     }
     return Status::Ok();
   }
-  const std::shared_ptr<const CatalogSnapshot> base =
+  const std::shared_ptr<const CatalogSnapshot>& base =
       SnapshotForReadTsLocked(txn.read_ts());
   if (base.get() == latest.get()) {
     return Status::Ok();
@@ -1597,7 +1602,8 @@ uint64_t CatalogStore::ddl_epoch(const Transaction* viewer_txn) const noexcept {
   if (viewer_txn == nullptr) {
     return ddl_epoch_.load(std::memory_order_acquire);
   }
-  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
   return SnapshotForReadTsLocked(viewer_txn->read_ts())->ddl_epoch;
 }
 
@@ -1606,14 +1612,16 @@ uint64_t CatalogStore::schema_ddl_epoch(
   if (viewer_txn == nullptr) {
     return schema_ddl_epoch_.load(std::memory_order_acquire);
   }
-  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
   return SnapshotForReadTsLocked(viewer_txn->read_ts())->schema_ddl_epoch;
 }
 
 uint64_t CatalogStore::GetTableSchemaEpoch(
     uint32_t table_id, const Transaction* viewer_txn) const noexcept {
-  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
-  const std::shared_ptr<const CatalogSnapshot> snap =
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
+  const std::shared_ptr<const CatalogSnapshot>& snap =
       (viewer_txn == nullptr) ? committed_history_.back().snapshot
                               : SnapshotForReadTsLocked(viewer_txn->read_ts());
   if (snap == nullptr) {
@@ -1625,8 +1633,9 @@ uint64_t CatalogStore::GetTableSchemaEpoch(
 
 uint64_t CatalogStore::GetTableReplicaEpoch(
     uint32_t table_id, const Transaction* viewer_txn) const noexcept {
-  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
-  const std::shared_ptr<const CatalogSnapshot> snap =
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
+  const std::shared_ptr<const CatalogSnapshot>& snap =
       (viewer_txn == nullptr) ? committed_history_.back().snapshot
                               : SnapshotForReadTsLocked(viewer_txn->read_ts());
   if (snap == nullptr) {
@@ -1664,8 +1673,9 @@ Result<uint64_t> CatalogStore::AllocateColumnarReplicaId() {
 
 uint64_t CatalogStore::GetViewSchemaEpoch(
     uint32_t view_id, const Transaction* viewer_txn) const noexcept {
-  std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
-  const std::shared_ptr<const CatalogSnapshot> snap =
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
+  const std::shared_ptr<const CatalogSnapshot>& snap =
       (viewer_txn == nullptr) ? committed_history_.back().snapshot
                               : SnapshotForReadTsLocked(viewer_txn->read_ts());
   if (snap == nullptr) {
@@ -1752,7 +1762,8 @@ CatalogStore::VisibleAndCommittedSnapshots(
   std::shared_ptr<const CatalogSnapshot> base;
   std::shared_ptr<const CatalogSnapshot> latest;
   {
-    std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+    StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                        SnapshotReaderHint(viewer_txn));
     latest = committed_history_.back().snapshot;
     if (viewer_txn == nullptr) {
       return {latest, latest};
@@ -1769,7 +1780,12 @@ CatalogStore::VisibleAndCommittedSnapshots(
 
 std::shared_ptr<const CatalogSnapshot> CatalogStore::LatestSnapshotWithRyow(
     const Transaction* viewer_txn) const {
-  std::shared_ptr<const CatalogSnapshot> latest = CommittedSnapshot();
+  std::shared_ptr<const CatalogSnapshot> latest;
+  {
+    StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                        SnapshotReaderHint(viewer_txn));
+    latest = committed_history_.back().snapshot;
+  }
   if (viewer_txn == nullptr || !viewer_txn->HasMetaWrites()) {
     return latest;
   }
@@ -4602,7 +4618,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   std::shared_ptr<const CatalogSnapshot> base_snap;
   bool base_pruned = false;
   {
-    std::shared_lock<std::shared_mutex> lock(snapshot_mu_);
+    StripedSnapshotLock::ReadGuard lock(snapshot_lock_, txn_id);
     committed = committed_history_.back().snapshot;
     if (is_snapshot_isolated) {
       base_pruned = (base_read_ts < committed_history_.front().commit_ts);
@@ -5530,12 +5546,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   seq_guard.ApplyCommitted();
 
   if (!final_meta_ops.empty()) {
-    // Sample `safe_gc_ts` strictly OUTSIDE `snapshot_mu_` (preserving the leaf
-    // lock hierarchy) right after `write_and_publish_fn` published
+    // Sample `safe_gc_ts` strictly OUTSIDE `snapshot_lock_` (preserving the
+    // leaf lock hierarchy) right after `write_and_publish_fn` published
     // `watermark_->Complete(effective_commit_ts, 1)`.
     const uint64_t safe_gc_ts = QuerySafeGcTsForCommit(txn_id);
 
-    std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
+    StripedSnapshotLock::WriteGuard lock(snapshot_lock_);
     const uint64_t next_epoch =
         ddl_epoch_.load(std::memory_order_relaxed) + 1;
     next_snap->ddl_epoch = next_epoch;

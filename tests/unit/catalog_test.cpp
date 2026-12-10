@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -3313,5 +3314,181 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
   }
 
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, StripedSnapshotLockConcurrentReadersAndDdlWriters) {
+  static_assert(alignof(CatalogStore::StripedSnapshotLock) == 128);
+  static_assert(sizeof(CatalogStore::StripedSnapshotLock) ==
+                CatalogStore::StripedSnapshotLock::kNumStripes * 128);
+
+  const auto tmp = FreshTestDir("catalog_striped_snapshot_lock");
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), false);
+    auto cat = Catalog::Load(eng.get(), false).value();
+    cat->SetOldestActiveReadTsCallback([&](uint64_t exclude_id) {
+      return mgr.OldestActiveReadTsExcluding(exclude_id);
+    });
+
+    CreateTableRequest seed_req;
+    seed_req.table_name = "seed_tbl";
+    seed_req.columns = {{0, "id", {TypeId::INT4}, false},
+                        {1, "v", {TypeId::INT4}, true}};
+    seed_req.pk_column_names = {"id"};
+    auto seed_tbl = test_helpers::TestCreateTable(cat.get(), &mgr, seed_req);
+    ASSERT_TRUE(seed_tbl.ok()) << seed_tbl.status().message();
+    const uint32_t seed_tid = seed_tbl.value()->table_id;
+
+    const uint64_t initial_ddl_epoch = cat->ddl_epoch(nullptr);
+    const uint64_t initial_schema_epoch = cat->schema_ddl_epoch(nullptr);
+
+    constexpr int kReaderThreads = 8;
+    constexpr int kDdlCommits = 40;
+    std::atomic<bool> writer_done{false};
+    std::atomic<int> start_barrier{0};
+
+    std::vector<std::thread> readers;
+    readers.reserve(kReaderThreads);
+    for (int t = 0; t < kReaderThreads; ++t) {
+      readers.emplace_back([&, t]() {
+        start_barrier.fetch_add(1, std::memory_order_acq_rel);
+        while (start_barrier.load(std::memory_order_acquire) <
+               kReaderThreads + 1) {
+          std::this_thread::yield();
+        }
+
+        uint64_t prev_latest_ddl_epoch = initial_ddl_epoch;
+        uint64_t prev_latest_schema_epoch = initial_schema_epoch;
+        uint64_t iter = 0;
+
+        // Run at least 64 iterations so every thread exercises >= 64 distinct
+        // `txn_id` hints across all 64 stripes even if the writer finishes fast.
+        while (!writer_done.load(std::memory_order_acquire) || iter < 64) {
+          const IsolationLevel iso = (iter % 2 == 0)
+                                         ? IsolationLevel::READ_COMMITTED
+                                         : IsolationLevel::REPEATABLE_READ;
+          auto txn = mgr.Begin(iso);
+          ASSERT_NE(txn, nullptr);
+
+          auto [vis, committed] =
+              cat->store()->VisibleAndCommittedSnapshots(txn.get());
+          ASSERT_NE(vis, nullptr);
+          ASSERT_NE(committed, nullptr);
+          EXPECT_GE(committed->ddl_epoch, vis->ddl_epoch);
+          EXPECT_GE(committed->schema_ddl_epoch, vis->schema_ddl_epoch);
+          EXPECT_TRUE(vis->tables_by_id.contains(seed_tid));
+          EXPECT_TRUE(committed->tables_by_id.contains(seed_tid));
+
+          auto latest_ryow = cat->store()->LatestSnapshotWithRyow(txn.get());
+          ASSERT_NE(latest_ryow, nullptr);
+          EXPECT_TRUE(latest_ryow->tables_by_id.contains(seed_tid));
+          EXPECT_GE(latest_ryow->ddl_epoch, prev_latest_ddl_epoch);
+          EXPECT_GE(latest_ryow->schema_ddl_epoch, prev_latest_schema_epoch);
+          prev_latest_ddl_epoch = latest_ryow->ddl_epoch;
+          prev_latest_schema_epoch = latest_ryow->schema_ddl_epoch;
+
+          const uint64_t txn_ddl_ep = cat->store()->ddl_epoch(txn.get());
+          const uint64_t txn_schema_ep =
+              cat->store()->schema_ddl_epoch(txn.get());
+          const uint64_t null_ddl_ep = cat->store()->ddl_epoch(nullptr);
+          const uint64_t null_schema_ep =
+              cat->store()->schema_ddl_epoch(nullptr);
+          EXPECT_GE(null_ddl_ep, prev_latest_ddl_epoch);
+          EXPECT_GE(null_schema_ep, prev_latest_schema_epoch);
+          EXPECT_GE(null_ddl_ep, txn_ddl_ep);
+          EXPECT_GE(null_schema_ep, txn_schema_ep);
+          EXPECT_EQ(cat->store()->GetTableSchemaEpoch(seed_tid, txn.get()), 1u);
+          EXPECT_EQ(cat->store()->GetTableReplicaEpoch(seed_tid, txn.get()),
+                    1u);
+
+          auto committed_only = cat->store()->CommittedSnapshot();
+          ASSERT_NE(committed_only, nullptr);
+          EXPECT_GE(committed_only->ddl_epoch, prev_latest_ddl_epoch);
+
+          // Periodically exercise uncommitted RYOW overlay (`ryow_cache_mu_`)
+          // alongside concurrent `StripedSnapshotLock` readers/writers.
+          if ((iter % 16) == 0) {
+            CreateTableRequest ryow_req;
+            ryow_req.table_name = "ryow_tmp_" + std::to_string(t) + "_" +
+                                  std::to_string(iter);
+            ryow_req.columns = {{0, "id", {TypeId::INT4}, false}};
+            ryow_req.pk_column_names = {"id"};
+            auto ryow_tbl = cat->CreateTableInTxn(ryow_req, txn.get());
+            ASSERT_TRUE(ryow_tbl.ok()) << ryow_tbl.status().message();
+            auto ryow_snap = cat->store()->LatestSnapshotWithRyow(txn.get());
+            ASSERT_NE(ryow_snap, nullptr);
+            EXPECT_TRUE(
+                ryow_snap->tables_by_id.contains(ryow_tbl.value()->table_id));
+            EXPECT_FALSE(cat->store()
+                             ->CommittedSnapshot()
+                             ->tables_by_id.contains(ryow_tbl.value()->table_id));
+          }
+
+          mgr.Abort(txn.get());
+          ++iter;
+        }
+      });
+    }
+
+    std::thread writer([&]() {
+      start_barrier.fetch_add(1, std::memory_order_acq_rel);
+      while (start_barrier.load(std::memory_order_acquire) <
+             kReaderThreads + 1) {
+        std::this_thread::yield();
+      }
+
+      for (int i = 0; i < kDdlCommits; ++i) {
+        auto wtxn = mgr.Begin(IsolationLevel::READ_COMMITTED);
+        ASSERT_NE(wtxn, nullptr);
+        if (i % 2 == 0) {
+          auto sres = cat->CreateSchemaInTxn(
+              "conc_schema_" + std::to_string(i), false, wtxn.get());
+          ASSERT_TRUE(sres.ok()) << sres.status().message();
+        } else {
+          CreateTableRequest treq;
+          treq.table_name = "conc_tbl_" + std::to_string(i);
+          treq.columns = {{0, "id", {TypeId::INT4}, false}};
+          treq.pk_column_names = {"id"};
+          auto tres = cat->CreateTableInTxn(treq, wtxn.get());
+          ASSERT_TRUE(tres.ok()) << tres.status().message();
+        }
+        ASSERT_TRUE(mgr.Commit(wtxn.get(), cat.get()).ok());
+
+        if (i % 5 == 0) {
+          cat->PruneSnapshotHistory(mgr.OldestActiveReadTsExcluding(0));
+        }
+      }
+      writer_done.store(true, std::memory_order_release);
+    });
+
+    writer.join();
+    for (auto& r : readers) {
+      r.join();
+    }
+
+    EXPECT_EQ(cat->ddl_epoch(nullptr), initial_ddl_epoch + kDdlCommits);
+    EXPECT_EQ(cat->schema_ddl_epoch(nullptr),
+              initial_schema_epoch + (kDdlCommits / 2));
+
+    auto final_snap = cat->store()->LatestSnapshotWithRyow(nullptr);
+    ASSERT_NE(final_snap, nullptr);
+    EXPECT_EQ(final_snap->ddl_epoch, initial_ddl_epoch + kDdlCommits);
+    EXPECT_EQ(final_snap->schema_ddl_epoch,
+              initial_schema_epoch + (kDdlCommits / 2));
+    for (int i = 0; i < kDdlCommits; ++i) {
+      if (i % 2 == 0) {
+        EXPECT_TRUE(
+            final_snap->schema_id_by_name.contains("conc_schema_" + std::to_string(i)));
+      } else {
+        EXPECT_TRUE(final_snap->table_id_by_name.contains(CatalogSchemaObjectView{
+            "public", "conc_tbl_" + std::to_string(i)}));
+      }
+    }
+
+    cat->PruneSnapshotHistory(mgr.CurrentTimestamp());
+    EXPECT_EQ(cat->SnapshotHistorySize(), 1u);
+    cat->SetOldestActiveReadTsCallback(nullptr);
+  }
   std::filesystem::remove_all(tmp);
 }

@@ -16,8 +16,9 @@
 // Concurrency & Read-Your-Own-Writes (RYOW) Architecture:
 //   - Committed metadata lives in an immutable `CatalogSnapshot` backed by
 //     `ankerl::unordered_dense::map`, swapped atomically under leaf
-//     `snapshot_mu_`. Non-DDL readers (`txn == nullptr || !txn->HasMetaWrites()`)
-//     take a shared pointer copy in O(1) with zero RocksDB I/O.
+//     `snapshot_lock_` (`StripedSnapshotLock`). Non-DDL readers (`txn ==
+//     nullptr || !txn->HasMetaWrites()`) take a shared pointer copy in O(1)
+//     from an uncontended per-reader stripe with zero RocksDB I/O.
 //   - Active DDL transactions overlay their own `0x03` mutations from
 //     `txn->ForEachMetaWriteIncludingStatement(...)` onto `committed_snapshot_`
 //     to build an immutable per-txn RYOW `CatalogSnapshot`, cached under leaf
@@ -30,6 +31,7 @@
 //     `ValidateStageAndCommitDdl(...)`, preserving an acyclic leaf-lock DAG.
 // =============================================================================
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -37,10 +39,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -312,7 +314,7 @@ class CatalogStore {
       const Transaction* viewer_txn) const;
 
   // Returns `{visible, latest_committed}` sampled atomically under a single
-  // `snapshot_mu_` acquisition so callers inspecting both the transaction's
+  // `snapshot_lock_` acquisition so callers inspecting both the transaction's
   // visible catalog and latest committed state avoid split-snapshot TOCTOU.
   [[nodiscard]] std::pair<std::shared_ptr<const CatalogSnapshot>,
                           std::shared_ptr<const CatalogSnapshot>>
@@ -504,6 +506,78 @@ class CatalogStore {
   [[nodiscard]] static std::string QuoteSqlIdent(std::string_view ident);
   [[nodiscard]] static std::string EscapeSqlSingleQuotes(std::string_view text);
 
+  // 64-stripe leaf reader-writer lock replacing `std::shared_mutex` (which on
+  // macOS `libc++` serializes concurrent readers on a single exclusive
+  // `pthread_mutex_t`). Each stripe is `alignas(128)` so zero false sharing
+  // occurs on both x86-64 (64B) and Apple Silicon (128B) cache lines.
+  class alignas(128) StripedSnapshotLock {
+   public:
+    static constexpr size_t kNumStripes = 64;
+    static constexpr size_t kStripeMask = kNumStripes - 1;
+
+    class ReadGuard {
+     public:
+      explicit ReadGuard(const StripedSnapshotLock& lock,
+                         uint64_t hint = 0) noexcept
+          : mu_(lock.stripes_[StripeIndex(hint)].mu) {
+        mu_.lock();
+      }
+
+      ~ReadGuard() { mu_.unlock(); }
+
+      ReadGuard(const ReadGuard&) = delete;
+      ReadGuard& operator=(const ReadGuard&) = delete;
+      ReadGuard(ReadGuard&&) = delete;
+      ReadGuard& operator=(ReadGuard&&) = delete;
+
+     private:
+      std::mutex& mu_;
+    };
+
+    class WriteGuard {
+     public:
+      explicit WriteGuard(const StripedSnapshotLock& lock) noexcept
+          : lock_(lock) {
+        for (size_t i = 0; i < kNumStripes; ++i) {
+          lock_.stripes_[i].mu.lock();
+        }
+      }
+
+      ~WriteGuard() {
+        for (size_t i = kNumStripes; i-- > 0;) {
+          lock_.stripes_[i].mu.unlock();
+        }
+      }
+
+      WriteGuard(const WriteGuard&) = delete;
+      WriteGuard& operator=(const WriteGuard&) = delete;
+      WriteGuard(WriteGuard&&) = delete;
+      WriteGuard& operator=(WriteGuard&&) = delete;
+
+     private:
+      const StripedSnapshotLock& lock_;
+    };
+
+   private:
+    struct alignas(128) Stripe {
+      mutable std::mutex mu;
+    };
+
+    [[nodiscard]] static size_t StripeIndex(uint64_t hint) noexcept {
+      if (hint != 0) {
+        return static_cast<size_t>((hint ^ (hint >> 6)) & kStripeMask);
+      }
+      const size_t tid_hash =
+          std::hash<std::thread::id>{}(std::this_thread::get_id());
+      return (tid_hash ^ (tid_hash >> 6) ^ (tid_hash >> 12)) & kStripeMask;
+    }
+
+    std::array<Stripe, kNumStripes> stripes_;
+  };
+  static_assert(alignof(StripedSnapshotLock) == 128);
+  static_assert(sizeof(StripedSnapshotLock) ==
+                StripedSnapshotLock::kNumStripes * 128);
+
  private:
   struct RyowCacheEntry {
     uint64_t meta_mutation_epoch = 0;
@@ -511,11 +585,11 @@ class CatalogStore {
     std::shared_ptr<const CatalogSnapshot> snapshot;
   };
 
-  // Caller MUST hold shared or unique lock on `snapshot_mu_`.
-  [[nodiscard]] std::shared_ptr<const CatalogSnapshot> SnapshotForReadTsLocked(
-      uint64_t read_ts) const noexcept;
+  // Caller MUST hold `StripedSnapshotLock::ReadGuard` or `WriteGuard`.
+  [[nodiscard]] const std::shared_ptr<const CatalogSnapshot>&
+  SnapshotForReadTsLocked(uint64_t read_ts) const noexcept;
 
-  // Caller MUST hold unique lock on `snapshot_mu_`.
+  // Caller MUST hold `StripedSnapshotLock::WriteGuard`.
   void PruneSnapshotHistoryLocked(uint64_t safe_gc_ts) noexcept;
 
   [[nodiscard]] uint64_t QuerySafeGcTsForCommit(uint64_t exclude_txn_id) const;
@@ -534,7 +608,7 @@ class CatalogStore {
   StatsManager* stats_mgr_ = nullptr;
   DeferredDropQueue* drop_queue_ = nullptr;
 
-  mutable std::shared_mutex snapshot_mu_;
+  StripedSnapshotLock snapshot_lock_;
   // Sorted strictly ascending by `commit_ts`; always non-empty with `back()`
   // holding the latest committed `CatalogSnapshot`.
   std::deque<VersionedCatalogSnapshot> committed_history_;
@@ -544,7 +618,7 @@ class CatalogStore {
   std::atomic<uint64_t> schema_ddl_epoch_{0};
 
   // Leaf mutex guarding `oldest_active_read_ts_fn_` installation/teardown;
-  // never held while invoking the callback or nested inside `snapshot_mu_`.
+  // never held while invoking the callback or nested inside `snapshot_lock_`.
   mutable std::mutex oldest_active_read_ts_mu_;
   std::function<uint64_t(uint64_t)> oldest_active_read_ts_fn_;
 
