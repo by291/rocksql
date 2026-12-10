@@ -275,31 +275,29 @@ def _extract_callgraph_lines(sample_text: str) -> list[str]:
 def _classify_thread_role(header: str, entry_frames: list[str]) -> str:
     """Classify a macOS sample thread strictly from its header and top entry frames.
 
-    Worker threads running `RunOnScheduler` frequently contain `asio::io_context`
-    or `asio::post` (and `rocksdb::`) in deep call frames, so classification
-    inspects only the thread header and the first `_ENTRY_FRAME_DEPTH_LIMIT`
-    frames after `thread_start` / `_pthread_start`.
+    Worker threads running `RunOnScheduler` frequently contain `asio::io_context`,
+    `asio::post`, `asio::detail::kqueue_reactor::interrupt`, or `rocksdb::` in call
+    frames, so classification checks the thread header first and then walks
+    `entry_frames` top-down (outermost frame wins) rather than scanning all frames
+    for reactor before worker.
     """
+    if "rsql-io-" in header:
+        return "reactor"
     if "com.apple.main-thread" in header:
         return "main"
-    for frame in entry_frames:
+    for sym in entry_frames:
         if (
-            "PgServer" in frame
-            or "asio::detail::scheduler::run" in frame
-            or "kqueue_reactor" in frame
+            "PgServer" in sym
+            or "asio::detail::scheduler::run" in sym
+            or "kqueue_reactor::run" in sym
         ):
             return "reactor"
-    for frame in entry_frames:
-        if "CooperativeScheduler" in frame:
+        if "CooperativeScheduler" in sym:
             return "worker"
-    for frame in entry_frames:
-        if "rocksdb::" in frame:
+        if "rocksdb::" in sym:
             return "rocksdb_bg"
-    if any(
-        "com.apple.main-thread" in frame or _MAIN_FRAME_RE.search(frame)
-        for frame in entry_frames
-    ):
-        return "main"
+        if _MAIN_FRAME_RE.search(sym):
+            return "main"
     return "other"
 
 
@@ -361,7 +359,7 @@ def parse_macos_sample_thread_roles(sample_text: str) -> list[dict[str, Any]]:
 
         if is_thread:
             _finalize_current()
-            thread_id = raw_frame.split(None, 1)[0]
+            thread_id = raw_frame.split(None, 1)[0].rstrip(":")
             current = {
                 "thread_id": thread_id,
                 "header": raw_frame,

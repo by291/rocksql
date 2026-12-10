@@ -748,6 +748,22 @@ def test_wire_cases_include_c32_and_uds() -> None:
     uds_matched = match_wire_cases(r"_uds_")
     assert {case.bench_id for case in uds_matched} == expected_uds_ids
 
+    ordered_ids = [case.bench_id for case in _WIRE_CASES]
+    assert ordered_ids == [
+        "wire/pgbench_pk_select_simple_c4",
+        "wire/pgbench_pk_select_prepared_c4",
+        "wire/pgbench_pk_select_prepared_c16",
+        "wire/pgbench_pk_select_prepared_c32",
+        "wire/pgbench_pk_select_uds_c4",
+        "wire/pgbench_pk_select_uds_c16",
+        "wire/streaming_fetch_100k",
+        "wire/pgbench_oltp_rw_async_c4",
+        "wire/pgbench_oltp_rw_async_c16",
+        "wire/pgbench_oltp_rw_async_c32",
+        "wire/pgbench_oltp_rw_uds_c16",
+        "wire/pgbench_oltp_rw_sync_c16",
+    ]
+
 
 def test_pgbench_cmd_uses_uds_host_and_scales_jobs(
     tmp_path: Path,
@@ -985,6 +1001,11 @@ Call graph:
     +             ! 45 __recvfrom  (in libsystem_kernel.dylib) + 8
     +             25 asio::detail::reactive_socket_send_op_base::do_perform()  (in rocksql-server) + 44
     +               25 __sendto  (in libsystem_kernel.dylib) + 8
+    200 Thread_29727124: rsql-io-0
+    + 200 thread_start  (in libsystem_pthread.dylib) + 8
+    +   200 _pthread_start  (in libsystem_pthread.dylib) + 136
+    +     200 void* std::__1::__thread_proxy<void>(void*)  (in rocksql-server) + 64
+    +       200 kevent  (in libsystem_kernel.dylib) + 8
     200 Thread_3001
     + 200 thread_start  (in libsystem_pthread.dylib) + 8
     +   200 _pthread_start  (in libsystem_pthread.dylib) + 136
@@ -1000,6 +1021,16 @@ Call graph:
     +         !           60 rocksql::PgConnection::FlushOutbound()  (in rocksql-server) + 52
     +         !             60 asio::post(asio::io_context&, rocksql::SendBatch)  (in rocksql-server) + 24
     +         40 __psynch_cvwait  (in libsystem_kernel.dylib) + 0
+    200 Thread_3002
+    + 200 thread_start  (in libsystem_pthread.dylib) + 8
+    +   200 _pthread_start  (in libsystem_pthread.dylib) + 136
+    +     200 void* std::__1::__thread_proxy<void>(void*)  (in rocksql-server) + 64
+    +       200 rocksql::CooperativeScheduler::GeneralWorkerLoop(unsigned long)  (in rocksql-server) + 120
+    +         200 rocksql::CooperativeScheduler::RunNextTask()  (in rocksql-server) + 88
+    +           200 rocksql::PgConnection::ResumeReactorWrite()  (in rocksql-server) + 64
+    +             200 rocksql::wire_async::BufferedAsyncStream::WakeWrite()  (in rocksql-server) + 48
+    +               200 asio::detail::scheduler::post_immediate_completion()  (in rocksql-server) + 40
+    +                 200 asio::detail::kqueue_reactor::interrupt()  (in rocksql-server) + 16
     200 Thread_4001
     + 200 thread_start  (in libsystem_pthread.dylib) + 8
     +   200 _pthread_start  (in libsystem_pthread.dylib) + 136
@@ -1015,7 +1046,9 @@ Binary Images:
     assert set(by_id.keys()) == {
         "Thread_1001",
         "Thread_2001",
+        "Thread_29727124",
         "Thread_3001",
+        "Thread_3002",
         "Thread_4001",
     }
 
@@ -1029,10 +1062,20 @@ Binary Images:
     assert by_id["Thread_2001"]["active_samples"] == 70
     assert by_id["Thread_2001"]["idle_samples"] == 130
 
+    assert by_id["Thread_29727124"]["role"] == "reactor"
+    assert by_id["Thread_29727124"]["total_samples"] == 200
+    assert by_id["Thread_29727124"]["active_samples"] == 0
+    assert by_id["Thread_29727124"]["idle_samples"] == 200
+
     assert by_id["Thread_3001"]["role"] == "worker"
     assert by_id["Thread_3001"]["total_samples"] == 200
     assert by_id["Thread_3001"]["active_samples"] == 160
     assert by_id["Thread_3001"]["idle_samples"] == 40
+
+    assert by_id["Thread_3002"]["role"] == "worker"
+    assert by_id["Thread_3002"]["total_samples"] == 200
+    assert by_id["Thread_3002"]["active_samples"] == 200
+    assert by_id["Thread_3002"]["idle_samples"] == 0
 
     assert by_id["Thread_4001"]["role"] == "rocksdb_bg"
     assert by_id["Thread_4001"]["total_samples"] == 200

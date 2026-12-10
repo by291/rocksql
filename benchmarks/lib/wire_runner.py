@@ -137,6 +137,37 @@ _WIRE_CASES: tuple[_WireCaseSpec, ...] = (
         sampling_rate=0.1,
     ),
     _WireCaseSpec(
+        bench_id="wire/pgbench_pk_select_uds_c4",
+        kind="pgbench",
+        script_name="pgbench_pk_select.sql",
+        protocol="prepared",
+        clients=4,
+        sync_wal=False,
+        sampling_rate=0.1,
+        transport="uds",
+    ),
+    _WireCaseSpec(
+        bench_id="wire/pgbench_pk_select_uds_c16",
+        kind="pgbench",
+        script_name="pgbench_pk_select.sql",
+        protocol="prepared",
+        clients=16,
+        sync_wal=False,
+        sampling_rate=0.1,
+        transport="uds",
+    ),
+    # Run streaming fetch before RW update cases so it scans clean rows rather
+    # than un-GC'd MVCC versions produced under `--gc-interval-ms 0`.
+    _WireCaseSpec(
+        bench_id="wire/streaming_fetch_100k",
+        kind="streaming",
+        script_name="streaming_bench.py",
+        protocol="extended",
+        clients=1,
+        sync_wal=False,
+        sampling_rate=1.0,
+    ),
+    _WireCaseSpec(
         bench_id="wire/pgbench_oltp_rw_async_c4",
         kind="pgbench",
         script_name="pgbench_oltp_rw.sql",
@@ -164,26 +195,6 @@ _WIRE_CASES: tuple[_WireCaseSpec, ...] = (
         sampling_rate=0.5,
     ),
     _WireCaseSpec(
-        bench_id="wire/pgbench_pk_select_uds_c4",
-        kind="pgbench",
-        script_name="pgbench_pk_select.sql",
-        protocol="prepared",
-        clients=4,
-        sync_wal=False,
-        sampling_rate=0.1,
-        transport="uds",
-    ),
-    _WireCaseSpec(
-        bench_id="wire/pgbench_pk_select_uds_c16",
-        kind="pgbench",
-        script_name="pgbench_pk_select.sql",
-        protocol="prepared",
-        clients=16,
-        sync_wal=False,
-        sampling_rate=0.1,
-        transport="uds",
-    ),
-    _WireCaseSpec(
         bench_id="wire/pgbench_oltp_rw_uds_c16",
         kind="pgbench",
         script_name="pgbench_oltp_rw.sql",
@@ -192,15 +203,6 @@ _WIRE_CASES: tuple[_WireCaseSpec, ...] = (
         sync_wal=False,
         sampling_rate=0.5,
         transport="uds",
-    ),
-    _WireCaseSpec(
-        bench_id="wire/streaming_fetch_100k",
-        kind="streaming",
-        script_name="streaming_bench.py",
-        protocol="extended",
-        clients=1,
-        sync_wal=False,
-        sampling_rate=1.0,
     ),
     _WireCaseSpec(
         bench_id="wire/pgbench_oltp_rw_sync_c16",
@@ -971,7 +973,7 @@ def run_wire_suite(
     max_cores: int = 0,
     max_memory_mb: int = 0,
 ) -> list[dict[str, Any]]:
-    """Run Layer 3 live TCP Wire suite against a managed `rocksql-server`."""
+    """Run Layer 3 live TCP/UDS Wire suite against a managed `rocksql-server`."""
     if scale not in _SCALE_SETTINGS:
         raise ValueError(f"Unsupported wire scale {scale!r}")
     if resource_profile not in ("full", "safe"):
