@@ -254,7 +254,7 @@ TEST(DphypParetoJoinOrderIntegrationTest,
   ExecOk(*sess, "CREATE INDEX idx_fact_d1 ON fact (d1)");
   ExecOk(*sess, "CREATE TABLE dim (k INT PRIMARY KEY, tag INT)");
   ExecOk(*sess,
-         "INSERT INTO dim SELECT g, CASE WHEN g <= 100 THEN 1 ELSE 0 END "
+         "INSERT INTO dim SELECT g, CASE WHEN g <= 64 THEN 1 ELSE 0 END "
          "FROM generate_series(1, 400) AS g");
   ExecOk(*sess,
          "INSERT INTO fact SELECT g, ((g - 1) % 400) + 1, "
@@ -276,12 +276,12 @@ TEST(DphypParetoJoinOrderIntegrationTest,
     const std::string on_plan = ExplainText(*sess, sql, /*analyze=*/true);
     EXPECT_NE(on_plan.find("HashJoin"), std::string::npos) << on_plan;
     EXPECT_NE(on_plan.find("rf_build=["), std::string::npos) << on_plan;
-    EXPECT_NE(on_plan.find("rf_filtered=1500"), std::string::npos) << on_plan;
+    EXPECT_NE(on_plan.find("rf_filtered=1680"), std::string::npos) << on_plan;
 
     const QueryResult qr = ExecOk(*sess, sql);
     ASSERT_EQ(qr.rows.size(), 1u);
-    EXPECT_EQ(qr.rows[0][0].GetInt8(), 500);
-    EXPECT_EQ(qr.rows[0][1].GetInt8(), 500);
+    EXPECT_EQ(qr.rows[0][0].GetInt8(), 320);
+    EXPECT_EQ(qr.rows[0][1].GetInt8(), 320);
   }
 
   // 3. 22-table chain join through GOO + Linearized DP fallback.

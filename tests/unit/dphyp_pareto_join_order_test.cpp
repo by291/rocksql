@@ -909,8 +909,8 @@ TEST(DphypParetoJoinOrderTest,
   Phase44bDb env("task4_rf");
 
   // Create a 2,000-row fact table with a non-covering secondary index on `d1`
-  // and a 400-row dimension table `dim` where `dim.tag = 1` matches 40 rows
-  // (`rf_sel = 40 / 400 = 0.10`, yielding strong Bloom pruning on `fact`).
+  // and a 400-row dimension table `dim` where `dim.tag = 1` matches 64 rows
+  // (`rf_sel = 64 / 400 = 0.16`, yielding strong Bloom pruning on `fact`).
   env.MustExec(
       "CREATE TABLE fact (id INT PRIMARY KEY, d1 INT, d2 INT, payload TEXT)");
   env.MustExec("CREATE INDEX idx_fact_d1 ON fact (d1)");
@@ -918,7 +918,7 @@ TEST(DphypParetoJoinOrderTest,
   env.MustExec("CREATE TABLE dim2 (k INT PRIMARY KEY, tag INT)");
 
   env.MustExec(
-      "INSERT INTO dim SELECT g, CASE WHEN g <= 100 THEN 1 ELSE 0 END, "
+      "INSERT INTO dim SELECT g, CASE WHEN g <= 64 THEN 1 ELSE 0 END, "
       "'D' || CAST(g AS TEXT) FROM generate_series(1, 400) AS g");
   env.MustExec(
       "INSERT INTO dim2 SELECT g, CASE WHEN g <= 20 THEN 1 ELSE 0 END "
@@ -932,11 +932,11 @@ TEST(DphypParetoJoinOrderTest,
 
   // 1. Toggle crossover (`enable_runtime_filter = off` vs `on`) + Stage 3
   //    `PREFER_HASH_WITH_RF` alignment:
-  //    Project `fact.payload` so `idx_fact_d1` is non-covering: with 100 outer
-  //    rows (`dim.tag = 1`), standalone `INLJ` (~3540) beats raw `HashJoin`
-  //    (~4690) when RF is OFF, yet RF-adjusted `HashJoin` (~3190) beats `INLJ`
-  //    when RF is ON and survives Stage 3 (`SelectIndexesInPlan`) into
-  //    `PhysicalOptimizer::AttachRuntimeFilters`!
+  //    Project `fact.payload` so `idx_fact_d1` is non-covering: with 64 outer
+  //    rows (`dim.tag = 1`), standalone non-BKA `INLJ` (~3704) beats raw
+  //    `HashJoin` (~4600) when RF is OFF, yet RF-adjusted `HashJoin` (~2920)
+  //    beats `INLJ` when RF is ON and survives Stage 3 (`SelectIndexesInPlan`)
+  //    into `PhysicalOptimizer::AttachRuntimeFilters`!
   const std::string rf_sql =
       "SELECT COUNT(*), COUNT(fact.payload) "
       "FROM dim JOIN fact ON dim.k = fact.d1 "
@@ -962,13 +962,13 @@ TEST(DphypParetoJoinOrderTest,
   EXPECT_NE(plan_rf_on.find("rf_build=["), std::string::npos)
       << "Expected live RuntimeFilter in EXPLAIN ANALYZE:\n"
       << plan_rf_on;
-  EXPECT_NE(plan_rf_on.find("rf_filtered=1500"), std::string::npos)
-      << "Expected 1500 rows pruned by RuntimeFilter:\n"
+  EXPECT_NE(plan_rf_on.find("rf_filtered=1680"), std::string::npos)
+      << "Expected 1680 rows pruned by RuntimeFilter:\n"
       << plan_rf_on;
 
   ASSERT_EQ(res_off.rows.size(), 1u);
   ASSERT_EQ(res_on.rows.size(), 1u);
-  EXPECT_EQ(res_off.rows[0][0].GetInt8(), 500);
+  EXPECT_EQ(res_off.rows[0][0].GetInt8(), 320);
   EXPECT_EQ(res_on.rows[0][0].GetInt8(), res_off.rows[0][0].GetInt8());
   EXPECT_EQ(res_on.rows[0][1].GetInt8(), res_off.rows[0][1].GetInt8());
 

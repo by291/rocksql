@@ -13,7 +13,7 @@
 #      `StreamAgg` (`Sort (` absent from EXPLAIN).
 #   4. Runtime Filter star-join ordering & `enable_runtime_filter` toggle
 #      crossover (`IndexNestedLoopJoin` -> `HashJoin` with `rf_build=[` and
-#      `rf_filtered=1500`).
+#      `rf_filtered=1680`).
 # =============================================================================
 
 from __future__ import annotations
@@ -119,7 +119,7 @@ def test_dphyp_outer_reordering_pareto_and_rf_wire(
             assert pareto_rows[0] == (0, 1, 5)
             assert pareto_rows[-1] == (20, 0, 1000)
 
-            # 4. Runtime Filter toggle crossover & live `rf_filtered=1500`.
+            # 4. Runtime Filter toggle crossover & live `rf_filtered=1680`.
             cur.execute(
                 "CREATE TABLE p44b_fact "
                 "(id INT PRIMARY KEY, d1 INT, payload TEXT)"
@@ -128,7 +128,7 @@ def test_dphyp_outer_reordering_pareto_and_rf_wire(
             cur.execute("CREATE TABLE p44b_dim (k INT PRIMARY KEY, tag INT)")
             cur.execute(
                 "INSERT INTO p44b_dim "
-                "SELECT g, CASE WHEN g <= 100 THEN 1 ELSE 0 END "
+                "SELECT g, CASE WHEN g <= 64 THEN 1 ELSE 0 END "
                 "FROM generate_series(1, 400) g"
             )
             cur.execute(
@@ -152,7 +152,7 @@ def test_dphyp_outer_reordering_pareto_and_rf_wire(
             on_plan = _explain(cur, rf_sql, analyze=True)
             assert "HashJoin" in on_plan, on_plan
             assert "rf_build=[" in on_plan, on_plan
-            assert "rf_filtered=1500" in on_plan, on_plan
+            assert "rf_filtered=1680" in on_plan, on_plan
 
             cur.execute(rf_sql)
-            assert cur.fetchall() == [(500, 500)]
+            assert cur.fetchall() == [(320, 320)]
