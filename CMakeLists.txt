@@ -873,5 +873,23 @@ endif()
 option(ROCKSQL_BUILD_BENCHMARKS "Build RockSQL benchmark executables" ON)
 if(ROCKSQL_BUILD_BENCHMARKS)
   find_package(benchmark CONFIG REQUIRED)
-  add_custom_target(rocksql_benchmarks DEPENDS rocksql-server)
+
+  # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Storage & Runtime (`RowCodec`, `KeyCodec`, `TupleDataCollection`, `SwissTable`)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_storage_runtime
+    benchmarks/micro/bench_storage_runtime.cpp
+  )
+  target_link_libraries(rocksql_bench_storage_runtime
+    PRIVATE
+      rocksql_storage
+      rocksql_runtime
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_storage_runtime PRIVATE -Wall -Wextra -Wpedantic)
+
+  add_custom_target(rocksql_benchmarks DEPENDS
+    rocksql-server
+    rocksql_bench_storage_runtime
+  )
 endif()
