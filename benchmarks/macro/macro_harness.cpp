@@ -25,6 +25,7 @@
 #include <numeric>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -46,13 +47,16 @@ constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
 
 // Async-signal-safe termination flags written strictly from `HandleMacroSignal`.
-volatile std::sig_atomic_t g_stop_requested = 0;
-volatile std::sig_atomic_t g_stop_signal = 0;
-std::atomic<bool> g_stop_atomic{false};
+std::atomic<bool> g_stop_requested{false};
+std::atomic<int> g_stop_signal{0};
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "g_stop_requested must be lock-free for async-signal safety");
+static_assert(std::atomic<int>::is_always_lock_free,
+              "g_stop_signal must be lock-free for async-signal safety");
 
 extern "C" void HandleMacroSignal(int signum) {
-  g_stop_signal = signum;
-  g_stop_requested = 1;
+  g_stop_signal.store(signum, std::memory_order_relaxed);
+  g_stop_requested.store(true, std::memory_order_release);
 }
 
 // Coordinates the lightweight background cancellation watcher thread that
@@ -81,13 +85,14 @@ void WatcherLoop() {
     {
       std::unique_lock<std::mutex> lk(st.mu);
       st.cv.wait_for(lk, std::chrono::milliseconds(10), [&]() {
-        return st.stop_watcher || (g_stop_requested != 0 && !st.cancelled_active_db);
+        return st.stop_watcher ||
+               (g_stop_requested.load(std::memory_order_acquire) &&
+                !st.cancelled_active_db);
       });
       if (st.stop_watcher) {
         return;
       }
-      if (g_stop_requested != 0) {
-        g_stop_atomic.store(true, std::memory_order_release);
+      if (g_stop_requested.load(std::memory_order_acquire)) {
         if (st.active_db != nullptr && !st.cancelled_active_db) {
           st.cancelled_active_db = true;
           db_to_cancel = st.active_db;
@@ -490,12 +495,14 @@ void ClearSignalDatabase() {
 }
 
 bool IsStopRequested() noexcept {
-  return (g_stop_requested != 0) ||
-         g_stop_atomic.load(std::memory_order_acquire);
+  return g_stop_requested.load(std::memory_order_acquire);
 }
 
 int StopSignalNumber() noexcept {
-  return static_cast<int>(g_stop_signal);
+  if (!g_stop_requested.load(std::memory_order_acquire)) {
+    return 0;
+  }
+  return g_stop_signal.load(std::memory_order_acquire);
 }
 
 // -----------------------------------------------------------------------------
