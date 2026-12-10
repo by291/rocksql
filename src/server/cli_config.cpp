@@ -119,6 +119,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       kCliDefaultRocksDbRateLimitBytesPerSec;
   cfg.temp_file_limit_bytes = kCliDefaultTempFileLimitBytes;
   cfg.auto_analyze_interval_ms = 5000;
+  cfg.unix_socket_dir = "/tmp";
 
   CLI::App app{
       "RockSQL — Single-node PostgreSQL-compatible SQL database on RocksDB",
@@ -139,6 +140,21 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       app.add_option("--port", port_value, "TCP listen port (0..65535)")
           ->envname("ROCKSQL_PORT")
           ->check(CLI::Range(0u, 65535u))
+          ->capture_default_str();
+
+  CLI::Option* opt_io_threads =
+      app.add_option("--io-threads", cfg.io_threads,
+                     "Number of Asio network I/O reactor threads (0 = auto, "
+                     "range 0..64)")
+          ->envname("ROCKSQL_IO_THREADS")
+          ->check(CLI::Range(uint32_t{0}, kMaxIoThreads))
+          ->capture_default_str();
+
+  CLI::Option* opt_unix_socket_dir =
+      app.add_option("--unix-socket-dir", cfg.unix_socket_dir,
+                     "Directory for Unix domain socket listener (empty "
+                     "disables UDS)")
+          ->envname("ROCKSQL_UNIX_SOCKET_DIR")
           ->capture_default_str();
 
   app.add_option("--data-dir", cfg.data_dir, "RocksDB data directory")
@@ -476,11 +492,12 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   }
 
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
-      {opt_port, opt_log_level, opt_max_worker_threads, opt_statement_timeout,
-       opt_idle_in_txn_timeout, opt_lock_timeout, opt_lock_escalation_threshold,
-       opt_gc_delay, opt_gc_batch_size, opt_gc_batch_bytes, opt_txn_spill_bytes,
-       opt_txn_max_write_bytes, opt_txn_commit_chunk_bytes, opt_work_mem,
-       opt_max_query_memory, opt_total_memory_budget, opt_auto_analyze_interval,
+      {opt_port, opt_io_threads, opt_log_level, opt_max_worker_threads,
+       opt_statement_timeout, opt_idle_in_txn_timeout, opt_lock_timeout,
+       opt_lock_escalation_threshold, opt_gc_delay, opt_gc_batch_size,
+       opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes,
+       opt_txn_commit_chunk_bytes, opt_work_mem, opt_max_query_memory,
+       opt_total_memory_budget, opt_auto_analyze_interval,
        opt_auto_analyze_threshold, opt_auto_analyze_scale,
        opt_block_cache_bytes, opt_rocksdb_write_buffer_bytes,
        opt_rocksdb_background_jobs, opt_rocksdb_rate_limit, opt_olap_max_cores,
@@ -488,6 +505,16 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
        opt_temp_file_limit, opt_spill_io_limit});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
+  }
+
+  // `CLI11::_process_env()` skips empty environment variable values, leaving
+  // `opt_unix_socket_dir->count() == 0` when `ROCKSQL_UNIX_SOCKET_DIR=""`.
+  // Check explicitly so an empty env var disables the UDS listener cleanly.
+  if (opt_unix_socket_dir->count() == 0) {
+    const char* uds_env = std::getenv("ROCKSQL_UNIX_SOCKET_DIR");
+    if (uds_env != nullptr && uds_env[0] == '\0') {
+      cfg.unix_socket_dir.clear();
+    }
   }
 
   // Suppress the auto `RAM/2` total-memory budget whenever the user explicitly

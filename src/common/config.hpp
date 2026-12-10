@@ -55,6 +55,9 @@ inline constexpr uint64_t kMaxRocksDbRateLimitBytesPerSec =
     10ULL * 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kMaxOlapMaxCoresCeiling = 64;
 
+// Maximum number of Asio network I/O reactor threads allowed for `PgServer`.
+inline constexpr uint32_t kMaxIoThreads = 64;
+
 inline constexpr uint64_t kMinQueryMemoryBytes = 4ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxQueryMemoryBytes =
     64ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -147,9 +150,20 @@ struct DbConfig {
   bool sync_wal = true;
 
   // Bind address and port for the PostgreSQL v3 wire TCP listener.
-  // Defaults to 15432 to avoid colliding with a local PostgreSQL on 5432.
+  // Defaults to 7654 to avoid colliding with a local PostgreSQL on 5432.
   std::string host = "127.0.0.1";
-  uint16_t port = 15432;
+  uint16_t port = 7654;
+
+  // Number of Asio network I/O reactor threads driving `PgServer` socket I/O
+  // and wire framing (`0` = auto-select, `1` = single-reactor mode,
+  // `[2, kMaxIoThreads]` = multi-reactor mode).
+  uint32_t io_threads = 0;
+
+  // Directory for the PostgreSQL-compatible Unix domain socket listener
+  // (`<unix_socket_dir>/.s.PGSQL.<port>`). Empty string disables UDS (default
+  // in `DbConfig{}` so embedded tests avoid creating socket files; standalone
+  // `rocksql-server` CLI defaults to `"/tmp"`).
+  std::string unix_socket_dir{};
 
   // Background MVCC garbage-collection sweep interval in milliseconds.
   // Defaults to 30 seconds; set to 0 to disable the background GC thread (e.g.

@@ -210,7 +210,9 @@ TEST(CommonTest, DbConfigDefaults) {
   EXPECT_EQ(cfg.data_dir, "./rocksql_data");
   EXPECT_TRUE(cfg.sync_wal);
   EXPECT_EQ(cfg.host, "127.0.0.1");
-  EXPECT_EQ(cfg.port, 15432);
+  EXPECT_EQ(cfg.port, 7654);
+  EXPECT_EQ(cfg.io_threads, 0u);
+  EXPECT_TRUE(cfg.unix_socket_dir.empty());
   EXPECT_EQ(cfg.statement_timeout_ms, 0u);
   EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 0u);
   EXPECT_EQ(cfg.lock_timeout_ms, 0u);

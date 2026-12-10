@@ -98,6 +98,8 @@ class ScopedClearRocksqlEnv {
         slow_("ROCKSQL_SLOW_QUERY_MS", nullptr),
         workers_("ROCKSQL_WORKER_THREADS", nullptr),
         max_workers_("ROCKSQL_MAX_WORKER_THREADS", nullptr),
+        io_threads_("ROCKSQL_IO_THREADS", nullptr),
+        unix_socket_dir_("ROCKSQL_UNIX_SOCKET_DIR", nullptr),
         max_conns_("ROCKSQL_MAX_CONNECTIONS", nullptr),
         stmt_timeout_("ROCKSQL_STATEMENT_TIMEOUT_MS", nullptr),
         idle_in_txn_timeout_("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS", nullptr),
@@ -138,6 +140,8 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar slow_;
   ScopedEnvVar workers_;
   ScopedEnvVar max_workers_;
+  ScopedEnvVar io_threads_;
+  ScopedEnvVar unix_socket_dir_;
   ScopedEnvVar max_conns_;
   ScopedEnvVar stmt_timeout_;
   ScopedEnvVar idle_in_txn_timeout_;
@@ -220,7 +224,9 @@ TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
   const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
   ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
   EXPECT_EQ(cfg.host, "127.0.0.1");
-  EXPECT_EQ(cfg.port, 15432);
+  EXPECT_EQ(cfg.port, 7654);
+  EXPECT_EQ(cfg.io_threads, 0u);
+  EXPECT_EQ(cfg.unix_socket_dir, "/tmp");
   EXPECT_EQ(cfg.data_dir, "./rocksql_data");
   EXPECT_TRUE(cfg.sync_wal);
   EXPECT_EQ(cfg.gc_interval_ms, 30000u);
@@ -1364,6 +1370,128 @@ TEST(LoggingCliTest, LockEscalationThresholdDefaultsEnvAndBounds) {
     ScopedEnvVar bad_env("ROCKSQL_LOCK_ESCALATION_THRESHOLD", "10000001");
     DbConfig cfg;
     EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Wire I/O Threads & Unix Domain Socket Directory Config & CLI Options
+// -----------------------------------------------------------------------------
+
+TEST(LoggingCliTest, WireIoThreadsAndUnixSocketDirParsing) {
+  ScopedClearRocksqlEnv clear_env;
+
+  // `--help` advertises `--io-threads` and `--unix-socket-dir`.
+  {
+    DbConfig help_cfg;
+    const CliParseResult help_res =
+        RunCli({"rocksql-server", "--help"}, &help_cfg);
+    EXPECT_EQ(help_res.status, CliParseStatus::EXIT_OK);
+    EXPECT_NE(help_res.message.find("--io-threads"), std::string::npos);
+    EXPECT_NE(help_res.message.find("--unix-socket-dir"), std::string::npos);
+  }
+
+  // Defaults via `ParseServerConfig`: port 7654, io_threads 0, UDS "/tmp".
+  {
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.port, 7654);
+    EXPECT_EQ(cfg.io_threads, 0u);
+    EXPECT_EQ(cfg.unix_socket_dir, "/tmp");
+  }
+
+  // Explicit CLI flags override defaults.
+  {
+    DbConfig cfg;
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--io-threads", "4", "--unix-socket-dir",
+                "/var/run/rsql"},
+               &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.io_threads, 4u);
+    EXPECT_EQ(cfg.unix_socket_dir, "/var/run/rsql");
+  }
+
+  // Upper bound `kMaxIoThreads` (64) is accepted; `0` is accepted.
+  {
+    DbConfig cfg;
+    ASSERT_EQ(
+        RunCli({"rocksql-server", "--io-threads=64"}, &cfg).status,
+        CliParseStatus::OK);
+    EXPECT_EQ(cfg.io_threads, 64u);
+
+    ASSERT_EQ(
+        RunCli({"rocksql-server", "--io-threads", "0"}, &cfg).status,
+        CliParseStatus::OK);
+    EXPECT_EQ(cfg.io_threads, 0u);
+  }
+
+  // Empty `--unix-socket-dir ""` disables UDS listener.
+  {
+    DbConfig cfg;
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--unix-socket-dir", ""}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_TRUE(cfg.unix_socket_dir.empty());
+  }
+
+  // Out-of-range `--io-threads` fails with ERROR.
+  {
+    DbConfig cfg;
+    EXPECT_EQ(
+        RunCli({"rocksql-server", "--io-threads", "65"}, &cfg).status,
+        CliParseStatus::ERROR);
+    EXPECT_EQ(
+        RunCli({"rocksql-server", "--io-threads", "-1"}, &cfg).status,
+        CliParseStatus::ERROR);
+  }
+
+  // Environment variable `ROCKSQL_IO_THREADS` bounds and CLI override.
+  {
+    ScopedEnvVar env_io("ROCKSQL_IO_THREADS", "8");
+    DbConfig from_env;
+    ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+    EXPECT_EQ(from_env.io_threads, 8u);
+
+    DbConfig overridden;
+    ASSERT_EQ(
+        RunCli({"rocksql-server", "--io-threads", "2"}, &overridden).status,
+        CliParseStatus::OK);
+    EXPECT_EQ(overridden.io_threads, 2u);
+  }
+
+  {
+    ScopedEnvVar bad_env("ROCKSQL_IO_THREADS", "999");
+    DbConfig cfg;
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+
+  {
+    ScopedEnvVar bad_env("ROCKSQL_IO_THREADS", "-1");
+    DbConfig cfg;
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+
+  // Environment variable `ROCKSQL_UNIX_SOCKET_DIR` non-empty, empty (disables
+  // UDS), and CLI override.
+  {
+    ScopedEnvVar env_uds("ROCKSQL_UNIX_SOCKET_DIR", "/var/run/rocksql");
+    DbConfig from_env;
+    ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+    EXPECT_EQ(from_env.unix_socket_dir, "/var/run/rocksql");
+
+    DbConfig overridden;
+    ASSERT_EQ(
+        RunCli({"rocksql-server", "--unix-socket-dir", ""}, &overridden).status,
+        CliParseStatus::OK);
+    EXPECT_TRUE(overridden.unix_socket_dir.empty());
+  }
+
+  {
+    ScopedEnvVar empty_uds("ROCKSQL_UNIX_SOCKET_DIR", "");
+    DbConfig cfg;
+    ASSERT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::OK);
+    EXPECT_TRUE(cfg.unix_socket_dir.empty());
   }
 }
 

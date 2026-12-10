@@ -46,16 +46,16 @@ cmake --build build --target rocksql-server -j
 ```bash
 ./build/rocksql-server \
   --host 127.0.0.1 \
-  --port 15432 \
+  --port 7654 \
   --data-dir ./rocksql_data
 ```
 
-Standalone `rocksql-server` enables safe out-of-the-box HTAP governance defaults (`--total-memory-budget` = `RAM / 2`, `--temp-file-limit` = `4GiB`, `--rocksdb-rate-limit-bytes-per-sec` = `100MiB`, `--idle-in-transaction-timeout-ms` = `300000`, `--auto-analyze-interval-ms` = `5000`). Run `./build/rocksql-server --help` for all options.
+Standalone `rocksql-server` enables safe out-of-the-box HTAP governance defaults (`--total-memory-budget` = `RAM / 2`, `--temp-file-limit` = `4GiB`, `--rocksdb-rate-limit-bytes-per-sec` = `100MiB`, `--idle-in-transaction-timeout-ms` = `300000`, `--auto-analyze-interval-ms` = `5000`, `--unix-socket-dir` = `/tmp`, `--io-threads` = `0` auto). Run `./build/rocksql-server --help` for all options.
 
 ### 3. Connect via `psql` & Try Dual-Engine HTAP
 
 ```bash
-psql -h 127.0.0.1 -p 15432 -U postgres
+psql -h 127.0.0.1 -p 7654 -U postgres
 ```
 
 ```sql

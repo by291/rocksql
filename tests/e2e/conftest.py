@@ -86,7 +86,7 @@ class RockSqlServer:
     """Manages an out-of-process `rocksql-server` instance for E2E tests.
 
     Why `--port 0`:
-        Hardcoding a TCP port (like 15432) breaks parallel pytest runs or collides
+        Hardcoding a TCP port (like 7654) breaks parallel pytest runs or collides
         with developer instances and TIME_WAIT sockets after rapid restarts.
         Passing `--port 0` asks the OS kernel to bind an unused ephemeral port
         on `127.0.0.1`, which `rocksql-server` logs in its `server_started`

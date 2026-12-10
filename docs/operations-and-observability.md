@@ -54,7 +54,9 @@ Byte-size flags use `CLI::AsSizeValue(false)` (binary IEC suffixes `KiB`/`MiB`/`
 | :--- | :--- | :--- | :--- | :--- |
 | `--config <path>` | *(none)* | *(none)* | File path | INI or TOML configuration file (option names match long CLI flags without `--`). |
 | `--host` | `ROCKSQL_HOST` | `127.0.0.1` | IP / hostname | TCP bind address for PostgreSQL v3 listener. |
-| `--port` | `ROCKSQL_PORT` | `15432` | `0..65535` | TCP listen port (`0` selects an ephemeral OS port). |
+| `--port` | `ROCKSQL_PORT` | `7654` | `0..65535` | TCP listen port (`0` selects an ephemeral OS port). |
+| `--io-threads` | `ROCKSQL_IO_THREADS` | `0` (auto) | `0..64` | Number of Asio network I/O reactor threads (`0` = auto, `1` = single-reactor, `>= 2` = multi-reactor). |
+| `--unix-socket-dir` | `ROCKSQL_UNIX_SOCKET_DIR` | `/tmp` | Directory path (`""` disables) | Directory for PostgreSQL-compatible Unix domain socket (`.s.PGSQL.<port>`); empty string disables UDS. |
 | `--data-dir` | `ROCKSQL_DATA_DIR` | `./rocksql_data` | Path | Root directory holding RocksDB (`cf_meta`/`cf_data`/`cf_index`/`cf_sys`), `tmp/` spills, and `columnar/` PAX segments. |
 | `--sync-wal` | `ROCKSQL_SYNC_WAL` | `true` | `true \| false` | Enables RocksDB `WriteOptions::sync` (`fsync` per commit/group-commit batch). |
 | `--log-level` | `ROCKSQL_LOG_LEVEL` | `info` | `trace\|debug\|info\|warn\|warning\|error\|err\|off` | Case-insensitive `spdlog` verbosity. |
@@ -110,7 +112,9 @@ Byte-size flags use `CLI::AsSizeValue(false)` (binary IEC suffixes `KiB`/`MiB`/`
 
 ```toml
 host = "0.0.0.0"
-port = 15432
+port = 7654
+io-threads = 0
+unix-socket-dir = "/tmp"
 data-dir = "/var/lib/rocksql/data"
 sync-wal = true
 total-memory-budget = "8GiB"
