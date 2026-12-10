@@ -43,6 +43,17 @@ constexpr std::array<UInt128, 39> BuildPow10Table() noexcept {
 
 inline constexpr std::array<UInt128, 39> kPow10 = BuildPow10Table();
 
+// Maximum valid absolute magnitude for `NUMERIC(38, s)`: `10^38 - 1 < 2^127`.
+// Because `MAX_INT128 + (10^38 - 1) ≈ 2.7014e38 < 2^128` and
+// `static_cast<UInt128>(MIN_INT128) + (10^38 - 1) ≈ 2.7014e38 < 2^128`, adding
+// `kNumericMaxAbs` in unsigned 128-bit arithmetic never wraps for out-of-range
+// `Int128` values, turning `|x| <= kNumericMaxAbs` into a single branchless
+// unsigned comparison `(static_cast<UInt128>(x) + kNumericMaxAbs) <=
+// kNumericTwoMaxAbs`.
+inline constexpr UInt128 kNumericMaxAbs =
+    kPow10[LogicalType::kMaxNumericPrecision] - UInt128{1};
+inline constexpr UInt128 kNumericTwoMaxAbs = kNumericMaxAbs + kNumericMaxAbs;
+
 LogicalType NormalizeNumericSpec(LogicalType t) noexcept {
   if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
     return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
@@ -63,14 +74,6 @@ Value ReadNormalizedVectorValue(const Vector& vec, size_t row_idx) {
   return vec.GetValue(row_idx);
 }
 
-constexpr void SplitSignedNumeric(Int128 val, bool* out_neg,
-                                  UInt128* out_mag) noexcept {
-  *out_neg = (val < 0);
-  // Compute two's-complement magnitude in UInt128 to avoid UB on MIN_INT128.
-  *out_mag = *out_neg ? (UInt128{0} - static_cast<UInt128>(val))
-                      : static_cast<UInt128>(val);
-}
-
 constexpr Int128 JoinSignedNumeric(bool neg, UInt128 mag) noexcept {
   if (mag == 0) {
     return 0;
@@ -78,49 +81,44 @@ constexpr Int128 JoinSignedNumeric(bool neg, UInt128 mag) noexcept {
   return neg ? -static_cast<Int128>(mag) : static_cast<Int128>(mag);
 }
 
-// Signed 256-bit magnitude addition (`acc += signed(val_hi, val_lo)`).
-// Used by both `AVG(NUMERIC)::Update` (`val_hi == 0`) and `AVG(NUMERIC)::Combine`
-// (arbitrary 256-bit partial sums) so large groups never overflow 128 bits
-// before final division by `count`.
-void AccumulateSigned256(bool val_neg, UInt128 val_hi, UInt128 val_lo,
-                         bool* acc_neg, UInt128* acc_hi,
-                         UInt128* acc_lo) noexcept {
-  if (val_hi == 0 && val_lo == 0) {
-    return;
-  }
+// Branchless two's-complement checked addition for `SUM(NUMERIC)`: returns
+// `true` iff `a + b` fits in signed `Int128` AND `|a + b| <= 10^38 - 1`.
+// Always stores the wrapped result into `*out` so hot batch loops can latch an
+// overflow flag without per-row branches or signed-overflow UB.
+[[nodiscard]] inline bool CheckedAddNumeric128(Int128 a, Int128 b,
+                                               Int128* out) noexcept {
+  Int128 res = 0;
+  const bool signed_ovf = __builtin_add_overflow(a, b, &res);
+  const bool range_ovf =
+      (static_cast<UInt128>(res) + kNumericMaxAbs) > kNumericTwoMaxAbs;
+  *out = res;
+  return !(signed_ovf || range_ovf);
+}
 
-  if (*acc_hi == 0 && *acc_lo == 0) {
-    *acc_neg = val_neg;
-    *acc_hi = val_hi;
-    *acc_lo = val_lo;
-    return;
-  }
+// Branchless 256-bit two's-complement accumulation (`sum += sign_extend_256(v)`),
+// representing signed `S = sum_hi * 2^128 + sum_lo`.
+// All arithmetic runs in unsigned `UInt128` modular math (zero signed-overflow
+// UB). Because `|S| <= INT64_MAX * (10^38 - 1) < 2^190 << 2^255`, the 256-bit
+// accumulator can never overflow or reach `-2^255` before `FinalizeNumericAvg`.
+inline void AccumulateSigned256TwosComp(Int128 v, Int128* sum_hi,
+                                        UInt128* sum_lo) noexcept {
+  const UInt128 v_lo = static_cast<UInt128>(v);
+  const UInt128 v_hi = (v < 0) ? ~UInt128{0} : UInt128{0};
+  const UInt128 new_lo = *sum_lo + v_lo;
+  const UInt128 carry = static_cast<UInt128>(new_lo < *sum_lo);
+  *sum_lo = new_lo;
+  *sum_hi = static_cast<Int128>(static_cast<UInt128>(*sum_hi) + v_hi + carry);
+}
 
-  if (*acc_neg == val_neg) {
-    const UInt128 new_lo = *acc_lo + val_lo;
-    const UInt128 carry = (new_lo < *acc_lo) ? UInt128{1} : UInt128{0};
-    *acc_lo = new_lo;
-    *acc_hi = *acc_hi + val_hi + carry;
-    return;
-  }
-
-  // Opposite signs: subtract the smaller 256-bit magnitude from the larger one.
-  const bool acc_ge_val =
-      (*acc_hi > val_hi) || (*acc_hi == val_hi && *acc_lo >= val_lo);
-  if (acc_ge_val) {
-    const UInt128 borrow = (*acc_lo < val_lo) ? UInt128{1} : UInt128{0};
-    *acc_lo -= val_lo;
-    *acc_hi = *acc_hi - val_hi - borrow;
-  } else {
-    const UInt128 borrow = (val_lo < *acc_lo) ? UInt128{1} : UInt128{0};
-    *acc_lo = val_lo - *acc_lo;
-    *acc_hi = val_hi - *acc_hi - borrow;
-    *acc_neg = val_neg;
-  }
-
-  if (*acc_hi == 0 && *acc_lo == 0) {
-    *acc_neg = false;
-  }
+// Branchless 256-bit two's-complement combine (`dst += src`) for parallel
+// `AVG(NUMERIC)` partial-state merges.
+inline void CombineSigned256TwosComp(Int128 src_hi, UInt128 src_lo,
+                                     Int128* dst_hi, UInt128* dst_lo) noexcept {
+  const UInt128 new_lo = *dst_lo + src_lo;
+  const UInt128 carry = static_cast<UInt128>(new_lo < *dst_lo);
+  *dst_lo = new_lo;
+  *dst_hi = static_cast<Int128>(static_cast<UInt128>(*dst_hi) +
+                                static_cast<UInt128>(src_hi) + carry);
 }
 
 Status CheckedAddFloat8(double cur, double delta, double* out) {
@@ -560,35 +558,29 @@ Status CombineCountBatch(const AggregateExecSpec& /*spec*/,
 
 struct SumState {
   bool has_value = false;
-  bool num_neg = false;
   int64_t int_sum = 0;
   double float_sum = 0.0;
-  UInt128 num_mag = 0;
+  Int128 num_sum = 0;
   PgInterval iv_sum{};
 };
+static_assert(alignof(SumState) == 16,
+              "SumState must preserve 16-byte Int128 alignment");
+
 void InitSumState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) SumState{};
 }
 
-Status AddNumericToSumState(bool val_neg, UInt128 val_mag, SumState* st) {
+// Inline two's-complement `NUMERIC` accumulator update for `SumState`.
+// Seeds the first value directly (matching PG / scalar semantics), then adds
+// subsequent values via branchless `CheckedAddNumeric128`.
+[[nodiscard]] inline bool AddNumeric128ToSumState(Int128 v,
+                                                  SumState* st) noexcept {
   if (!st->has_value) {
-    st->num_neg = (val_mag != 0) && val_neg;
-    st->num_mag = val_mag;
+    st->num_sum = v;
     st->has_value = true;
-    return Status::Ok();
+    return true;
   }
-
-  // Both magnitudes are < 10^38 < 2^127, so unsigned addition stays < 2^128
-  // before checking the 38-digit precision ceiling.
-  UInt128 dummy_hi = 0;
-  AccumulateSigned256(val_neg, /*val_hi=*/0, val_mag, &st->num_neg, &dummy_hi,
-                      &st->num_mag);
-  if (dummy_hi != 0 ||
-      st->num_mag >= kPow10[LogicalType::kMaxNumericPrecision]) {
-    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
-                         "numeric field overflow");
-  }
-  return Status::Ok();
+  return CheckedAddNumeric128(st->num_sum, v, &st->num_sum);
 }
 
 Status UpdateSumState(const AggregateExecSpec& spec,
@@ -633,10 +625,11 @@ Status UpdateSumState(const AggregateExecSpec& spec,
     }
 
     case TypeId::NUMERIC: {
-      bool val_neg = false;
-      UInt128 val_mag = 0;
-      SplitSignedNumeric(arg_vecs[0]->GetNumeric(row_idx), &val_neg, &val_mag);
-      return AddNumericToSumState(val_neg, val_mag, st);
+      if (!AddNumeric128ToSumState(arg_vecs[0]->GetNumeric(row_idx), st)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "numeric field overflow");
+      }
+      return Status::Ok();
     }
 
     case TypeId::INTERVAL: {
@@ -684,7 +677,11 @@ Status CombineSumState(const AggregateExecSpec& spec, const uint8_t* src_state,
       return CheckedAddFloat8(dst->float_sum, src->float_sum, &dst->float_sum);
 
     case TypeId::NUMERIC:
-      return AddNumericToSumState(src->num_neg, src->num_mag, dst);
+      if (!AddNumeric128ToSumState(src->num_sum, dst)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "numeric field overflow");
+      }
+      return Status::Ok();
 
     case TypeId::INTERVAL: {
       auto added = datetime_utils::AddIntervals(dst->iv_sum, src->iv_sum);
@@ -716,8 +713,7 @@ Result<Value> FinalizeSumState(const AggregateExecSpec& spec,
   }
   if (spec.return_type.id == TypeId::NUMERIC) {
     const LogicalType out_type = NormalizeNumericSpec(spec.return_type);
-    return Value::MakeNumeric(JoinSignedNumeric(st->num_neg, st->num_mag),
-                              out_type.precision, out_type.scale);
+    return Value::MakeNumeric(st->num_sum, out_type.precision, out_type.scale);
   }
   if (spec.return_type.id == TypeId::INTERVAL) {
     return Value::MakeInterval(st->iv_sum);
@@ -729,12 +725,11 @@ Result<Value> FinalizeSumState(const AggregateExecSpec& spec,
 Status SerializeSumState(const AggregateExecSpec& /*spec*/,
                          const uint8_t* state, std::string* out) {
   const auto* st = reinterpret_cast<const SumState*>(state);
-  const uint8_t flags = static_cast<uint8_t>((st->has_value ? 1u : 0u) |
-                                             (st->num_neg ? 2u : 0u));
-  AppendPod(out, flags);
+  const uint8_t has_val = st->has_value ? 1u : 0u;
+  AppendPod(out, has_val);
   AppendPod(out, st->int_sum);
   AppendPod(out, st->float_sum);
-  AppendPod(out, st->num_mag);
+  AppendPod(out, st->num_sum);
   AppendPod(out, st->iv_sum);
   return Status::Ok();
 }
@@ -742,15 +737,14 @@ Status SerializeSumState(const AggregateExecSpec& /*spec*/,
 Status DeserializeSumState(const AggregateExecSpec& /*spec*/,
                            std::string_view data, uint8_t* state) {
   auto* st = reinterpret_cast<SumState*>(state);
-  uint8_t flags = 0;
-  if (!ReadPod(&data, &flags) || !ReadPod(&data, &st->int_sum) ||
-      !ReadPod(&data, &st->float_sum) || !ReadPod(&data, &st->num_mag) ||
+  uint8_t has_val = 0;
+  if (!ReadPod(&data, &has_val) || !ReadPod(&data, &st->int_sum) ||
+      !ReadPod(&data, &st->float_sum) || !ReadPod(&data, &st->num_sum) ||
       !ReadPod(&data, &st->iv_sum)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeserializeSumState: truncated payload");
   }
-  st->has_value = (flags & 1u) != 0;
-  st->num_neg = (flags & 2u) != 0;
+  st->has_value = (has_val != 0);
   return Status::Ok();
 }
 
@@ -888,21 +882,78 @@ Status UpdateSumBatch(const AggregateExecSpec& spec,
 
     case TypeId::NUMERIC: {
       const auto* data = fmt.GetData<Int128>();
-      for (size_t i = 0; i < count; ++i) {
-        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
-        const uint32_t phys = sel[r];
-        if (!all_valid && !fmt.IsValid(phys)) {
-          continue;
+      if (group_states == nullptr) {
+        auto* st = reinterpret_cast<SumState*>(single_state + state_offset);
+        Int128 acc = st->num_sum;
+        bool has_val = st->has_value;
+        uint8_t overflow = 0;
+
+        if (row_indices == nullptr && fmt.vector_type == VectorType::FLAT &&
+            all_valid) {
+          // Seed the first row directly when `!has_val` to preserve exact
+          // first-row parity with `AddNumeric128ToSumState`, then accumulate
+          // branchlessly in registers.
+          size_t start = 0;
+          if (!has_val) {
+            acc = data[0];
+            has_val = true;
+            start = 1;
+          }
+          for (size_t i = start; i < count; ++i) {
+            overflow |=
+                static_cast<uint8_t>(!CheckedAddNumeric128(acc, data[i], &acc));
+          }
+        } else {
+          for (size_t i = 0; i < count; ++i) {
+            const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+            const uint32_t phys = sel[r];
+            if (!all_valid && !fmt.IsValid(phys)) {
+              continue;
+            }
+            const Int128 v = data[phys];
+            if (!has_val) {
+              acc = v;
+              has_val = true;
+            } else {
+              overflow |=
+                  static_cast<uint8_t>(!CheckedAddNumeric128(acc, v, &acc));
+            }
+          }
         }
-        auto* st = reinterpret_cast<SumState*>(
-            ((group_states != nullptr) ? group_states[i] : single_state) +
-            state_offset);
-        bool val_neg = false;
-        UInt128 val_mag = 0;
-        SplitSignedNumeric(data[phys], &val_neg, &val_mag);
-        if (Status err = AddNumericToSumState(val_neg, val_mag, st); !err.ok()) {
-          return err;
+
+        if (overflow != 0) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "numeric field overflow");
         }
+        st->num_sum = acc;
+        st->has_value = has_val;
+        return Status::Ok();
+      }
+
+      uint8_t overflow = 0;
+      if (row_indices == nullptr && fmt.vector_type == VectorType::FLAT &&
+          all_valid) {
+        for (size_t i = 0; i < count; ++i) {
+          auto* st =
+              reinterpret_cast<SumState*>(group_states[i] + state_offset);
+          overflow |= static_cast<uint8_t>(!AddNumeric128ToSumState(data[i], st));
+        }
+      } else {
+        for (size_t i = 0; i < count; ++i) {
+          const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+          const uint32_t phys = sel[r];
+          if (!all_valid && !fmt.IsValid(phys)) {
+            continue;
+          }
+          auto* st =
+              reinterpret_cast<SumState*>(group_states[i] + state_offset);
+          overflow |=
+              static_cast<uint8_t>(!AddNumeric128ToSumState(data[phys], st));
+        }
+      }
+      if (overflow != 0) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "numeric field overflow");
       }
       return Status::Ok();
     }
@@ -997,10 +1048,9 @@ Status CombineSumBatch(const AggregateExecSpec& spec,
             reinterpret_cast<SumState*>(dst_group_states[i] + state_offset);
         if (!dst->has_value) {
           *dst = *src;
-        } else if (Status err =
-                       AddNumericToSumState(src->num_neg, src->num_mag, dst);
-                   !err.ok()) {
-          return err;
+        } else if (!AddNumeric128ToSumState(src->num_sum, dst)) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "numeric field overflow");
         }
       }
       return Status::Ok();
@@ -1039,14 +1089,16 @@ Status CombineSumBatch(const AggregateExecSpec& spec,
 
 struct AvgState {
   int64_t count = 0;
-  bool has_value = false;
-  bool num_neg = false;
+  bool has_value = false;  // Used strictly by FLOAT8 (`NUMERIC` keys off `count`).
   Int128 int128_sum = 0;
   double float_sum = 0.0;
-  UInt128 num_mag_hi = 0;
-  UInt128 num_mag_lo = 0;
+  Int128 num_sum_hi = 0;
+  UInt128 num_sum_lo = 0;
   PgInterval iv_sum{};
 };
+static_assert(alignof(AvgState) == 16,
+              "AvgState must preserve 16-byte Int128 alignment");
+
 void InitAvgState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) AvgState{};
 }
@@ -1089,12 +1141,12 @@ Status UpdateAvgState(const AggregateExecSpec& spec,
     }
 
     case TypeId::NUMERIC: {
-      ++st->count;
-      bool val_neg = false;
-      UInt128 val_mag = 0;
-      SplitSignedNumeric(arg_vecs[0]->GetNumeric(row_idx), &val_neg, &val_mag);
-      AccumulateSigned256(val_neg, /*val_hi=*/0, val_mag, &st->num_neg,
-                          &st->num_mag_hi, &st->num_mag_lo);
+      if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
+      }
+      AccumulateSigned256TwosComp(arg_vecs[0]->GetNumeric(row_idx),
+                                  &st->num_sum_hi, &st->num_sum_lo);
       return Status::Ok();
     }
 
@@ -1151,8 +1203,8 @@ Status CombineAvgState(const AggregateExecSpec& spec, const uint8_t* src_state,
       return CheckedAddFloat8(dst->float_sum, src->float_sum, &dst->float_sum);
 
     case TypeId::NUMERIC:
-      AccumulateSigned256(src->num_neg, src->num_mag_hi, src->num_mag_lo,
-                          &dst->num_neg, &dst->num_mag_hi, &dst->num_mag_lo);
+      CombineSigned256TwosComp(src->num_sum_hi, src->num_sum_lo,
+                               &dst->num_sum_hi, &dst->num_sum_lo);
       return Status::Ok();
 
     case TypeId::INTERVAL: {
@@ -1182,25 +1234,36 @@ Result<Value> FinalizeNumericAvg(const AvgState& acc,
                          "AVG: invalid NUMERIC target scale");
   }
 
+  // Convert 256-bit two's-complement sum `(num_sum_hi, num_sum_lo)` into
+  // sign-magnitude ONCE at finalization: negate via `~x + 1` with carry from
+  // the low 128-bit limb into the high limb iff `~mag_lo + 1 == 0`.
+  const bool neg = (acc.num_sum_hi < 0);
+  UInt128 mag_hi = static_cast<UInt128>(acc.num_sum_hi);
+  UInt128 mag_lo = acc.num_sum_lo;
+  if (neg) {
+    mag_lo = ~mag_lo + UInt128{1};
+    mag_hi = ~mag_hi + static_cast<UInt128>(mag_lo == 0);
+  }
+
   const uint64_t divisor = static_cast<uint64_t>(acc.count);
   const UInt128 div128 = static_cast<UInt128>(divisor);
   const UInt128 limit = kPow10[out_type.precision];
   const UInt128 pre_mul_limit = kPow10[out_type.precision - 1];
 
-  const UInt128 q_hi = acc.num_mag_hi / div128;
+  const UInt128 q_hi = mag_hi / div128;
   if (q_hi != 0) {
     return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
                          "numeric field overflow");
   }
-  uint64_t rem = static_cast<uint64_t>(acc.num_mag_hi % div128);
+  uint64_t rem = static_cast<uint64_t>(mag_hi % div128);
 
   const UInt128 mid_num =
-      (static_cast<UInt128>(rem) << 64) | (acc.num_mag_lo >> 64);
+      (static_cast<UInt128>(rem) << 64) | (mag_lo >> 64);
   const UInt128 q1 = mid_num / div128;
   rem = static_cast<uint64_t>(mid_num % div128);
 
   const UInt128 low_num =
-      (static_cast<UInt128>(rem) << 64) | static_cast<uint64_t>(acc.num_mag_lo);
+      (static_cast<UInt128>(rem) << 64) | static_cast<uint64_t>(mag_lo);
   const UInt128 q0 = low_num / div128;
   rem = static_cast<uint64_t>(low_num % div128);
 
@@ -1241,8 +1304,8 @@ Result<Value> FinalizeNumericAvg(const AvgState& acc,
     }
   }
 
-  return Value::MakeNumeric(JoinSignedNumeric(acc.num_neg, q),
-                            out_type.precision, out_type.scale);
+  return Value::MakeNumeric(JoinSignedNumeric(neg, q), out_type.precision,
+                            out_type.scale);
 }
 
 Result<Value> FinalizeAvgState(const AggregateExecSpec& spec,
@@ -1282,14 +1345,13 @@ Result<Value> FinalizeAvgState(const AggregateExecSpec& spec,
 Status SerializeAvgState(const AggregateExecSpec& /*spec*/,
                          const uint8_t* state, std::string* out) {
   const auto* st = reinterpret_cast<const AvgState*>(state);
-  const uint8_t flags = static_cast<uint8_t>((st->has_value ? 1u : 0u) |
-                                             (st->num_neg ? 2u : 0u));
+  const uint8_t flags = st->has_value ? 1u : 0u;
   AppendPod(out, st->count);
   AppendPod(out, flags);
   AppendPod(out, st->int128_sum);
   AppendPod(out, st->float_sum);
-  AppendPod(out, st->num_mag_hi);
-  AppendPod(out, st->num_mag_lo);
+  AppendPod(out, st->num_sum_hi);
+  AppendPod(out, st->num_sum_lo);
   AppendPod(out, st->iv_sum);
   return Status::Ok();
 }
@@ -1300,13 +1362,12 @@ Status DeserializeAvgState(const AggregateExecSpec& /*spec*/,
   uint8_t flags = 0;
   if (!ReadPod(&data, &st->count) || !ReadPod(&data, &flags) ||
       !ReadPod(&data, &st->int128_sum) || !ReadPod(&data, &st->float_sum) ||
-      !ReadPod(&data, &st->num_mag_hi) || !ReadPod(&data, &st->num_mag_lo) ||
+      !ReadPod(&data, &st->num_sum_hi) || !ReadPod(&data, &st->num_sum_lo) ||
       !ReadPod(&data, &st->iv_sum)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeserializeAvgState: truncated payload");
   }
   st->has_value = (flags & 1u) != 0;
-  st->num_neg = (flags & 2u) != 0;
   return Status::Ok();
 }
 
@@ -1445,24 +1506,70 @@ Status UpdateAvgBatch(const AggregateExecSpec& spec,
 
     case TypeId::NUMERIC: {
       const auto* data = fmt.GetData<Int128>();
-      for (size_t i = 0; i < count; ++i) {
-        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
-        const uint32_t phys = sel[r];
-        if (!all_valid && !fmt.IsValid(phys)) {
-          continue;
+      if (group_states == nullptr) {
+        auto* st = reinterpret_cast<AvgState*>(single_state + state_offset);
+        Int128 sum_hi = st->num_sum_hi;
+        UInt128 sum_lo = st->num_sum_lo;
+        size_t valid_count = 0;
+
+        if (row_indices == nullptr && fmt.vector_type == VectorType::FLAT &&
+            all_valid) {
+          for (size_t i = 0; i < count; ++i) {
+            AccumulateSigned256TwosComp(data[i], &sum_hi, &sum_lo);
+          }
+          valid_count = count;
+        } else {
+          for (size_t i = 0; i < count; ++i) {
+            const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+            const uint32_t phys = sel[r];
+            if (!all_valid && !fmt.IsValid(phys)) {
+              continue;
+            }
+            AccumulateSigned256TwosComp(data[phys], &sum_hi, &sum_lo);
+            ++valid_count;
+          }
         }
-        auto* st = reinterpret_cast<AvgState*>(
-            ((group_states != nullptr) ? group_states[i] : single_state) +
-            state_offset);
-        if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
-          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
-                               "bigint out of range");
+
+        // Validate 64-bit count overflow BEFORE committing the updated 256-bit
+        // sum into `*st` (matching `avg_int_kernel`).
+        if (Status err = CheckedAddCount64(&st->count, valid_count);
+            !err.ok()) {
+          return err;
         }
-        bool val_neg = false;
-        UInt128 val_mag = 0;
-        SplitSignedNumeric(data[phys], &val_neg, &val_mag);
-        AccumulateSigned256(val_neg, /*val_hi=*/0, val_mag, &st->num_neg,
-                            &st->num_mag_hi, &st->num_mag_lo);
+        st->num_sum_hi = sum_hi;
+        st->num_sum_lo = sum_lo;
+        return Status::Ok();
+      }
+
+      uint8_t count_ovf = 0;
+      if (row_indices == nullptr && fmt.vector_type == VectorType::FLAT &&
+          all_valid) {
+        for (size_t i = 0; i < count; ++i) {
+          auto* st =
+              reinterpret_cast<AvgState*>(group_states[i] + state_offset);
+          count_ovf |= static_cast<uint8_t>(
+              __builtin_add_overflow(st->count, int64_t{1}, &st->count));
+          AccumulateSigned256TwosComp(data[i], &st->num_sum_hi,
+                                      &st->num_sum_lo);
+        }
+      } else {
+        for (size_t i = 0; i < count; ++i) {
+          const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+          const uint32_t phys = sel[r];
+          if (!all_valid && !fmt.IsValid(phys)) {
+            continue;
+          }
+          auto* st =
+              reinterpret_cast<AvgState*>(group_states[i] + state_offset);
+          count_ovf |= static_cast<uint8_t>(
+              __builtin_add_overflow(st->count, int64_t{1}, &st->count));
+          AccumulateSigned256TwosComp(data[phys], &st->num_sum_hi,
+                                      &st->num_sum_lo);
+        }
+      }
+      if (count_ovf != 0) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
       }
       return Status::Ok();
     }
@@ -1579,9 +1686,8 @@ Status CombineAvgBatch(const AggregateExecSpec& spec,
             return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
                                  "bigint out of range");
           }
-          AccumulateSigned256(src->num_neg, src->num_mag_hi, src->num_mag_lo,
-                              &dst->num_neg, &dst->num_mag_hi,
-                              &dst->num_mag_lo);
+          CombineSigned256TwosComp(src->num_sum_hi, src->num_sum_lo,
+                                   &dst->num_sum_hi, &dst->num_sum_lo);
         }
       }
       return Status::Ok();

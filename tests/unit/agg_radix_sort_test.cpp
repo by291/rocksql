@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -2711,6 +2712,578 @@ TEST(AggRadixSortTest, HashAggBoundedPerGroupMixedSpillAndMemoryReclamation) {
     state.reset();
     EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
     EXPECT_EQ(count_spill_files(), 0u);
+  }
+}
+
+// =============================================================================
+// E2: Branchless Two's-Complement `SUM(NUMERIC)` & `AVG(NUMERIC)` Kernels
+// =============================================================================
+
+TEST(AggRadixSortTest, NumericSumAndAvgTwosComplementBoundariesCombineAndSpill) {
+  const auto& reg = FunctionRegistry::Instance();
+  const AggregateFunction* sum_fn = reg.LookupAggregate("sum");
+  const AggregateFunction* avg_fn = reg.LookupAggregate("avg");
+  ASSERT_NE(sum_fn, nullptr);
+  ASSERT_NE(avg_fn, nullptr);
+  EXPECT_EQ(sum_fn->state_align, 16u);
+  EXPECT_EQ(avg_fn->state_align, 16u);
+
+  auto pow10_u128 = [](uint8_t exp) {
+    UInt128 p = 1;
+    for (uint8_t i = 0; i < exp; ++i) {
+      p *= UInt128{10};
+    }
+    return p;
+  };
+  const Int128 kMaxAbs38 = static_cast<Int128>(pow10_u128(38) - UInt128{1});
+  // `2^126 < 10^38 - 1`, so 4 copies of `-2^126` fit in `NUMERIC(38, 0)` and
+  // sum to exact `-2^128` (`num_sum_hi = -1, num_sum_lo = 0`), exercising carry
+  // propagation during 256-bit two's-complement negation in `FinalizeNumericAvg`.
+  const Int128 kTwoPow126 = static_cast<Int128>(UInt128{1} << 126);
+  ASSERT_LT(kTwoPow126, kMaxAbs38);
+
+  const LogicalType num38_0 = LogicalType::Numeric(38, 0);
+  const LogicalType num38_6 = LogicalType::Numeric(38, 6);
+  const LogicalType num18_2 = LogicalType::Numeric(18, 2);
+  const LogicalType num38_2 = LogicalType::Numeric(38, 2);
+
+  AggregateExecSpec sum_s0{sum_fn, false, {num38_0}, num38_0};
+  AggregateExecSpec sum_s2{sum_fn, false, {num18_2}, num38_2};
+  AggregateExecSpec avg_s0{avg_fn, false, {num38_0}, num38_6};
+  AggregateExecSpec avg_s6{avg_fn, false, {num38_6}, num38_6};
+  AggregateExecSpec avg_s0_exact{avg_fn, false, {num38_0}, num38_0};
+
+  // 1. Sign crossings, cancellation to exact 0, and layout coverage (FLAT
+  //    all-valid, FLAT nullable, FLAT all-NULL, sliced `row_indices`,
+  //    DICTIONARY all-valid & nullable, CONSTANT non-null & NULL, and
+  //    unparameterized `NUMERIC(0, 0)` return spec).
+  {
+    // `+5 + (-8) = -3`, `-5 + 8 = +3`, canceling to exact `0`.
+    auto run_ungrouped_sum = [&](const std::vector<Int128>& vals,
+                                 const AggregateExecSpec& spec) -> Value {
+      Vector v(spec.arg_types[0], vals.size());
+      for (size_t i = 0; i < vals.size(); ++i) {
+        v.SetNumeric(i, vals[i]);
+      }
+      ScopedAggSlot st_batch(spec);
+      ScopedAggSlot st_scalar(spec);
+      const std::vector<const Vector*> args{&v};
+      EXPECT_TRUE(spec.func
+                      ->update_batch(spec, args, vals.size(), nullptr,
+                                     vals.size(), nullptr, st_batch.ptr, 0,
+                                     nullptr)
+                      .ok());
+      for (size_t i = 0; i < vals.size(); ++i) {
+        EXPECT_TRUE(spec.func->update(spec, args, i, st_scalar.ptr).ok());
+      }
+      auto bv = spec.func->finalize(spec, st_batch.ptr);
+      auto sv = spec.func->finalize(spec, st_scalar.ptr);
+      EXPECT_TRUE(bv.ok() && sv.ok());
+      ExpectValuesEqual(bv.value(), sv.value());
+      return bv.value();
+    };
+
+    EXPECT_EQ(run_ungrouped_sum({5, -8}, sum_s2).GetNumeric(), Int128{-3});
+    EXPECT_EQ(run_ungrouped_sum({-5, 8}, sum_s2).GetNumeric(), Int128{3});
+    EXPECT_EQ(run_ungrouped_sum({12345, -12345}, sum_s2).GetNumeric(),
+              Int128{0});
+    EXPECT_EQ(run_ungrouped_sum({-kMaxAbs38, kMaxAbs38}, sum_s0).GetNumeric(),
+              Int128{0});
+    EXPECT_EQ(run_ungrouped_sum({kMaxAbs38}, sum_s0).GetNumeric(), kMaxAbs38);
+    EXPECT_EQ(run_ungrouped_sum({-kMaxAbs38}, sum_s0).GetNumeric(), -kMaxAbs38);
+
+    // Unparameterized `NUMERIC(0, 0)` must normalize to `NUMERIC(18, 6)` in
+    // `FinalizeSumState` and `FinalizeNumericAvg`.
+    const LogicalType raw_num{TypeId::NUMERIC};
+    AggregateExecSpec raw_sum{sum_fn, false, {raw_num}, raw_num};
+    AggregateExecSpec raw_avg{avg_fn, false, {raw_num}, raw_num};
+    Vector v_raw(raw_num, 3);
+    v_raw.SetNumeric(0, Int128{1000000});
+    v_raw.SetNumeric(1, Int128{-3000000});
+    v_raw.SetNumeric(2, Int128{5000000});
+    {
+      ScopedAggSlot st_sum(raw_sum);
+      ScopedAggSlot st_avg(raw_avg);
+      ASSERT_TRUE(sum_fn->update_batch(raw_sum, {&v_raw}, 3, nullptr, 3,
+                                       nullptr, st_sum.ptr, 0, nullptr)
+                      .ok());
+      ASSERT_TRUE(avg_fn->update_batch(raw_avg, {&v_raw}, 3, nullptr, 3,
+                                       nullptr, st_avg.ptr, 0, nullptr)
+                      .ok());
+      auto fs = sum_fn->finalize(raw_sum, st_sum.ptr);
+      auto fa = avg_fn->finalize(raw_avg, st_avg.ptr);
+      ASSERT_TRUE(fs.ok() && fa.ok());
+      EXPECT_EQ(fs.value().Type(), LogicalType::Numeric(18, 6));
+      EXPECT_EQ(fs.value().GetNumeric(), Int128{3000000});
+      EXPECT_EQ(fa.value().Type(), LogicalType::Numeric(18, 6));
+      EXPECT_EQ(fa.value().GetNumeric(), Int128{1000000});
+    }
+
+    // All-NULL FLAT and CONSTANT vectors must yield SQL NULL.
+    Vector v_all_null(num18_2, 8);
+    for (size_t i = 0; i < 8; ++i) {
+      v_all_null.SetNull(i);
+    }
+    Vector v_const_null(Value::Null(num18_2));
+    for (const Vector* nv : {&v_all_null, &v_const_null}) {
+      ScopedAggSlot st_sum(sum_s2);
+      ScopedAggSlot st_avg(avg_s0);
+      ASSERT_TRUE(sum_fn->update_batch(sum_s2, {nv}, 8, nullptr, 8, nullptr,
+                                       st_sum.ptr, 0, nullptr)
+                      .ok());
+      ASSERT_TRUE(avg_fn->update_batch(avg_s0, {nv}, 8, nullptr, 8, nullptr,
+                                       st_avg.ptr, 0, nullptr)
+                      .ok());
+      auto fs = sum_fn->finalize(sum_s2, st_sum.ptr);
+      auto fa = avg_fn->finalize(avg_s0, st_avg.ptr);
+      ASSERT_TRUE(fs.ok() && fa.ok());
+      EXPECT_TRUE(fs.value().IsNull());
+      EXPECT_TRUE(fa.value().IsNull());
+    }
+
+    // Grouped all-valid FLAT fast path (`row_indices == nullptr`, `all_valid`)
+    // AND DICTIONARY all-valid + nullable parity vs scalar `update`.
+    constexpr size_t kRows = 64;
+    constexpr size_t kGroups = 4;
+    Vector v_flat(num18_2, kRows);
+    Vector v_nullable(num18_2, kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      const Int128 val = (i % 2 == 0) ? static_cast<Int128>(i * 101)
+                                      : -static_cast<Int128>(i * 97 + 5);
+      v_flat.SetNumeric(i, val);
+      if (i % 5 == 0) {
+        v_nullable.SetNull(i);
+      } else {
+        v_nullable.SetNumeric(i, val);
+      }
+    }
+    SelectionVector dict_sel;
+    dict_sel.indices.resize(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      dict_sel.indices[i] = static_cast<uint32_t>((i * 7 + 1) % kRows);
+    }
+    Vector v_dict_valid(num18_2, 1);
+    v_dict_valid.ReferenceAndSlice(v_flat, dict_sel, kRows);
+    Vector v_dict_null(num18_2, 1);
+    v_dict_null.ReferenceAndSlice(v_nullable, dict_sel, kRows);
+    Vector v_const_val(Value::MakeNumeric(Int128{-4250}, 18, 2));
+
+    AggregateExecSpec avg_s2{avg_fn, false, {num18_2}, num38_6};
+    for (const AggregateExecSpec* spec : {&sum_s2, &avg_s2}) {
+      for (const Vector* vec :
+           {&v_flat, &v_nullable, &v_dict_valid, &v_dict_null, &v_const_val}) {
+        // Grouped full-batch (`row_indices == nullptr`, hits FLAT fast path on
+        // `v_flat`).
+        std::vector<std::unique_ptr<ScopedAggSlot>> sc_slots;
+        std::vector<std::unique_ptr<ScopedAggSlot>> ba_slots;
+        for (size_t g = 0; g < kGroups; ++g) {
+          sc_slots.push_back(std::make_unique<ScopedAggSlot>(*spec));
+          ba_slots.push_back(std::make_unique<ScopedAggSlot>(*spec));
+        }
+        std::vector<uint8_t*> row_states(kRows);
+        for (size_t i = 0; i < kRows; ++i) {
+          const size_t g = i % kGroups;
+          row_states[i] = ba_slots[g]->ptr;
+          ASSERT_TRUE(
+              spec->func->update(*spec, {vec}, i, sc_slots[g]->ptr).ok());
+        }
+        ASSERT_TRUE(spec->func
+                        ->update_batch(*spec, {vec}, kRows, nullptr, kRows,
+                                       row_states.data(), nullptr, 0, nullptr)
+                        .ok());
+        for (size_t g = 0; g < kGroups; ++g) {
+          auto sv = spec->func->finalize(*spec, sc_slots[g]->ptr);
+          auto bv = spec->func->finalize(*spec, ba_slots[g]->ptr);
+          ASSERT_TRUE(sv.ok() && bv.ok());
+          ExpectValuesEqual(bv.value(), sv.value());
+        }
+      }
+    }
+  }
+
+  // 2. `SUM(NUMERIC)` overflow boundaries (`±10^38`), left-to-right
+  //    non-associative overflow, signed `Int128` overflow (`2*(10^38-1)`), and
+  //    non-mutation guarantee on ungrouped batch overflow.
+  {
+    // 2a. Ungrouped FLAT all-valid fast path: seed `+(10^38 - 1)`, then
+    //     feed `[+1, -1]` -> MUST return `22003` AND preserve state at
+    //     `+(10^38 - 1)`.
+    ScopedAggSlot st_pos(sum_s0);
+    Vector seed_pos(num38_0, 1);
+    seed_pos.SetNumeric(0, kMaxAbs38);
+    ASSERT_TRUE(sum_fn->update_batch(sum_s0, {&seed_pos}, 1, nullptr, 1,
+                                     nullptr, st_pos.ptr, 0, nullptr)
+                    .ok());
+
+    Vector ov_pos(num38_0, 2);
+    ov_pos.SetNumeric(0, Int128{1});
+    ov_pos.SetNumeric(1, Int128{-1});
+    Status s_ov = sum_fn->update_batch(sum_s0, {&ov_pos}, 2, nullptr, 2,
+                                       nullptr, st_pos.ptr, 0, nullptr);
+    EXPECT_FALSE(s_ov.ok());
+    EXPECT_EQ(s_ov.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+    auto unchanged = sum_fn->finalize(sum_s0, st_pos.ptr);
+    ASSERT_TRUE(unchanged.ok());
+    EXPECT_EQ(unchanged.value().GetNumeric(), kMaxAbs38);
+
+    // 2b. Ungrouped general nullable/sliced path: `-(10^38 - 1) + [NULL, -1]`
+    //     -> MUST return `22003` AND leave state unchanged at `-(10^38 - 1)`.
+    ScopedAggSlot st_neg(sum_s0);
+    Vector seed_neg(num38_0, 1);
+    seed_neg.SetNumeric(0, -kMaxAbs38);
+    ASSERT_TRUE(sum_fn->update_batch(sum_s0, {&seed_neg}, 1, nullptr, 1,
+                                     nullptr, st_neg.ptr, 0, nullptr)
+                    .ok());
+
+    Vector ov_neg_null(num38_0, 3);
+    ov_neg_null.SetNull(0);
+    ov_neg_null.SetNumeric(1, Int128{-1});
+    ov_neg_null.SetNumeric(2, Int128{1});
+    const uint32_t sel_idx[2] = {0, 1};
+    Status s_neg_ov = sum_fn->update_batch(sum_s0, {&ov_neg_null}, 3, sel_idx,
+                                           2, nullptr, st_neg.ptr, 0, nullptr);
+    EXPECT_FALSE(s_neg_ov.ok());
+    EXPECT_EQ(s_neg_ov.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+    auto unchanged_neg = sum_fn->finalize(sum_s0, st_neg.ptr);
+    ASSERT_TRUE(unchanged_neg.ok());
+    EXPECT_EQ(unchanged_neg.value().GetNumeric(), -kMaxAbs38);
+
+    // 2c. Signed `Int128` overflow (`(10^38 - 1) + (10^38 - 1)` and negative
+    //     counterpart) on both ungrouped and grouped FLAT fast paths.
+    for (Int128 v : {kMaxAbs38, -kMaxAbs38}) {
+      Vector pair_vec(num38_0, 2);
+      pair_vec.SetNumeric(0, v);
+      pair_vec.SetNumeric(1, v);
+
+      ScopedAggSlot st_u(sum_s0);
+      Status su = sum_fn->update_batch(sum_s0, {&pair_vec}, 2, nullptr, 2,
+                                       nullptr, st_u.ptr, 0, nullptr);
+      EXPECT_FALSE(su.ok());
+      EXPECT_EQ(su.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+      // State was initially empty; on overflow it must remain empty (NULL).
+      auto fu = sum_fn->finalize(sum_s0, st_u.ptr);
+      ASSERT_TRUE(fu.ok());
+      EXPECT_TRUE(fu.value().IsNull());
+
+      ScopedAggSlot st_g(sum_s0);
+      uint8_t* g_ptrs[2] = {st_g.ptr, st_g.ptr};
+      Status sg = sum_fn->update_batch(sum_s0, {&pair_vec}, 2, nullptr, 2,
+                                       g_ptrs, nullptr, 0, nullptr);
+      EXPECT_FALSE(sg.ok());
+      EXPECT_EQ(sg.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+    }
+
+    // 2d. Opposite direction (no false overflow): seed `-1`, then
+    //     `[+(10^38 - 1), +1]` -> exact `+(10^38 - 1)`.
+    ScopedAggSlot st_ok(sum_s0);
+    Vector n1(num38_0, 1);
+    n1.SetNumeric(0, Int128{-1});
+    ASSERT_TRUE(sum_fn->update_batch(sum_s0, {&n1}, 1, nullptr, 1, nullptr,
+                                     st_ok.ptr, 0, nullptr)
+                    .ok());
+    Vector n2(num38_0, 2);
+    n2.SetNumeric(0, kMaxAbs38);
+    n2.SetNumeric(1, Int128{1});
+    ASSERT_TRUE(sum_fn->update_batch(sum_s0, {&n2}, 2, nullptr, 2, nullptr,
+                                     st_ok.ptr, 0, nullptr)
+                    .ok());
+    auto ok_fin = sum_fn->finalize(sum_s0, st_ok.ptr);
+    ASSERT_TRUE(ok_fin.ok());
+    EXPECT_EQ(ok_fin.value().GetNumeric(), kMaxAbs38);
+  }
+
+  // 3. `AVG(NUMERIC)` 256-bit two's-complement sums exceeding `±10^38` and
+  //    crossing `±2^128`, exact `-2^128` carry boundary, and half-away-from-
+  //    zero rounding (positive, negative, and `-0` canonicalization).
+  {
+    // 3a. 8 rows of `+(10^38 - 1)` and 8 rows of `-(10^38 - 1)` (intermediate
+    //     magnitude > 2 * 2^128) with `scale = 0 -> out_scale = 0` exact avg.
+    for (Int128 v : {kMaxAbs38, -kMaxAbs38}) {
+      Vector v8(num38_0, 8);
+      for (size_t i = 0; i < 8; ++i) {
+        v8.SetNumeric(i, v);
+      }
+      ScopedAggSlot st_u(avg_s0_exact);
+      ASSERT_TRUE(avg_fn->update_batch(avg_s0_exact, {&v8}, 8, nullptr, 8,
+                                       nullptr, st_u.ptr, 0, nullptr)
+                      .ok());
+      auto fu = avg_fn->finalize(avg_s0_exact, st_u.ptr);
+      ASSERT_TRUE(fu.ok()) << fu.status().message();
+      EXPECT_EQ(fu.value().GetNumeric(), v);
+    }
+
+    // 3b. Exact `-2^128` and `+2^128` 256-bit sums (`4 * ±2^126`), plus
+    //     `-2^128 - 1` (`4 * (-2^126)` + `-1` -> avg with 5 rows) and
+    //     cancellation back to `0` across `-2^128`.
+    {
+      Vector v_neg_2_128(num38_0, 4);
+      Vector v_pos_2_128(num38_0, 4);
+      for (size_t i = 0; i < 4; ++i) {
+        v_neg_2_128.SetNumeric(i, -kTwoPow126);
+        v_pos_2_128.SetNumeric(i, kTwoPow126);
+      }
+      ScopedAggSlot st_n(avg_s0_exact);
+      ScopedAggSlot st_p(avg_s0_exact);
+      ASSERT_TRUE(avg_fn->update_batch(avg_s0_exact, {&v_neg_2_128}, 4, nullptr,
+                                       4, nullptr, st_n.ptr, 0, nullptr)
+                      .ok());
+      ASSERT_TRUE(avg_fn->update_batch(avg_s0_exact, {&v_pos_2_128}, 4, nullptr,
+                                       4, nullptr, st_p.ptr, 0, nullptr)
+                      .ok());
+      auto fn = avg_fn->finalize(avg_s0_exact, st_n.ptr);
+      auto fp = avg_fn->finalize(avg_s0_exact, st_p.ptr);
+      ASSERT_TRUE(fn.ok() && fp.ok());
+      EXPECT_EQ(fn.value().GetNumeric(), -kTwoPow126);
+      EXPECT_EQ(fp.value().GetNumeric(), kTwoPow126);
+
+      // Add `+2^128` onto `-2^128` state -> exact `0` over 8 rows.
+      ASSERT_TRUE(avg_fn->update_batch(avg_s0_exact, {&v_pos_2_128}, 4, nullptr,
+                                       4, nullptr, st_n.ptr, 0, nullptr)
+                      .ok());
+      auto fz = avg_fn->finalize(avg_s0_exact, st_n.ptr);
+      ASSERT_TRUE(fz.ok());
+      EXPECT_EQ(fz.value().GetNumeric(), Int128{0});
+    }
+
+    // 3c. Half-away-from-zero rounding on positive/negative `NUMERIC(38, 6)`
+    //     and `-0` canonicalization (`-1 / 10` rounds to `0`).
+    {
+      Vector v_pos_half(num38_6, 2);
+      v_pos_half.SetNumeric(0, Int128{1});
+      v_pos_half.SetNumeric(1, Int128{2});  // mean = 1.5 -> rounds to +2
+      ScopedAggSlot st_ph(avg_s6);
+      ASSERT_TRUE(avg_fn->update_batch(avg_s6, {&v_pos_half}, 2, nullptr, 2,
+                                       nullptr, st_ph.ptr, 0, nullptr)
+                      .ok());
+      auto fph = avg_fn->finalize(avg_s6, st_ph.ptr);
+      ASSERT_TRUE(fph.ok());
+      EXPECT_EQ(fph.value().GetNumeric(), Int128{2});
+
+      Vector v_neg_half(num38_6, 2);
+      v_neg_half.SetNumeric(0, Int128{-1});
+      v_neg_half.SetNumeric(1, Int128{-2});  // mean = -1.5 -> rounds to -2
+      ScopedAggSlot st_nh(avg_s6);
+      ASSERT_TRUE(avg_fn->update_batch(avg_s6, {&v_neg_half}, 2, nullptr, 2,
+                                       nullptr, st_nh.ptr, 0, nullptr)
+                      .ok());
+      auto fnh = avg_fn->finalize(avg_s6, st_nh.ptr);
+      ASSERT_TRUE(fnh.ok());
+      EXPECT_EQ(fnh.value().GetNumeric(), Int128{-2});
+
+      // `(-1 + 0*9) / 10 = -0.1` -> rounds to `0` (canonical non-negative zero).
+      Vector v_tiny_neg(num38_6, 10);
+      v_tiny_neg.SetNumeric(0, Int128{-1});
+      for (size_t i = 1; i < 10; ++i) {
+        v_tiny_neg.SetNumeric(i, Int128{0});
+      }
+      ScopedAggSlot st_tn(avg_s6);
+      ASSERT_TRUE(avg_fn->update_batch(avg_s6, {&v_tiny_neg}, 10, nullptr, 10,
+                                       nullptr, st_tn.ptr, 0, nullptr)
+                      .ok());
+      auto ftn = avg_fn->finalize(avg_s6, st_tn.ptr);
+      ASSERT_TRUE(ftn.ok());
+      EXPECT_EQ(ftn.value().GetNumeric(), Int128{0});
+    }
+
+    // 3d. Large scale-up `NUMERIC(38, 0) -> NUMERIC(38, 6)` with sum > 10^38
+    //     whose average fits in 32 integer digits (`sum = 10 * 10^31`? Use
+    //     `8 * (10^31 - 1)`? Even better: `1000 * 10^30 + 500`? Use
+    //     `100 * 10^31 = 10^33` -> `avg = 10^31.000000` fits in `NUMERIC(38,6)`
+    //     and tests multi-digit decimal shift).
+    {
+      const Int128 kBig31 = static_cast<Int128>(pow10_u128(31));
+      Vector v_shift(num38_0, 4);
+      v_shift.SetNumeric(0, -kBig31);
+      v_shift.SetNumeric(1, -kBig31);
+      v_shift.SetNumeric(2, -kBig31);
+      v_shift.SetNumeric(3, -kBig31 - Int128{2});  // mean = -(10^31 + 0.5)
+      ScopedAggSlot st_sh(avg_s0);
+      ASSERT_TRUE(avg_fn->update_batch(avg_s0, {&v_shift}, 4, nullptr, 4,
+                                       nullptr, st_sh.ptr, 0, nullptr)
+                      .ok());
+      auto fsh = avg_fn->finalize(avg_s0, st_sh.ptr);
+      ASSERT_TRUE(fsh.ok()) << fsh.status().message();
+      EXPECT_EQ(fsh.value().GetNumeric(),
+                -(kBig31 * Int128{1000000} + Int128{500000}));
+    }
+  }
+
+  // 4. Parallel `CombineSumBatch` & `CombineAvgBatch` (positive, negative,
+  //    sign crossing, empty src/dst, `SUM` overflow, and `AVG` 256-bit
+  //    combining across `-2^128`).
+  {
+    // 4a. `CombineSumBatch`: 5 groups covering empty src, empty dst, pos+neg
+    //     sign crossing, exact cancellation to 0, and neg+neg.
+    ScopedAggSlot s0(sum_s0), s1(sum_s0), s2(sum_s0), s3(sum_s0), s4(sum_s0);
+    ScopedAggSlot d0(sum_s0), d1(sum_s0), d2(sum_s0), d3(sum_s0), d4(sum_s0);
+    auto seed_sum = [&](ScopedAggSlot& slot, Int128 v) {
+      Vector vec(num38_0, 1);
+      vec.SetNumeric(0, v);
+      ASSERT_TRUE(sum_fn->update(sum_s0, {&vec}, 0, slot.ptr).ok());
+    };
+    // g0: empty src + dst(77) -> 77
+    seed_sum(d0, Int128{77});
+    // g1: src(-55) + empty dst -> -55
+    seed_sum(s1, Int128{-55});
+    // g2: src(-80) + dst(+50) -> -30
+    seed_sum(s2, Int128{-80});
+    seed_sum(d2, Int128{50});
+    // g3: src(+kMaxAbs38) + dst(-kMaxAbs38) -> 0
+    seed_sum(s3, kMaxAbs38);
+    seed_sum(d3, -kMaxAbs38);
+    // g4: src(-100) + dst(-250) -> -350
+    seed_sum(s4, Int128{-100});
+    seed_sum(d4, Int128{-250});
+
+    const uint8_t* srcs[5] = {s0.ptr, s1.ptr, s2.ptr, s3.ptr, s4.ptr};
+    uint8_t* dsts[5] = {d0.ptr, d1.ptr, d2.ptr, d3.ptr, d4.ptr};
+    ASSERT_TRUE(sum_fn->combine_batch(sum_s0, srcs, dsts, 5, 0, nullptr).ok());
+
+    const Int128 expected_sums[5] = {77, -55, -30, 0, -350};
+    for (size_t g = 0; g < 5; ++g) {
+      auto fin = sum_fn->finalize(sum_s0, dsts[g]);
+      ASSERT_TRUE(fin.ok());
+      EXPECT_EQ(fin.value().GetNumeric(), expected_sums[g]) << "group " << g;
+    }
+
+    // `CombineSumBatch` overflow (`kMaxAbs38 + 1` -> `22003`).
+    ScopedAggSlot ov_s(sum_s0), ov_d(sum_s0);
+    seed_sum(ov_s, Int128{1});
+    seed_sum(ov_d, kMaxAbs38);
+    const uint8_t* ov_srcs[1] = {ov_s.ptr};
+    uint8_t* ov_dsts[1] = {ov_d.ptr};
+    Status comb_ov =
+        sum_fn->combine_batch(sum_s0, ov_srcs, ov_dsts, 1, 0, nullptr);
+    EXPECT_FALSE(comb_ov.ok());
+    EXPECT_EQ(comb_ov.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // 4b. `CombineAvgBatch`: combining partial 256-bit sums across `-2^128`
+    //     and `±8*(10^38-1)`, plus empty src/dst.
+    ScopedAggSlot as0(avg_s0_exact), as1(avg_s0_exact), as2(avg_s0_exact),
+        as3(avg_s0_exact);
+    ScopedAggSlot ad0(avg_s0_exact), ad1(avg_s0_exact), ad2(avg_s0_exact),
+        ad3(avg_s0_exact);
+    auto seed_avg_n = [&](ScopedAggSlot& slot, Int128 v, size_t n) {
+      Vector vec(num38_0, n);
+      for (size_t i = 0; i < n; ++i) {
+        vec.SetNumeric(i, v);
+      }
+      ASSERT_TRUE(avg_fn->update_batch(avg_s0_exact, {&vec}, n, nullptr, n,
+                                       nullptr, slot.ptr, 0, nullptr)
+                      .ok());
+    };
+    // g0: empty src + dst(-99 x 1) -> -99
+    seed_avg_n(ad0, Int128{-99}, 1);
+    // g1: src(+42 x 2) + empty dst -> +42
+    seed_avg_n(as1, Int128{42}, 2);
+    // g2: src(-2^126 x 2) + dst(-2^126 x 2) -> sum == exact `-2^128`, avg == -2^126
+    seed_avg_n(as2, -kTwoPow126, 2);
+    seed_avg_n(ad2, -kTwoPow126, 2);
+    // g3: src(-kMaxAbs38 x 6) + dst(+kMaxAbs38 x 2) -> sum == -4*kMaxAbs38,
+    //     count == 8, avg == -kMaxAbs38 / 2 (rounds half-away-from-zero:
+    //     `(10^38 - 1) / 2 = 4999...999.5` -> `5 * 10^37`).
+    seed_avg_n(as3, -kMaxAbs38, 6);
+    seed_avg_n(ad3, kMaxAbs38, 2);
+
+    const uint8_t* asrcs[4] = {as0.ptr, as1.ptr, as2.ptr, as3.ptr};
+    uint8_t* adsts[4] = {ad0.ptr, ad1.ptr, ad2.ptr, ad3.ptr};
+    ASSERT_TRUE(
+        avg_fn->combine_batch(avg_s0_exact, asrcs, adsts, 4, 0, nullptr).ok());
+
+    const Int128 expected_avgs[4] = {
+        Int128{-99},
+        Int128{42},
+        -kTwoPow126,
+        -static_cast<Int128>(UInt128{5} * pow10_u128(37)),
+    };
+    for (size_t g = 0; g < 4; ++g) {
+      auto fin = avg_fn->finalize(avg_s0_exact, adsts[g]);
+      ASSERT_TRUE(fin.ok()) << fin.status().message();
+      EXPECT_EQ(fin.value().GetNumeric(), expected_avgs[g]) << "group " << g;
+    }
+  }
+
+  // 5. Spill `Serialize` / `Deserialize` round-trip parity for negative &
+  //    >128-bit `AVG(NUMERIC)` states and negative/empty/boundary `SUM(NUMERIC)`.
+  {
+    // SUM round-trips: empty, negative, +kMaxAbs38, -kMaxAbs38.
+    for (const std::optional<Int128>& val :
+         {std::optional<Int128>{}, std::optional<Int128>{Int128{-987654321}},
+          std::optional<Int128>{kMaxAbs38}, std::optional<Int128>{-kMaxAbs38}}) {
+      ScopedAggSlot orig(sum_s0);
+      if (val.has_value()) {
+        Vector v(num38_0, 1);
+        v.SetNumeric(0, *val);
+        ASSERT_TRUE(sum_fn->update(sum_s0, {&v}, 0, orig.ptr).ok());
+      }
+      std::string payload;
+      ASSERT_TRUE(sum_fn->serialize(sum_s0, orig.ptr, &payload).ok());
+
+      ScopedAggSlot restored(sum_s0);
+      ASSERT_TRUE(sum_fn->deserialize(sum_s0, payload, restored.ptr).ok());
+      auto f_orig = sum_fn->finalize(sum_s0, orig.ptr);
+      auto f_rest = sum_fn->finalize(sum_s0, restored.ptr);
+      ASSERT_TRUE(f_orig.ok() && f_rest.ok());
+      ExpectValuesEqual(f_rest.value(), f_orig.value());
+
+      // Truncated payload must fail cleanly.
+      ScopedAggSlot bad(sum_s0);
+      EXPECT_FALSE(
+          sum_fn->deserialize(sum_s0, std::string_view(payload.data(), 4),
+                              bad.ptr)
+              .ok());
+    }
+
+    // AVG round-trips: empty, exact `-2^128` sum, `-8 * (10^38 - 1)` sum,
+    // `+8 * (10^38 - 1)` sum, plus further combining after deserialization.
+    struct AvgCase {
+      Int128 elem;
+      size_t repeat;
+    };
+    for (const AvgCase& tc :
+         {AvgCase{0, 0}, AvgCase{-kTwoPow126, 4}, AvgCase{-kMaxAbs38, 8},
+          AvgCase{kMaxAbs38, 8}}) {
+      ScopedAggSlot orig(avg_s0_exact);
+      if (tc.repeat > 0) {
+        Vector v(num38_0, tc.repeat);
+        for (size_t i = 0; i < tc.repeat; ++i) {
+          v.SetNumeric(i, tc.elem);
+        }
+        ASSERT_TRUE(avg_fn->update_batch(avg_s0_exact, {&v}, tc.repeat, nullptr,
+                                         tc.repeat, nullptr, orig.ptr, 0,
+                                         nullptr)
+                        .ok());
+      }
+      std::string payload;
+      ASSERT_TRUE(avg_fn->serialize(avg_s0_exact, orig.ptr, &payload).ok());
+
+      ScopedAggSlot restored(avg_s0_exact);
+      ASSERT_TRUE(avg_fn->deserialize(avg_s0_exact, payload, restored.ptr).ok());
+      auto f_orig = avg_fn->finalize(avg_s0_exact, orig.ptr);
+      auto f_rest = avg_fn->finalize(avg_s0_exact, restored.ptr);
+      ASSERT_TRUE(f_orig.ok() && f_rest.ok());
+      ExpectValuesEqual(f_rest.value(), f_orig.value());
+
+      // Combining a deserialized >128-bit negative state with itself must
+      // preserve the exact average.
+      if (tc.repeat > 0) {
+        ScopedAggSlot doubled(avg_s0_exact);
+        ASSERT_TRUE(
+            avg_fn->deserialize(avg_s0_exact, payload, doubled.ptr).ok());
+        ASSERT_TRUE(
+            avg_fn->combine(avg_s0_exact, restored.ptr, doubled.ptr).ok());
+        auto f_dbl = avg_fn->finalize(avg_s0_exact, doubled.ptr);
+        ASSERT_TRUE(f_dbl.ok());
+        ExpectValuesEqual(f_dbl.value(), f_orig.value());
+      }
+
+      // Truncated payload must fail cleanly.
+      ScopedAggSlot bad(avg_s0_exact);
+      EXPECT_FALSE(
+          avg_fn->deserialize(avg_s0_exact, std::string_view(payload.data(), 8),
+                              bad.ptr)
+              .ok());
+    }
   }
 }
 
