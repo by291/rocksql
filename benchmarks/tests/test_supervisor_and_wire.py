@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Self
 
 import pytest
 
@@ -713,3 +714,249 @@ def test_profile_micro_allows_partial_bench_build_without_fallback(
     captured_miss = capsys.readouterr()
     assert "No micro benchmark matched filter" in captured_miss.err
     assert "falling back" not in captured_miss.err.lower()
+
+
+def test_wire_cases_include_c32_and_uds() -> None:
+    """Verify `_WIRE_CASES` includes all 7 legacy + 5 new c32/UDS cases and transports."""
+    from benchmarks.lib.wire_runner import _WIRE_CASES, match_wire_cases
+
+    expected_tcp_ids = {
+        "wire/pgbench_pk_select_simple_c4",
+        "wire/pgbench_pk_select_prepared_c4",
+        "wire/pgbench_pk_select_prepared_c16",
+        "wire/pgbench_pk_select_prepared_c32",
+        "wire/pgbench_oltp_rw_async_c4",
+        "wire/pgbench_oltp_rw_async_c16",
+        "wire/pgbench_oltp_rw_async_c32",
+        "wire/streaming_fetch_100k",
+        "wire/pgbench_oltp_rw_sync_c16",
+    }
+    expected_uds_ids = {
+        "wire/pgbench_pk_select_uds_c4",
+        "wire/pgbench_pk_select_uds_c16",
+        "wire/pgbench_oltp_rw_uds_c16",
+    }
+
+    by_id = {case.bench_id: case for case in _WIRE_CASES}
+    assert set(by_id.keys()) == expected_tcp_ids | expected_uds_ids
+    for bench_id in expected_tcp_ids:
+        assert by_id[bench_id].transport == "tcp"
+    for bench_id in expected_uds_ids:
+        assert by_id[bench_id].transport == "uds"
+
+    assert len(match_wire_cases(None)) == 12
+    uds_matched = match_wire_cases(r"_uds_")
+    assert {case.bench_id for case in uds_matched} == expected_uds_ids
+
+
+def test_pgbench_cmd_uses_uds_host_and_scales_jobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_run_pgbench_case` passes `-h <uds_dir>` for UDS and scales `-j` for c32."""
+    import subprocess
+
+    import benchmarks.lib.wire_runner as wire_runner_mod
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run_supervised(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=(
+                "latency average = 0.100 ms\n"
+                "latency stddev = 0.010 ms\n"
+                "number of transactions actually processed: 1000\n"
+                "number of failed transactions: 0 (0.000%)\n"
+                "tps = 50000.0 (without initial connection time)\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(wire_runner_mod, "run_supervised", _fake_run_supervised)
+
+    by_id = {case.bench_id: case for case in wire_runner_mod._WIRE_CASES}
+    fake_pgbench = tmp_path / "pgbench"
+    log_scratch = tmp_path / "logs"
+    log_scratch.mkdir()
+    guardrails = GuardrailConfig(timeout_sec=10.0)
+
+    # 1. TCP c32 case with thread_cap=16 -> -h 127.0.0.1 and -j 8 (capped at 8, >= 4)
+    wire_runner_mod._run_pgbench_case(
+        pgbench_bin=fake_pgbench,
+        port=54321,
+        case=by_id["wire/pgbench_pk_select_prepared_c32"],
+        scale_rows=50_000,
+        duration_sec=2,
+        thread_cap=16,
+        log_scratch=log_scratch,
+        guardrails=guardrails,
+    )
+    tcp_cmd = seen_cmds[-1]
+    assert tcp_cmd[tcp_cmd.index("-h") + 1] == "127.0.0.1"
+    assert tcp_cmd[tcp_cmd.index("-c") + 1] == "32"
+    assert int(tcp_cmd[tcp_cmd.index("-j") + 1]) == 8
+
+    # 2. TCP c32 case with thread_cap=4 -> -j 4
+    wire_runner_mod._run_pgbench_case(
+        pgbench_bin=fake_pgbench,
+        port=54321,
+        case=by_id["wire/pgbench_oltp_rw_async_c32"],
+        scale_rows=50_000,
+        duration_sec=2,
+        thread_cap=4,
+        log_scratch=log_scratch,
+        guardrails=guardrails,
+    )
+    c32_cap4_cmd = seen_cmds[-1]
+    assert c32_cap4_cmd[c32_cap4_cmd.index("-h") + 1] == "127.0.0.1"
+    assert int(c32_cap4_cmd[c32_cap4_cmd.index("-j") + 1]) == 4
+
+    # 3. UDS c16 case -> -h <uds_dir>
+    uds_dir = "/tmp/rsql_uds_test"
+    wire_runner_mod._run_pgbench_case(
+        pgbench_bin=fake_pgbench,
+        host=uds_dir,
+        port=54321,
+        case=by_id["wire/pgbench_pk_select_uds_c16"],
+        scale_rows=50_000,
+        duration_sec=2,
+        thread_cap=16,
+        log_scratch=log_scratch,
+        guardrails=guardrails,
+    )
+    uds_cmd = seen_cmds[-1]
+    assert uds_cmd[uds_cmd.index("-h") + 1] == uds_dir
+    assert uds_cmd[uds_cmd.index("-c") + 1] == "16"
+    assert int(uds_cmd[uds_cmd.index("-j") + 1]) == 8
+
+
+def test_managed_wire_server_passes_explicit_unix_socket_dir(tmp_path: Path) -> None:
+    """Verify `_ManagedWireServer` passes `--unix-socket-dir` explicitly."""
+    import json
+
+    from benchmarks.lib.wire_runner import _ManagedWireServer
+
+    argv_file = tmp_path / "server_argv.json"
+    fake_server = tmp_path / "rocksql-server"
+    fake_server.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys, time\n"
+        f"pathlib.Path({str(argv_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        "sys.stderr.write('server_started host=127.0.0.1 port=54321\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    fake_server.chmod(0o755)
+
+    # Default omits UDS via explicit `--unix-socket-dir ""`.
+    with _ManagedWireServer(
+        server_bin=fake_server,
+        data_dir=tmp_path / "data_default",
+        sync_wal=False,
+        extra_args=(),
+        start_timeout=5.0,
+    ):
+        pass
+    default_argv = json.loads(argv_file.read_text(encoding="utf-8"))
+    idx_default = default_argv.index("--unix-socket-dir")
+    assert default_argv[idx_default + 1] == ""
+
+    # Explicit `unix_socket_dir` passes that directory.
+    uds_dir = str(tmp_path / "uds_sock")
+    with _ManagedWireServer(
+        server_bin=fake_server,
+        data_dir=tmp_path / "data_uds",
+        sync_wal=False,
+        extra_args=(),
+        unix_socket_dir=uds_dir,
+        start_timeout=5.0,
+    ):
+        pass
+    uds_argv = json.loads(argv_file.read_text(encoding="utf-8"))
+    idx_uds = uds_argv.index("--unix-socket-dir")
+    assert uds_argv[idx_uds + 1] == uds_dir
+
+
+def test_run_wire_suite_allocates_uds_dir_only_when_needed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `run_wire_suite` allocates `/tmp/rsql_uds_*` only when UDS cases match."""
+    import benchmarks.lib.wire_runner as wire_runner_mod
+
+    dummy_server = tmp_path / "rocksql-server"
+    dummy_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dummy_server.chmod(0o755)
+    dummy_pgbench = tmp_path / "pgbench"
+    dummy_pgbench.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dummy_pgbench.chmod(0o755)
+
+    recorded_server_uds: list[str] = []
+    recorded_pgbench_hosts: list[tuple[str, str]] = []
+
+    class _FakeServer:
+        def __init__(self, **kwargs: object) -> None:
+            uds = kwargs.get("unix_socket_dir")
+            assert isinstance(uds, str)
+            recorded_server_uds.append(uds)
+            self.port = 54321
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def _fake_init_dataset(**_kwargs: object) -> None:
+        return None
+
+    def _fake_run_pgbench(**kwargs: object) -> dict[str, object]:
+        case = kwargs["case"]
+        host = kwargs["host"]
+        assert isinstance(host, str)
+        recorded_pgbench_hosts.append((case.bench_id, host))  # type: ignore[attr-defined]
+        return {"id": case.bench_id}  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(wire_runner_mod, "find_pgbench_binary", lambda: dummy_pgbench)
+    monkeypatch.setattr(wire_runner_mod, "_ManagedWireServer", _FakeServer)
+    monkeypatch.setattr(wire_runner_mod, "_initialize_wire_dataset", _fake_init_dataset)
+    monkeypatch.setattr(wire_runner_mod, "_run_pgbench_case", _fake_run_pgbench)
+
+    # 1. TCP-only filter: unix_socket_dir is "", host is 127.0.0.1.
+    wire_runner_mod.run_wire_suite(
+        server_bin=dummy_server,
+        scale="quick",
+        resource_profile="full",
+        guardrails=GuardrailConfig(timeout_sec=10.0),
+        data_dir=None,
+        reuse_data=False,
+        filter_regex=r"^wire/pgbench_pk_select_prepared_c32$",
+    )
+    assert recorded_server_uds == [""]
+    assert recorded_pgbench_hosts == [
+        ("wire/pgbench_pk_select_prepared_c32", "127.0.0.1")
+    ]
+
+    # 2. UDS filter: allocates short /tmp/rsql_uds_* dir, passes it, and cleans up.
+    recorded_server_uds.clear()
+    recorded_pgbench_hosts.clear()
+    wire_runner_mod.run_wire_suite(
+        server_bin=dummy_server,
+        scale="quick",
+        resource_profile="full",
+        guardrails=GuardrailConfig(timeout_sec=10.0),
+        data_dir=None,
+        reuse_data=False,
+        filter_regex=r"^wire/pgbench_pk_select_uds_c4$",
+    )
+    assert len(recorded_server_uds) == 1
+    uds_path = recorded_server_uds[0]
+    assert uds_path.startswith(("/tmp/rsql_uds_", "/private/tmp/rsql_uds_"))
+    assert recorded_pgbench_hosts == [("wire/pgbench_pk_select_uds_c4", uds_path)]
+    assert not Path(uds_path).exists()

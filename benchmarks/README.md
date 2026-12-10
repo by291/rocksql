@@ -12,7 +12,24 @@ Local three-layer benchmarking, noise-aware regression diffing, and CPU/EXPLAIN 
 | :--- | :--- | :--- |
 | **Layer 1: Micro** | `rocksql_bench_storage_runtime`<br>`rocksql_bench_columnar_exec`<br>`rocksql_bench_txn_engine` | Google Benchmark C++ suites aligned to the 15-library DAG: `RowCodec`, `KeyCodec`, `TupleDataCollection`, `SwissTable`, `PaxCodec`, `PaxSegment`, `VectorExpr`, `TxnWriteBuffer`, `LockManager`, `PointExecutor`, and `PlanCache`/`Optimizer`. |
 | **Layer 2: Macro** | `rocksql_bench_macro` | Embedded `Database` + `Session` + `CooperativeScheduler` workloads: OLTP (`oltp/*`), zero-recompile external `.sql` OLAP (`olap/*` covering TPC-H, 50-col wide table, and `work_mem=2MB` spill with Row vs. Columnar parity checks), and concurrent HTAP P99 isolation (`htap/*`). |
-| **Layer 3: Wire** | `rocksql-server` + `pgbench` + `streaming_bench.py` | Live loopback TCP (`127.0.0.1`, `--port 0`) PG v3 wire workloads: `pgbench -n -f` (`simple`, `prepared`, `READ COMMITTED` RW async & `--sync-wal true`) plus `psycopg3` `%t` result streaming (`wire/streaming_fetch_100k`). |
+| **Layer 3: Wire** | `rocksql-server` + `pgbench` + `streaming_bench.py` | Live loopback TCP (`127.0.0.1`, `--port 0`) & Unix Domain Socket (`--unix-socket-dir /tmp/rsql_uds_*`) PG v3 wire workloads: `pgbench -n -f` (`simple`, `prepared` `c4`/`c16`/`c32`, UDS `c4`/`c16`, `READ COMMITTED` RW async `c4`/`c16`/`c32`, UDS RW `c16`, & `--sync-wal true` `c16`) plus `psycopg3` `%t` result streaming (`wire/streaming_fetch_100k`). |
+
+### Layer 3 Wire Cases
+
+| Benchmark ID | Workload | Protocol | Transport | Clients | WAL Mode |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `wire/pgbench_pk_select_simple_c4` | PK point select (`pgbench_pk_select.sql`) | `simple` | TCP | `4` | Async (`--sync-wal false`) |
+| `wire/pgbench_pk_select_prepared_c4` | PK point select (`pgbench_pk_select.sql`) | `prepared` | TCP | `4` | Async (`--sync-wal false`) |
+| `wire/pgbench_pk_select_prepared_c16` | PK point select (`pgbench_pk_select.sql`) | `prepared` | TCP | `16` | Async (`--sync-wal false`) |
+| `wire/pgbench_pk_select_prepared_c32` | PK point select (`pgbench_pk_select.sql`) | `prepared` | TCP | `32` | Async (`--sync-wal false`) |
+| `wire/pgbench_oltp_rw_async_c4` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | TCP | `4` | Async (`--sync-wal false`) |
+| `wire/pgbench_oltp_rw_async_c16` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | TCP | `16` | Async (`--sync-wal false`) |
+| `wire/pgbench_oltp_rw_async_c32` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | TCP | `32` | Async (`--sync-wal false`) |
+| `wire/pgbench_pk_select_uds_c4` | PK point select (`pgbench_pk_select.sql`) | `prepared` | UDS | `4` | Async (`--sync-wal false`) |
+| `wire/pgbench_pk_select_uds_c16` | PK point select (`pgbench_pk_select.sql`) | `prepared` | UDS | `16` | Async (`--sync-wal false`) |
+| `wire/pgbench_oltp_rw_uds_c16` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | UDS | `16` | Async (`--sync-wal false`) |
+| `wire/streaming_fetch_100k` | 100K-row result fetch (`streaming_bench.py`) | `extended` | TCP | `1` | Async (`--sync-wal false`) |
+| `wire/pgbench_oltp_rw_sync_c16` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | TCP | `16` | Sync (`--sync-wal true`) |
 
 ---
 

@@ -1,15 +1,16 @@
 # =============================================================================
-# benchmarks/lib/wire_runner.py — Layer 3 Live TCP Server & pgbench Orchestrator
+# benchmarks/lib/wire_runner.py — Layer 3 Live TCP/UDS Server & pgbench Orchestrator
 # =============================================================================
 #
 # Manages an isolated `rocksql-server` process on loopback (`127.0.0.1`) with
-# OS-assigned ephemeral port (`--port 0`), non-blocking background stderr
-# draining waiting for `server_started ... port=<N>`, standard-SQL OLTP dataset
-# initialization (`benchmarks/wire/init_oltp.sql`) with `--reuse-data`
-# fingerprinting, `pgbench -n -f` sweeps (`simple` + `prepared` + striped
-# `READ COMMITTED` RW), `psycopg3` streaming (`streaming_bench.py`), and a
-# single clean restart onto `--sync-wal true` on the same data directory for
-# durable group-commit measurement (`wire/pgbench_oltp_rw_sync_c16`).
+# OS-assigned ephemeral port (`--port 0`) and optional short `/tmp` Unix Domain
+# Socket (`--unix-socket-dir`), non-blocking background stderr draining waiting
+# for `server_started ... port=<N>`, standard-SQL OLTP dataset initialization
+# (`benchmarks/wire/init_oltp.sql`) with `--reuse-data` fingerprinting,
+# `pgbench -n -f` sweeps (`simple` + `prepared` + TCP `c32` + UDS `c4`/`c16`
+# + striped `READ COMMITTED` RW), `psycopg3` streaming (`streaming_bench.py`),
+# and a single clean restart onto `--sync-wal true` on the same data directory
+# for durable group-commit measurement (`wire/pgbench_oltp_rw_sync_c16`).
 #
 # Strictly Python stdlib only — zero third-party dependencies.
 # =============================================================================
@@ -25,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Sequence
@@ -94,6 +96,7 @@ class _WireCaseSpec:
     clients: int
     sync_wal: bool
     sampling_rate: float
+    transport: str = "tcp"  # "tcp" | "uds"
 
 
 _WIRE_CASES: tuple[_WireCaseSpec, ...] = (
@@ -125,6 +128,15 @@ _WIRE_CASES: tuple[_WireCaseSpec, ...] = (
         sampling_rate=0.1,
     ),
     _WireCaseSpec(
+        bench_id="wire/pgbench_pk_select_prepared_c32",
+        kind="pgbench",
+        script_name="pgbench_pk_select.sql",
+        protocol="prepared",
+        clients=32,
+        sync_wal=False,
+        sampling_rate=0.1,
+    ),
+    _WireCaseSpec(
         bench_id="wire/pgbench_oltp_rw_async_c4",
         kind="pgbench",
         script_name="pgbench_oltp_rw.sql",
@@ -141,6 +153,45 @@ _WIRE_CASES: tuple[_WireCaseSpec, ...] = (
         clients=16,
         sync_wal=False,
         sampling_rate=0.5,
+    ),
+    _WireCaseSpec(
+        bench_id="wire/pgbench_oltp_rw_async_c32",
+        kind="pgbench",
+        script_name="pgbench_oltp_rw.sql",
+        protocol="prepared",
+        clients=32,
+        sync_wal=False,
+        sampling_rate=0.5,
+    ),
+    _WireCaseSpec(
+        bench_id="wire/pgbench_pk_select_uds_c4",
+        kind="pgbench",
+        script_name="pgbench_pk_select.sql",
+        protocol="prepared",
+        clients=4,
+        sync_wal=False,
+        sampling_rate=0.1,
+        transport="uds",
+    ),
+    _WireCaseSpec(
+        bench_id="wire/pgbench_pk_select_uds_c16",
+        kind="pgbench",
+        script_name="pgbench_pk_select.sql",
+        protocol="prepared",
+        clients=16,
+        sync_wal=False,
+        sampling_rate=0.1,
+        transport="uds",
+    ),
+    _WireCaseSpec(
+        bench_id="wire/pgbench_oltp_rw_uds_c16",
+        kind="pgbench",
+        script_name="pgbench_oltp_rw.sql",
+        protocol="prepared",
+        clients=16,
+        sync_wal=False,
+        sampling_rate=0.5,
+        transport="uds",
     ),
     _WireCaseSpec(
         bench_id="wire/streaming_fetch_100k",
@@ -161,6 +212,16 @@ _WIRE_CASES: tuple[_WireCaseSpec, ...] = (
         sampling_rate=1.0,
     ),
 )
+
+
+def match_wire_cases(filter_regex: str | None) -> list[_WireCaseSpec]:
+    """Return Layer 3 wire cases matching `filter_regex` (or all cases if None)."""
+    pattern = re.compile(filter_regex) if filter_regex else None
+    return [
+        case
+        for case in _WIRE_CASES
+        if pattern is None or pattern.search(case.bench_id) is not None
+    ]
 
 
 def find_pgbench_binary() -> Path | None:
@@ -488,6 +549,7 @@ class _ManagedWireServer:
         data_dir: Path,
         sync_wal: bool,
         extra_args: Sequence[str],
+        unix_socket_dir: str = "",
         nice_increment: int = 0,
         start_timeout: float = 15.0,
     ) -> None:
@@ -495,6 +557,7 @@ class _ManagedWireServer:
         self.data_dir = Path(data_dir)
         self.sync_wal = sync_wal
         self.extra_args = list(extra_args)
+        self.unix_socket_dir = unix_socket_dir
         self.nice_increment = nice_increment
         self.start_timeout = start_timeout
 
@@ -547,6 +610,10 @@ class _ManagedWireServer:
             str(self.data_dir),
             "--sync-wal",
             "true" if self.sync_wal else "false",
+            # Always pass `--unix-socket-dir` explicitly so TCP-only runs
+            # override the CLI default (`/tmp`) and never create socket files.
+            "--unix-socket-dir",
+            self.unix_socket_dir,
             *self.extra_args,
         ]
         proc = subprocess.Popen(
@@ -775,6 +842,7 @@ def _check_or_prepare_data_dir(
 def _run_pgbench_case(
     *,
     pgbench_bin: Path,
+    host: str = "127.0.0.1",
     port: int,
     case: _WireCaseSpec,
     scale_rows: int,
@@ -785,7 +853,7 @@ def _run_pgbench_case(
 ) -> dict[str, Any]:
     """Execute one `pgbench -n -f` benchmark case under safety guardrails."""
     script_path = _WIRE_DIR / case.script_name
-    jobs = min(case.clients, max(1, thread_cap))
+    jobs = min(case.clients, max(1, min(8, thread_cap)))
     safe_slug = case.bench_id.replace("/", "_")
     log_prefix = log_scratch / f"pglog_{safe_slug}_{os.getpid()}"
 
@@ -793,7 +861,7 @@ def _run_pgbench_case(
         str(pgbench_bin),
         "-n",
         "-h",
-        "127.0.0.1",
+        host,
         "-p",
         str(port),
         "-U",
@@ -909,12 +977,7 @@ def run_wire_suite(
     if resource_profile not in ("full", "safe"):
         raise ValueError(f"Unsupported resource_profile {resource_profile!r}")
 
-    pattern = re.compile(filter_regex) if filter_regex else None
-    matched_cases = [
-        case
-        for case in _WIRE_CASES
-        if pattern is None or pattern.search(case.bench_id) is not None
-    ]
+    matched_cases = match_wire_cases(filter_regex)
     if not matched_cases:
         return []
 
@@ -961,6 +1024,15 @@ def run_wire_suite(
     results: list[dict[str, Any]] = []
     with contextlib.ExitStack() as stack:
         log_scratch = stack.enter_context(ManagedScratchDir())
+        if any(c.transport == "uds" for c in matched_cases):
+            # Allocate a short `/tmp` directory so `<dir>/.s.PGSQL.<port>` stays
+            # safely below macOS's 104-byte `sockaddr_un.sun_path` limit.
+            uds_dir = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="rsql_uds_", dir="/tmp")
+            )
+        else:
+            uds_dir = ""
+
         if data_dir is None:
             db_scratch = stack.enter_context(ManagedScratchDir())
             wire_data_dir = db_scratch / "wire"
@@ -976,13 +1048,17 @@ def run_wire_suite(
         )
 
         # Phase A (`--sync-wal false`): initialize table (unless reused) and
-        # run point-select, async-WAL RW, and psycopg3 streaming benchmarks.
+        # run point-select, async-WAL RW, UDS, and psycopg3 streaming benchmarks.
         if not reused or phase_a_cases:
+            phase_a_uds = (
+                uds_dir if any(c.transport == "uds" for c in phase_a_cases) else ""
+            )
             with _ManagedWireServer(
                 server_bin=server_path,
                 data_dir=wire_data_dir,
                 sync_wal=False,
                 extra_args=server_flags,
+                unix_socket_dir=phase_a_uds,
                 nice_increment=guardrails.nice_increment,
             ) as srv:
                 if not reused:
@@ -1003,6 +1079,9 @@ def run_wire_suite(
                         results.append(
                             _run_pgbench_case(
                                 pgbench_bin=pgbench_bin,
+                                host=uds_dir
+                                if case.transport == "uds"
+                                else "127.0.0.1",
                                 port=srv.port,
                                 case=case,
                                 scale_rows=scale_rows,
@@ -1027,11 +1106,15 @@ def run_wire_suite(
         # Phase B (`--sync-wal true`): cleanly restart server once on the same
         # preloaded data directory to measure durable TCP group-commit TPS.
         if phase_b_cases:
+            phase_b_uds = (
+                uds_dir if any(c.transport == "uds" for c in phase_b_cases) else ""
+            )
             with _ManagedWireServer(
                 server_bin=server_path,
                 data_dir=wire_data_dir,
                 sync_wal=True,
                 extra_args=server_flags,
+                unix_socket_dir=phase_b_uds,
                 nice_increment=guardrails.nice_increment,
             ) as srv_sync:
                 for case in phase_b_cases:
@@ -1039,6 +1122,7 @@ def run_wire_suite(
                     results.append(
                         _run_pgbench_case(
                             pgbench_bin=pgbench_bin,
+                            host=uds_dir if case.transport == "uds" else "127.0.0.1",
                             port=srv_sync.port,
                             case=case,
                             scale_rows=scale_rows,
