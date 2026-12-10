@@ -350,6 +350,16 @@ class LockManager {
   struct alignas(64) TxnShard {
     mutable std::mutex mu;
     ankerl::unordered_dense::map<uint64_t, TxnLockState> txns;
+
+    // Single-writer per-shard telemetry counters: every mutation occurs strictly
+    // while holding `mu`, allowing relaxed non-RMW load+store updates without
+    // cross-core cache-line bouncing while `GetStats()` sums lock-free.
+    std::atomic<uint64_t> stat_fast_path_acquires{0};
+    std::atomic<uint64_t> stat_fast_path_transfers{0};
+    std::atomic<uint64_t> stat_row_lock_count{0};
+    std::atomic<uint64_t> stat_row_lock_memory_bytes{0};
+    std::atomic<uint64_t> stat_row_lock_escalations{0};
+    std::atomic<uint64_t> stat_row_lock_escalation_skips{0};
   };
 
   struct alignas(64) KeyShard {
@@ -374,16 +384,11 @@ class LockManager {
 
     LockManagerConfig config;
 
-    std::array<std::atomic<uint32_t>, kStrongLockBuckets> strong_lock_counts_{};
+    // Isolate read-mostly strong-lock buckets from `config` and `wfg_mu`.
+    alignas(64) std::array<std::atomic<uint32_t>, kStrongLockBuckets>
+        strong_lock_counts_{};
 
-    std::atomic<uint64_t> stat_fast_path_acquires{0};
-    std::atomic<uint64_t> stat_fast_path_transfers{0};
-    std::atomic<uint64_t> stat_row_lock_count{0};
-    std::atomic<uint64_t> stat_row_lock_memory_bytes{0};
-    std::atomic<uint64_t> stat_row_lock_escalations{0};
-    std::atomic<uint64_t> stat_row_lock_escalation_skips{0};
-
-    mutable std::mutex wfg_mu;
+    alignas(64) mutable std::mutex wfg_mu;
     ankerl::unordered_dense::map<uint64_t, TxnIdSet> wait_for;
 
     std::array<TxnShard, kNumTxnShards> txn_shards;
@@ -495,7 +500,8 @@ class LockManager {
 
   // Moves one fast-path slot belonging to `txn` into `txn.held_locks` and
   // `key_shard.table` (caller holds `TxnShard::mu` L1 and `KeyShard::mu` L2).
-  static void TransferSingleFastPathSlotLocked(State& state, TxnLockState& txn,
+  static void TransferSingleFastPathSlotLocked(TxnShard& txn_shard,
+                                               TxnLockState& txn,
                                                uint64_t txn_id, size_t fp_idx,
                                                KeyShard& key_shard);
 
@@ -572,7 +578,8 @@ class LockManager {
   // and releases the entry's `KeyShard::mu` internally when not on the fast
   // path). Appends to `*contended_keys` iff the bucket has waiting transactions
   // that may be unblocked or whose WFG blockers changed.
-  static void UndoEntryLocked(State& state, TxnLockState& txn, uint64_t txn_id,
+  static void UndoEntryLocked(State& state, TxnShard& txn_shard,
+                              TxnLockState& txn, uint64_t txn_id,
                               const LockUndoEntry& entry,
                               std::vector<ContendedKeyRef>* contended_keys,
                               std::vector<size_t>* strong_decrements);

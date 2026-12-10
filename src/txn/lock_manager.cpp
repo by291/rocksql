@@ -5,6 +5,7 @@
 #include "txn/lock_manager.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <limits>
 #include <optional>
@@ -80,6 +81,24 @@ bool IsCurrentBlocker(const auto& bucket, uint64_t txn_id, RowLockMode mode,
   }
 
   return false;
+}
+
+// Updates a shard-local atomic telemetry counter using plain relaxed load+store
+// (zero atomic RMW instructions on ARM64) because every mutation holds the
+// owning `TxnShard::mu`, while `LockManager::GetStats()` reads lock-free.
+void AddShardStatLocked(std::atomic<uint64_t>& counter,
+                        uint64_t delta) noexcept {
+  counter.store(counter.load(std::memory_order_relaxed) + delta,
+                std::memory_order_relaxed);
+}
+
+void SubShardStatLocked(std::atomic<uint64_t>& counter,
+                        uint64_t delta) noexcept {
+  const uint64_t cur = counter.load(std::memory_order_relaxed);
+  // Every tuple lock acquire and release/rollback/escalation for `txn_id`
+  // routes deterministically to `TxnShardIndex(txn_id)`, keeping counts >= 0.
+  assert(cur >= delta && "TxnShard telemetry counter underflow");
+  counter.store(cur - delta, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -176,21 +195,22 @@ bool LockManager::IsTableDataLockKey(std::string_view key) noexcept {
 }
 
 LockManagerStats LockManager::GetStats() const noexcept {
-  return LockManagerStats{
-      .fast_path_acquires =
-          state_->stat_fast_path_acquires.load(std::memory_order_relaxed),
-      .fast_path_transfers =
-          state_->stat_fast_path_transfers.load(std::memory_order_relaxed),
-      .row_lock_count =
-          state_->stat_row_lock_count.load(std::memory_order_relaxed),
-      .row_lock_memory_bytes =
-          state_->stat_row_lock_memory_bytes.load(std::memory_order_relaxed),
-      .row_lock_escalations =
-          state_->stat_row_lock_escalations.load(std::memory_order_relaxed),
-      .row_lock_escalation_skips =
-          state_->stat_row_lock_escalation_skips.load(
-              std::memory_order_relaxed),
-  };
+  LockManagerStats stats;
+  for (const TxnShard& shard : state_->txn_shards) {
+    stats.fast_path_acquires +=
+        shard.stat_fast_path_acquires.load(std::memory_order_relaxed);
+    stats.fast_path_transfers +=
+        shard.stat_fast_path_transfers.load(std::memory_order_relaxed);
+    stats.row_lock_count +=
+        shard.stat_row_lock_count.load(std::memory_order_relaxed);
+    stats.row_lock_memory_bytes +=
+        shard.stat_row_lock_memory_bytes.load(std::memory_order_relaxed);
+    stats.row_lock_escalations +=
+        shard.stat_row_lock_escalations.load(std::memory_order_relaxed);
+    stats.row_lock_escalation_skips +=
+        shard.stat_row_lock_escalation_skips.load(std::memory_order_relaxed);
+  }
+  return stats;
 }
 
 bool LockManager::CanGrantLocked(const LockBucket& bucket, uint64_t txn_id,
@@ -345,7 +365,7 @@ bool LockManager::HasCycleLocked(const State& state, uint64_t start_waiter,
   return false;
 }
 
-void LockManager::TransferSingleFastPathSlotLocked(State& state,
+void LockManager::TransferSingleFastPathSlotLocked(TxnShard& txn_shard,
                                                    TxnLockState& txn,
                                                    uint64_t txn_id,
                                                    size_t fp_idx,
@@ -373,7 +393,7 @@ void LockManager::TransferSingleFastPathSlotLocked(State& state,
     held.table_id = slot.table_id;
   }
 
-  state.stat_fast_path_transfers.fetch_add(1, std::memory_order_relaxed);
+  AddShardStatLocked(txn_shard.stat_fast_path_transfers, 1);
 }
 
 void LockManager::TransferFastPathLocksForKey(State& state,
@@ -405,7 +425,7 @@ void LockManager::TransferFastPathLocksForKey(State& state,
     for (auto& [tid, txn_state] : txn_shard.txns) {
       if (auto fp_idx = txn_state.FindFastPathSlotIndex(key);
           fp_idx.has_value()) {
-        TransferSingleFastPathSlotLocked(state, txn_state, tid, *fp_idx,
+        TransferSingleFastPathSlotLocked(txn_shard, txn_state, tid, *fp_idx,
                                          key_shard);
       }
     }
@@ -639,9 +659,9 @@ bool LockManager::GrantLockLocked(State& state, TxnShard& txn_shard,
   // counters strictly when a brand-new `TUPLE` key enters `held_locks` (never
   // double-counted on re-entrant `SHARE -> EXCLUSIVE` upgrades).
   if (newly_held_key && kind == LockResourceKind::TUPLE) {
-    state.stat_row_lock_count.fetch_add(1, std::memory_order_relaxed);
-    state.stat_row_lock_memory_bytes.fetch_add(
-        EstimateRowLockBytes(logical_key.size()), std::memory_order_relaxed);
+    AddShardStatLocked(txn_shard.stat_row_lock_count, 1);
+    AddShardStatLocked(txn_shard.stat_row_lock_memory_bytes,
+                       EstimateRowLockBytes(logical_key.size()));
 
     if (table_id != 0) {
       TableRowLockInfo& info = txn_state.row_locks_by_table[table_id];
@@ -738,7 +758,7 @@ void LockManager::RefreshWfgAndNotifyContended(
 }
 
 void LockManager::UndoEntryLocked(
-    State& state, TxnLockState& txn, uint64_t txn_id,
+    State& state, TxnShard& txn_shard, TxnLockState& txn, uint64_t txn_id,
     const LockUndoEntry& entry, std::vector<ContendedKeyRef>* contended_keys,
     std::vector<size_t>* strong_decrements) {
   // Tuple undo entries superseded by a row-to-table escalation are marked
@@ -796,10 +816,9 @@ void LockManager::UndoEntryLocked(
       if (const auto held_it = txn.held_locks.find(entry.key);
           held_it != txn.held_locks.end()) {
         if (held_it->second.kind == LockResourceKind::TUPLE) {
-          state.stat_row_lock_count.fetch_sub(1, std::memory_order_relaxed);
-          state.stat_row_lock_memory_bytes.fetch_sub(
-              EstimateRowLockBytes(entry.key.size()),
-              std::memory_order_relaxed);
+          SubShardStatLocked(txn_shard.stat_row_lock_count, 1);
+          SubShardStatLocked(txn_shard.stat_row_lock_memory_bytes,
+                             EstimateRowLockBytes(entry.key.size()));
           if (held_it->second.table_id != 0) {
             if (const auto info_it =
                     txn.row_locks_by_table.find(held_it->second.table_id);
@@ -911,7 +930,7 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
     // Defensive: ensure this transaction's own intent is materialized in L2.
     if (auto fp_idx = txn.FindFastPathSlotIndex(table_data_key);
         fp_idx.has_value()) {
-      TransferSingleFastPathSlotLocked(*state_, txn, txn_id, *fp_idx,
+      TransferSingleFastPathSlotLocked(txn_shard, txn, txn_id, *fp_idx,
                                        tbl_key_shard);
     }
 
@@ -930,10 +949,7 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
           std::min<size_t>(threshold, std::numeric_limits<uint32_t>::max() -
                                           static_cast<size_t>(info.count)));
       info.next_retry_at = info.count + stride;
-      txn_lock.unlock();
-
-      state_->stat_row_lock_escalation_skips.fetch_add(
-          1, std::memory_order_relaxed);
+      AddShardStatLocked(txn_shard.stat_row_lock_escalation_skips, 1);
       return;
     }
 
@@ -1024,11 +1040,10 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
         std::min<size_t>(threshold, std::numeric_limits<uint32_t>::max()));
 
     if (freed_count > 0) {
-      state_->stat_row_lock_count.fetch_sub(freed_count,
-                                            std::memory_order_relaxed);
-      state_->stat_row_lock_memory_bytes.fetch_sub(freed_bytes,
-                                                   std::memory_order_relaxed);
+      SubShardStatLocked(txn_shard.stat_row_lock_count, freed_count);
+      SubShardStatLocked(txn_shard.stat_row_lock_memory_bytes, freed_bytes);
     }
+    AddShardStatLocked(txn_shard.stat_row_lock_escalations, 1);
   }
 
   // Pass (d): Sweep freed tuple keys grouped by strictly ascending L2 shard
@@ -1064,7 +1079,6 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
   }
 
   RefreshWfgAndNotifyContended(std::move(contended_keys));
-  state_->stat_row_lock_escalations.fetch_add(1, std::memory_order_relaxed);
 }
 
 Result<LockAcquireOutcome> LockManager::Acquire(
@@ -1147,8 +1161,7 @@ Result<LockAcquireOutcome> LockManager::Acquire(
                                      intent_bit);
             txn.row_locks_by_table[table_id].intent_mask =
                 static_cast<uint8_t>(prev_intent_mask | intent_bit);
-            state_->stat_fast_path_acquires.fetch_add(
-                1, std::memory_order_relaxed);
+            AddShardStatLocked(txn_shard.stat_fast_path_acquires, 1);
             intent_acquired_here = true;
           } else if (txn.fp_count_ < kFastPathSlots) {
             txn.fp_slots_[txn.fp_count_++] = FastPathSlot{
@@ -1156,8 +1169,7 @@ Result<LockAcquireOutcome> LockManager::Acquire(
                 intent_bit};
             txn.row_locks_by_table[table_id].intent_mask =
                 static_cast<uint8_t>(prev_intent_mask | intent_bit);
-            state_->stat_fast_path_acquires.fetch_add(
-                1, std::memory_order_relaxed);
+            AddShardStatLocked(txn_shard.stat_fast_path_acquires, 1);
             intent_acquired_here = true;
           } else {
             need_slow_intent = true;
@@ -1298,8 +1310,7 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
               txn.undo_log.push_back(std::move(undo));
             }
           }
-          state_->stat_fast_path_acquires.fetch_add(1,
-                                                    std::memory_order_relaxed);
+          AddShardStatLocked(txn_shard.stat_fast_path_acquires, 1);
           return LockAcquireOutcome::ACQUIRED;
         }
 
@@ -1312,8 +1323,7 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
             undo.prev_mask = 0;
             txn.undo_log.push_back(std::move(undo));
           }
-          state_->stat_fast_path_acquires.fetch_add(1,
-                                                    std::memory_order_relaxed);
+          AddShardStatLocked(txn_shard.stat_fast_path_acquires, 1);
           return LockAcquireOutcome::ACQUIRED;
         }
       }
@@ -1349,8 +1359,8 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
         t_it != txn_shard.txns.end()) {
       if (auto fp_idx = t_it->second.FindFastPathSlotIndex(logical_key);
           fp_idx.has_value()) {
-        TransferSingleFastPathSlotLocked(*state_, t_it->second, txn_id, *fp_idx,
-                                         key_shard);
+        TransferSingleFastPathSlotLocked(txn_shard, t_it->second, txn_id,
+                                         *fp_idx, key_shard);
       }
     }
   };
@@ -1735,7 +1745,8 @@ void LockManager::RollbackToUndoMarkLocked(
   while (txn.undo_log.size() > effective_mark) {
     LockUndoEntry rec = std::move(txn.undo_log.back());
     txn.undo_log.pop_back();
-    UndoEntryLocked(state, txn, txn_id, rec, contended_keys, strong_decrements);
+    UndoEntryLocked(state, txn_shard, txn, txn_id, rec, contended_keys,
+                    strong_decrements);
   }
 
   // Release any non-retained single-statement escalated table data lock ONLY
@@ -1813,7 +1824,7 @@ void LockManager::RollbackToSavepoint(uint64_t txn_id, size_t target_depth) {
     while (txn.undo_log.size() > target_pos) {
       LockUndoEntry rec = std::move(txn.undo_log.back());
       txn.undo_log.pop_back();
-      UndoEntryLocked(*state_, txn, txn_id, rec, &contended_keys,
+      UndoEntryLocked(*state_, txn_shard, txn, txn_id, rec, &contended_keys,
                       &strong_decrements);
     }
 
@@ -1868,7 +1879,7 @@ void LockManager::RollbackUncommittedLock(uint64_t txn_id,
         txn.undo_log.back().key == logical_key) {
       LockUndoEntry rec = std::move(txn.undo_log.back());
       txn.undo_log.pop_back();
-      UndoEntryLocked(*state_, txn, txn_id, rec, &contended_keys,
+      UndoEntryLocked(*state_, txn_shard, txn, txn_id, rec, &contended_keys,
                       &strong_decrements);
       if (txn.IsEmpty()) {
         txn_shard.txns.erase(it);
@@ -1954,10 +1965,8 @@ void LockManager::ReleaseAll(uint64_t txn_id) {
     }
 
     if (tuple_count > 0) {
-      state_->stat_row_lock_count.fetch_sub(tuple_count,
-                                            std::memory_order_relaxed);
-      state_->stat_row_lock_memory_bytes.fetch_sub(tuple_bytes,
-                                                   std::memory_order_relaxed);
+      SubShardStatLocked(txn_shard.stat_row_lock_count, tuple_count);
+      SubShardStatLocked(txn_shard.stat_row_lock_memory_bytes, tuple_bytes);
     }
 
     txn.fp_count_ = 0;
