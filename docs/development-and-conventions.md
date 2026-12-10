@@ -182,7 +182,7 @@ Every mutex in RockSQL belongs to a strict global partial order (zero cycles und
 ```mermaid
 flowchart TD
     L_MDL["LockManager MDL/Row<br/>L0: wfg_mu -> L1: txn_shards[0..63] asc -> L2: key_shards[0..63] asc"]
-    C_SNAP["CatalogStore::snapshot_mu_ (shared_mutex)<br/>(disjoint leaves: ryow_cache_mu_, replica_id_mu_, oldest_active_read_ts_mu_)"]
+    C_SNAP["CatalogStore::snapshot_stripes_[0..63] (64x alignas(128) shared_mutex)<br/>(disjoint leaves: ryow_cache_mu_, replica_id_mu_, oldest_active_read_ts_mu_)"]
     T_Q["TxnManager::commit_queue_mu_"]
     T_LEAD["[TxnManager Stage 1 Active Leader Role]"]
     T_WAL["TxnManager::wal_sync_mu_"]
@@ -227,7 +227,7 @@ flowchart TD
    - `commit_queue_mu_` is never held across MVCC validation, SSI calls, `CommitRequest::mu`, or RocksDB I/O.
    - Post-commit callbacks (`PostCommitMutationCallback`, `PostCommitColumnarDdlCallback`) execute strictly *after* `ReleaseOrHandoffLeader()`.
 4. **`CatalogStore` leaf locks (`src/catalog/catalog_store.hpp`)**:
-   - `snapshot_mu_`, `ryow_cache_mu_`, `replica_id_mu_`, and `oldest_active_read_ts_mu_` are never nested with each other. `oldest_active_read_ts_fn_` is copied and invoked strictly outside `oldest_active_read_ts_mu_`.
+   - `snapshot_stripes_[0..63]`, `ryow_cache_mu_`, `replica_id_mu_`, and `oldest_active_read_ts_mu_` are never nested with each other (writers lock `snapshot_stripes_` in ascending `0..63` order). `oldest_active_read_ts_fn_` is copied and invoked strictly outside `oldest_active_read_ts_mu_`.
    - `pg_locks` snapshots `LockManager` and `SsiManager` independently so their mutexes are never nested with each other or with `Catalog`.
 5. **Leaf schedulers, callbacks, and blocking waits**:
    - `CooperativeScheduler::mu_` is a strict leaf mutex: while holding `mu_`, never run user tasks, destroy user captures, spawn/join `std::thread`, or lock `threads_mu_`. `OnExitBlocking` is strictly non-blocking so waking threads never park on `resume_cv_` while holding an external wait mutex.

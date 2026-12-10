@@ -226,7 +226,7 @@ For each `LogicalGet` (with optional fused `LogicalFilter`), `LowerGetLeaf` comp
 ### 5-Way Join, Ordered Aggregation, & Presorted `PartitionedTopN`
 
 - **5-Way Join Competition (`src/optimizer/physical_join_lowering.cpp`)**:
-  1. `PhysicalHashJoinNode` (width-aware build-side orientation, `work_mem` spill-cliff penalty, parallel DOP modeling).
+  1. `PhysicalHashJoinNode` (width-aware build-side orientation including cost-driven `RIGHT_SEMI`/`RIGHT_ANTI` flips when building the left side avoids large-side spills, `work_mem` spill-cliff penalty, parallel DOP modeling).
   2. `PhysicalMergeJoinNode` (pushes required join-key orders to children; wraps unsorted children in `PhysicalSortNode` only if still cheaper; propagates merged order properties via `PropagateMergeJoinProperties`).
   3. `PhysicalIndexNestedLoopJoinNode` / **BKA-INLJ** (`src/optimizer/inlj_selection.cpp`: correlated outer-to-inner PK or secondary-index probes for `INNER`/`LEFT`/`SEMI`/`ANTI`, preserving outer order via `PropagateInljProperties`).
   4. `PhysicalRangeJoinNode` / `PhysicalAsOfJoinNode` (interval `p >= b_lo AND p <= b_hi` and single-inequality `p <op> b_lo` joins over ordered scalar types, avoiding $O(N \cdot M)$ NLJ).

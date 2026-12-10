@@ -247,7 +247,7 @@ Because `(ROW_EXCLUSIVE, SHARE_LOCK)` and `(SHARE_UPDATE_EXCLUSIVE, SHARE_LOCK)`
 
 `LockManager::State` shards lock tracking across:
 - `wfg_mu` (**L0**): Cold-path mutex protecting the Wait-For Graph `wait_for`, touched **only** during blocking contention, contended WFG refreshes, and `HasWaiterForHolder()`.
-- `txn_shards[0..63]` (**L1**, `alignas(64)`): Per-transaction state (`held_locks`, `fp_slots_[16]`, `row_locks_by_table`, `undo_log`, `stmt_undo_mark`, `savepoint_undo_marks`), indexed by `(txn_id ^ (txn_id >> 6)) & 63`.
+- `txn_shards[0..63]` (**L1**, `alignas(64)`): Per-transaction state (`held_locks`, `fp_slots_[16]`, `row_locks_by_table`, `undo_log`, `stmt_undo_mark`, `savepoint_undo_marks`) plus shard-local lock-acquisition telemetry counters (eliminating global atomic false sharing across cores), indexed by `(txn_id ^ (txn_id >> 6)) & 63`.
 - `key_shards[0..63]` (**L2**, `alignas(64)`): Per-key `LockBucket` tables and shard-local `std::condition_variable`, indexed by `HashBytes64(key) & 63`.
 
 **Strict 3-Level Lock DAG (Zero Cycles)**:
@@ -256,8 +256,8 @@ Because `(ROW_EXCLUSIVE, SHARE_LOCK)` and `(SHARE_UPDATE_EXCLUSIVE, SHARE_LOCK)`
 **PostgreSQL-Style `FastPathStrongRelationLocks`**:
 - `strong_lock_counts_` is an array of `kStrongLockBuckets = 1024` `std::atomic<uint32_t>` counters indexed by `HashBytes64(key) & 1023`.
 - Each transaction owns `kFastPathSlots = 16` inline `FastPathSlot`s inside `TxnLockState`.
-- Weak `RELATION` locks (`ACCESS_SHARE`, `ROW_EXCLUSIVE`) and internal `"\x00row:tbl:"` data-lock intents check `strong_lock_counts_[bucket] == 0` under `TxnShard::mu` (L1) only—recording the lock in `fp_slots_` with **zero `KeyShard::mu` (L2) contention**.
-- Strong `RELATION` lockers (`SHARE_LOCK`, `SHARE_ROW_EXCLUSIVE`, `ACCESS_EXCLUSIVE`) arm a `ScopedStrongBucketGuard` (`fetch_add(1, seq_cst)` on `strong_lock_counts_[bucket]`) and execute `TransferFastPathLocksForKey()`—sweeping `txn_shards[0..63]` in ascending L1 order to move matching fast-path slots into `key_shards[ks]` (L2)—before entering normal conflict checking. Strong bucket decrements are deferred via `ApplyStrongBucketDecrements()` strictly after releasing L2 and L1.
+- Weak `RELATION` and `OBJECT` metadata locks (`ACCESS_SHARE`, `ROW_EXCLUSIVE`) plus internal `"\x00row:tbl:"` data-lock intents check `strong_lock_counts_[bucket] == 0` under `TxnShard::mu` (L1) only—recording the lock in `fp_slots_` with **zero `KeyShard::mu` (L2) contention**.
+- Strong `RELATION` and `OBJECT` lockers (`SHARE_LOCK`, `SHARE_ROW_EXCLUSIVE`, `ACCESS_EXCLUSIVE`) arm a `ScopedStrongBucketGuard` (`fetch_add(1, seq_cst)` on `strong_lock_counts_[bucket]`) and execute `TransferFastPathLocksForKey()`—sweeping `txn_shards[0..63]` in ascending L1 order to move matching fast-path slots into `key_shards[ks]` (L2)—before entering normal conflict checking. Strong bucket decrements are deferred via `ApplyStrongBucketDecrements()` strictly after releasing L2 and L1.
 
 ### 6.3 Conflict-Aware Fairness, Deadlock DFS, `NOWAIT` & `SKIP LOCKED`
 

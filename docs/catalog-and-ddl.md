@@ -51,7 +51,7 @@ Every committed catalog state is represented by an immutable `CatalogSnapshot` (
 - **Derived `O(1)` lookup maps**: `table_id_by_name`, `index_loc_by_name`, `ext_stat_loc_by_name`, `pk_table_id_by_name`, `schema_id_by_name`, `view_id_by_name`, `type_id_by_name`, `seq_id_by_name`, and reverse FK index `referencing_fks_by_target_id`.
 - **Monotonic epoch trackers**: global `ddl_epoch`, `schema_ddl_epoch`, per-view `view_schema_epochs`, and per-table `TableEpochPair { schema_epoch, replica_epoch }`.
 
-`CatalogStore` maintains a strictly `commit_ts`-sorted ring `std::deque<VersionedCatalogSnapshot> committed_history_` guarded by leaf `std::shared_mutex snapshot_mu_`:
+`CatalogStore` maintains a strictly `commit_ts`-sorted ring `std::deque<VersionedCatalogSnapshot> committed_history_` guarded by a **64-stripe `alignas(128)` `std::shared_mutex` reader lock** (`snapshot_stripes_[0..63]`): readers acquire a single thread-hashed stripe in shared mode (eliminating multi-core cache-line ping-pong on OLTP point lookups), while rare DDL writers acquire all 64 stripes exclusively in ascending `0..63` order:
 
 ```
   committed_history_ (ascending commit_ts; back() = latest committed)
@@ -65,7 +65,7 @@ Every committed catalog state is represented by an immutable `CatalogSnapshot` (
 
 - **Fast-path non-DDL reads**: `IsHistoricalSnapshot(viewer_txn)` performs a single lock-free `acquire` load comparing `viewer_txn->read_ts() < latest_ddl_commit_ts_`. When `false` and `!viewer_txn->HasMetaWrites()`, `VisibleSnapshot()` returns `committed_history_.back().snapshot` in `O(1)`.
 - **Historical MVCC reads**: Long-running `REPEATABLE READ` / `SERIALIZABLE` snapshots with `read_ts < latest_ddl_commit_ts_` binary-search `committed_history_` for the newest snapshot with `commit_ts <= read_ts`, observing the exact table/view/type/schema definitions that existed at their snapshot timestamp.
-- **Snapshot history pruning**: On DDL commit (via `SetOldestActiveReadTsCallback`, calling `TxnManager::OldestActiveReadTsExcluding(txn_id)` strictly outside `snapshot_mu_`) and on background GC / `VACUUM` (`Catalog::PruneSnapshotHistory(safe_gc_ts)`), front snapshots whose immediate successor satisfies `next.commit_ts <= safe_gc_ts` are popped—so idle databases retain strictly 1 snapshot.
+- **Snapshot history pruning**: On DDL commit (via `SetOldestActiveReadTsCallback`, calling `TxnManager::OldestActiveReadTsExcluding(txn_id)` strictly outside `snapshot_stripes_`) and on background GC / `VACUUM` (`Catalog::PruneSnapshotHistory(safe_gc_ts)`), front snapshots whose immediate successor satisfies `next.commit_ts <= safe_gc_ts` are popped—so idle databases retain strictly 1 snapshot.
 - **Incremental derived-index maintenance**: Startup bootstrap (`LoadFromDisk()`) calls `RebuildDerivedIndexes()` once. All runtime RYOW overlays and DDL commits shallow-copy `*committed` (zero `TableCatalogEntry` deep copies) and invoke `ApplyObjectDelta()` / two-pass `ApplyIncrementalMetaDelta(deltas)`:
   - *Pass 1*: Remove old derived-index entries for every modified/deleted object and update primary maps.
   - *Pass 2*: Validate cross-namespace `(schema, name)` uniqueness and insert new derived-index entries for every surviving upserted object.
@@ -119,7 +119,7 @@ On commit, `ValidateStageAndCommitDdl()` erases `txn_id` from `ryow_cache_`. On 
 ```
   ValidateStageAndCommitDdl() Execution Sequence (under TxnManager Solo DDL Barrier)
   ┌────────────────────────────────────────────────────────────────────────────────┐
-  │ 1. Sample (committed, base_snap) under shared_lock(snapshot_mu_)               │
+  │ 1. Sample (committed, base_snap) under shared_lock(snapshot_stripes_[stripe])  │
   │ 2. Non-RC optimistic conflict check on mutated/deleted 0x03 objects (40001)    │
   │ 3. Shallow-copy *committed -> next_snap; ghost-delete suppression; stamp       │
   │    pending_*_commit_ts_stamp -> effective_commit_ts; update TableEpochPair     │
@@ -129,7 +129,7 @@ On commit, `ValidateStageAndCommitDdl()` erases `txn_id` from `ryow_cache_`. On 
   │ 6. Stage cf_meta UDT puts/deletes + cf_sys stats deletes + gc_drop:<id>        │
   │ 7. Invoke write_and_publish_fn(): SSI Validate -> WriteBatch -> VisibleTs      │
   │ 8. seq_guard.ApplyCommitted()  [BEFORE snapshot swap so nextval sees new slot] │
-  │ 9. QuerySafeGcTsForCommit() outside snapshot_mu_ -> unique_lock(snapshot_mu_): │
+  │ 9. QuerySafeGcTsForCommit() outside stripes -> exclusive lock stripes[0..63]:  │
   │    push next_snap -> store latest_ddl_commit_ts_ -> store ddl_epoch_ -> prune  │
   │ 10. drop_queue_->OnCommitted() -> StatsManager updates -> erase ryow_cache_    │
   └────────────────────────────────────────────────────────────────────────────────┘
@@ -143,8 +143,8 @@ Every lock inside `src/catalog/` forms a strict acyclic DAG below `TxnManager`'s
   LockManager MDL
     -> [TxnManager Active Leader Role]
       -> SequenceManager::CommitLockGuard (RowIdSlot::refill_mu asc -> SeqSlot::refill_mu asc)
-      -> CatalogStore::snapshot_mu_       (leaf std::shared_mutex; never nests I/O or GC callbacks)
-      -> CatalogStore::ryow_cache_mu_     (leaf mutex; never nested with snapshot_mu_)
+      -> CatalogStore::snapshot_stripes_[0..63] (64x alignas(128) leaf shared_mutex; writers lock asc; never nests I/O or GC)
+      -> CatalogStore::ryow_cache_mu_           (leaf mutex; never nested with snapshot_stripes_)
       -> CatalogStore::replica_id_mu_     (leaf mutex; guards next_columnar_replica_id_)
       -> DeferredDropQueue::mu_           (leaf std::shared_mutex; released BEFORE WriteBatch I/O)
       -> StatsManager::persist_mu_
@@ -264,7 +264,7 @@ Deleting `cf_data`/`cf_index` prefixes synchronously during `DROP TABLE`, `DROP 
  └──────────────────────────────┴─────────────────────────────┴───┘
 ```
 
-- **Hot path (`NextValFastById` / `AllocateRowIdFastById`)**: Acquires only a `shared_lock` on 1 of 64 shards to fetch the `shared_ptr` slot (bypassing `CatalogStore::snapshot_mu_`), then claims the next value via a single lock-free CAS decrementing `remaining`—zero per-slot mutexes and zero RocksDB writes for the entire durable lease.
+- **Hot path (`NextValFastById` / `AllocateRowIdFastById`)**: Acquires only a `shared_lock` on 1 of 64 shards to fetch the `shared_ptr` slot (bypassing `CatalogStore::snapshot_stripes_`), then claims the next value via a single lock-free CAS decrementing `remaining`—zero per-slot mutexes and zero RocksDB writes for the entire durable lease.
 - **Cold path & DDL commit coordination (`CommitLockGuard`)**: Lease refills, `SetVal`, and `ALTER/DROP SEQUENCE` acquire `slot->refill_mu` (sorted in ascending ID order during `AcquireCommitLocks()`), atomically invalidate `lease_state` (`active = 0, version + 1`), reconcile consumed values, and persist `cf_sys`. Uncommitted sequences and uncommitted keyless tables stage runtime state in `Transaction::ddl_journal()` until commit.
 
 ---

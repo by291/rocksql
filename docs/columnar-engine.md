@@ -158,7 +158,7 @@ Every persistent file (`.pax`, `.del`, `manifest.pb`) uses a strict POSIX atomic
   - `FLOAT8` keys deduplicate on raw `std::bit_cast<uint64_t>(double)` so `-0.0` vs. `+0.0` and distinct NaN payloads survive bit-exact.
   - 16-byte types (`NUMERIC`, `INTERVAL`, `UUID`) deduplicate via `Raw16Key` hashed with `HashRawBytes64`.
   - Variable-length types deduplicate on zero-copy `std::string_view` keys.
-- **Tight `0..64`-Bit Packing**: `BitPackU64` / `BitUnpackU64` pack codes, FOR offsets, and deltas tightly using a `UInt128` bit accumulator (`bit_width = 0` emits 0 bytes for constant sequences).
+- **Tight `0..64`-Bit Packing & Hoisted Decode**: `BitPackU64` / `BitUnpackU64` pack codes, FOR offsets, and deltas tightly using word-level extraction (`bit_width = 0` emits 0 bytes for constant sequences). `DecodePaxMiniBlock` hoists fixed-width type dispatch outside inner row loops and reuses a caller-owned `PaxDecodeScratch` across `PaxSegmentReader` and `ColumnarScanSession` to eliminate per-Mini-Block scratch reallocations.
 - **Conditional Outer Block Compression (`< 95%` Gate)**: `ApplyOuterCompression` attempts the replica's configured `ZSTD` (default level `3`) or `LZ4` codec on the encoded Mini-Block bytes. Outer compression is kept **strictly when `comp_size * 100 < raw.size() * 95`**; otherwise the Mini-Block is stored verbatim with `ColumnarCompression::NONE` to avoid wasted decompression CPU on incompressible data.
 
 ### All 15 PostgreSQL Types + `_rowid` Support Matrix
