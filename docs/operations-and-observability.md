@@ -55,8 +55,8 @@ Byte-size flags use `CLI::AsSizeValue(false)` (binary IEC suffixes `KiB`/`MiB`/`
 | `--config <path>` | *(none)* | *(none)* | File path | INI or TOML configuration file (option names match long CLI flags without `--`). |
 | `--host` | `ROCKSQL_HOST` | `127.0.0.1` | IP / hostname | TCP bind address for PostgreSQL v3 listener. |
 | `--port` | `ROCKSQL_PORT` | `7654` | `0..65535` | TCP listen port (`0` selects an ephemeral OS port). |
-| `--io-threads` | `ROCKSQL_IO_THREADS` | `0` (auto) | `0..64` | Number of Asio network I/O reactor threads (`0` = auto, `1` = single-reactor, `>= 2` = multi-reactor). |
-| `--unix-socket-dir` | `ROCKSQL_UNIX_SOCKET_DIR` | `/tmp` | Directory path (`""` disables) | Directory for PostgreSQL-compatible Unix domain socket (`.s.PGSQL.<port>`); empty string disables UDS. |
+| `--io-threads` | `ROCKSQL_IO_THREADS` | `0` (`clamp(hw/2, 1, 4)`) | `0..64` | Number of Asio network I/O reactor threads (`0` = auto `clamp(hw_cores / 2, 1, 4)`, `1` = single-reactor, `>= 2` = multi-reactor). |
+| `--unix-socket-dir` | `ROCKSQL_UNIX_SOCKET_DIR` | `/tmp` | Directory path (`""` disables) | Directory for PostgreSQL-compatible Unix domain socket (`.s.PGSQL.<port>`, `0700` owner-only permissions, stale-vs-live probe on startup); empty string disables UDS. |
 | `--data-dir` | `ROCKSQL_DATA_DIR` | `./rocksql_data` | Path | Root directory holding RocksDB (`cf_meta`/`cf_data`/`cf_index`/`cf_sys`), `tmp/` spills, and `columnar/` PAX segments. |
 | `--sync-wal` | `ROCKSQL_SYNC_WAL` | `true` | `true \| false` | Enables RocksDB `WriteOptions::sync` (`fsync` per commit/group-commit batch). |
 | `--log-level` | `ROCKSQL_LOG_LEVEL` | `info` | `trace\|debug\|info\|warn\|warning\|error\|err\|off` | Case-insensitive `spdlog` verbosity. |
@@ -70,7 +70,7 @@ Byte-size flags use `CLI::AsSizeValue(false)` (binary IEC suffixes `KiB`/`MiB`/`
 | `--worker-threads` | `ROCKSQL_WORKER_THREADS` | `0` (`max(4, hw)`) | `>= 0` | `CooperativeScheduler` `compute_cores` budget. |
 | `--max-worker-threads` | `ROCKSQL_MAX_WORKER_THREADS` | `0` (`max(cores*8, 64)`) | `0..4096` | Hard ceiling on general OS threads (core + elastic blocking-compensation threads). |
 | `--olap-max-cores` | `ROCKSQL_OLAP_MAX_CORES` | `0` (`max(1, cores/2)`) | `0..64` | Hard core cap for `L2_OLAP`, `AUTO-ANALYZE`, and intra-query parallel fanout (clamped to `[1, compute_cores]`). |
-| `--max-connections` | `ROCKSQL_MAX_CONNECTIONS` | `1024` | `>= 0` (`0` unlimited) | Max concurrent TCP client connections before rejecting with `53300`. |
+| `--max-connections` | `ROCKSQL_MAX_CONNECTIONS` | `1024` | `>= 0` (`0` unlimited) | Max concurrent TCP + UDS client connections across all reactor shards before rejecting new connections. |
 | `--max-parallel-workers-per-gather` | `ROCKSQL_MAX_PARALLEL_WORKERS_PER_GATHER` | `2` | `0..64` | Default session `max_parallel_workers_per_gather` (`0` disables intra-query parallelism). |
 | `--enable-runtime-filter` | `ROCKSQL_ENABLE_RUNTIME_FILTER` | `true` | `true \| false` | Default session `enable_runtime_filter` toggle. |
 | `--statement-timeout-ms` | `ROCKSQL_STATEMENT_TIMEOUT_MS` | `0` (disabled) | `0..2147483647` | Default per-statement timeout in ms (`57014` on expiry). |
@@ -412,7 +412,7 @@ Emits one row per pool tier (`root`, `oltp_shielded`, `olap_spillable`, `non_spi
 ### 5.4 Graceful Shutdown & Crash Recovery
 
 #### Graceful Shutdown (`SIGINT` / `SIGTERM`)
-`PgServer` stops accepting new connections, cancels in-flight sessions, and tears down `Database::~Database()` in a strict 4-step order (`src/server/database.cpp`):
+`PgServer::Stop()` cancels active sessions, closes both TCP and UDS acceptors on Reactor 0, FIFO-drains and closes client connections across all reactor shards `0..N-1`, joins every reactor thread, waits for all in-flight `CooperativeScheduler` wire tasks (`InflightWireTaskTracker::WaitDrained()`), unlinks `<unix_socket_dir>/.s.PGSQL.<port>`, and then tears down `Database::~Database()` in a strict 4-step order (`src/server/database.cpp`):
 1. Stops `ResourceScheduler` (`CooperativeScheduler`, MVCC GC loop, and `AUTO-ANALYZE` loop) and joins all worker threads.
 2. Detaches all cross-subsystem callbacks and flushes dirty `AUTO-ANALYZE` mutation counters to `cf_sys`.
 3. Calls `ColumnarManager::FlushAllReplicas()` (persisting buffered `DeltaStore` rows and `.del` maps into durable `.pax` segments + atomic `manifest.pb`) and stops `ColumnarManager`.

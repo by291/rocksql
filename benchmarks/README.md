@@ -22,13 +22,13 @@ Local three-layer benchmarking, noise-aware regression diffing, and CPU/EXPLAIN 
 | `wire/pgbench_pk_select_prepared_c4` | PK point select (`pgbench_pk_select.sql`) | `prepared` | TCP | `4` | Async (`--sync-wal false`) |
 | `wire/pgbench_pk_select_prepared_c16` | PK point select (`pgbench_pk_select.sql`) | `prepared` | TCP | `16` | Async (`--sync-wal false`) |
 | `wire/pgbench_pk_select_prepared_c32` | PK point select (`pgbench_pk_select.sql`) | `prepared` | TCP | `32` | Async (`--sync-wal false`) |
+| `wire/pgbench_pk_select_uds_c4` | PK point select (`pgbench_pk_select.sql`) | `prepared` | UDS | `4` | Async (`--sync-wal false`) |
+| `wire/pgbench_pk_select_uds_c16` | PK point select (`pgbench_pk_select.sql`) | `prepared` | UDS | `16` | Async (`--sync-wal false`) |
+| `wire/streaming_fetch_100k` | 100K-row result fetch (`streaming_bench.py`) | `extended` | TCP | `1` | Async (`--sync-wal false`) |
 | `wire/pgbench_oltp_rw_async_c4` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | TCP | `4` | Async (`--sync-wal false`) |
 | `wire/pgbench_oltp_rw_async_c16` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | TCP | `16` | Async (`--sync-wal false`) |
 | `wire/pgbench_oltp_rw_async_c32` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | TCP | `32` | Async (`--sync-wal false`) |
-| `wire/pgbench_pk_select_uds_c4` | PK point select (`pgbench_pk_select.sql`) | `prepared` | UDS | `4` | Async (`--sync-wal false`) |
-| `wire/pgbench_pk_select_uds_c16` | PK point select (`pgbench_pk_select.sql`) | `prepared` | UDS | `16` | Async (`--sync-wal false`) |
 | `wire/pgbench_oltp_rw_uds_c16` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | UDS | `16` | Async (`--sync-wal false`) |
-| `wire/streaming_fetch_100k` | 100K-row result fetch (`streaming_bench.py`) | `extended` | TCP | `1` | Async (`--sync-wal false`) |
 | `wire/pgbench_oltp_rw_sync_c16` | Striped OLTP RW (`pgbench_oltp_rw.sql`) | `prepared` | TCP | `16` | Sync (`--sync-wal true`) |
 
 ---

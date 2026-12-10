@@ -14,7 +14,7 @@ RockSQL serves low-latency OLTP transactions and high-throughput vectorized OLAP
                                        TCP / Unix Socket
                                                ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│  rocksql_server  (Asio Reactor -> PgServer -> PgConnection -> Session)                 │
+│  rocksql_server  (Multi-Reactor Asio TCP/UDS -> PgServer -> PgConnection -> Session)   │
 │   • Metadata Locking (MDL)  • Per-Session LRU Plan Cache  • GUC Registry  • Telemetry  │
 └──────────────────────────────────────────────┬─────────────────────────────────────────┘
                                                ▼

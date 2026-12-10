@@ -1,7 +1,7 @@
 # RockSQL Wire Layer Multi-Reactor, Hot-Path Optimization, Unix Domain Socket & Benchmark Design
 
 **Date:** 2026-12-10
-**Status:** Draft (Pending User Approval)
+**Status:** Implemented (2026-12-10)
 **Scope:** `src/server/wire/`, `src/common/config.hpp`, `src/server/cli_config.cpp`, `src/main.cpp`, `benchmarks/`, `tests/`, `docs/`
 
 ---

@@ -14,11 +14,13 @@ See also: [System Architecture](architecture.md), [Query Optimizer](query-optimi
                                       TCP / AF_UNIX Socket
                                                ▼
   ┌───────────────────────────────────────────────────────────────────────────────────┐
-  │  PgServer (src/server/wire/pg_server.{hpp,cpp}, single io_thread_ Asio Reactor)   │
-  │   └── PgConnection (C++20 asio::awaitable<void> per client)                       │
-  │        ├── BufferedAsyncStream (8 KiB read lookahead / 8 KiB coalesced write buf) │
-  │        ├── PgWire / WireCodec (PacketBuffer, PayloadReader, PgWireBatchSink)      │
-  │        └── RunOnScheduler() ── asio::async_initiate ──▶ asio::post(io_exec, ...)  │
+  │  PgServer (src/server/wire/pg_server.{hpp,cpp}, Multi-Reactor Asio TCP + UDS)     │
+  │   ├── Reactor 0: TCP + optional AF_UNIX (.s.PGSQL.<port>) AcceptLoops             │
+  │   └── ReactorShard[0..N-1] (rsql-io-<idx>, independent io_context(1), alignas(128))│
+  │        └── PgConnection (C++20 asio::awaitable<void> + lazy IdleTimerState)       │
+  │             ├── BufferedAsyncStream (8 KiB read lookahead / 8 KiB coalesced write)│
+  │             ├── PgWire / WireCodec (PacketBuffer, PayloadReader, PgWireBatchSink) │
+  │             └── RunOnScheduler() ── single TaskState ──▶ asio::post(io_exec, ...) │
   └────────────────────────────────────────────┬──────────────────────────────────────┘
                                                │ Offload blocking SQL / RocksDB / MDL
                                                ▼
@@ -50,7 +52,7 @@ See also: [System Architecture](architecture.md), [Query Optimizer](query-optimi
 
 ### Startup Sequence (`Database::Open`)
 
-1. **Function registration & configuration normalization**: Registers built-in function binders (`EnsureBuiltinFunctionBindersRegistered`) and vectorized kernels (`EnsureBuiltinFunctionKernelsRegistered`). Clamps `work_mem_bytes` (`[64 KiB, 1 GiB]`, default `4 MiB`), `max_query_memory_bytes`, `max_parallel_workers_per_gather`, `temp_file_limit_bytes`, `spill_io_limit_bytes_per_sec`, `AUTO-ANALYZE` thresholds, and unified memory budgets:
+1. **Function registration & configuration normalization**: Registers built-in function binders (`EnsureBuiltinFunctionBindersRegistered`) and vectorized kernels (`EnsureBuiltinFunctionKernelsRegistered`). Clamps `work_mem_bytes` (`[64 KiB, 1 GiB]`, default `4 MiB`, auto-derived as `clamp(max_query_memory_bytes / 16, 4 MiB, 64 MiB)` when `total_memory_budget_bytes > 0` and `work_mem` is not explicitly overridden), `max_query_memory_bytes`, `max_parallel_workers_per_gather`, `temp_file_limit_bytes`, `spill_io_limit_bytes_per_sec`, `AUTO-ANALYZE` thresholds, and unified memory budgets:
    - When `total_memory_budget_bytes > 0` (clamped `[32 MiB, 144 GiB]`): reserves **10%** static OS/RocksDB reader headroom, **15%** RocksDB `WriteBufferManager` (`[4 MiB, 16 GiB]`), and **75%** shared elastic pool (`min_oltp_block_cache = 25%`, `max_block_cache = 50%`, `max_query_memory = 50%` within `[4 MiB, 64 GiB]`). Explicit `block_cache_bytes` overrides are validated strictly against the 90% usable ceiling.
 2. **Core engine opening & recovery**:
    - Opens `RocksEngine` (4-CF UDT storage), `RootMemoryPool` (with elastic BlockCache resize hook), `SpillEngine` (`<data_dir>/tmp`), and `TxnManager` (recovers `global_ts_`, 3-stage group commit, `ChangeStream`, `LockManager`, `SsiManager`).
@@ -146,8 +148,8 @@ Each `Session` registers a shared `SessionActivity` entry in `Database::session_
 
 RockSQL operates a **single shared `CooperativeScheduler`** per `Database` serving wire connections, intra-query parallel pipelines/gathers, and background `L2_OLAP` `AUTO-ANALYZE`:
 
-- **Zero second thread pool**: `PgServer` borrows `db_->resource_scheduler()->scheduler()` directly, optionally applies explicit `worker_threads` / `max_worker_threads` overrides via `ReconfigureLimits()`, and calls `EnsureStarted()`. `PgServer::Stop()` drains active wire tasks via `InflightWireTaskTracker::WaitDrained()` without stopping `Database`'s `CooperativeScheduler`.
-- **Reactor-to-scheduler bridge (`RunOnScheduler`)**: Inside `PgConnection`, blocking SQL, RocksDB, catalog, and `LockManager` calls offload from the single-threaded Asio `io_context` reactor via `asio::async_initiate` + `scheduler.TrySubmit()`, posting completion back to `io_exec` via `asio::post(...)`. One bundled `TaskState` destroys all Asio handles strictly before calling `InflightWireTaskTracker::Leave()`.
+- **Zero second thread pool**: `PgServer` borrows `db_->resource_scheduler()->scheduler()` directly, optionally applies explicit `worker_threads` / `max_worker_threads` overrides via `ReconfigureLimits()`, and calls `EnsureStarted()`. `PgServer::Stop()` drains active wire tasks across every reactor shard via per-shard lock-free `InflightWireTaskTracker::WaitDrained()` without stopping `Database`'s `CooperativeScheduler`.
+- **Reactor-to-scheduler bridge (`RunOnScheduler`)**: Inside `PgConnection`, blocking SQL, RocksDB, catalog, and `LockManager` calls offload from the connection's assigned Asio `io_context` reactor via `asio::async_initiate` + `scheduler.TrySubmit()`, posting completion back to `io_exec` via `asio::post(...)`. A single bundled `TaskState` (holding `work`, `handler`, `ex`, `value`, `io_exec`, and `io_work` in one heap allocation) clears user work and releases all worker-side Asio handles strictly before calling `InflightWireTaskTracker::Leave()` (lock-free atomic hot path with Dekker `seq_cst` drain notification).
 - **Admission & MLFQ tier routing**:
   - **`WorkloadTier::L0_TXN_CONTROL`** (`bypass_queue_cap = true`): Explicit transaction control (`COMMIT`, `ROLLBACK`, `ABORT`, `END`, `SAVEPOINT`, `RELEASE`), statements inside `IN_TXN`/`FAILED_TXN`, in-transaction `Parse`/`Bind`/`Describe`/`Close`, and disconnect/idle-timeout abort cleanups. Ensures lock holders are never starved by admission caps.
   - **`WorkloadTier::L0_OLTP`** (`bypass_queue_cap = false`): Idle queries. When the scheduler queue is saturated (`QUEUE_FULL`), `RunOnScheduler` emits structured SQLSTATE `53300` (`too_many_connections`) instead of dropping the client TCP connection.
@@ -155,13 +157,15 @@ RockSQL operates a **single shared `CooperativeScheduler`** per `Database` servi
 
 ---
 
-## Asio C++20 Coroutine TCP Server & Wire Isolation (`src/server/wire/`)
+## Asio C++20 Coroutine Multi-Reactor Server & Wire Isolation (`src/server/wire/`)
 
 All networking and PostgreSQL v3 framing live strictly inside `src/server/wire/`:
 
 - **Compile-firewall confinement**: `PgServer` hides all Asio types behind a PIMPL (`PgServer::Impl`); `<asio/...>` and `server/wire/*` never leak into `pg_server.hpp`, `pg_wire.hpp`, `Session`, `Database`, `ResourceScheduler`, or `CooperativeScheduler` (enforced by `scripts/check_layer_deps.py`).
-- **`PgServer` (`pg_server.{hpp,cpp}`)**: Runs a dedicated single-threaded Asio I/O reactor (`io_thread_`) with an async accept coroutine supporting IPv4/IPv6 TCP endpoints (including `port = 0` ephemeral ports), `max_connections` cap (default `1024`), `SO_NOSIGPIPE` / `SIGPIPE` suppression, and `ServeClientFdForTest()` over `AF_UNIX` `socketpair()` for unit testing. Exposes aggregate `WireIoStats` (`read_syscalls`, `write_syscalls`, `scheduler_hops`, `fused_pipeline_hops`).
-- **`BufferedAsyncStream` (`pg_wire_async.hpp`)**: Wraps `asio::generic::stream_protocol::socket` with an `8 KiB` inbound read buffer (`kReadBufferBytes = 8192`) enabling zero-syscall lookahead (`TryReadBufferedMessage()`) and an `8 KiB` outbound `PacketBuffer` (`kWriteFlushThresholdBytes = 8192`) coalescing multi-frame replies into single `async_write()` syscalls, with explicit flushes before socket reads, on `Flush` (`'H'`), between streaming batches, and on startup/fatal paths. All async operations use `asio::as_tuple(asio::use_awaitable)` so normal EOFs and peer resets never throw exceptions.
+- **Multi-Reactor `PgServer` (`pg_server.{hpp,cpp}`)**: Runs `N` independent `ReactorShard`s (`--io-threads`, default `0` → auto `clamp(hw_cores / 2, 1, 4)`, POSIX thread names `rsql-io-<idx>`), each owning a dedicated `asio::io_context(1)`, uncontended `active_sockets_` map, `alignas(128)` `WireIoCounters`, and per-shard lock-free `InflightWireTaskTracker`. Reactor 0 runs async accept coroutines for IPv4/IPv6 TCP (default port `7654`, supporting `port = 0` ephemeral ports) and optional Unix Domain Sockets, accepting directly onto round-robin target shard `io_context`s (`async_accept(*shard.io_ctx, ...)`) with zero fd-migration syscalls. Enforces `max_connections` (default `1024`) across all shards via an atomic CAS slot counter (`active_connections_`), applies `SO_NOSIGPIPE`/`SIGPIPE` suppression, and exposes aggregated `WireIoStats` (`read_syscalls`, `write_syscalls`, `scheduler_hops`, `fused_pipeline_hops`) persisted across `Stop()`/`Start()` cycles plus `ServeClientFdForTest()` over `AF_UNIX` `socketpair()`.
+- **PostgreSQL-compatible Unix Domain Socket listener (`--unix-socket-dir`)**: When non-empty (standalone CLI default `"/tmp"`, embedded `DbConfig{}` default `""`), binds `<dir>/.s.PGSQL.<bound_port>` after TCP bind with `sun_path` length validation (macOS 104B / Linux 108B), `::lstat()` non-socket/symlink protection, non-blocking `AF_UNIX` `::connect()` live-vs-stale socket probing (unlinking only dead `ECONNREFUSED` sockets), `0700` owner-only permissions set before `listen()`, and automatic unlink on `Stop()` or `Start()` rollback.
+- **Lazy per-connection idle timer (`IdleTimerState` in `pg_connection.cpp`)**: Eliminates per-message `asio::experimental::parallel_group` (`operator||`) and `steady_timer` cancel/re-arm churn. Idle reads (`idle_in_transaction_session_timeout == 0`) issue zero timer operations; active in-transaction reads (`timeout > 0`, including CLI's 300s default) advance a plain `desired_deadline` and only re-arm the single per-connection `steady_timer` when disarmed or shrunk (`desired < armed_deadline`), guarded by a monotonic `timer_gen` counter. External `pg_terminate_backend` cancels the socket directly via `CancelSocket()`.
+- **`BufferedAsyncStream` (`pg_wire_async.hpp`)**: Wraps `asio::generic::stream_protocol::socket` (supporting TCP and `AF_UNIX` identically) with an `8 KiB` inbound read buffer (`kReadBufferBytes = 8192`) enabling zero-syscall lookahead (`TryReadBufferedMessage()`) and an `8 KiB` outbound `PacketBuffer` (`kWriteFlushThresholdBytes = 8192`) coalescing multi-frame replies into single `async_write()` syscalls, with explicit flushes before socket reads, on `Flush` (`'H'`), between streaming batches, and on startup/fatal paths. All async operations use `asio::as_tuple(asio::use_awaitable)` so normal EOFs and peer resets never throw exceptions.
 - **`PgWire` & `WireCodec` (`pg_wire.{hpp,cpp}`, `wire_codec.{hpp,cpp}`)**: Provides `PacketBuffer` (`BeginFrame`/`FinishFrame` big-endian length patching), bounds-checked `PayloadReader` (every truncation or trailing byte returns `08P01` `PROTOCOL_VIOLATION` while preserving stream alignment), and defensive packet-size caps (`kMaxStartupPacketLen = 64 KiB`, `kMaxMessageLen = 16 MiB`).
 
 ---
@@ -213,21 +217,21 @@ Whenever `Session`'s effective `TimeZone` changes (via `SET`, `RESET`, `ROLLBACK
 ### Fused Extended Pipeline & Streaming `PortalSuspended` Flows
 
 ```
-  Fused OLTP Point Path (Bind + Describe('P') + Execute(0) + Sync in 1 TCP read):
-    io_thread_ ──(1 RunOnScheduler hop)──▶ Worker: Bind -> Describe -> ExecutePointSelect
+  Fused OLTP Point Path (Bind + Describe('P') + Execute(0) + Sync in 1 socket read):
+    ReactorShard ──(1 RunOnScheduler hop)──▶ Worker: Bind -> Describe -> ExecutePointSelect
                                                    -> scope.Commit() -> PgWireBatchSink
                                                    -> Sync()
-    io_thread_ ◀──(1 coalesced async_write: '2' + 'T' + 'D' + 'C' + 'Z')──┘
+    ReactorShard ◀──(1 coalesced async_write: '2' + 'T' + 'D' + 'C' + 'Z')──┘
 
   Large / Cursor Streaming Path (Execute(max_rows = M) or > 64 KiB / 4096 rows):
     loop until finished or suspended:
-      io_thread_ ──(worker hop at live stream tier)──▶ ExecutePortalBatch(PgWireBatchSink)
+      ReactorShard ──(worker hop at live stream tier)──▶ ExecutePortalBatch(PgWireBatchSink)
                                                         (yields at 4096 rows or 64 KiB)
-      io_thread_ ◀── async_write('D'...) [TCP backpressure suspends coroutine] ──┘
+      ReactorShard ◀── async_write('D'...) [socket backpressure suspends coroutine] ──┘
     if max_rows reached before EOF: emit 's' (PortalSuspended); portal holds 0 pool threads
 ```
 
-- **Direct worker-side wire encoding (`PgWireBatchSink`)**: Implements `ResultBatchSink` inside `CooperativeScheduler` tasks, calling `AppendDataChunkRows()` directly on zero-copy `DataChunk` slices with **zero `Value` boxing** and zero wire-formatting CPU on `io_thread_`.
+- **Direct worker-side wire encoding (`PgWireBatchSink`)**: Implements `ResultBatchSink` inside `CooperativeScheduler` tasks, calling `AppendDataChunkRows()` directly on zero-copy `DataChunk` slices with **zero `Value` boxing** and zero wire-formatting CPU on reactor threads.
 - **Bounded per-hop flush & backpressure**: Yields back to `PgConnection` at `kWireStreamBatchMaxRows = 4096` rows or `kWireStreamBatchTargetBytes = 64 KiB`. Non-blocking `async_write()` naturally propagates kernel TCP backpressure before the next batch is pulled, and `ParallelGather` Yield-on-Full ring buffers ensure suspended cursors hold **0 scheduler threads**.
 - **Suspended portal conflict protection**: When a new statement runs on a session while another portal is suspended, `MaterializeSuspendedIdlePortals()` / `MaterializeSuspendedInTxnPortals()` drains remaining rows into memory-tracked `DataChunk`s and closes active `TxnIterator`s so no same-session iterator or lock conflicts arise.
 - **Fused OLTP point-query serialization (`PointDirectSink`)**: Inside `Session::OpenStreamingQuery`, `PointPlan` queries run `ExecutePointSelect()`, call `scope.Commit()` **strictly before** emitting any wire frames (preserving clean atomic `ErrorResponse` on `40001` commit failures), and serialize directly via `ConsumeSingleRow()` + `OnCommandComplete("SELECT 1" | "SELECT 0")` with zero `PipelineExecutor`, `StreamingQueryState`, or `DataChunk` allocation.

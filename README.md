@@ -25,7 +25,7 @@ It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row st
   - Unified `SpillEngine` (LZ4/ZSTD/NONE, `temp_file_limit`, write I/O rate limiting) and RocksDB compaction rate limiting + `fill_cache=false` OLAP scan isolation.
   - Core-aligned 4-tier MLFQ `CooperativeScheduler` (`L0_TXN_CONTROL`, `L0_OLTP`, `L1_INTERACTIVE`, `L2_OLAP`) with dynamic `QueryExecutionBudget` demotion, DRR fairness, and `ScopedBlockingWait` elastic thread compensation.
 - **PostgreSQL 16 Compatibility**
-  - Powered by `libpg-query` and an async Asio C++20 coroutine PostgreSQL v3 wire server (`psql` and `psycopg3` compatible), supporting all 15 SQL types including `NUMERIC(p,s)`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSONB`, recursive `ARRAY<T>`, and `STRUCT` / composite types.
+  - Powered by `libpg-query` and a Multi-Reactor async Asio C++20 coroutine PostgreSQL v3 wire server (TCP + Unix Domain Socket `/tmp/.s.PGSQL.<port>`, `psql` and `psycopg3` compatible), supporting all 15 SQL types including `NUMERIC(p,s)`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSONB`, recursive `ARRAY<T>`, and `STRUCT` / composite types.
   - Clean 15-library strictly acyclic CMake DAG (`0` SCCs) enforced automatically by `scripts/check_layer_deps.py`.
 
 ---
@@ -55,6 +55,10 @@ Standalone `rocksql-server` enables safe out-of-the-box HTAP governance defaults
 ### 3. Connect via `psql` & Try Dual-Engine HTAP
 
 ```bash
+# Connect via local Unix Domain Socket (/tmp/.s.PGSQL.7654, enabled by default)
+psql -p 7654 -U postgres
+
+# Or connect over TCP loopback
 psql -h 127.0.0.1 -p 7654 -U postgres
 ```
 
@@ -102,14 +106,18 @@ FROM pg_catalog.rocksql_memory_pools;
 
 ## Verified Performance & Quality Highlights
 
-Measured on `RelWithDebInfo` (Apple Silicon) against the integrated benchmark and verification suites:
+Measured on `-O3` / `RelWithDebInfo` (Apple Silicon) via the integrated 3-layer benchmark suite ([`benchmarks/README.md`](benchmarks/README.md)):
 
+- **Live Wire OLTP (`pgbench`, Multi-Reactor + UDS)**:
+  - **PK point select (Prepared)**: **182.3k QPS** (`P99 0.14 ms`) over UDS `c16` / **121.7k QPS** (`P99 0.34 ms`) over TCP `c32` (Embedded 8T: **213.2k QPS**)
+  - **6-statement RW transfer (`READ COMMITTED`, async WAL)**: **27.0k TPS** (**162k** wire SQL/s, `P99 0.75 ms`) over UDS `c16` / **20.0k TPS** over TCP `c32`
+  - **100K-row result streaming (`psycopg3` TCP)**: **4.85M rows/s** (`P99 10.33 ms`)
 - **50-column wide-table selective AP scan (ZoneMap + Late Materialization)**: **34.85x speedup**, **11,648x I/O reduction** vs. row store
 - **50-column wide-table full narrow AP scan**: **27.23x speedup**, **2,949x I/O reduction** vs. row store
 - **Concurrent OLTP (`sync_wal=true`) P99 latency under continuous OLAP scan load**: **8.08 ms**
 - **Verification**:
-  - `1,123` C++ unit, integration, `SIGKILL` crash-recovery, and SQL Logic Test cases passing (`ctest --test-dir build -LE e2e`)
-  - `104` live TCP `psycopg3` / `psql` / raw wire E2E tests passing (`.venv/bin/pytest tests/e2e/`)
+  - C++ unit, integration, `SIGKILL` crash-recovery, and SQL Logic Tests (`ctest --test-dir build -LE e2e`)
+  - Live TCP & UDS `psycopg3` / `psql` / raw wire E2E tests (`.venv/bin/pytest tests/e2e/`)
   - Clean `ASan + UBSan` (`build-asan`) and `TSan` (`build-tsan`) suites with `0` warnings and `0` leaks/races
   - `0` SCCs across `15` CMake libraries (`python3 scripts/check_layer_deps.py`)
 
@@ -129,10 +137,11 @@ Detailed engineering documentation is organized into 12 focused reference guides
 | [Query Optimizer, Statistics & Plan Cache](docs/query-optimizer.md) | `Binder` & `ParsedExprCache`, online `StatsManager` & SST midpoint sampling `StatsAnalyzer` (Haas-Stokes NDV, extended stats, `AUTO-ANALYZE`), 4-stage logical optimizer, DPhyp hypergraph join ordering, dual-path property-enforced `PhysicalOptimizer`, `PlanCacheManager`, `PspDispatcher`, `PointPlanner` |
 | [Vectorized Execution Engine & Runtime](docs/execution-engine.md) | `DataChunk` (`1024`-row batches), `Vector` encodings, `RowLayout` / `CompactStringSlot`, 16-way SIMD `SwissTable`, `ExpressionExecutor` & kernels, zero-pipeline `PointExecutor`, `PipelineDriver` & `DagScheduler`, HashJoin/HashAgg/Sort/Window/Range/AsOf/BKA-INLJ, Morsel parallelism, Runtime Filters & AQE |
 | [HTAP Resource Governance & Scheduling](docs/htap-governance-and-scheduling.md) | Hierarchical `RootMemoryPool` (5 tiers, `OLTP_SHIELDED` floor, `ReparentToOlap`, `SpillableStageGroup`), elastic `BlockCache` hysteresis, unified `SpillEngine` state machine (`temp_file_limit`, I/O rate limiting), RocksDB I/O isolation, 4-tier MLFQ `CooperativeScheduler`, `QueryExecutionBudget`, `ScopedBlockingWait` |
-| [Server, Session & Wire Protocol](docs/server-and-wire-protocol.md) | `Database` & `Session` lifecycles, `TxnStatementScope` & `MetadataLockPlanner`, `ResourceScheduler` offload, Asio C++20 coroutine PG v3 server, Simple & Extended Query state machines, streaming `PortalSuspended` backpressure, fused point-query wire I/O, `psql`/`psycopg3` interoperability |
+| [Server, Session & Wire Protocol](docs/server-and-wire-protocol.md) | `Database` & `Session` lifecycles, `TxnStatementScope` & `MetadataLockPlanner`, `ResourceScheduler` offload, Multi-Reactor Asio C++20 coroutine PG v3 server (TCP + UDS), lazy idle timers, Simple & Extended Query state machines, streaming `PortalSuspended` backpressure, fused point-query wire I/O, `psql`/`psycopg3` interoperability |
 | [SQL Dialect, Types & Error Reference](docs/sql-reference.md) | All 15 data types & PG OIDs, coercion lattices, complete DDL/DML/analytical SQL syntax, 111 scalar + aggregate + table functions, `EXPLAIN (ANALYZE, BUFFERS)` telemetry guide, `SQLSTATE` error codes |
 | [Operations, GUCs & Observability](docs/operations-and-observability.md) | Safe standalone vs. embedded defaults, complete CLI flags / `ROCKSQL_*` env vars / TOML config, all 49 GUCs, all 29 `pg_catalog` & 5 live `rocksql_*` telemetry views, operational runbooks |
-| [Development, Testing & Engineering Conventions](docs/development-and-conventions.md) | Build presets (`default`, `debug`, `asan-ubsan`, `tsan`), 3-tier CTest architecture, `SIGKILL` recovery & HTAP benchmarks, Global Lock Hierarchy DAG, C++20/firewall invariants, contributor extension recipes |
+| [Development, Testing & Engineering Conventions](docs/development-and-conventions.md) | Build presets (`default`, `debug`, `asan-ubsan`, `tsan`, `bench`), 3-tier CTest architecture, `SIGKILL` recovery & HTAP benchmarks, Global Lock Hierarchy DAG, C++20/firewall invariants, contributor extension recipes |
+| [Formal Benchmark & Profiling Guide](benchmarks/README.md) | 3-layer local benchmark suite (Micro / Embedded Macro / Live TCP & UDS Wire), `bench.py` CLI workflows, noise-aware regression diffing, and `EXPLAIN` + `sample`/`perf` CPU profiling |
 
 ---
 
