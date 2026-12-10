@@ -163,6 +163,16 @@ Representative verified measurements (`RelWithDebInfo`, Apple Silicon):
 - **Full-table narrow projection AP**: **~27.2x speedup**, **~2,949x I/O reduction**
 - **Concurrent OLTP (`sync_wal = true`) P99 latency under OLAP pressure**: **~8.08 ms**, `0` memory leaks
 
+#### Formal Three-Layer Benchmark Framework (`benchmarks/bench.py`)
+
+While the GTest suites above remain fast `ctest` regression gates, longitudinal performance measurement, noise-aware commit diffs, and hotspot profiling live in the dedicated 3-layer benchmark framework (`benchmarks/`), built with the `bench` preset (`build-bench/`, `-O3 -g -fno-omit-frame-pointer`) and excluded from `ctest` and sanitizer presets:
+
+- **Layer 1 (Micro)**: `rocksql_bench_storage_runtime`, `rocksql_bench_columnar_exec`, and `rocksql_bench_txn_engine` (Google Benchmark, DAG-layered).
+- **Layer 2 (Macro)**: `rocksql_bench_macro` (embedded OLTP, zero-recompile external `.sql` OLAP with Row vs. Columnar parity checks, spill, and HTAP isolation).
+- **Layer 3 (Wire)**: Managed `rocksql-server` + `pgbench` + `psycopg3` streaming over loopback TCP.
+
+See [benchmarks/README.md](../benchmarks/README.md) for prerequisites, scale presets, `--safe` vs. `full` resource profiles, `compare` diffs, and `EXPLAIN` + `sample`/`perf` profiling workflows.
+
 ---
 
 ## 4. Global Engine Lock Hierarchy DAG
