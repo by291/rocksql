@@ -26,8 +26,10 @@
 #include <asio/executor_work_guard.hpp>
 #include <asio/generic/stream_protocol.hpp>
 #include <asio/io_context.hpp>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -2516,6 +2518,503 @@ TEST(AsioServerTest, InflightWireTaskTrackerConcurrentStress) {
   waiter.join();
 
   EXPECT_GE(waiter_drains.load(std::memory_order_relaxed), 1u);
+}
+
+// -----------------------------------------------------------------------------
+// Multi-Reactor PgServer (`--io-threads`) Tests
+// -----------------------------------------------------------------------------
+
+namespace {
+
+struct FdGuard {
+  int fd = -1;
+
+  FdGuard() = default;
+  explicit FdGuard(int f) : fd(f) {}
+  ~FdGuard() { reset(); }
+
+  FdGuard(const FdGuard&) = delete;
+  FdGuard& operator=(const FdGuard&) = delete;
+  FdGuard(FdGuard&& other) noexcept : fd(other.fd) { other.fd = -1; }
+  FdGuard& operator=(FdGuard&& other) noexcept {
+    if (this != &other) {
+      reset();
+      fd = other.fd;
+      other.fd = -1;
+    }
+    return *this;
+  }
+
+  void reset(int next = -1) noexcept {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+    fd = next;
+  }
+};
+
+int ConnectTcpLoopback(uint16_t port,
+                       std::chrono::milliseconds rcv_timeout =
+                           std::chrono::milliseconds{0}) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return -1;
+  }
+  if (rcv_timeout.count() > 0) {
+    timeval tv{};
+    tv.tv_sec = static_cast<time_t>(rcv_timeout.count() / 1000);
+    tv.tv_usec = static_cast<suseconds_t>((rcv_timeout.count() % 1000) * 1000);
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
+    ::close(fd);
+    return -1;
+  }
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
+      0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool TryWriteAll(int fd, const void* data, size_t len) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = ::send(fd, p + off, len - off, 0);
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool TryReadAll(int fd, void* data, size_t len,
+                const std::atomic<bool>* abort_flag = nullptr) {
+  auto* p = static_cast<uint8_t*>(data);
+  size_t off = 0;
+  while (off < len) {
+    if (abort_flag != nullptr && abort_flag->load(std::memory_order_acquire)) {
+      return false;
+    }
+    const ssize_t n = ::recv(fd, p + off, len - off, 0);
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        abort_flag != nullptr) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool TrySendStartupV3(int fd, std::string_view user) {
+  std::string payload;
+  payload.append("user", 4);
+  payload.push_back('\0');
+  payload.append(user.data(), user.size());
+  payload.push_back('\0');
+  payload.push_back('\0');
+
+  const uint32_t total_len = htonl(static_cast<uint32_t>(8 + payload.size()));
+  const uint32_t proto_v3 = htonl(196608u);
+  return TryWriteAll(fd, &total_len, 4) && TryWriteAll(fd, &proto_v3, 4) &&
+         TryWriteAll(fd, payload.data(), payload.size());
+}
+
+bool TrySendSimpleQuery(int fd, std::string_view sql) {
+  const std::string pkt = EncodeSimpleQueryBytes(sql);
+  return TryWriteAll(fd, pkt.data(), pkt.size());
+}
+
+bool TrySendTerminate(int fd) {
+  const std::string pkt = EncodeFrontendPacketBytes('X', "");
+  return TryWriteAll(fd, pkt.data(), pkt.size());
+}
+
+bool TryDrainUntilReadyForQuery(
+    int fd, const std::atomic<bool>* abort_flag = nullptr) {
+  while (true) {
+    char type = '\0';
+    uint32_t net_len = 0;
+    if (!TryReadAll(fd, &type, 1, abort_flag) ||
+        !TryReadAll(fd, &net_len, 4, abort_flag)) {
+      return false;
+    }
+    const uint32_t len = ntohl(net_len);
+    if (len < 4u) {
+      return false;
+    }
+    std::string body(len - 4u, '\0');
+    if (!body.empty() &&
+        !TryReadAll(fd, body.data(), body.size(), abort_flag)) {
+      return false;
+    }
+    if (type == 'Z') {
+      return body.size() == 1u;
+    }
+  }
+}
+
+void CloseClientCleanlyAndWaitEof(FdGuard* client) {
+  if (client == nullptr || client->fd < 0) {
+    return;
+  }
+  SendTerminate(client->fd);
+  WirePacket trailing;
+  while (TryReadBackendPacket(client->fd, &trailing)) {
+  }
+  client->reset();
+}
+
+}  // namespace
+
+TEST(AsioServerTest, PgServerIoThreadsResolution) {
+  ScopedTempDir tmp("io_threads_resolution");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  const uint32_t hw_raw = std::thread::hardware_concurrency();
+  const uint32_t hw = (hw_raw > 0) ? hw_raw : 4u;
+  const uint32_t expected_auto = std::clamp<uint32_t>(hw / 2u, 1u, 4u);
+
+  PgServer auto_default(db.get(), "127.0.0.1", 0);
+  EXPECT_EQ(auto_default.io_threads(), expected_auto);
+  EXPECT_TRUE(auto_default.unix_socket_path().empty());
+
+  PgServer auto_zero(db.get(), "127.0.0.1", 0, /*worker_threads=*/0,
+                     /*max_connections=*/1024, /*max_worker_threads=*/0,
+                     /*io_threads=*/0);
+  EXPECT_EQ(auto_zero.io_threads(), expected_auto);
+
+  PgServer one_io(db.get(), "127.0.0.1", 0, /*worker_threads=*/0,
+                  /*max_connections=*/1024, /*max_worker_threads=*/0,
+                  /*io_threads=*/1);
+  EXPECT_EQ(one_io.io_threads(), 1u);
+
+  PgServer four_io(db.get(), "127.0.0.1", 0, /*worker_threads=*/0,
+                   /*max_connections=*/1024, /*max_worker_threads=*/0,
+                   /*io_threads=*/4);
+  EXPECT_EQ(four_io.io_threads(), 4u);
+
+  PgServer clamped_io(db.get(), "127.0.0.1", 0, /*worker_threads=*/0,
+                      /*max_connections=*/1024, /*max_worker_threads=*/0,
+                      /*io_threads=*/999);
+  EXPECT_EQ(clamped_io.io_threads(), kMaxIoThreads);
+  EXPECT_EQ(clamped_io.io_threads(), 64u);
+}
+
+TEST(AsioServerTest, PgServerMultiReactorConcurrentQueriesAndStats) {
+  ScopedTempDir tmp("multi_reactor_concurrent_stats");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/4,
+                  /*max_connections=*/8, /*max_worker_threads=*/0,
+                  /*io_threads=*/4);
+  EXPECT_EQ(server.io_threads(), 4u);
+  ASSERT_TRUE(server.Start().ok());
+  EXPECT_TRUE(server.is_running());
+  EXPECT_TRUE(server.unix_socket_path().empty());
+
+  const uint16_t port = server.bound_port();
+  ASSERT_GT(port, 0u);
+
+  constexpr int kMaxClients = 8;
+  std::vector<FdGuard> clients;
+  clients.reserve(kMaxClients);
+  for (int i = 0; i < kMaxClients; ++i) {
+    FdGuard client(ConnectTcpLoopback(port));
+    ASSERT_GE(client.fd, 0) << "client " << i << " failed to connect";
+    clients.push_back(std::move(client));
+  }
+
+  // Run 20 queries per client (10 Simple + 10 Extended) concurrently across
+  // all 4 reactor shards while keeping all 8 connections open.
+  std::vector<std::thread> workers;
+  workers.reserve(kMaxClients);
+  for (int c = 0; c < kMaxClients; ++c) {
+    workers.emplace_back([&, c]() {
+      const int fd = clients[c].fd;
+      SendStartupV3(fd, "mr_user_" + std::to_string(c));
+      DrainHandshakeCaptureKey(fd, nullptr, nullptr);
+
+      SendParseFrame(fd, "s_echo", "SELECT $1::INT + 10", {23u});
+      SendSyncFrame(fd);
+      char txn_status = '\0';
+      DrainQueryCheckingNoError(fd, &txn_status);
+      ASSERT_EQ(txn_status, 'I');
+
+      for (int i = 0; i < 10; ++i) {
+        SendSimpleQuery(fd, "SELECT " + std::to_string(c * 100 + i));
+        bool saw_row = false;
+        while (true) {
+          WirePacket pkt;
+          ASSERT_TRUE(TryReadBackendPacket(fd, &pkt));
+          if (pkt.type == 'D') {
+            auto vals = DecodeDataRowValues(pkt.body);
+            ASSERT_EQ(vals.size(), 1u);
+            EXPECT_EQ(vals[0], std::optional<std::string>(
+                                   std::to_string(c * 100 + i)));
+            saw_row = true;
+          } else if (pkt.type == 'E') {
+            auto fields = DecodeErrorFields(pkt.body);
+            FAIL() << "unexpected Simple error sqlstate=" << fields['C']
+                   << " msg=" << fields['M'];
+          } else if (pkt.type == 'Z') {
+            ASSERT_EQ(pkt.body.size(), 1u);
+            EXPECT_EQ(static_cast<char>(pkt.body[0]), 'I');
+            break;
+          }
+        }
+        EXPECT_TRUE(saw_row);
+      }
+
+      for (int i = 0; i < 10; ++i) {
+        const std::string arg = std::to_string(c * 100 + i);
+        std::string pipe;
+        pipe += EncodeBindFrameBytes("", "s_echo", {0}, {arg}, {0});
+        pipe += EncodeExecuteFrameBytes("", 0);
+        pipe += EncodeSyncFrameBytes();
+        WriteAll(fd, pipe.data(), pipe.size());
+
+        bool saw_row = false;
+        while (true) {
+          WirePacket pkt;
+          ASSERT_TRUE(TryReadBackendPacket(fd, &pkt));
+          if (pkt.type == 'D') {
+            auto vals = DecodeDataRowValues(pkt.body);
+            ASSERT_EQ(vals.size(), 1u);
+            EXPECT_EQ(vals[0], std::optional<std::string>(
+                                   std::to_string(c * 100 + i + 10)));
+            saw_row = true;
+          } else if (pkt.type == 'E') {
+            auto fields = DecodeErrorFields(pkt.body);
+            FAIL() << "unexpected Extended error sqlstate=" << fields['C']
+                   << " msg=" << fields['M'];
+          } else if (pkt.type == 'Z') {
+            ASSERT_EQ(pkt.body.size(), 1u);
+            EXPECT_EQ(static_cast<char>(pkt.body[0]), 'I');
+            break;
+          }
+        }
+        EXPECT_TRUE(saw_row);
+      }
+    });
+  }
+  for (auto& t : workers) {
+    t.join();
+  }
+
+  const WireIoStats stats_mid = server.GetWireIoStats();
+  EXPECT_GE(stats_mid.read_syscalls, 160u);
+  EXPECT_GE(stats_mid.write_syscalls, 160u);
+  EXPECT_GE(stats_mid.scheduler_hops, 160u);
+
+  // While 8 clients remain connected (`max_connections = 8`), a 9th client
+  // must be rejected cleanly across the 4-shard pool.
+  {
+    FdGuard rejected(ConnectTcpLoopback(port));
+    ASSERT_GE(rejected.fd, 0);
+    pollfd pfd{};
+    pfd.fd = rejected.fd;
+    pfd.events = POLLIN;
+    int poll_rc = 0;
+    do {
+      poll_rc = ::poll(&pfd, 1, 3000);
+    } while (poll_rc < 0 && errno == EINTR);
+    ASSERT_GT(poll_rc, 0) << "expected 9th connection rejection within 3s";
+
+    uint8_t byte = 0;
+    const ssize_t n = ::recv(rejected.fd, &byte, 1, 0);
+    EXPECT_TRUE(n == 0 || (n < 0 && errno == ECONNRESET))
+        << "expected EOF/ECONNRESET for rejected 9th client, got n=" << n
+        << " errno=" << errno;
+  }
+
+  // Close 1 client cleanly and verify a replacement client connects and queries.
+  CloseClientCleanlyAndWaitEof(&clients[0]);
+  {
+    FdGuard replacement(ConnectTcpLoopback(port));
+    ASSERT_GE(replacement.fd, 0);
+    SendStartupV3(replacement.fd, "replacement_user");
+    DrainHandshakeCaptureKey(replacement.fd, nullptr, nullptr);
+    SendSimpleQuery(replacement.fd, "SELECT 777");
+    char txn_status = '\0';
+    DrainQueryCheckingNoError(replacement.fd, &txn_status);
+    EXPECT_EQ(txn_status, 'I');
+    CloseClientCleanlyAndWaitEof(&replacement);
+  }
+
+  for (int i = 1; i < kMaxClients; ++i) {
+    CloseClientCleanlyAndWaitEof(&clients[i]);
+  }
+
+  // Verify CancelRequest from a separate connection (routed round-robin onto a
+  // different reactor shard) cancels a sleeping query (`pg_sleep(5)`).
+  {
+    FdGuard target(ConnectTcpLoopback(port));
+    ASSERT_GE(target.fd, 0);
+    SendStartupV3(target.fd, "cancel_target_tcp");
+    uint32_t target_pid = 0;
+    uint32_t secret_key = 0;
+    DrainHandshakeCaptureKey(target.fd, &target_pid, &secret_key);
+    ASSERT_GT(target_pid, 0u);
+    ASSERT_NE(secret_key, 0u);
+
+    const auto started_at = std::chrono::steady_clock::now();
+    SendSimpleQuery(target.fd, "SELECT pg_sleep(5)");
+    ASSERT_TRUE(WaitForSessionState(db.get(), target_pid, "active"));
+
+    {
+      FdGuard cancel_conn(ConnectTcpLoopback(port));
+      ASSERT_GE(cancel_conn.fd, 0);
+      SendCancelRequest(cancel_conn.fd, target_pid, secret_key);
+      uint8_t byte = 0;
+      EXPECT_EQ(::recv(cancel_conn.fd, &byte, 1, 0), 0);
+    }
+
+    bool saw_cancel_error = false;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(target.fd, &pkt));
+      if (pkt.type == 'E') {
+        auto fields = DecodeErrorFields(pkt.body);
+        EXPECT_EQ(fields['S'], "ERROR");
+        EXPECT_EQ(fields['C'], "57014");
+        saw_cancel_error = true;
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        EXPECT_EQ(static_cast<char>(pkt.body[0]), 'I');
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_cancel_error);
+    EXPECT_LT(std::chrono::steady_clock::now() - started_at,
+              std::chrono::seconds(2));
+
+    SendSimpleQuery(target.fd, "SELECT 1");
+    char txn_status = '\0';
+    DrainQueryCheckingNoError(target.fd, &txn_status);
+    EXPECT_EQ(txn_status, 'I');
+    CloseClientCleanlyAndWaitEof(&target);
+  }
+
+  server.Stop();
+  EXPECT_FALSE(server.is_running());
+
+  // Stats remain readable after Stop().
+  const WireIoStats stats_after_stop = server.GetWireIoStats();
+  EXPECT_GE(stats_after_stop.read_syscalls, stats_mid.read_syscalls);
+  EXPECT_GE(stats_after_stop.write_syscalls, stats_mid.write_syscalls);
+  EXPECT_GE(stats_after_stop.scheduler_hops, stats_mid.scheduler_hops);
+
+  // Restart cleanly on the same Database.
+  ASSERT_TRUE(server.Start().ok());
+  EXPECT_TRUE(server.is_running());
+  {
+    FdGuard restarted_client(ConnectTcpLoopback(server.bound_port()));
+    ASSERT_GE(restarted_client.fd, 0);
+    SendStartupV3(restarted_client.fd, "restarted_user");
+    DrainHandshakeCaptureKey(restarted_client.fd, nullptr, nullptr);
+    SendSimpleQuery(restarted_client.fd, "SELECT 42");
+    char txn_status = '\0';
+    DrainQueryCheckingNoError(restarted_client.fd, &txn_status);
+    EXPECT_EQ(txn_status, 'I');
+    CloseClientCleanlyAndWaitEof(&restarted_client);
+  }
+  server.Stop();
+  EXPECT_FALSE(server.is_running());
+
+  const WireIoStats stats_after_restart = server.GetWireIoStats();
+  EXPECT_GT(stats_after_restart.scheduler_hops,
+            stats_after_stop.scheduler_hops);
+}
+
+TEST(AsioServerTest, PgServerMultiReactorStopRaceChurn) {
+  ScopedTempDir tmp("multi_reactor_stop_race_churn");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/4,
+                  /*max_connections=*/64, /*max_worker_threads=*/0,
+                  /*io_threads=*/4);
+
+  for (int cycle = 0; cycle < 5; ++cycle) {
+    ASSERT_TRUE(server.Start().ok()) << "cycle " << cycle;
+    ASSERT_TRUE(server.is_running());
+    const uint16_t port = server.bound_port();
+    ASSERT_GT(port, 0u);
+
+    std::atomic<bool> stop_churn{false};
+    std::atomic<uint64_t> completed_queries{0};
+    std::thread churn([port, &stop_churn, &completed_queries]() {
+      while (!stop_churn.load(std::memory_order_acquire)) {
+        FdGuard fd(
+            ConnectTcpLoopback(port, std::chrono::milliseconds{200}));
+        if (fd.fd < 0) {
+          std::this_thread::yield();
+          continue;
+        }
+        if (TrySendStartupV3(fd.fd, "churn_user") &&
+            TryDrainUntilReadyForQuery(fd.fd, &stop_churn) &&
+            TrySendSimpleQuery(fd.fd, "SELECT 1") &&
+            TryDrainUntilReadyForQuery(fd.fd, &stop_churn)) {
+          completed_queries.fetch_add(1, std::memory_order_relaxed);
+          (void)TrySendTerminate(fd.fd);
+        }
+      }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    server.Stop();
+    EXPECT_FALSE(server.is_running());
+
+    stop_churn.store(true, std::memory_order_release);
+    churn.join();
+    EXPECT_GT(completed_queries.load(std::memory_order_relaxed), 0u)
+        << "cycle " << cycle;
+  }
+
+  auto verify = db->CreateSession();
+  auto res = verify->Execute("SELECT 123");
+  ASSERT_TRUE(res.ok()) << res.status().message();
+  EXPECT_EQ(res.value().back().rows[0][0].GetInt4(), 123);
 }
 
 }  // namespace

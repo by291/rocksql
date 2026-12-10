@@ -1,17 +1,24 @@
 // =============================================================================
-// server/wire/pg_server.cpp — Asio Coroutine PostgreSQL v3 TCP Server Implementation
+// server/wire/pg_server.cpp — Multi-Reactor Coroutine PostgreSQL v3 Server
 // =============================================================================
 //
 // Implements `PgServer` using standalone Asio + C++20 coroutines:
-//   - Single `asio::io_context` reactor thread running `AcceptLoop()` and all
-//     per-connection `PgConnection::Serve` coroutines.
+//   - `N` independent `ReactorShard` instances (`--io-threads`), each owning
+//     a single-threaded `asio::io_context(1)`, `work_guard`, lock-free
+//     `InflightWireTaskTracker`, `alignas(128)` `WireIoCounters`, OS thread
+//     (`rsql-io-<idx>`), and zero-lock `active_sockets_` map.
+//   - Reactor 0 (`reactors_[0]`) runs `TcpAcceptLoop()` (and optional UDS accept
+//     in Task 4), accepts sockets directly onto round-robin target shard
+//     `io_context`s, enforces the global `max_connections_` cap atomically via
+//     `active_connections_`, and posts connection startup onto the target
+//     shard via `DispatchAcceptedSocket(...)`.
 //   - Borrows `Database`'s single unified `CooperativeScheduler` directly
 //     (zero duplicate thread pools) to execute offloaded `Session` work under
 //     MLFQ core budgets and cooperative yield discipline.
-//   - Zero-lock active socket tracking strictly on the `io_context` thread with
-//     `asio::executor_work_guard` plus `InflightWireTaskTracker` guaranteeing
-//     `io_ctx_` is never destroyed while any borrowed worker thread still holds
-//     an `io_exec` handle.
+//   - Deterministic FIFO-ordered `Stop()` drains Reactor 0 accept loops BEFORE
+//     Reactor 0 posts per-shard client shutdown to shards `0..N-1`, ensuring
+//     every in-flight accepted socket handoff is accounted for before
+//     `work_guard` release, thread join, and `InflightWireTaskTracker` drain.
 // =============================================================================
 
 #include "server/wire/pg_server.hpp"
@@ -28,6 +35,7 @@
 #include <asio/use_awaitable.hpp>
 #include <fcntl.h>
 #include <fmt/format.h>
+#include <pthread.h>
 #include <spdlog/spdlog.h>
 #include <unistd.h>
 
@@ -35,15 +43,19 @@
 #include <atomic>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include "common/config.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/scope_exit.hpp"
 #include "common/session_activity.hpp"
@@ -58,6 +70,35 @@ namespace rocksql {
 namespace {
 
 constexpr auto kAsTuple = asio::as_tuple(asio::use_awaitable);
+
+// Resolves effective reactor shard count (`0` => `clamp(hw / 2, 1, 4)` with
+// `hw` falling back to `4` if unknown; non-zero => `min(requested, kMaxIoThreads)`).
+uint32_t ResolveIoThreads(uint32_t requested) noexcept {
+  if (requested > 0) {
+    return std::min(requested, kMaxIoThreads);
+  }
+  const uint32_t hw_raw = std::thread::hardware_concurrency();
+  const uint32_t hw = (hw_raw > 0) ? hw_raw : 4u;
+  return std::clamp<uint32_t>(hw / 2u, 1u, 4u);
+}
+
+// Best-effort POSIX thread naming (`rsql-io-<idx>`, truncated to Linux's
+// 15-character `TASK_COMM_LEN - 1` limit) for profiler and debugger clarity.
+void SetCurrentThreadName(std::string_view name) noexcept {
+  char buf[16]{};
+  const size_t copy_len = std::min<size_t>(name.size(), sizeof(buf) - 1);
+  if (copy_len > 0) {
+    std::memcpy(buf, name.data(), copy_len);
+  }
+  buf[copy_len] = '\0';
+#if defined(__APPLE__)
+  (void)::pthread_setname_np(buf);
+#elif defined(__linux__)
+  (void)::pthread_setname_np(::pthread_self(), buf);
+#else
+  (void)buf;
+#endif
+}
 
 // Marks `fd` close-on-exec so child processes (e.g. `popen("psql")`) never
 // inherit server listener or client sockets across `fork`/`exec`.
@@ -83,32 +124,105 @@ void SuppressProcessSigpipeOnce() {
   std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
 }
 
+template <typename SocketType>
+bool ShutdownAndCloseSocket(SocketType& sock) noexcept {
+  if (!sock.is_open()) {
+    return false;
+  }
+  asio::error_code ec;
+  sock.shutdown(asio::socket_base::shutdown_both, ec);
+  sock.close(ec);
+  return true;
+}
+
+void AccumulateWireIoCounters(const wire_async::WireIoCounters& src,
+                              WireIoStats* dst) noexcept {
+  dst->read_syscalls += src.read_syscalls.load(std::memory_order_relaxed);
+  dst->write_syscalls += src.write_syscalls.load(std::memory_order_relaxed);
+  dst->scheduler_hops += src.scheduler_hops.load(std::memory_order_relaxed);
+  dst->fused_pipeline_hops +=
+      src.fused_pipeline_hops.load(std::memory_order_relaxed);
+}
+
 }  // namespace
 
 struct PgServer::Impl {
-  using WorkGuard =
-      asio::executor_work_guard<asio::io_context::executor_type>;
+  // Per-reactor cache-line-isolated state (`128` bytes covers both 64B x86
+  // and 128B Apple Silicon coherence lines to prevent cross-reactor false
+  // sharing). `active_sockets_`, `shutdown_posted_`, and `interrupted_clients_`
+  // are accessed strictly on `thread` (zero mutexes on the I/O hot path).
+  struct alignas(128) ReactorShard {
+    using WorkGuard =
+        asio::executor_work_guard<asio::io_context::executor_type>;
+
+    size_t index = 0;
+    std::unique_ptr<asio::io_context> io_ctx;
+    std::optional<WorkGuard> work_guard;
+    std::shared_ptr<InflightWireTaskTracker> inflight_tracker;
+    std::shared_ptr<wire_async::WireIoCounters> io_counters;
+    std::thread thread;
+
+    // Accessed strictly on `thread` — no mutex required:
+    std::unordered_map<uint32_t, std::shared_ptr<wire_async::AsyncStream>>
+        active_sockets_;
+    bool shutdown_posted_ = false;
+    size_t interrupted_clients_ = 0;
+
+    void MaybeReleaseWorkGuard() noexcept {
+      if (shutdown_posted_ && active_sockets_.empty()) {
+        work_guard.reset();
+      }
+    }
+  };
 
   Impl(Database* db, std::string host, uint16_t port, uint32_t worker_threads,
-       uint32_t max_connections, uint32_t max_worker_threads)
+       uint32_t max_connections, uint32_t max_worker_threads,
+       uint32_t io_threads, std::string unix_socket_dir)
       : db_(db),
         host_(std::move(host)),
         port_(port),
         requested_worker_threads_(worker_threads),
         requested_max_worker_threads_(max_worker_threads),
-        max_connections_(max_connections) {
+        max_connections_(max_connections),
+        unix_socket_dir_(std::move(unix_socket_dir)) {
     const DbConfig base_cfg = (db != nullptr) ? db->config() : DbConfig{};
     const ConcurrencyPolicy resolved = ConcurrencyPolicy::Resolve(
         base_cfg, /*hw_threads=*/0, worker_threads, max_worker_threads);
     worker_threads_ = resolved.compute_cores;
     max_worker_threads_ = resolved.max_threads;
+
+    const uint32_t effective_io_req =
+        (io_threads > 0) ? io_threads : base_cfg.io_threads;
+    io_threads_ = ResolveIoThreads(effective_io_req);
+  }
+
+  // Atomically reserves one global connection slot against `max_connections_`
+  // across all reactor shards (`0` disables the cap).
+  [[nodiscard]] bool TryReserveConnectionSlot() noexcept {
+    if (max_connections_ == 0) {
+      active_connections_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    uint32_t current = active_connections_.load(std::memory_order_relaxed);
+    while (current < max_connections_) {
+      if (active_connections_.compare_exchange_weak(
+              current, current + 1, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void ReleaseConnectionSlot() noexcept {
+    active_connections_.fetch_sub(1, std::memory_order_acq_rel);
   }
 
   // Resolves `(host_, port_)` preferring IPv4 candidates (so `"localhost"`
   // binds `127.0.0.1` cleanly for IPv4 `psql -h 127.0.0.1` clients) and opens
-  // `acceptor_`.
-  Status OpenAcceptor() {
-    asio::ip::tcp::resolver resolver(*io_ctx_);
+  // `tcp_acceptor_` on Reactor 0 (`reactors_[0]->io_ctx`).
+  Status OpenTcpAcceptor() {
+    asio::ip::tcp::resolver resolver(*reactors_[0]->io_ctx);
     asio::error_code ec;
     const std::string bind_host = host_.empty() ? "127.0.0.1" : host_;
     const std::string service = std::to_string(port_);
@@ -129,7 +243,7 @@ struct PgServer::Impl {
           continue;
         }
 
-        asio::ip::tcp::acceptor candidate(*io_ctx_);
+        asio::ip::tcp::acceptor candidate(*reactors_[0]->io_ctx);
         asio::error_code step_ec;
         candidate.open(ep.protocol(), step_ec);
         if (step_ec) {
@@ -158,7 +272,7 @@ struct PgServer::Impl {
         }
 
         bound_port_ = local_ep.port();
-        acceptor_ = std::move(candidate);
+        tcp_acceptor_ = std::move(candidate);
         return {};
       }
       return last_ec;
@@ -177,38 +291,192 @@ struct PgServer::Impl {
     return Status::Ok();
   }
 
-  // Runs exclusively on `io_thread_`. Releases `work_guard_` once shutdown has
-  // been requested, `AcceptLoop` has exited, and all client coroutines have
-  // finished unwinding.
-  void MaybeReleaseWorkGuard() noexcept {
-    if (stop_requested_.load(std::memory_order_acquire) && !accept_running_ &&
-        active_sockets_.empty()) {
-      work_guard_.reset();
+  // Cleans up partially initialized `Start()` state on failure (closing any
+  // opened acceptors, unlinking any created UDS path, and releasing shards).
+  void CleanupStartFailure() noexcept {
+    tcp_acceptor_.reset();
+
+    std::string sock_to_unlink;
+    {
+      std::lock_guard<std::mutex> path_lock(unix_socket_path_mu_);
+      sock_to_unlink = std::move(created_unix_socket_path_);
+      created_unix_socket_path_.clear();
+    }
+    if (!sock_to_unlink.empty()) {
+      (void)::unlink(sock_to_unlink.c_str());
+    }
+
+    {
+      std::lock_guard<std::mutex> stats_lock(stats_mu_);
+      live_shard_counters_.clear();
+    }
+    for (auto& shard : reactors_) {
+      if (shard) {
+        shard->work_guard.reset();
+        if (shard->inflight_tracker) {
+          shard->inflight_tracker->WaitDrained();
+          shard->inflight_tracker.reset();
+        }
+      }
+    }
+    reactors_.clear();
+    scheduler_ = nullptr;
+    tcp_accept_running_ = false;
+    unix_accept_running_ = false;
+    client_shutdown_dispatched_ = false;
+    active_connections_.store(0, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
+  }
+
+  // Runs exclusively on `shard`'s reactor thread. Marks shutdown on `shard`,
+  // closes every active client socket owned by `shard`, and releases
+  // `shard.work_guard` once no active coroutines remain on `shard`.
+  static void InitiateClientShutdownOnShard(ReactorShard& shard) {
+    shard.shutdown_posted_ = true;
+    shard.interrupted_clients_ = 0;
+    for (auto& [pid, stream] : shard.active_sockets_) {
+      (void)pid;
+      if (stream && ShutdownAndCloseSocket(*stream)) {
+        ++shard.interrupted_clients_;
+      }
+    }
+    shard.MaybeReleaseWorkGuard();
+  }
+
+  // Runs exclusively on Reactor 0. Once every accept loop on Reactor 0 has
+  // exited (`!tcp_accept_running_ && !unix_accept_running_`) and shutdown has
+  // been requested, posts `InitiateClientShutdownOnShard` to every shard
+  // `0..N-1`.
+  //
+  // FIFO Ordering Invariant:
+  //   All `DispatchAcceptedSocket` calls originate strictly on Reactor 0 inside
+  //   the accept loops. Posting `InitiateClientShutdownOnShard` only AFTER
+  //   every accept loop has exited guarantees that any `asio::post` handoff
+  //   enqueued on `*shard.io_ctx` prior to accept exit executes on `shard`
+  //   strictly BEFORE `InitiateClientShutdownOnShard` sets `shutdown_posted_`.
+  void MaybeDispatchClientShutdownFromReactor0() {
+    if (client_shutdown_dispatched_ ||
+        !stop_requested_.load(std::memory_order_acquire) ||
+        tcp_accept_running_ || unix_accept_running_) {
+      return;
+    }
+    client_shutdown_dispatched_ = true;
+
+    for (const auto& shard_ptr : reactors_) {
+      ReactorShard* shard = shard_ptr.get();
+      asio::post(*shard->io_ctx,
+                 [shard]() { InitiateClientShutdownOnShard(*shard); });
     }
   }
 
-  // Runs exclusively on `io_thread_`.
-  asio::awaitable<void> AcceptLoop() {
+  // Runs exclusively on Reactor 0. Closes open acceptors so suspended
+  // `async_accept` coroutines wake with `operation_aborted` and unwind.
+  void InitiateAcceptShutdownOnReactor0() {
+    if (tcp_acceptor_.has_value() && tcp_acceptor_->is_open()) {
+      asio::error_code ec;
+      tcp_acceptor_->close(ec);
+    }
+    MaybeDispatchClientShutdownFromReactor0();
+  }
+
+  // Runs exclusively on Reactor 0 (shared by TCP and UDS accept loops).
+  // Assigns `backend_pid` and `secret_key` on Reactor 0 and posts connection
+  // registration + `PgConnection::Serve` spawning onto `*shard.io_ctx`.
+  // Caller MUST have reserved one connection slot via
+  // `TryReserveConnectionSlot()`.
+  void DispatchAcceptedSocket(ReactorShard& shard,
+                              std::shared_ptr<wire_async::AsyncStream> stream,
+                              std::string peer_addr) {
+    const uint32_t backend_pid =
+        next_backend_pid_.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t secret_key = NextSecretKey();
+
+    try {
+      asio::post(
+          *shard.io_ctx,
+          [this, &shard, stream = std::move(stream), backend_pid, secret_key,
+           peer_addr = std::move(peer_addr)]() mutable {
+            // Re-check shutdown on the target reactor thread so a socket that
+            // crossed paths with `Stop()` drops cleanly without spawning an
+            // uninterruptible coroutine.
+            if (stop_requested_.load(std::memory_order_acquire) ||
+                shard.shutdown_posted_) {
+              if (stream) {
+                (void)ShutdownAndCloseSocket(*stream);
+              }
+              ReleaseConnectionSlot();
+              shard.MaybeReleaseWorkGuard();
+              return;
+            }
+
+            shard.active_sockets_.emplace(backend_pid, stream);
+
+            try {
+              asio::co_spawn(
+                  *shard.io_ctx,
+                  [this, &shard, stream, backend_pid, secret_key,
+                   peer_addr = std::move(peer_addr)]() mutable
+                      -> asio::awaitable<void> {
+                    ScopeExit on_conn_exit(
+                        [this, &shard, stream, backend_pid]() noexcept {
+                          shard.active_sockets_.erase(backend_pid);
+                          // Release slot BEFORE closing socket so a client
+                          // observing EOF immediately sees the freed capacity.
+                          ReleaseConnectionSlot();
+                          if (stream && stream->is_open()) {
+                            asio::error_code close_ec;
+                            stream->close(close_ec);
+                          }
+                          shard.MaybeReleaseWorkGuard();
+                        });
+
+                    co_await PgConnection::Serve(
+                        stream, backend_pid, secret_key, std::move(peer_addr),
+                        db_, *scheduler_, stop_requested_,
+                        shard.inflight_tracker, shard.io_counters);
+                  },
+                  asio::detached);
+            } catch (const std::exception& ex) {
+              spdlog::error("connection_spawn_failed conn_id={} msg=\"{}\"",
+                            backend_pid, ex.what());
+              shard.active_sockets_.erase(backend_pid);
+              ReleaseConnectionSlot();
+              if (stream) {
+                (void)ShutdownAndCloseSocket(*stream);
+              }
+              shard.MaybeReleaseWorkGuard();
+            }
+          });
+    } catch (const std::exception& ex) {
+      spdlog::error("connection_dispatch_failed conn_id={} msg=\"{}\"",
+                    backend_pid, ex.what());
+      ReleaseConnectionSlot();
+      if (stream) {
+        (void)ShutdownAndCloseSocket(*stream);
+      }
+    }
+  }
+
+  // Runs exclusively on Reactor 0 (`reactors_[0]`).
+  asio::awaitable<void> TcpAcceptLoop() {
     ScopeExit on_exit([this]() noexcept {
-      accept_running_ = false;
-      MaybeReleaseWorkGuard();
+      tcp_accept_running_ = false;
+      MaybeDispatchClientShutdownFromReactor0();
     });
 
     while (!stop_requested_.load(std::memory_order_acquire) &&
-           acceptor_.has_value() && acceptor_->is_open()) {
-      asio::ip::tcp::socket tcp_sock(*io_ctx_);
-      auto [ec] = co_await acceptor_->async_accept(tcp_sock, kAsTuple);
+           tcp_acceptor_.has_value() && tcp_acceptor_->is_open()) {
+      ReactorShard& shard =
+          *reactors_[next_reactor_idx_.fetch_add(1, std::memory_order_relaxed) %
+                     reactors_.size()];
+      asio::ip::tcp::socket tcp_sock(*shard.io_ctx);
+      auto [ec] = co_await tcp_acceptor_->async_accept(tcp_sock, kAsTuple);
 
       // Re-check `stop_requested_` immediately upon resumption: if shutdown
       // already ran while an `async_accept` completion was queued with `!ec`,
-      // drop the newly accepted socket instead of spawning a new connection
-      // that would never be interrupted.
+      // drop the newly accepted socket instead of dispatching a new connection.
       if (stop_requested_.load(std::memory_order_acquire)) {
-        if (!ec && tcp_sock.is_open()) {
-          asio::error_code close_ec;
-          tcp_sock.shutdown(asio::socket_base::shutdown_both, close_ec);
-          tcp_sock.close(close_ec);
-        }
+        (void)ShutdownAndCloseSocket(tcp_sock);
         break;
       }
 
@@ -229,77 +497,22 @@ struct PgServer::Impl {
 
       asio::error_code ep_ec;
       const auto remote_ep = tcp_sock.remote_endpoint(ep_ec);
-      const std::string peer_addr =
+      std::string peer_addr =
           ep_ec ? std::string("unknown") : FormatTcpEndpoint(remote_ep);
 
-      if (max_connections_ > 0 && active_sockets_.size() >= max_connections_) {
-        spdlog::warn("connection_rejected_max_limit peer={} active={} max={}",
-                     peer_addr, active_sockets_.size(), max_connections_);
-        asio::error_code close_ec;
-        tcp_sock.shutdown(asio::socket_base::shutdown_both, close_ec);
-        tcp_sock.close(close_ec);
+      if (!TryReserveConnectionSlot()) {
+        spdlog::warn(
+            "connection_rejected_max_limit peer={} active={} max={}",
+            peer_addr, active_connections_.load(std::memory_order_relaxed),
+            max_connections_);
+        (void)ShutdownAndCloseSocket(tcp_sock);
         continue;
       }
 
-      const uint32_t backend_pid =
-          next_backend_pid_.fetch_add(1, std::memory_order_relaxed);
-      const uint32_t secret_key = NextSecretKey();
       auto stream =
           std::make_shared<wire_async::AsyncStream>(std::move(tcp_sock));
-      active_sockets_.emplace(backend_pid, stream);
-
-      try {
-        asio::co_spawn(
-            *io_ctx_,
-            [this, stream, backend_pid, secret_key,
-             peer_addr = std::move(peer_addr)]() mutable
-                -> asio::awaitable<void> {
-              ScopeExit on_conn_exit([this, stream, backend_pid]() noexcept {
-                asio::error_code close_ec;
-                if (stream->is_open()) {
-                  stream->close(close_ec);
-                }
-                active_sockets_.erase(backend_pid);
-                MaybeReleaseWorkGuard();
-              });
-
-              co_await PgConnection::Serve(
-                  stream, backend_pid, secret_key, std::move(peer_addr), db_,
-                  *scheduler_, stop_requested_, inflight_tracker_,
-                  io_counters_);
-            },
-            asio::detached);
-      } catch (const std::exception& ex) {
-        spdlog::error("connection_spawn_failed conn_id={} msg=\"{}\"",
-                      backend_pid, ex.what());
-        asio::error_code close_ec;
-        if (stream->is_open()) {
-          stream->close(close_ec);
-        }
-        active_sockets_.erase(backend_pid);
-      }
+      DispatchAcceptedSocket(shard, std::move(stream), std::move(peer_addr));
     }
-  }
-
-  // Runs exclusively on `io_thread_`.
-  void InitiateShutdownOnIoThread() {
-    if (acceptor_.has_value() && acceptor_->is_open()) {
-      asio::error_code ec;
-      acceptor_->close(ec);
-    }
-
-    interrupted_clients_ = 0;
-    for (auto& [pid, stream] : active_sockets_) {
-      (void)pid;
-      if (stream && stream->is_open()) {
-        asio::error_code ec;
-        stream->shutdown(asio::socket_base::shutdown_both, ec);
-        stream->close(ec);
-        ++interrupted_clients_;
-      }
-    }
-
-    MaybeReleaseWorkGuard();
   }
 
   Database* db_ = nullptr;
@@ -311,32 +524,45 @@ struct PgServer::Impl {
   uint32_t worker_threads_ = 4;
   uint32_t max_worker_threads_ = 64;
   uint32_t max_connections_ = 1024;
+  uint32_t io_threads_ = 1;
+  std::string unix_socket_dir_;
+
+  mutable std::mutex unix_socket_path_mu_;
+  std::string created_unix_socket_path_;
 
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
   std::atomic<uint32_t> next_backend_pid_{1000};
+  std::atomic<uint32_t> active_connections_{0};
+  std::atomic<uint64_t> next_reactor_idx_{0};
 
   // Serializes `Start()` and `Stop()` so concurrent `Stop()` calls are safely
-  // idempotent and never race joining `io_thread_` or tearing down `io_ctx_`.
+  // idempotent and never race joining reactor threads or tearing down shards.
   std::mutex lifecycle_mu_;
+
+  // Protects `retired_io_stats_` and `live_shard_counters_` so
+  // `GetWireIoStats()` remains race-free even if queried concurrently with
+  // `Start()`/`Stop()` while never blocking on `lifecycle_mu_` joins.
+  mutable std::mutex stats_mu_;
+  WireIoStats retired_io_stats_;
+  std::vector<std::shared_ptr<wire_async::WireIoCounters>> live_shard_counters_;
+
+  // Persistent counter bucket for `ServeClientFdForTest()` so socketpair
+  // unit tests accumulate cleanly into `GetWireIoStats()`.
+  std::shared_ptr<wire_async::WireIoCounters> test_io_counters_ =
+      std::make_shared<wire_async::WireIoCounters>();
 
   // Non-owning pointer borrowed from `db_->resource_scheduler()->scheduler()`.
   // Never stopped by `PgServer::Stop()`; owned exclusively by
   // `ResourceScheduler`.
   CooperativeScheduler* scheduler_ = nullptr;
 
-  // Lifecycle-scoped Asio runtime recreated cleanly per `Start()`/`Stop()`
-  // cycle, paired with `inflight_tracker_` so `io_ctx_` is never destroyed
-  // while any borrowed worker lambda is still returning from `asio::post(...)`.
-  std::unique_ptr<asio::io_context> io_ctx_;
-  std::optional<WorkGuard> work_guard_;
-  std::optional<asio::ip::tcp::acceptor> acceptor_;
-  std::shared_ptr<InflightWireTaskTracker> inflight_tracker_;
-  std::shared_ptr<wire_async::WireIoCounters> io_counters_ =
-      std::make_shared<wire_async::WireIoCounters>();
-  std::thread io_thread_;
+  // Lifecycle-scoped Multi-Reactor shard array recreated per `Start()`/`Stop()`
+  // cycle. Reactor 0 also owns `tcp_acceptor_` (and optional UDS acceptor).
+  std::vector<std::unique_ptr<ReactorShard>> reactors_;
+  std::optional<asio::ip::tcp::acceptor> tcp_acceptor_;
 
-  // Runs exclusively on `io_thread_`. Generates a non-zero 32-bit secret key
+  // Runs exclusively on Reactor 0. Generates a non-zero 32-bit secret key
   // for `BackendKeyData` ('K') so wire `CancelRequest` probes cannot succeed
   // with trivial PID guesswork.
   uint32_t NextSecretKey() noexcept {
@@ -347,19 +573,20 @@ struct PgServer::Impl {
     return key;
   }
 
-  // Accessed strictly on `io_thread_` — no mutex required.
-  bool accept_running_ = false;
+  // Accessed strictly on Reactor 0 — no mutex required.
+  bool tcp_accept_running_ = false;
+  bool unix_accept_running_ = false;
+  bool client_shutdown_dispatched_ = false;
   std::mt19937 secret_rng_{std::random_device{}()};
-  std::unordered_map<uint32_t, std::shared_ptr<wire_async::AsyncStream>>
-      active_sockets_;
-  size_t interrupted_clients_ = 0;
 };
 
 PgServer::PgServer(Database* db, std::string host, uint16_t port,
                    uint32_t worker_threads, uint32_t max_connections,
-                   uint32_t max_worker_threads)
+                   uint32_t max_worker_threads, uint32_t io_threads,
+                   std::string unix_socket_dir)
     : impl_(std::make_unique<Impl>(db, std::move(host), port, worker_threads,
-                                   max_connections, max_worker_threads)) {}
+                                   max_connections, max_worker_threads,
+                                   io_threads, std::move(unix_socket_dir))) {}
 
 PgServer::~PgServer() { Stop(); }
 
@@ -379,16 +606,30 @@ Status PgServer::Start() {
   SuppressProcessSigpipeOnce();
 
   impl_->stop_requested_.store(false, std::memory_order_release);
-  impl_->interrupted_clients_ = 0;
-  impl_->io_ctx_ = std::make_unique<asio::io_context>(/*concurrency_hint=*/1);
-  impl_->work_guard_.emplace(asio::make_work_guard(*impl_->io_ctx_));
-  impl_->inflight_tracker_ = std::make_shared<InflightWireTaskTracker>();
+  impl_->active_connections_.store(0, std::memory_order_release);
+  impl_->next_reactor_idx_.store(0, std::memory_order_relaxed);
+  impl_->tcp_accept_running_ = false;
+  impl_->unix_accept_running_ = false;
+  impl_->client_shutdown_dispatched_ = false;
+  {
+    std::lock_guard<std::mutex> path_lock(impl_->unix_socket_path_mu_);
+    impl_->created_unix_socket_path_.clear();
+  }
 
-  if (Status st = impl_->OpenAcceptor(); !st.ok()) {
-    impl_->work_guard_.reset();
-    impl_->acceptor_.reset();
-    impl_->inflight_tracker_.reset();
-    impl_->io_ctx_.reset();
+  impl_->reactors_.clear();
+  impl_->reactors_.reserve(impl_->io_threads_);
+  for (uint32_t i = 0; i < impl_->io_threads_; ++i) {
+    auto shard = std::make_unique<Impl::ReactorShard>();
+    shard->index = i;
+    shard->io_ctx = std::make_unique<asio::io_context>(/*concurrency_hint=*/1);
+    shard->work_guard.emplace(asio::make_work_guard(*shard->io_ctx));
+    shard->inflight_tracker = std::make_shared<InflightWireTaskTracker>();
+    shard->io_counters = std::make_shared<wire_async::WireIoCounters>();
+    impl_->reactors_.push_back(std::move(shard));
+  }
+
+  if (Status st = impl_->OpenTcpAcceptor(); !st.ok()) {
+    impl_->CleanupStartFailure();
     return st;
   }
 
@@ -409,22 +650,56 @@ Status PgServer::Start() {
   sched->EnsureStarted();
   impl_->scheduler_ = sched;
 
-  // Set `accept_running_ = true` BEFORE spawning `AcceptLoop` so an immediate
-  // `Stop()` cannot release `work_guard_` before `AcceptLoop` runs its first
-  // line.
-  impl_->accept_running_ = true;
+  {
+    std::lock_guard<std::mutex> stats_lock(impl_->stats_mu_);
+    impl_->live_shard_counters_.clear();
+    impl_->live_shard_counters_.reserve(impl_->reactors_.size());
+    for (const auto& shard : impl_->reactors_) {
+      impl_->live_shard_counters_.push_back(shard->io_counters);
+    }
+  }
+
+  // Set `tcp_accept_running_ = true` BEFORE spawning `TcpAcceptLoop` so an
+  // immediate `Stop()` cannot dispatch shard shutdown before `TcpAcceptLoop`
+  // begins unwinding on Reactor 0.
+  impl_->tcp_accept_running_ = true;
   impl_->running_.store(true, std::memory_order_release);
 
-  asio::co_spawn(*impl_->io_ctx_, impl_->AcceptLoop(), asio::detached);
+  asio::co_spawn(*impl_->reactors_[0]->io_ctx, impl_->TcpAcceptLoop(),
+                 asio::detached);
 
-  impl_->io_thread_ = std::thread([this]() { impl_->io_ctx_->run(); });
+  try {
+    for (const auto& shard_ptr : impl_->reactors_) {
+      Impl::ReactorShard* shard = shard_ptr.get();
+      shard->thread = std::thread([shard]() {
+        SetCurrentThreadName(fmt::format("rsql-io-{}", shard->index));
+        shard->io_ctx->run();
+      });
+    }
+  } catch (const std::exception& ex) {
+    impl_->stop_requested_.store(true, std::memory_order_release);
+    if (!impl_->reactors_.empty() && impl_->reactors_[0] &&
+        impl_->reactors_[0]->thread.joinable()) {
+      asio::post(*impl_->reactors_[0]->io_ctx,
+                 [this]() { impl_->InitiateAcceptShutdownOnReactor0(); });
+    }
+    for (auto& shard : impl_->reactors_) {
+      if (shard && shard->thread.joinable()) {
+        shard->thread.join();
+      }
+    }
+    impl_->CleanupStartFailure();
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "failed to start I/O reactor threads: {}", ex.what());
+  }
 
   const CooperativeSchedulerStats stats = sched->GetStats();
   spdlog::info(
-      "pg_server_listening host={} port={} compute_cores={} olap_max_cores={} "
-      "max_threads={} max_connections={}",
-      impl_->host_, impl_->bound_port_, stats.compute_cores,
-      stats.olap_max_cores, stats.max_threads, impl_->max_connections_);
+      "pg_server_listening host={} port={} unix_socket=\"{}\" io_threads={} "
+      "compute_cores={} olap_max_cores={} max_threads={} max_connections={}",
+      impl_->host_, impl_->bound_port_, unix_socket_path(), impl_->io_threads_,
+      stats.compute_cores, stats.olap_max_cores, stats.max_threads,
+      impl_->max_connections_);
   return Status::Ok();
 }
 
@@ -433,54 +708,98 @@ void PgServer::Stop() {
 
   const bool was_running =
       impl_->running_.exchange(false, std::memory_order_acq_rel);
-  if (!was_running && !impl_->io_thread_.joinable()) {
+  bool any_thread_joinable = false;
+  for (const auto& shard : impl_->reactors_) {
+    if (shard && shard->thread.joinable()) {
+      any_thread_joinable = true;
+      break;
+    }
+  }
+  if (!was_running && !any_thread_joinable) {
     return;
   }
 
   impl_->stop_requested_.store(true, std::memory_order_release);
 
-  // Teardown Ordering Invariant:
+  // Teardown Ordering Invariant (Multi-Reactor):
   //   1. `CancelAllForShutdown()` interrupts active sessions so workers
   //      blocked in `LockManager`, `SsiManager`, or `pg_sleep` unwind
   //      immediately.
-  //   2. `InitiateShutdownOnIoThread()` closes the acceptor and active client
-  //      sockets on `io_ctx_`.
-  //   3. `io_thread_.join()` waits until `AcceptLoop` and every
-  //      `PgConnection::Serve` coroutine has completely exited — guaranteeing
-  //      zero active coroutines remain to call `CooperativeScheduler::TrySubmit`.
-  //   4. `inflight_tracker_->WaitDrained()` waits until every in-flight wire
-  //      task lambda on the borrowed `CooperativeScheduler` has completely
-  //      returned from `asio::post(...)` and dropped its `io_exec` handle.
-  //   5. Tear down `io_ctx_` WITHOUT calling `scheduler_->Stop()`, because
-  //      `ResourceScheduler` owns `scheduler_` and callers may keep using
-  //      `Database` or restart `PgServer`.
+  //   2. `InitiateAcceptShutdownOnReactor0()` closes open acceptors on Reactor
+  //      0. Only once ALL accept loops have exited (`!tcp_accept_running_ &&
+  //      !unix_accept_running_`) does Reactor 0 post
+  //      `InitiateClientShutdownOnShard(i)` onto every shard `0..N-1`,
+  //      preserving strict FIFO ordering after any in-flight
+  //      `DispatchAcceptedSocket` handoff posts.
+  //   3. Each shard closes its `active_sockets_` and releases its `work_guard`
+  //      once `shutdown_posted_ && active_sockets_.empty()`.
+  //   4. Joining all reactor threads `0..N-1` guarantees zero active connection
+  //      coroutines remain to call `CooperativeScheduler::TrySubmit`.
+  //   5. `WaitDrained()` on every shard's `inflight_tracker` guarantees every
+  //      worker lambda on the borrowed `CooperativeScheduler` has returned
+  //      from `asio::post(...)` and dropped its `io_exec` handle.
+  //   6. Unlink any created Unix domain socket path and fold live shard
+  //      `WireIoCounters` into `retired_io_stats_` before resetting `reactors_`.
+  //   7. Never stop `Database`'s shared `CooperativeScheduler` so callers may
+  //      keep using `Database` or restart `PgServer`.
   if (impl_->db_ != nullptr && impl_->db_->session_registry() != nullptr) {
     impl_->db_->session_registry()->CancelAllForShutdown();
   }
 
-  if (impl_->io_ctx_) {
-    asio::post(*impl_->io_ctx_,
-               [this]() { impl_->InitiateShutdownOnIoThread(); });
+  if (!impl_->reactors_.empty() && impl_->reactors_[0] &&
+      impl_->reactors_[0]->io_ctx) {
+    asio::post(*impl_->reactors_[0]->io_ctx,
+               [this]() { impl_->InitiateAcceptShutdownOnReactor0(); });
   }
 
-  if (impl_->io_thread_.joinable()) {
-    impl_->io_thread_.join();
+  for (auto& shard : impl_->reactors_) {
+    if (shard && shard->thread.joinable()) {
+      shard->thread.join();
+    }
   }
 
-  if (impl_->inflight_tracker_) {
-    impl_->inflight_tracker_->WaitDrained();
-    impl_->inflight_tracker_.reset();
+  for (auto& shard : impl_->reactors_) {
+    if (shard && shard->inflight_tracker) {
+      shard->inflight_tracker->WaitDrained();
+      shard->inflight_tracker.reset();
+    }
+  }
+
+  std::string sock_to_unlink;
+  {
+    std::lock_guard<std::mutex> path_lock(impl_->unix_socket_path_mu_);
+    sock_to_unlink = std::move(impl_->created_unix_socket_path_);
+    impl_->created_unix_socket_path_.clear();
+  }
+  if (!sock_to_unlink.empty()) {
+    (void)::unlink(sock_to_unlink.c_str());
+  }
+
+  size_t total_interrupted = 0;
+  {
+    std::lock_guard<std::mutex> stats_lock(impl_->stats_mu_);
+    for (const auto& shard : impl_->reactors_) {
+      if (!shard) {
+        continue;
+      }
+      total_interrupted += shard->interrupted_clients_;
+      if (shard->io_counters) {
+        AccumulateWireIoCounters(*shard->io_counters,
+                                 &impl_->retired_io_stats_);
+      }
+    }
+    impl_->live_shard_counters_.clear();
   }
 
   impl_->scheduler_ = nullptr;
-  impl_->acceptor_.reset();
-  impl_->work_guard_.reset();
-  impl_->active_sockets_.clear();
-  impl_->accept_running_ = false;
-  impl_->io_ctx_.reset();
+  impl_->tcp_acceptor_.reset();
+  impl_->tcp_accept_running_ = false;
+  impl_->unix_accept_running_ = false;
+  impl_->client_shutdown_dispatched_ = false;
+  impl_->active_connections_.store(0, std::memory_order_release);
+  impl_->reactors_.clear();
 
-  spdlog::info("pg_server_stopped interrupted_clients={}",
-               impl_->interrupted_clients_);
+  spdlog::info("pg_server_stopped interrupted_clients={}", total_interrupted);
 }
 
 void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
@@ -526,20 +845,19 @@ void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {
       [this, stream, backend_pid, secret_key, sched, &test_stop, tracker,
        &work_guard]() -> asio::awaitable<void> {
         ScopeExit on_exit([stream, &work_guard]() noexcept {
-          asio::error_code close_ec;
-          if (stream->is_open()) {
+          if (stream && stream->is_open()) {
             // Shut down before closing `dup_fd` so the caller's socketpair peer
             // observes EOF immediately even while `SocketPairGuard` retains
             // the original `fd`.
-            stream->shutdown(asio::socket_base::shutdown_both, close_ec);
-            stream->close(close_ec);
+            (void)ShutdownAndCloseSocket(*stream);
           }
           work_guard.reset();
         });
 
         co_await PgConnection::Serve(stream, backend_pid, secret_key,
                                      "socketpair", impl_->db_, *sched,
-                                     test_stop, tracker, impl_->io_counters_);
+                                     test_stop, tracker,
+                                     impl_->test_io_counters_);
       },
       asio::detached);
 
@@ -561,6 +879,13 @@ uint32_t PgServer::max_connections() const noexcept {
   return impl_->max_connections_;
 }
 
+uint32_t PgServer::io_threads() const noexcept { return impl_->io_threads_; }
+
+std::string PgServer::unix_socket_path() const {
+  std::lock_guard<std::mutex> path_lock(impl_->unix_socket_path_mu_);
+  return impl_->created_unix_socket_path_;
+}
+
 bool PgServer::is_running() const noexcept {
   return impl_->running_.load(std::memory_order_acquire);
 }
@@ -573,19 +898,20 @@ CooperativeSchedulerStats PgServer::GetSchedulerStats() const noexcept {
 }
 
 WireIoStats PgServer::GetWireIoStats() const noexcept {
-  if (!impl_->io_counters_) {
-    return WireIoStats{};
+  WireIoStats total;
+  {
+    std::lock_guard<std::mutex> stats_lock(impl_->stats_mu_);
+    total = impl_->retired_io_stats_;
+    for (const auto& counters : impl_->live_shard_counters_) {
+      if (counters) {
+        AccumulateWireIoCounters(*counters, &total);
+      }
+    }
   }
-  return WireIoStats{
-      .read_syscalls =
-          impl_->io_counters_->read_syscalls.load(std::memory_order_relaxed),
-      .write_syscalls =
-          impl_->io_counters_->write_syscalls.load(std::memory_order_relaxed),
-      .scheduler_hops =
-          impl_->io_counters_->scheduler_hops.load(std::memory_order_relaxed),
-      .fused_pipeline_hops = impl_->io_counters_->fused_pipeline_hops.load(
-          std::memory_order_relaxed),
-  };
+  if (impl_->test_io_counters_) {
+    AccumulateWireIoCounters(*impl_->test_io_counters_, &total);
+  }
+  return total;
 }
 
 }  // namespace rocksql
