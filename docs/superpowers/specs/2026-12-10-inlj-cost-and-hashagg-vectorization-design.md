@@ -1,7 +1,7 @@
 # RockSQL 3-Regime LSM INLJ Cost Model & Bounded-Dynamic-Bytes HashAgg Vectorization Design (Iteration C)
 
 **Date:** 2026-12-10
-**Status:** Draft (Builder-Checked — Pending User Approval)
+**Status:** Implemented (2026-12-10)
 **Scope:**
 - **C1-A (Optimizer & AQE-2):** `src/optimizer/{optimizer_context.hpp,cost_model.hpp,cost_model_logical.cpp,cost_model_physical.cpp,inlj_selection.cpp,physical_join_lowering.cpp}`, `src/planner/plan_types.hpp`, `src/execution/operators/adaptive_join.cpp`
 - **C2-A (Aggregate Framework & HashAgg):** `src/function/{aggregate_function.hpp,function_registry.cpp}`, `src/execution/functions/aggregate_kernels.cpp`, `src/execution/operators/{hash_agg_distinct_operators.hpp,hash_agg_internal.hpp,hash_agg_state.cpp,hash_agg_sink.cpp,hash_agg_source.cpp,hash_agg_combine.cpp,stream_agg.cpp}`

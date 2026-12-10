@@ -228,7 +228,7 @@ For each `LogicalGet` (with optional fused `LogicalFilter`), `LowerGetLeaf` comp
 - **5-Way Join Competition (`src/optimizer/physical_join_lowering.cpp`)**:
   1. `PhysicalHashJoinNode` (width-aware build-side orientation including cost-driven `RIGHT_SEMI`/`RIGHT_ANTI` flips when building the left side avoids large-side spills, `work_mem` spill-cliff penalty, parallel DOP modeling).
   2. `PhysicalMergeJoinNode` (pushes required join-key orders to children; wraps unsorted children in `PhysicalSortNode` only if still cheaper; propagates merged order properties via `PropagateMergeJoinProperties`).
-  3. `PhysicalIndexNestedLoopJoinNode` / **BKA-INLJ** (`src/optimizer/inlj_selection.cpp`: correlated outer-to-inner PK or secondary-index probes for `INNER`/`LEFT`/`SEMI`/`ANTI`, preserving outer order via `PropagateInljProperties`).
+  3. `PhysicalIndexNestedLoopJoinNode` / **BKA-INLJ** (`src/optimizer/inlj_selection.cpp`: correlated outer-to-inner PK or secondary-index probes for `INNER`/`LEFT`/`SEMI`/`ANTI`, preserving outer order via `PropagateInljProperties`). `CostModel::EstimateInljCost` separates three RocksDB LSM probe regimes via `IsInljBkaPointLookup`: (a) non-covering secondary-index lookups (`inlj_probe_setup_cost` + `random_page_cost`), (b) full-key PK / unique covering-index BKA `MultiGet` point lookups (`inlj_probe_setup_cost` + `index_covering_row_cost`), and (c) non-BKA prefix / range seeks (`inlj_range_probe_setup_cost` + first-row `random_page_cost` + contiguous-row `index_covering_row_cost`).
   4. `PhysicalRangeJoinNode` / `PhysicalAsOfJoinNode` (interval `p >= b_lo AND p <= b_hi` and single-inequality `p <op> b_lo` joins over ordered scalar types, avoiding $O(N \cdot M)$ NLJ).
   5. `PhysicalNestedLoopJoinNode` (universal fallback for non-equi/volatile/cross joins).
 - **Ordered Aggregation & Distinct (`src/optimizer/physical_ordered_agg.cpp`)**: Competes `PhysicalHashAggNode` against `PhysicalStreamAggNode` (`GroupByOrderSatisfied`, pushing `BuildGroupByRequiredOrder` top-down) and `PhysicalDistinctNode` against `PhysicalSortedDistinctNode` (`DistinctOrderSatisfied`), plus index min/max single-row rewrites.
@@ -246,7 +246,7 @@ After physical lowering, a dedicated pass traces non-null-safe equi-join probe k
 | `seq_page_cost` / `random_page_cost` | `1.0` / `4.0` | Row-store sequential vs non-covering secondary-index I/O weights |
 | `index_covering_row_cost` / `point_get_cost` | `1.2` / `1.5` | PK / covering index row cost and RocksDB Bloom point-get cost |
 | `columnar_scan_row_cost` / `columnar_rowgroup_overhead_cost` | `0.25` / `0.5` | `COLUMNAR_PAX` per-row and per-RowGroup scan weights |
-| `inlj_probe_setup_cost` / `inlj_residual_row_cost` | `10.0` / `0.5` | Per-probe seek overhead and residual filter cost for INLJ |
+| `inlj_probe_setup_cost` / `inlj_range_probe_setup_cost` / `inlj_residual_row_cost` | `10.0` / `30.0` / `0.5` | BKA point-probe setup, non-BKA LSM prefix/range seek setup, and residual filter cost for INLJ |
 | `hash_build_row_cost` / `hash_probe_row_cost` / `spill_io_penalty` | `1.5` / `1.0` / `3.0` | HashJoin build/probe weights and `work_mem` spill cliff multiplier |
 | `parallel_setup_cost` / `parallel_tuple_cost` / `parallel_efficiency` | `1000.0` / `0.1` / `0.75` | Parallel gather setup, combine per-tuple cost, and Amdahl scaling |
 | `disable_cost` | `1.0e10` | Soft penalty when a `enable_*` toggle is `off` (preserves legality) |
