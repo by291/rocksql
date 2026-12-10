@@ -439,3 +439,172 @@ def test_profiler_handles_missing_tool(
     captured = capsys.readouterr()
     assert "ColumnarScan on lineitem" in captured.out
     assert "sample" in captured.err.lower() or "perf" in captured.err.lower()
+
+
+def test_sigterm_kills_process_group_and_cleans_scratch(tmp_path: Path) -> None:
+    """SIGTERM unwinds cleanly, kills child/grandchild pgid, and deletes scratch."""
+    pid_file = tmp_path / "sigterm_pids.txt"
+    child_script = (
+        "import os, pathlib, subprocess, sys, time\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(f'{{os.getpid()}}\\n{{gc.pid}}\\n')\n"
+        "time.sleep(30)\n"
+    )
+
+    def _deliver_sigterm() -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (
+                pid_file.is_file()
+                and len(pid_file.read_text(encoding="utf-8").splitlines()) >= 2
+            ):
+                break
+            time.sleep(0.02)
+        time.sleep(0.15)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    sender = threading.Thread(target=_deliver_sigterm, daemon=True)
+    sender.start()
+
+    created_scratch: Path | None = None
+    with (
+        pytest.raises(GuardrailAbort) as exc_info,
+        ManagedScratchDir(tmp_path) as scratch_dir,
+    ):
+        created_scratch = scratch_dir
+        run_supervised(
+            [sys.executable, "-c", child_script],
+            guardrails=GuardrailConfig(timeout_sec=10.0),
+            scratch_dir=scratch_dir,
+        )
+
+    sender.join(timeout=2.0)
+    assert exc_info.value.reason == "ABORTED_SIGTERM"
+    assert created_scratch is not None and not created_scratch.exists()
+
+    pids = [int(line) for line in pid_file.read_text(encoding="utf-8").splitlines()]
+    assert len(pids) == 2
+    for pid in pids:
+        _assert_pid_dead(pid)
+
+
+def test_managed_wire_server_cleans_up_on_startup_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interruption during `_ManagedWireServer.start()` terminates the child."""
+    from benchmarks.lib.wire_runner import _ManagedWireServer
+
+    pid_file = tmp_path / "server_pid.txt"
+    fake_server = tmp_path / "rocksql-server"
+    fake_server.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    fake_server.chmod(0o755)
+
+    srv = _ManagedWireServer(
+        server_bin=fake_server,
+        data_dir=tmp_path / "wire_data",
+        sync_wal=False,
+        extra_args=(),
+        start_timeout=5.0,
+    )
+
+    def _interrupt_wait(*_args: object, **_kwargs: object) -> bool:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not pid_file.is_file():
+            time.sleep(0.02)
+        raise KeyboardInterrupt("simulated startup interrupt")
+
+    monkeypatch.setattr(srv._cond, "wait", _interrupt_wait)
+
+    with pytest.raises(KeyboardInterrupt, match="simulated startup interrupt"), srv:
+        pass
+
+    assert srv._proc is None
+    assert srv.port == 0
+    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    _assert_pid_dead(pid)
+
+
+def test_profiler_handles_perf_report_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Non-zero `perf report` surfaces stderr and returns degraded status."""
+    import benchmarks.lib.profiler as profiler_mod
+
+    build_dir = tmp_path / "build-bench"
+    build_dir.mkdir()
+    results_dir = tmp_path / "results"
+
+    fake_macro = build_dir / "rocksql_bench_macro"
+    fake_macro.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "if '--json-out' in args:\n"
+        "    out_idx = args.index('--json-out') + 1\n"
+        "    payload = {\n"
+        "        'suite_layer': 'macro',\n"
+        "        'results': [{\n"
+        "            'id': 'olap/tpch_q06/columnar',\n"
+        "            'suite': 'olap',\n"
+        "            'unit': 'ms',\n"
+        "            'primary_metric': 'median',\n"
+        "            'lower_is_better': True,\n"
+        "            'stats': {'median': 1.4, 'mean': 1.4, 'p50': 1.4, 'p95': 1.4, 'p99': 1.4, 'min': 1.4, 'max': 1.4, 'stddev': 0.0, 'cv_pct': 0.0, 'iterations': 1},\n"
+        "            'counters': {'pax_bytes': 113226.0},\n"
+        "            'explain_top_ops': [{'op': 'ColumnarScan on lineitem', 'time_ms': 1.12, 'rows': 33192}],\n"
+        "        }],\n"
+        "    }\n"
+        "    pathlib.Path(args[out_idx]).write_text(json.dumps(payload), encoding='utf-8')\n"
+        "else:\n"
+        "    time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    fake_macro.chmod(0o755)
+
+    fake_perf = tmp_path / "perf"
+    fake_perf.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "sub = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if sub == 'record':\n"
+        "    out_idx = sys.argv.index('-o') + 1\n"
+        "    pathlib.Path(sys.argv[out_idx]).write_bytes(b'fakeperf')\n"
+        "    sys.exit(0)\n"
+        "sys.stderr.write('perf.data corrupted or unsupported\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_perf.chmod(0o755)
+
+    monkeypatch.setattr(profiler_mod, "find_profiler_tool", lambda: ("perf", fake_perf))
+
+    report = profiler_mod.profile_benchmark(
+        layer="macro",
+        filter_regex=r"olap/tpch_q06/columnar",
+        build_dir=build_dir,
+        results_dir=results_dir,
+        duration_sec=1,
+        scale="quick",
+        guardrails=GuardrailConfig(timeout_sec=10.0),
+    )
+
+    assert report["status"] == "degraded_profiler_error"
+    assert report["trace_path"] is None
+    assert report["hot_frames"] == []
+    assert report["profiler_tool"] == "perf"
+    assert "perf.data corrupted or unsupported" in report["warning"]
+    assert "perf.data corrupted or unsupported" in report["error"]
+    assert len(report["explain_top_ops"]) == 1
+    assert report["explain_top_ops"][0]["op"] == "ColumnarScan on lineitem"
+
+    captured = capsys.readouterr()
+    assert "perf.data corrupted or unsupported" in captured.err

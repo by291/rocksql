@@ -563,47 +563,51 @@ class _ManagedWireServer:
         self._pgid = proc.pid
         register_active_pgid(self._pgid)
 
-        if self.nice_increment > 0:
-            try:
-                cur_prio = os.getpriority(os.PRIO_PGRP, self._pgid)
-                os.setpriority(
-                    os.PRIO_PGRP,
-                    self._pgid,
-                    min(19, cur_prio + self.nice_increment),
-                )
-            except OSError:
-                pass
+        try:
+            if self.nice_increment > 0:
+                try:
+                    cur_prio = os.getpriority(os.PRIO_PGRP, self._pgid)
+                    os.setpriority(
+                        os.PRIO_PGRP,
+                        self._pgid,
+                        min(19, cur_prio + self.nice_increment),
+                    )
+                except OSError:
+                    pass
 
-        reader = threading.Thread(
-            target=self._drain_stderr,
-            args=(proc,),
-            name=f"rocksql-wire-stderr-{proc.pid}",
-            daemon=True,
-        )
-        self._reader_thread = reader
-        reader.start()
-
-        deadline = time.monotonic() + self.start_timeout
-        with self._cond:
-            while self.port == 0 and not self._stderr_eof:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    break
-                self._cond.wait(timeout=min(remaining, 0.1))
-
-        if self.port == 0:
-            logs = self.stderr_log()
-            rc = proc.poll()
-            self.stop()
-            if rc is not None:
-                raise RuntimeError(
-                    f"rocksql-server exited prematurely with code {rc} "
-                    f"before reporting bound port.\n--- stderr ---\n{logs}"
-                )
-            raise TimeoutError(
-                f"rocksql-server did not emit `server_started ... port=<N>` "
-                f"within {self.start_timeout:.1f}s.\n--- stderr ---\n{logs}"
+            reader = threading.Thread(
+                target=self._drain_stderr,
+                args=(proc,),
+                name=f"rocksql-wire-stderr-{proc.pid}",
+                daemon=True,
             )
+            self._reader_thread = reader
+            reader.start()
+
+            deadline = time.monotonic() + self.start_timeout
+            with self._cond:
+                while self.port == 0 and not self._stderr_eof:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    self._cond.wait(timeout=min(remaining, 0.1))
+
+            if self.port == 0:
+                logs = self.stderr_log()
+                rc = proc.poll()
+                self.stop()
+                if rc is not None:
+                    raise RuntimeError(
+                        f"rocksql-server exited prematurely with code {rc} "
+                        f"before reporting bound port.\n--- stderr ---\n{logs}"
+                    )
+                raise TimeoutError(
+                    f"rocksql-server did not emit `server_started ... port=<N>` "
+                    f"within {self.start_timeout:.1f}s.\n--- stderr ---\n{logs}"
+                )
+        except BaseException:
+            self.stop()
+            raise
 
     def stderr_log(self) -> str:
         """Return captured server stderr text safely."""

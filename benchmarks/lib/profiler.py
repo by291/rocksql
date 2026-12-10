@@ -517,6 +517,9 @@ def profile_benchmark(
     target_pgid = 0
     stderr_lines: list[str] = []
     stderr_thread: threading.Thread | None = None
+    all_frames: list[tuple[int, str]] = []
+    hot_frames: list[tuple[int, str]] = []
+    perf_report_error: str | None = None
 
     try:
         target_proc = subprocess.Popen(
@@ -630,10 +633,18 @@ def profile_benchmark(
                     guardrails=sample_guardrails,
                     capture_output=True,
                 )
-                trace_text = rep_proc.stdout
-                trace_path.write_text(trace_text, encoding="utf-8")
-                all_frames = parse_linux_perf_hot_frames(trace_text, top_n=200)
-                hot_frames = all_frames[:15]
+                if rep_proc.returncode != 0:
+                    detail = (rep_proc.stderr or rep_proc.stdout).strip()
+                    perf_report_error = (
+                        f"perf report failed (rc={rep_proc.returncode}): {detail}"
+                        if detail
+                        else f"perf report failed (rc={rep_proc.returncode})"
+                    )
+                else:
+                    trace_text = rep_proc.stdout
+                    trace_path.write_text(trace_text, encoding="utf-8")
+                    all_frames = parse_linux_perf_hot_frames(trace_text, top_n=200)
+                    hot_frames = all_frames[:15]
             finally:
                 perf_data.unlink(missing_ok=True)
     finally:
@@ -652,6 +663,23 @@ def profile_benchmark(
                     pass
         if target_pgid:
             unregister_active_pgid(target_pgid)
+
+    if perf_report_error is not None:
+        print(f"WARNING: {perf_report_error}", file=sys.stderr)
+        return {
+            "status": "degraded_profiler_error",
+            "warning": perf_report_error,
+            "error": perf_report_error,
+            "layer": layer,
+            "filter": filter_regex,
+            "profiler_tool": tool_name,
+            "trace_path": None,
+            "explain_output": explain_output,
+            "explain_results": explain_results,
+            "explain_top_ops": explain_top_ops,
+            "hot_frames": [],
+            "rocksql_hot_frames": [],
+        }
 
     rocksql_hot_frames = [(cnt, sym) for cnt, sym in all_frames if "rocksql::" in sym][
         :15

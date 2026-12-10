@@ -8,8 +8,9 @@
 #   - Isolated POSIX process groups (`start_new_session=True`) with optional
 #     `nice` adjustment for `--safe` background throttling.
 #   - Two-stage `SIGTERM -> 3s grace -> SIGKILL` (`os.killpg`) teardown on
-#     timeouts (`ABORTED_TIMEOUT`), `SIGINT` (`ABORTED_SIGINT`, escalating
-#     immediately on a second `SIGINT`), and runaway watchdogs.
+#     timeouts (`ABORTED_TIMEOUT`), `SIGINT`/`SIGTERM` (`ABORTED_SIGINT` /
+#     `ABORTED_SIGTERM`, escalating immediately on a repeated signal), and
+#     runaway watchdogs.
 #   - Lightweight 1 Hz watchdog polling aggregate process-group RSS
 #     (`ABORTED_RSS_LIMIT`) and scratch directory byte usage
 #     (`ABORTED_DISK_LIMIT`).
@@ -389,31 +390,37 @@ def run_supervised(
       - When `capture_output=True`, daemon reader threads drain stdout/stderr
         continuously so large outputs never stall on a full 64 KiB pipe while the
         1 Hz watchdog is polling.
-      - First `SIGINT` triggers `SIGTERM` + up to 3s grace; a second `SIGINT`
-        during teardown escalates immediately to `SIGKILL`.
+      - First `SIGINT` or `SIGTERM` triggers `SIGTERM` + up to 3s grace; a
+        repeated signal during teardown escalates immediately to `SIGKILL`.
     """
     cmd_list = [str(part) for part in cmd]
     proc_env = dict(os.environ) if env is not None else None
     if proc_env is not None and env is not None:
         proc_env.update({str(k): str(v) for k, v in env.items()})
 
-    sigint_event = threading.Event()
+    abort_signal_event = threading.Event()
     force_kill_event = threading.Event()
-    sigint_count = 0
+    abort_signal_num = 0
+    signal_count = 0
 
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_sigint_handler: Any = None
+    prev_sigterm_handler: Any = None
 
-    def _handle_sigint(_signum: int, _frame: Any) -> None:
-        nonlocal sigint_count
-        sigint_count += 1
-        sigint_event.set()
-        if sigint_count >= 2:
+    def _handle_abort_signal(signum: int, _frame: Any) -> None:
+        nonlocal abort_signal_num, signal_count
+        signal_count += 1
+        if abort_signal_num == 0:
+            abort_signal_num = signum
+        abort_signal_event.set()
+        if signal_count >= 2:
             force_kill_event.set()
 
     if is_main_thread:
         prev_sigint_handler = signal.getsignal(signal.SIGINT)
-        signal.signal(signal.SIGINT, _handle_sigint)
+        prev_sigterm_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, _handle_abort_signal)
+        signal.signal(signal.SIGTERM, _handle_abort_signal)
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
@@ -485,7 +492,7 @@ def run_supervised(
 
         returncode: int | None = None
         while True:
-            if sigint_event.is_set():
+            if abort_signal_event.is_set():
                 aborted = True
                 terminate_process_group(
                     proc.pid,
@@ -493,6 +500,11 @@ def run_supervised(
                     pgid=pgid,
                     abort_event=force_kill_event,
                 )
+                if abort_signal_num == signal.SIGTERM:
+                    raise GuardrailAbort(
+                        "ABORTED_SIGTERM",
+                        f"Interrupted by SIGTERM while running {cmd_list[0]}",
+                    )
                 raise GuardrailAbort(
                     "ABORTED_SIGINT",
                     f"Interrupted by SIGINT while running {cmd_list[0]}",
@@ -592,5 +604,8 @@ def run_supervised(
             unregister_active_pgid(pgid)
         if aborted and cleanup_scratch_on_abort and scratch_dir is not None:
             shutil.rmtree(scratch_dir, ignore_errors=True)
-        if is_main_thread and prev_sigint_handler is not None:
-            signal.signal(signal.SIGINT, prev_sigint_handler)
+        if is_main_thread:
+            if prev_sigint_handler is not None:
+                signal.signal(signal.SIGINT, prev_sigint_handler)
+            if prev_sigterm_handler is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm_handler)
