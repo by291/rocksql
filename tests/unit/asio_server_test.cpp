@@ -3098,7 +3098,13 @@ TEST(AsioServerTest, PgServerMultiReactorStopRaceChurn) {
       }
     });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (completed_queries.load(std::memory_order_relaxed) == 0 &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     server.Stop();
     EXPECT_FALSE(server.is_running());
 

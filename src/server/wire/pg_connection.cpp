@@ -522,6 +522,10 @@ asio::awaitable<void> PgConnection::Serve(
       co_return;
     }
 
+    if (stop_requested.load(std::memory_order_acquire)) {
+      co_return;
+    }
+
     if (std::holds_alternative<CancelRequestPacket>(startup_res.value())) {
       // PostgreSQL v3 specification for CancelRequest: authenticate `(pid,
       // secret_key)` silently, interrupt any active query on that backend, and
