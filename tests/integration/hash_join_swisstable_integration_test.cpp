@@ -568,5 +568,249 @@ TEST(HashJoinSwissTableIntegrationTest,
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
+TEST(HashJoinSwissTableIntegrationTest,
+     RightSemiAndRightAntiCboFlipParityRfParallelSpillAndTpchQ4Plan) {
+  ScopedDbDir dir("rocksql_right_semi_anti_e2e");
+  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  // Outer (`small_outer`, 350 rows with duplicate keys, NULL keys, and narrow +
+  // wide payload columns) << Inner (`big_inner`, 9,000 rows across 450 distinct
+  // keys + NULLs), so CBO flips HashJoin to `RIGHT_SEMI` / `RIGHT_ANTI`.
+  ExecOk(sess,
+         "CREATE TABLE small_outer ("
+         "  id INT PRIMARY KEY,"
+         "  k INT,"
+         "  v INT NOT NULL,"
+         "  pad TEXT NOT NULL"
+         ")");
+  ExecOk(sess,
+         "INSERT INTO small_outer "
+         "SELECT g, "
+         "  CASE WHEN g % 35 = 0 THEN NULL ELSE (g % 180) + 1 END, "
+         "  g % 9, "
+         "  repeat('O', 240) || '_' || g::TEXT "
+         "FROM generate_series(1, 350) AS g");
+
+  ExecOk(sess,
+         "CREATE TABLE big_inner ("
+         "  id INT PRIMARY KEY,"
+         "  k INT,"
+         "  v INT NOT NULL,"
+         "  pad TEXT NOT NULL"
+         ")");
+  ExecOk(sess,
+         "INSERT INTO big_inner "
+         "SELECT g, "
+         "  CASE WHEN g % 45 = 0 THEN NULL ELSE (g % 120) + 1 END, "
+         "  g % 7, "
+         "  repeat('I', 48) || '_' || (g % 11)::TEXT "
+         "FROM generate_series(1, 9000) AS g");
+
+  ExecOk(sess, "CREATE TABLE empty_outer (id INT PRIMARY KEY, k INT, v INT)");
+  ExecOk(sess, "CREATE TABLE empty_inner (id INT PRIMARY KEY, k INT, v INT)");
+
+  ExecOk(sess, "ANALYZE small_outer");
+  ExecOk(sess, "ANALYZE big_inner");
+  ExecOk(sess, "ANALYZE empty_outer");
+  ExecOk(sess, "ANALYZE empty_inner");
+
+  const std::vector<std::string> flipped_queries = {
+      // 1. Correlated EXISTS (`RIGHT_SEMI`), preserving outer multiplicity &
+      //    dropping NULL outer keys.
+      "SELECT o.id, o.k, length(o.pad) FROM small_outer o "
+      "WHERE EXISTS (SELECT 1 FROM big_inner i WHERE i.k = o.k) "
+      "ORDER BY o.id",
+
+      // 2. Uncorrelated IN (`RIGHT_SEMI`).
+      "SELECT o.id, o.k FROM small_outer o "
+      "WHERE o.k IN (SELECT i.k FROM big_inner i) "
+      "ORDER BY o.id",
+
+      // 3. Correlated NOT EXISTS (`RIGHT_ANTI`), preserving outer multiplicity
+      //    and NULL outer keys.
+      "SELECT o.id, o.k, length(o.pad) FROM small_outer o "
+      "WHERE NOT EXISTS (SELECT 1 FROM big_inner i WHERE i.k = o.k) "
+      "ORDER BY o.id",
+
+      // 4. Residual non-equi predicates (`RIGHT_SEMI` & `RIGHT_ANTI`).
+      "SELECT o.id, o.k FROM small_outer o "
+      "WHERE EXISTS (SELECT 1 FROM big_inner i "
+      "              WHERE i.k = o.k AND o.v < i.v) "
+      "ORDER BY o.id",
+
+      "SELECT o.id, o.k FROM small_outer o "
+      "WHERE NOT EXISTS (SELECT 1 FROM big_inner i "
+      "                  WHERE i.k = o.k AND o.v > i.v) "
+      "ORDER BY o.id",
+
+      // 5. Empty outer / empty inner boundary cases.
+      "SELECT COUNT(*) FROM empty_outer e "
+      "WHERE EXISTS (SELECT 1 FROM big_inner i WHERE i.k = e.k)",
+
+      "SELECT COUNT(*) FROM small_outer o "
+      "WHERE EXISTS (SELECT 1 FROM empty_inner i WHERE i.k = o.k)",
+
+      "SELECT COUNT(*) FROM small_outer o "
+      "WHERE NOT EXISTS (SELECT 1 FROM empty_inner i WHERE i.k = o.k)",
+  };
+
+  auto explain_text = [&](const std::string& sql, bool analyze = false) {
+    auto exp = ExecQuery(
+        sess, (analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ") + sql);
+    std::string plan;
+    for (const auto& row : exp.rows) {
+      if (!row.empty() && !row[0].IsNull()) {
+        plan += row[0].ToPgText() + "\n";
+      }
+    }
+    return plan;
+  };
+
+  // Verify plans pick `RIGHT_SEMI` / `RIGHT_ANTI` with RF pushed to `big_inner`.
+  {
+    const std::string p_semi = explain_text(flipped_queries[0]);
+    EXPECT_NE(p_semi.find("HashJoin [RIGHT_SEMI]"), std::string::npos) << p_semi;
+    EXPECT_NE(p_semi.find("build_first=true"), std::string::npos) << p_semi;
+    EXPECT_NE(p_semi.find("rf_build=[rf#"), std::string::npos) << p_semi;
+    EXPECT_NE(p_semi.find("rf=[rf#"), std::string::npos) << p_semi;
+
+    const std::string p_anti = explain_text(flipped_queries[2]);
+    EXPECT_NE(p_anti.find("HashJoin [RIGHT_ANTI]"), std::string::npos) << p_anti;
+    EXPECT_NE(p_anti.find("build_first=true"), std::string::npos) << p_anti;
+    EXPECT_NE(p_anti.find("rf_build=[rf#"), std::string::npos) << p_anti;
+    EXPECT_NE(p_anti.find("rf=[rf#"), std::string::npos) << p_anti;
+
+    const std::string p_res = explain_text(flipped_queries[3]);
+    EXPECT_NE(p_res.find("HashJoin [RIGHT_SEMI]"), std::string::npos) << p_res;
+    EXPECT_EQ(p_res.find("?col"), std::string::npos) << p_res;
+  }
+
+  // Reference baseline with `enable_hashjoin = false` vs:
+  //   (a) Sequential in-memory HashJoin (`DOP = 0`, `64MB`)
+  //   (b) Parallel in-memory HashJoin (`DOP = 4`, `64MB`)
+  //   (c) Sequential forced Grace-Hash spill (`DOP = 0`, `work_mem = 64kB`)
+  //   (d) Parallel forced Grace-Hash spill (`DOP = 4`, `work_mem = 64kB`)
+  ExecOk(sess, "SET max_parallel_workers_per_gather = 0");
+  ExecOk(sess, "SET work_mem = '64MB'");
+  ExecOk(sess, "SET enable_hashjoin = false");
+  std::vector<std::vector<std::string>> baselines;
+  baselines.reserve(flipped_queries.size());
+  for (const std::string& q : flipped_queries) {
+    baselines.push_back(RowsToText(ExecQuery(sess, q).rows));
+  }
+
+  struct RunMode {
+    const char* name;
+    int dop;
+    const char* work_mem;
+    bool expect_spill;
+  };
+  const std::vector<RunMode> modes = {
+      {"seq_mem", 0, "64MB", false},
+      {"par_mem", 4, "64MB", false},
+      {"seq_spill", 0, "64kB", true},
+      {"par_spill", 4, "64kB", true},
+  };
+
+  ExecOk(sess, "SET enable_hashjoin = true");
+  for (const RunMode& m : modes) {
+    SCOPED_TRACE(m.name);
+    ExecOk(sess,
+           "SET max_parallel_workers_per_gather = " + std::to_string(m.dop));
+    ExecOk(sess, std::string("SET work_mem = '") + m.work_mem + "'");
+    for (size_t qi = 0; qi < flipped_queries.size(); ++qi) {
+      EXPECT_EQ(RowsToText(ExecQuery(sess, flipped_queries[qi]).rows),
+                baselines[qi])
+          << "query=" << qi;
+    }
+    if (m.expect_spill) {
+      const std::string sp_semi = explain_text(flipped_queries[0], /*analyze=*/true);
+      const std::string sp_anti = explain_text(flipped_queries[2], /*analyze=*/true);
+      EXPECT_NE(sp_semi.find("spill="), std::string::npos) << sp_semi;
+      EXPECT_NE(sp_anti.find("spill="), std::string::npos) << sp_anti;
+    }
+  }
+
+  // Synthetic TPC-H Q4 with columnar replicas: verifies `HashJoin [RIGHT_SEMI]`
+  // building `orders` (`o_orderdate` selective window), RF pushed to `lineitem`,
+  // zero spill at default `work_mem`, and Row vs Columnar vs `enable_hashjoin=false`
+  // exact parity!
+  ExecOk(sess, "RESET work_mem");
+  ExecOk(sess, "SET max_parallel_workers_per_gather = 4");
+  ExecOk(sess,
+         "CREATE TABLE q4_orders ("
+         "  o_orderkey BIGINT PRIMARY KEY,"
+         "  o_orderdate DATE NOT NULL,"
+         "  o_orderpriority TEXT NOT NULL"
+         ") WITH (columnar_replica = on)");
+  ExecOk(sess,
+         "CREATE TABLE q4_lineitem ("
+         "  l_orderkey BIGINT NOT NULL,"
+         "  l_linenumber INT NOT NULL,"
+         "  l_commitdate DATE NOT NULL,"
+         "  l_receiptdate DATE NOT NULL,"
+         "  PRIMARY KEY (l_orderkey, l_linenumber)"
+         ") WITH (columnar_replica = on)");
+  ExecOk(sess,
+         "INSERT INTO q4_orders "
+         "SELECT CAST(g AS BIGINT), "
+         "       DATE '1993-01-01' + CAST(g % 365 AS INT), "
+         "       CASE (g % 5) "
+         "         WHEN 0 THEN '1-URGENT' "
+         "         WHEN 1 THEN '2-HIGH' "
+         "         WHEN 2 THEN '3-MEDIUM' "
+         "         WHEN 3 THEN '4-NOT SPECIFIED' "
+         "         ELSE '5-LOW' "
+         "       END "
+         "FROM generate_series(1, 2000) AS g");
+  ExecOk(sess,
+         "INSERT INTO q4_lineitem "
+         "SELECT CAST(o_key AS BIGINT), CAST(ln AS INT), "
+         "       DATE '1993-01-01' + CAST((o_key + ln) % 365 AS INT), "
+         "       DATE '1993-01-01' + CAST((o_key + ln) % 365 AS INT) + "
+         "         CASE WHEN (o_key + ln) % 3 = 0 THEN 5 ELSE -1 END "
+         "FROM (SELECT g AS o_key FROM generate_series(1, 2000) AS g) o "
+         "CROSS JOIN (SELECT ln FROM generate_series(1, 6) AS ln) l");
+  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ExecOk(sess, "ANALYZE q4_orders");
+  ExecOk(sess, "ANALYZE q4_lineitem");
+
+  const std::string q4_sql =
+      "SELECT o.o_orderpriority, COUNT(*) AS order_count "
+      "FROM q4_orders o "
+      "WHERE o.o_orderdate >= DATE '1993-07-01' "
+      "  AND o.o_orderdate < DATE '1993-10-01' "
+      "  AND EXISTS ("
+      "    SELECT 1 FROM q4_lineitem l "
+      "    WHERE l.l_orderkey = o.o_orderkey "
+      "      AND l.l_commitdate < l.l_receiptdate"
+      "  ) "
+      "GROUP BY o.o_orderpriority "
+      "ORDER BY o.o_orderpriority ASC";
+
+  ExecOk(sess, "SET enable_columnar_scan = on");
+  const std::string q4_col_plan = explain_text(q4_sql, /*analyze=*/true);
+  EXPECT_NE(q4_col_plan.find("HashJoin [RIGHT_SEMI]"), std::string::npos)
+      << q4_col_plan;
+  EXPECT_NE(q4_col_plan.find("rf_build=[rf#"), std::string::npos)
+      << q4_col_plan;
+  EXPECT_NE(q4_col_plan.find("rf=[rf#"), std::string::npos) << q4_col_plan;
+  EXPECT_EQ(q4_col_plan.find("spill="), std::string::npos) << q4_col_plan;
+  auto q4_col_res = ExecQuery(sess, q4_sql);
+
+  ExecOk(sess, "SET enable_columnar_scan = off");
+  auto q4_row_res = ExecQuery(sess, q4_sql);
+
+  ExecOk(sess, "SET enable_hashjoin = false");
+  auto q4_nl_res = ExecQuery(sess, q4_sql);
+
+  EXPECT_EQ(RowsToText(q4_col_res.rows), RowsToText(q4_row_res.rows));
+  EXPECT_EQ(RowsToText(q4_col_res.rows), RowsToText(q4_nl_res.rows));
+
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -1221,13 +1221,17 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       combined_stat_map, /*is_hash_join=*/true, cost_params, sel_cfg,
       &join_ctx);
 
+  const bool hash_right_build_pinned =
+      (join.join_type == JoinType::MARK || join.join_type == JoinType::SINGLE);
   const bool is_right_build_pinned =
       (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI ||
-       join.join_type == JoinType::MARK || join.join_type == JoinType::SINGLE);
+       hash_right_build_pinned);
 
   // Determine the default build orientation first so tie-breaks remain
   // deterministic, then compete both legal orientations (`left=build` and
-  // `right=build`) with native physical Runtime Filter savings!
+  // `right=build`) with native physical Runtime Filter savings! Only `MARK` and
+  // `SINGLE` stay pinned to right=build; `SEMI` and `ANTI` also consider
+  // left=build (`RIGHT_SEMI` / `RIGHT_ANTI`).
   bool default_build_is_left = false;
   bool default_spilled = false;
   (void)CostModel::EstimateHashJoinStepCost(
@@ -1236,7 +1240,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       &default_spilled);
 
   std::vector<bool> legal_hash_orientations;
-  if (is_right_build_pinned) {
+  if (hash_right_build_pinned) {
     legal_hash_orientations.push_back(false);
   } else {
     legal_hash_orientations.push_back(default_build_is_left);
@@ -1279,23 +1283,27 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     // hash-table build `startup_cost` instead of subtracting unprorated probe
     // savings from an already-prorated limit cost.
     //
-    // Note: For build-outer joins (`LEFT` with left-build, `RIGHT` with
-    // right-build, `FULL`), `cand_step_est.startup_cost == cand_step_est.cost`
-    // because unmatched build rows cannot emit until probing completes. Floor
-    // those against `cand_build_node.estimated_cost + 0.01` and keep
+    // Note: For build-drain joins (`LEFT` with left-build, `RIGHT` with
+    // right-build, `FULL`, `RIGHT_SEMI`, `RIGHT_ANTI`),
+    // `cand_step_est.startup_cost == cand_step_est.cost` because build rows
+    // emit only after probing finishes. Floor those against
+    // `cand_build_node.estimated_cost + 0.01` and keep
     // `rf_step_est.startup_cost == rf_step_est.cost` so RF reduces the probe
     // phase while `LIMIT` still preserves the full blocking cost.
-    const bool cand_build_outer =
+    const bool cand_build_drain =
         (join.join_type == JoinType::FULL) ||
         (join.join_type == JoinType::LEFT && actual_build_is_left) ||
-        (join.join_type == JoinType::RIGHT && !actual_build_is_left);
+        (join.join_type == JoinType::RIGHT && !actual_build_is_left) ||
+        ((join.join_type == JoinType::SEMI ||
+          join.join_type == JoinType::ANTI) &&
+         actual_build_is_left);
     const double raw_rf_savings = EstimatePhysicalHashJoinRfSavings(
-        cand_phys_jt, cand_spilled, cand_build_node, cand_probe_node,
-        cand_build_keys, cand_probe_keys, cand_probe_slots,
-        logical_null_safe_keys, cand_build_stats, cand_probe_stats,
-        lctx.opt_ctx);
+        cand_phys_jt, /*output_build_first=*/actual_build_is_left,
+        cand_spilled, cand_build_node, cand_probe_node, cand_build_keys,
+        cand_probe_keys, cand_probe_slots, logical_null_safe_keys,
+        cand_build_stats, cand_probe_stats, lctx.opt_ctx);
     const double min_total_cost =
-        (cand_build_outer
+        (cand_build_drain
              ? cand_build_node.estimated_cost
              : std::max(cand_step_est.startup_cost,
                         cand_build_node.estimated_cost)) +
@@ -1305,12 +1313,12 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     const double applied_rf = std::min(raw_rf_savings, max_deductible);
     CostEstimate rf_step_est = cand_step_est;
     rf_step_est.cost = std::max(min_total_cost, cand_step_est.cost - applied_rf);
-    if (cand_build_outer) {
+    if (cand_build_drain) {
       rf_step_est.startup_cost = rf_step_est.cost;
     }
 
     const bool cand_probe_par =
-        !cand_build_outer && !cand_spilled &&
+        !cand_build_drain && !cand_spilled &&
         (actual_build_is_left ? right_par_eligible : left_par_eligible);
 
     const double cand_eff_cost =
@@ -1732,13 +1740,11 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   auto left_phys = std::move(left_base.node);
   auto right_phys = std::move(right_base.node);
 
-  // For `SEMI` / `ANTI` / `MARK` / `SINGLE`, `children[0]` is ALWAYS Build
-  // (subquery / logical right), `children[1]` is ALWAYS Probe (outer / logical
-  // left), and `output_build_first = false`.
-  // For `INNER` / `OUTER`, use the width-, `work_mem`-, and Runtime-Filter-
-  // aware build orientation chosen during Candidate 1 evaluation above.
+  // `MARK` / `SINGLE` pin `children[0]` = right (`output_build_first = false`).
+  // `SEMI` / `ANTI` and `INNER` / `OUTER` use the width-, `work_mem`-, and
+  // Runtime-Filter-aware build orientation chosen in Candidate 1 above.
   const bool build_is_left =
-      is_right_build_pinned ? false : hash_build_is_left;
+      hash_right_build_pinned ? false : hash_build_is_left;
 
   JoinType phys_jt = join.join_type;
   bool output_build_first = true;

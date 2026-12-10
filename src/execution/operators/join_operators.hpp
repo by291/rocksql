@@ -350,8 +350,9 @@ struct HashJoinState {
 
   // Shared vectorized probe core operating over `(key_vecs, probe_payload_vecs)`
   // against the currently resident `build_tuples` / `build_ht`. When
-  // `build_outer && build_matched != nullptr`, matched build rows are marked
-  // lock-free via `MarkBuildMatched()`.
+  // `NeedsBuildMatchedBitmap()` holds (`LEFT`, `FULL`, `RIGHT_SEMI`,
+  // `RIGHT_ANTI`), matched build rows are marked lock-free via
+  // `MarkBuildMatched()`.
   [[nodiscard]] Result<OperatorResult> ProbeBatch(
       std::span<const Vector> key_vecs,
       std::span<const Vector> probe_payload_vecs, size_t input_count,
@@ -376,13 +377,45 @@ struct HashJoinState {
       DataChunk* output, uint64_t hash_seed,
       HashJoinProbeLocalState* local) const;
 
+  [[nodiscard]] bool IsRightSemi() const noexcept {
+    return join_type == JoinType::SEMI && output_build_first;
+  }
+
+  [[nodiscard]] bool IsRightAnti() const noexcept {
+    return join_type == JoinType::ANTI && output_build_first;
+  }
+
+  [[nodiscard]] bool IsFlippedSemiOrAnti() const noexcept {
+    return IsRightSemi() || IsRightAnti();
+  }
+
+  // True iff probing must mark matching build rows in `build_matched`
+  // (`LEFT`, `FULL`, `RIGHT_SEMI`, `RIGHT_ANTI`).
+  [[nodiscard]] bool NeedsBuildMatchedBitmap() const noexcept {
+    return build_outer || IsFlippedSemiOrAnti();
+  }
+
+  // True iff unmatched and NULL-key build rows survive (`LEFT`, `FULL`,
+  // `RIGHT_ANTI`). Strictly false for `RIGHT_SEMI`, where NULL-key and
+  // unmatched outer build rows must be dropped.
+  [[nodiscard]] bool PreservesUnmatchedBuild() const noexcept {
+    return build_outer || IsRightAnti();
+  }
+
+  // True iff post-probe `Drain()` streams output rows from build tuples.
+  [[nodiscard]] bool NeedsFinalBuildEmit() const noexcept {
+    return NeedsBuildMatchedBitmap();
+  }
+
   [[nodiscard]] bool PreservesUnmatchedProbe() const noexcept {
-    return probe_outer || join_type == JoinType::ANTI ||
+    return probe_outer ||
+           (join_type == JoinType::ANTI && !output_build_first) ||
            join_type == JoinType::MARK || join_type == JoinType::SINGLE;
   }
 
   [[nodiscard]] bool NeedsCrossSliceProbeTracking() const noexcept {
-    return PreservesUnmatchedProbe() || join_type == JoinType::SEMI;
+    return PreservesUnmatchedProbe() ||
+           (join_type == JoinType::SEMI && !output_build_first);
   }
 
   // Returns true iff this build table feeds a right-build `SEMI`/`ANTI` join
@@ -626,7 +659,8 @@ class HashJoinProbeOp final : public PhysicalOperator {
   }
 
   [[nodiscard]] bool NeedsParallelDrain() const noexcept override {
-    return state_ != nullptr && (state_->spilled || state_->build_outer);
+    return state_ != nullptr &&
+           (state_->spilled || state_->NeedsFinalBuildEmit());
   }
 
   [[nodiscard]] bool SupportsConcurrentParallelDrain() const noexcept override {

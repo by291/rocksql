@@ -365,11 +365,19 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
       uint32_t child_col = 0;
 
       if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
-        if (col_idx >= probe_cols) {
-          return;
+        if (hj.output_build_first) {
+          if (col_idx >= build_cols) {
+            return;
+          }
+          trace_build = true;
+          child_col = col_idx;
+        } else {
+          if (col_idx >= probe_cols) {
+            return;
+          }
+          trace_build = false;
+          child_col = col_idx;
         }
-        trace_build = false;
-        child_col = col_idx;
       } else if (hj.join_type == JoinType::MARK ||
                  hj.join_type == JoinType::SINGLE ||
                  hj.join_type == JoinType::FULL) {
@@ -401,11 +409,16 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
       }
 
       // Strict C6 safety check:
-      //   - Into Build (`children[0]`): ONLY `INNER` / `LEFT`.
-      //   - Into Probe (`children[1]`): ONLY `INNER` / `RIGHT` / `SEMI` /
-      //     `ANTI`.
+      //   - Into Build (`children[0]`): `INNER` / `LEFT` / `RIGHT_SEMI` /
+      //     `RIGHT_ANTI`.
+      //   - Into Probe (`children[1]`): `INNER` / `RIGHT` / `SEMI` / `ANTI`
+      //     (when `!output_build_first`).
+      const bool is_flipped_semi_anti =
+          ((hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) &&
+           hj.output_build_first);
       if (trace_build) {
-        if (hj.join_type != JoinType::INNER && hj.join_type != JoinType::LEFT) {
+        if (hj.join_type != JoinType::INNER && hj.join_type != JoinType::LEFT &&
+            !is_flipped_semi_anti) {
           return;
         }
         TraceProbeColumnToScans<NodeT>(hj.children[0].get(), child_col,
@@ -414,7 +427,9 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
       } else {
         if (hj.join_type != JoinType::INNER &&
             hj.join_type != JoinType::RIGHT &&
-            hj.join_type != JoinType::SEMI && hj.join_type != JoinType::ANTI) {
+            !((hj.join_type == JoinType::SEMI ||
+               hj.join_type == JoinType::ANTI) &&
+              !hj.output_build_first)) {
           return;
         }
         TraceProbeColumnToScans<NodeT>(hj.children[1].get(), child_col,
@@ -425,13 +440,15 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
       // Downward-only transitive cross-side propagation:
       //   - `INNER`: propagate across any matching non-null-safe equi-key into
       //     the sibling child (both Build <-> Probe).
-      //   - `SEMI`: propagate from Probe (`children[1]`) into Build
-      //     (`children[0]`) across a matching non-null-safe equi-key.
+      //   - `SEMI`: propagate from preserved outer side into inner side across
+      //     a matching non-null-safe equi-key (`!trace_build` when right-build,
+      //     `trace_build` when `RIGHT_SEMI`).
       //   - NEVER propagate into `ANTI` build, `LEFT` probe, `RIGHT` build,
       //     `FULL`, `MARK`, or `SINGLE`.
       const bool allow_cross =
           (hj.join_type == JoinType::INNER) ||
-          (!trace_build && hj.join_type == JoinType::SEMI);
+          (hj.join_type == JoinType::SEMI &&
+           (hj.output_build_first ? trace_build : !trace_build));
       if (allow_cross) {
         const size_t n_keys =
             std::min(hj.build_keys.size(), hj.probe_keys.size());
@@ -768,7 +785,8 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
     auto& hj = static_cast<PhysicalHashJoinNode&>(*node);
     const bool eligible_join =
         (hj.join_type == JoinType::INNER || hj.join_type == JoinType::SEMI ||
-         hj.join_type == JoinType::LEFT);
+         hj.join_type == JoinType::LEFT ||
+         (hj.join_type == JoinType::ANTI && hj.output_build_first));
     if (eligible_join && hj.children.size() == 2 && hj.children[1] != nullptr) {
       const double build_est_rows =
           (hj.children[0] != nullptr) ? hj.children[0]->estimated_rows : 0.0;
@@ -897,8 +915,8 @@ void AttachRuntimeFilters(PhysicalPlanNode* root) {
 }
 
 double EstimatePhysicalHashJoinRfSavings(
-    JoinType phys_join_type, bool spilled, const PhysicalPlanNode& build_node,
-    const PhysicalPlanNode& probe_node,
+    JoinType phys_join_type, bool output_build_first, bool spilled,
+    const PhysicalPlanNode& build_node, const PhysicalPlanNode& probe_node,
     const std::vector<std::unique_ptr<BoundExpr>>& build_keys,
     const std::vector<std::unique_ptr<BoundExpr>>& probe_keys,
     const planner_detail::SlotMap& probe_slots,
@@ -914,11 +932,14 @@ double EstimatePhysicalHashJoinRfSavings(
     return 0.0;
   }
 
-  // Strictly match `AttachRuntimeFiltersRec`: only `INNER`, `SEMI`, and
-  // build-outer `LEFT` physical HashJoins publish Runtime Filters.
-  const bool eligible_join = (phys_join_type == JoinType::INNER ||
-                              phys_join_type == JoinType::SEMI ||
-                              phys_join_type == JoinType::LEFT);
+  // Strictly match `AttachRuntimeFiltersRec`: `INNER`, `SEMI` (both
+  // orientations), build-outer `LEFT`, and `RIGHT_ANTI` (`ANTI &&
+  // output_build_first`) publish Runtime Filters onto their Probe side.
+  const bool eligible_join =
+      (phys_join_type == JoinType::INNER ||
+       phys_join_type == JoinType::SEMI ||
+       phys_join_type == JoinType::LEFT ||
+       (phys_join_type == JoinType::ANTI && output_build_first));
   if (!eligible_join) {
     return 0.0;
   }

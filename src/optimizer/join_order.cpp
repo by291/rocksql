@@ -621,12 +621,15 @@ RfBenefitResult EstimateRuntimeFilterBenefit(
 
   // Strictly eligible physical HashJoin types:
   //   - `INNER` (either orientation)
-  //   - `SEMI` (right = Build, left = Probe: `!left_is_build`)
+  //   - `SEMI` (either orientation: right-build filters outer probe;
+  //     `RIGHT_SEMI` filters inner probe)
+  //   - `RIGHT_ANTI` (`ANTI && left_is_build` filters inner probe)
   //   - Build-outer `LEFT` (`left_is_build`: filtering Probe-side right rows
   //     is sound; filtering Probe-side left rows in physical `RIGHT` is NOT!)
   const bool eligible_join =
       (join_type == JoinType::INNER) ||
-      (join_type == JoinType::SEMI && !left_is_build) ||
+      (join_type == JoinType::SEMI) ||
+      (join_type == JoinType::ANTI && left_is_build) ||
       (join_type == JoinType::LEFT && left_is_build);
   if (!eligible_join || probe_entry.rf_traceable_leaves.empty() ||
       build_entry.est.rows <= 0.0 ||
@@ -1237,12 +1240,11 @@ struct HypergraphDpSolver {
       // Bloom-prune a large fact scan on Probe).
       std::vector<std::optional<bool>> orient_candidates;
       if (split.join_type == JoinType::SEMI ||
-          split.join_type == JoinType::ANTI) {
-        orient_candidates.push_back(false);  // Right is always Build.
-      } else if (split.join_type == JoinType::INNER ||
-                 split.join_type == JoinType::LEFT) {
-        orient_candidates.push_back(true);
+          split.join_type == JoinType::ANTI ||
+          split.join_type == JoinType::INNER ||
+          split.join_type == JoinType::LEFT) {
         orient_candidates.push_back(false);
+        orient_candidates.push_back(true);
       } else {
         orient_candidates.push_back(std::nullopt);
       }
@@ -1294,9 +1296,14 @@ struct HypergraphDpSolver {
       if (IsInnerOrCrossJoin(split.join_type)) {
         hj.flip_children = !best_left_is_build;
       }
+      const bool is_flipped_semi_anti =
+          ((split.join_type == JoinType::SEMI ||
+            split.join_type == JoinType::ANTI) &&
+           best_left_is_build);
       const bool probe_par = best_left_is_build ? r_best.parallel_eligible
                                                 : l_best.parallel_eligible;
-      hj.parallel_eligible = !unsafe_cond && !best_spilled && probe_par;
+      hj.parallel_eligible =
+          !unsafe_cond && !best_spilled && !is_flipped_semi_anti && probe_par;
 
       // Propagate `rf_traceable_leaves` strictly matching
       // `TraceProbeColumnToScans` (`runtime_filter_pushdown.cpp`):

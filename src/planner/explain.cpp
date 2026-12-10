@@ -775,27 +775,34 @@ std::string FormatNodeLine(
                             subplan_labels)));
       }
 
+      const char* hj_label = JoinTypeLabel(hj.join_type);
+      if (hj.output_build_first && hj.join_type == JoinType::SEMI) {
+        hj_label = "RIGHT_SEMI";
+      } else if (hj.output_build_first && hj.join_type == JoinType::ANTI) {
+        hj_label = "RIGHT_ANTI";
+      }
+
       fmt::memory_buffer buf;
       auto out = std::back_inserter(buf);
-      fmt::format_to(out, "HashJoin [{}] (keys=[{}]",
-                     JoinTypeLabel(hj.join_type), fmt::join(keys, ", "));
+      fmt::format_to(out, "HashJoin [{}] (keys=[{}]", hj_label,
+                     fmt::join(keys, ", "));
 
-      const bool probe_first_combined =
-          (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI ||
-           hj.join_type == JoinType::MARK);
       if (hj.residual_condition != nullptr) {
-        if (probe_first_combined) {
+        if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI ||
+            hj.join_type == JoinType::MARK) {
           const std::vector<ColumnSchema> cond_schema =
-              CombineSchemasForExplain(probe_schema, build_schema);
+              hj.output_build_first
+                  ? CombineSchemasForExplain(build_schema, probe_schema)
+                  : CombineSchemasForExplain(probe_schema, build_schema);
           fmt::format_to(
               out, ", cond={}",
-              FormatPhysicalExpr(hj.residual_condition.get(), &cond_schema, false,
-                              subplan_labels));
+              FormatPhysicalExpr(hj.residual_condition.get(), &cond_schema,
+                                 false, subplan_labels));
         } else {
           fmt::format_to(
               out, ", cond={}",
               FormatPhysicalExpr(hj.residual_condition.get(), &hj.schema, false,
-                              subplan_labels));
+                                 subplan_labels));
         }
       }
       if (hj.mark_test_expr != nullptr) {

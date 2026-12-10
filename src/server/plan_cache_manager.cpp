@@ -124,6 +124,7 @@ uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
     case PhysicalPlanKind::HASH_JOIN: {
       const auto& j = static_cast<const PhysicalHashJoinNode&>(node);
       HashMix(h, static_cast<uint64_t>(j.join_type));
+      HashMix(h, j.output_build_first ? 1u : 0u);
       HashMix(h, static_cast<uint64_t>(j.rf_builds.size()));
       break;
     }

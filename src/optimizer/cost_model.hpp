@@ -105,6 +105,11 @@ struct JoinCostContext {
   double right_width_bytes = 64.0;
   bool left_parallel_eligible = false;
   bool right_parallel_eligible = false;
+  // Optional physical override used strictly by `EstimatePhysicalNode` where
+  // inputs are ALREADY ordered `(build, probe)` with `forced_left_is_build =
+  // true`: distinguishes `RIGHT_SEMI`/`RIGHT_ANTI` (`output_build_first ==
+  // true`) from standard right-build `SEMI`/`ANTI` (`false`).
+  std::optional<bool> forced_semi_anti_build_is_outer = std::nullopt;
 };
 
 // Physical CTE producer statistics summary propagated from

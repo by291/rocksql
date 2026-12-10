@@ -112,13 +112,24 @@ void HashJoinState::InitResidualChunkFor(DataChunk* target_cand_chunk) const {
 
   if (join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
       join_type == JoinType::MARK) {
-    // SEMI/ANTI/MARK `output_types` omits `build_types`, whereas
-    // `residual_condition` and `mark_test_expr` evaluate against
-    // `[probe_cols..., build_cols...]`.
+    // SEMI/ANTI/MARK `output_types` omits inner table columns, whereas
+    // `residual_condition` (and `mark_test_expr`) always evaluates against
+    // logical `left || right`: `[probe_cols..., build_cols...]` when right is
+    // Build (`!output_build_first`), or `[build_cols..., probe_cols...]` when
+    // left is Build (`output_build_first`, i.e., `RIGHT_SEMI`/`RIGHT_ANTI`).
     std::vector<LogicalType> cand_types;
     cand_types.reserve(probe_types.size() + build_types.size());
-    cand_types.insert(cand_types.end(), probe_types.begin(), probe_types.end());
-    cand_types.insert(cand_types.end(), build_types.begin(), build_types.end());
+    if (output_build_first) {
+      cand_types.insert(cand_types.end(), build_types.begin(),
+                        build_types.end());
+      cand_types.insert(cand_types.end(), probe_types.begin(),
+                        probe_types.end());
+    } else {
+      cand_types.insert(cand_types.end(), probe_types.begin(),
+                        probe_types.end());
+      cand_types.insert(cand_types.end(), build_types.begin(),
+                        build_types.end());
+    }
     target_cand_chunk->Initialize(cand_types, kStandardVectorSize);
   } else {
     target_cand_chunk->Initialize(output_types, kStandardVectorSize);
@@ -344,7 +355,7 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
   InitSpillPartitionFiles(&state_->build_partitions, state_->spill_dir, "hj_b",
                           /*depth=*/0, HashJoinState::kNumPartitions, compress,
                           engine, &state_->spill_scratch_pool);
-  if (state_->build_outer) {
+  if (state_->PreservesUnmatchedBuild()) {
     state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
                                           compress, engine,
                                           &state_->spill_scratch_pool);
@@ -387,7 +398,7 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
 
     if (CompactBuildRowHasDisqualifiedNullKey(build_layout, ptr, k,
                                               state_->null_safe_keys)) {
-      if (state_->build_outer) {
+      if (state_->PreservesUnmatchedBuild()) {
         if (Status st = state_->null_key_build_file.AppendRecord(*spill_buf);
             !st.ok()) {
           return st;
@@ -495,7 +506,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
 
     if (has_null) {
       state_->build_has_null_key = true;
-      if (!state_->build_outer) {
+      if (!state_->PreservesUnmatchedBuild()) {
         continue;
       }
 
@@ -702,8 +713,9 @@ Status HashJoinBuildSink::Finalize() {
 
   // Allocate the fixed-size atomic match bitmap ONCE after build
   // materialization finishes (and strictly before any parallel probe workers
-  // launch) so in-memory `LEFT`/`FULL` probes mark matched rows lock-free.
-  if (!state_->spilled && state_->build_outer &&
+  // launch) so in-memory `LEFT`/`FULL`/`RIGHT_SEMI`/`RIGHT_ANTI` probes mark
+  // matched rows lock-free.
+  if (!state_->spilled && state_->NeedsBuildMatchedBitmap() &&
       state_->build_tuples != nullptr) {
     state_->AllocateBuildMatched(
         static_cast<size_t>(state_->build_tuples->RowCount()));
@@ -786,6 +798,8 @@ Status HashJoinState::CombineBuildStates(
       (exec_ctx != nullptr && exec_ctx->config.enable_runtime_filter &&
        exec_ctx->state.runtime_filters != nullptr && !rf_builds.empty());
 
+  const bool preserve_unmatched_build = PreservesUnmatchedBuild();
+
   auto ensure_global_spill_ready = [&]() -> Status {
     if (spilled) {
       return Status::Ok();
@@ -796,7 +810,7 @@ Status HashJoinState::CombineBuildStates(
     InitSpillPartitionFiles(&build_partitions, spill_dir, "hj_b", /*depth=*/0,
                             kNumPartitions, compress, engine,
                             &spill_scratch_pool);
-    if (build_outer) {
+    if (preserve_unmatched_build) {
       null_key_build_file.Configure(spill_dir, "hj_b_null", compress, engine,
                                     &spill_scratch_pool);
     }
@@ -822,7 +836,7 @@ Status HashJoinState::CombineBuildStates(
         }
         if (CompactBuildRowHasDisqualifiedNullKey(build_layout, ptr, k,
                                                   null_safe_keys)) {
-          if (build_outer) {
+          if (preserve_unmatched_build) {
             if (Status st = null_key_build_file.AppendRecord(spill_buf);
                 !st.ok()) {
               return st;
@@ -877,7 +891,8 @@ Status HashJoinState::CombineBuildStates(
         src_part.Reset();
       }
 
-      if (build_outer && local->null_key_build_file.RecordCount() > 0) {
+      if (preserve_unmatched_build &&
+          local->null_key_build_file.RecordCount() > 0) {
         if (Status st = CopyJoinSpillFileRecords(&local->null_key_build_file,
                                                  &null_key_build_file,
                                                  exec_ctx);
@@ -916,7 +931,7 @@ Status HashJoinState::CombineBuildStates(
         }
         if (CompactBuildRowHasDisqualifiedNullKey(build_layout, ptr, k,
                                                   null_safe_keys)) {
-          if (build_outer) {
+          if (preserve_unmatched_build) {
             if (Status st = null_key_build_file.AppendRecord(spill_buf);
                 !st.ok()) {
               return st;
@@ -998,7 +1013,7 @@ Status HashJoinState::CombineBuildStates(
             return st;
           }
           if (has_null) {
-            if (build_outer) {
+            if (preserve_unmatched_build) {
               if (Status st = null_key_build_file.AppendRecord(spill_buf);
                   !st.ok()) {
                 cleanup_all();
@@ -1026,7 +1041,7 @@ Status HashJoinState::CombineBuildStates(
           continue;
         }
 
-        if (has_null && !build_outer) {
+        if (has_null && !preserve_unmatched_build) {
           continue;
         }
 
@@ -1238,7 +1253,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
                                     "hj_b", /*depth=*/0,
                                     HashJoinState::kNumPartitions, compress,
                                     engine, &src->spill_scratch_pool);
-            if (state_->build_outer) {
+            if (state_->PreservesUnmatchedBuild()) {
               src->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
                                                  compress, engine,
                                                  &src->spill_scratch_pool);
@@ -1268,7 +1283,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
                 }
                 if (CompactBuildRowHasDisqualifiedNullKey(
                         build_layout, ptr, k, state_->null_safe_keys)) {
-                  if (state_->build_outer) {
+                  if (state_->PreservesUnmatchedBuild()) {
                     if (Status st =
                             src->null_key_build_file.AppendRecord(spill_buf);
                         !st.ok()) {
@@ -1316,7 +1331,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
                               HashJoinState::kNumPartitions, compress, engine,
                               &state_->spill_scratch_pool);
     }
-    if (state_->build_outer &&
+    if (state_->PreservesUnmatchedBuild() &&
         state_->null_key_build_file.RecordCount() == 0) {
       state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
                                             compress, engine,
@@ -1370,7 +1385,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     }
 
     for (auto& local : locals) {
-      if (state_->build_outer &&
+      if (state_->PreservesUnmatchedBuild() &&
           local->null_key_build_file.RecordCount() > 0) {
         if (Status st = CopyJoinSpillFileRecords(&local->null_key_build_file,
                                                  &state_->null_key_build_file,
@@ -1448,7 +1463,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
             const uint8_t* ptr = src->build_tuples->RowPtr(r);
             if (CompactBuildRowHasDisqualifiedNullKey(
                     build_layout, ptr, k, state_->null_safe_keys)) {
-              if (state_->build_outer) {
+              if (state_->PreservesUnmatchedBuild()) {
                 nulls.push_back(r);
               }
               continue;
@@ -1584,7 +1599,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
             }
           }
 
-          if (state_->build_outer && part.build_tuples->RowCount() > 0) {
+          if (state_->NeedsBuildMatchedBitmap() &&
+              part.build_tuples->RowCount() > 0) {
             const size_t cnt =
                 static_cast<size_t>(part.build_tuples->RowCount());
             part.build_matched = std::make_unique<std::atomic<uint8_t>[]>(cnt);
@@ -1603,12 +1619,12 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     return build_st;
   }
 
-  // Phase 3: Retain any `build_outer` NULL-key build rows inside a fresh
-  // `state_->build_tuples` (addressed via `kNullKeyPartIdx` during `Drain()`),
-  // release all worker states, merge the <= 16 partition RFs in O(P), and
-  // publish.
+  // Phase 3: Retain any `PreservesUnmatchedBuild()` (`LEFT`/`FULL`/
+  // `RIGHT_ANTI`) NULL-key build rows inside a fresh `state_->build_tuples`
+  // (addressed via `kNullKeyPartIdx` during `Drain()`), release all worker
+  // states, merge the <= 16 partition RFs in O(P), and publish.
   std::unique_ptr<TupleDataCollection> null_key_tuples;
-  if (state_->build_outer) {
+  if (state_->PreservesUnmatchedBuild()) {
     size_t total_null_rows = 0;
     for (const auto& nr : null_key_refs) {
       total_null_rows += nr.size();

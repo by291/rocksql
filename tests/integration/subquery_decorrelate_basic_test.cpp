@@ -256,7 +256,9 @@ TEST(SubqueryDecorrelateBasicTest, UncorrelatedInAndCorrelatedExistsSemiAntiPlan
         "  AND NOT EXISTS (SELECT 1 FROM empty_orders e WHERE e.cust_id = c.id) "
         "ORDER BY c.id";
     const std::string chained_plan = ExplainText(s.get(), chained_sql);
-    EXPECT_NE(chained_plan.find("HashJoin [SEMI]"), std::string::npos)
+    EXPECT_TRUE(chained_plan.find("HashJoin [SEMI]") != std::string::npos ||
+                chained_plan.find("HashJoin [RIGHT_SEMI]") !=
+                    std::string::npos)
         << chained_plan;
     EXPECT_NE(chained_plan.find("HashJoin [ANTI]"), std::string::npos)
         << chained_plan;

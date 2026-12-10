@@ -1751,13 +1751,14 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
       }
     }
 
-    // Probe CPU (+ parallel probe ONLY when `!spilled`, matching
-    // `Pipeline::CanParallelizePipeline()`).
+    // Probe CPU (both in-memory probing and spilled 16-way probe partitioning
+    // / concurrent partition-pair drain execute in parallel when probe is
+    // eligible).
     const double base_probe_cpu =
         probe_rows * params.hash_probe_row_cost +
         clamped_out * params.join_output_row_cost;
     double probe_cpu = base_probe_cpu;
-    if (!spilled && probe_par_ok) {
+    if (probe_par_ok) {
       const uint32_t dop = EffectiveParallelDop(probe_rows, max_par, params);
       if (dop > 1u) {
         const double par_probe =
@@ -1767,17 +1768,29 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
       }
     }
 
-    const double total_cost =
-        left_est.cost + right_est.cost + build_cpu + probe_cpu + spill_cost;
+    const bool build_is_outer_semi_anti =
+        (join_type == JoinType::SEMI || join_type == JoinType::ANTI) &&
+        ((join_ctx != nullptr &&
+          join_ctx->forced_semi_anti_build_is_outer.has_value())
+             ? *join_ctx->forced_semi_anti_build_is_outer
+             : left_is_build);
+    const double flipped_semi_drain_cpu =
+        build_is_outer_semi_anti
+            ? (build_rows * params.hash_probe_row_cost * 0.25)
+            : 0.0;
+
+    const double total_cost = left_est.cost + right_est.cost + build_cpu +
+                              probe_cpu + flipped_semi_drain_cpu + spill_cost;
 
     const bool build_outer =
         (join_type == JoinType::FULL) ||
         (join_type == JoinType::LEFT && left_is_build) ||
         (join_type == JoinType::RIGHT && !left_is_build);
     const double startup_cost =
-        build_outer ? total_cost
-                    : (build_est.cost + build_cpu +
-                       (spilled ? spill_cost : 0.0) + probe_est.startup_cost);
+        (build_outer || build_is_outer_semi_anti)
+            ? total_cost
+            : (build_est.cost + build_cpu + (spilled ? spill_cost : 0.0) +
+               probe_est.startup_cost);
 
     return EvalResult{
         CostEstimate{clamped_out, total_cost,
@@ -1790,19 +1803,20 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
     chosen = eval_orientation(*forced_left_is_build);
   } else {
     const bool is_right_pinned =
-        (join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
-         join_type == JoinType::MARK || join_type == JoinType::SINGLE);
+        (join_type == JoinType::MARK || join_type == JoinType::SINGLE);
     if (is_right_pinned) {
       chosen = eval_orientation(/*left_is_build=*/false);
     } else {
       const EvalResult left_build = eval_orientation(/*left_is_build=*/true);
       const EvalResult right_build = eval_orientation(/*left_is_build=*/false);
-      // Pick the cheaper orientation; tie-break exact equal costs by
-      // `left_est.rows <= right_est.rows` so narrow in-memory plans stay
-      // deterministic and bit-identical to baseline row-count selection.
+      // Pick the cheaper orientation; tie-break exact equal costs by preferring
+      // streaming right-build for `SEMI`/`ANTI` (no post-probe drain barrier),
+      // and `left_est.rows <= right_est.rows` for other joins.
       if (left_build.est.cost < right_build.est.cost) {
         chosen = left_build;
       } else if (right_build.est.cost < left_build.est.cost) {
+        chosen = right_build;
+      } else if (join_type == JoinType::SEMI || join_type == JoinType::ANTI) {
         chosen = right_build;
       } else {
         chosen = (left_est.rows <= right_est.rows) ? left_build : right_build;
@@ -2027,7 +2041,9 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
           ctx->config.cost, &jc, std::nullopt, &left_is_build, &spilled);
       const bool build_outer =
           (j.join_type == JoinType::LEFT && left_is_build) ||
-          (j.join_type == JoinType::RIGHT && !left_is_build);
+          (j.join_type == JoinType::RIGHT && !left_is_build) ||
+          ((j.join_type == JoinType::SEMI || j.join_type == JoinType::ANTI) &&
+           left_is_build);
       if (build_outer || spilled) {
         return false;
       }

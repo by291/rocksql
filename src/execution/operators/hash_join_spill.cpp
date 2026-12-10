@@ -84,7 +84,7 @@ Status HashJoinState::PrepareSpilledPairs() {
       continue;
     }
 
-    if (!has_probe && !build_outer) {
+    if (!has_probe && !PreservesUnmatchedBuild()) {
       bf.Reset();
       pf.Reset();
       continue;
@@ -131,9 +131,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
   std::string spill_buf;
 
   const auto needs_final_skew_probe_pass = [&]() noexcept -> bool {
-    return skew_slice_mode &&
-           (probe_outer || join_type == JoinType::ANTI ||
-            join_type == JoinType::MARK || join_type == JoinType::SINGLE);
+    return skew_slice_mode && PreservesUnmatchedProbe();
   };
 
   while (true) {
@@ -163,7 +161,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           if (keep_open_on_empty_pairs) {
             return SourceResult::FINISHED;
           }
-          if (build_outer && null_key_build_file.RecordCount() > 0) {
+          if (PreservesUnmatchedBuild() &&
+              null_key_build_file.RecordCount() > 0) {
             null_key_build_reader = null_key_build_file.NewReader();
             if (!null_key_build_reader.status().ok()) {
               Status err = null_key_build_reader.status();
@@ -184,11 +183,11 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         active_pair_depth = pair.depth;
         active_pair_seed = HashSeedForDepth(active_pair_depth + 1);
 
-        // O(1)-RAM fast paths for empty-probe (`build_outer`) or empty-build
-        // (`probe_outer` / `ANTI` / `MARK` / `SINGLE`) child partitions.
+        // O(1)-RAM fast paths for empty-probe (`PreservesUnmatchedBuild`) or
+        // empty-build (`PreservesUnmatchedProbe`) child partitions.
         if (active_probe_file.RecordCount() == 0) {
           active_probe_file.Reset();
-          if (!build_outer) {
+          if (!PreservesUnmatchedBuild()) {
             active_build_file.Reset();
             break;
           }
@@ -290,10 +289,11 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                         static_cast<uint64_t>(next_in_chain.capacity()) *
                             sizeof(uint64_t))
                   : 0u;
+          const bool need_build_bitmap = NeedsBuildMatchedBitmap();
           const uint64_t est_alloc =
               tdc_add + ht_add + next_buckets_bytes + next_chain_bytes;
           const uint64_t pending_matched =
-              build_outer ? (build_tuples->RowCount() + 1u) : 0u;
+              need_build_bitmap ? (build_tuples->RowCount() + 1u) : 0u;
           const uint64_t est_next = est_alloc + pending_matched;
 
           // Evaluate per-slice `work_mem` strictly against resident slice
@@ -307,7 +307,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
             const uint64_t slice_used =
                 build_tuples->ResidentBytes() + tracked_aux_bytes +
                 build_ht.MemoryBytes() +
-                (build_outer ? build_tuples->RowCount() : 0u);
+                (need_build_bitmap ? build_tuples->RowCount() : 0u);
             const uint64_t eff_budget = tracker.EffectiveWorkMemBytes();
             if (slice_used > eff_budget ||
                 est_alloc > (eff_budget - slice_used)) {
@@ -315,7 +315,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
             }
           }
           const bool root_hit =
-              (est_alloc > 0u || build_outer) &&
+              (est_alloc > 0u || need_build_bitmap) &&
               tracker.Root() != nullptr &&
               tracker.Root()->WouldExceedLimit(est_next, tracker.MemClass());
           const bool budget_hit = work_mem_hit || root_hit;
@@ -447,7 +447,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                 const bool has_cb = (child_builds[c].RecordCount() > 0);
                 const bool has_cp = (child_probes[c].RecordCount() > 0);
                 const bool keep =
-                    (has_cb && (has_cp || build_outer)) ||
+                    (has_cb && (has_cp || PreservesUnmatchedBuild())) ||
                     (has_cp && PreservesUnmatchedProbe());
                 if (!keep) {
                   child_builds[c].Reset();
@@ -553,7 +553,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           }
         }
 
-        if (build_outer && build_tuples != nullptr) {
+        if (NeedsBuildMatchedBitmap() && build_tuples != nullptr) {
           AllocateBuildMatched(static_cast<size_t>(build_tuples->RowCount()));
         }
 
@@ -594,7 +594,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
       case SpillPhase::STREAM_EMPTY_BUILD_PROBE: {
         output->Reset();
         size_t out_row = 0;
-        const bool is_anti = (join_type == JoinType::ANTI);
+        const bool is_anti =
+            (join_type == JoinType::ANTI && !output_build_first);
         const bool is_mark = (join_type == JoinType::MARK);
         const bool is_single = (join_type == JoinType::SINGLE);
 
@@ -686,13 +687,14 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
             suppress_unmatched_probe = false;
 
             // Release hash index immediately; retain `build_tuples` +
-            // `build_matched` only when `build_outer` needs unmatched emission.
+            // `build_matched` only when `NeedsFinalBuildEmit()` needs build
+            // emission (`LEFT`/`FULL`/`RIGHT_SEMI`/`RIGHT_ANTI`).
             build_ht.Reset();
             std::vector<KeyBucket>().swap(key_buckets);
             std::vector<uint64_t>().swap(next_in_chain);
             SyncAuxTrackedBytes();
 
-            if (build_outer) {
+            if (NeedsFinalBuildEmit()) {
               active_unmatched_build_cursor = 0;
               spill_phase = SpillPhase::EMIT_UNMATCHED_BUILD;
             } else {
@@ -727,7 +729,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
             spilled_probe_chunk.columns().subspan(k, probe_cols);
 
         const bool use_skew_special =
-            skew_slice_mode &&
+            skew_slice_mode && !IsFlippedSemiOrAnti() &&
             (join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
              join_type == JoinType::MARK || join_type == JoinType::SINGLE);
         Result<OperatorResult> probe_res = OperatorResult::NEED_MORE_INPUT;
@@ -778,6 +780,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         const uint64_t b_count =
             (build_tuples != nullptr) ? build_tuples->RowCount() : 0;
 
+        const bool emit_matched = IsRightSemi();
         while (active_unmatched_build_cursor < b_count &&
                spilled_probe_local.build_gather_ids.size() <
                    kStandardVectorSize) {
@@ -790,7 +793,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           }
 
           const uint64_t b_idx = active_unmatched_build_cursor++;
-          if (IsBuildMatched(b_idx)) {
+          if (IsBuildMatched(b_idx) != emit_matched) {
             continue;
           }
           spilled_probe_local.build_gather_ids.push_back(b_idx);
@@ -803,7 +806,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                 spilled_probe_local.build_gather_ids, k, build_cols, output, 0,
                 build_offset, &spilled_probe_local.gather_row_ptrs);
           }
-          if (probe_cols > 0) {
+          if (build_outer && probe_cols > 0) {
             for (size_t c = 0; c < probe_cols; ++c) {
               Vector& dst = output->data(probe_offset + c);
               dst.SetConstant(Value::Null(dst.type()));
@@ -836,7 +839,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
       case SpillPhase::EMIT_SKEW_UNMATCHED_PROBE: {
         output->Reset();
         size_t out_row = 0;
-        const bool is_anti = (join_type == JoinType::ANTI);
+        const bool is_anti =
+            (join_type == JoinType::ANTI && !output_build_first);
         const bool is_mark = (join_type == JoinType::MARK);
         const bool is_single = (join_type == JoinType::SINGLE);
 
@@ -1096,7 +1100,7 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
         }
 
         if (!claimed_pair) {
-          if (parent_->build_outer &&
+          if (parent_->PreservesUnmatchedBuild() &&
               parent_->null_key_build_file.RecordCount() > 0 &&
               !parent_->parallel_null_key_claimed.exchange(
                   true, std::memory_order_acq_rel)) {

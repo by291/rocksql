@@ -614,7 +614,8 @@ struct KeyAndCombinedRefGuard {
 }
 
 // Streams up to `max_rows` unmatched or null-key spilled build rows from
-// `reader` into `output`, padding all probe output columns with SQL NULLs.
+// `reader` into `output`, NULL-padding probe columns strictly when
+// `state.build_outer` is true (`LEFT`/`FULL`; omitted for `RIGHT_ANTI`).
 // Returns the number of rows written (`0` indicates clean EOF on `reader`).
 [[nodiscard]] inline Result<size_t> StreamUnmatchedSpillBuildBatch(
     const HashJoinState& state, SpillStream::Reader& reader,
@@ -634,7 +635,7 @@ struct KeyAndCombinedRefGuard {
         return st;
       }
     }
-    if (probe_cols > 0) {
+    if (state.build_outer && probe_cols > 0) {
       NullPadChunkCols(output, out_row, probe_offset, probe_cols);
     }
     ++out_row;

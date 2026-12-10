@@ -1532,7 +1532,9 @@ TEST(MemoryBlindSpotsUnit, HashJoinSingleKeySkewAllJoinTypesBounded) {
       {JoinType::RIGHT, false, true, true, 10u},
       {JoinType::FULL, true, true, true, 404u},
       {JoinType::SEMI, false, false, false, 6u},
+      {JoinType::SEMI, false, false, true, 6u},
       {JoinType::ANTI, false, false, false, 4u},
+      {JoinType::ANTI, false, false, true, 394u},
       {JoinType::MARK, false, false, false, 10u},
       {JoinType::SINGLE, false, false, false, 10u},
   };

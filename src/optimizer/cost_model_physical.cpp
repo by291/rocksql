@@ -365,7 +365,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
           *hj.children[1], catalog, cte_stats, next_scan_id);
       if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
-        return probe_srcs;
+        return hj.output_build_first ? build_srcs : probe_srcs;
       }
       if (hj.join_type == JoinType::MARK) {
         probe_srcs.emplace_back();
@@ -1047,8 +1047,7 @@ CostEstimate CostModel::EstimatePhysicalNode(
           // NULL-padding.
           std::vector<ColumnStatSource> cond_srcs;
           cond_srcs.reserve(build_srcs.size() + probe_srcs.size());
-          if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI ||
-              hj.join_type == JoinType::MARK || !hj.output_build_first) {
+          if (hj.join_type == JoinType::MARK || !hj.output_build_first) {
             cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
                              probe_srcs.end());
             cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
@@ -1065,7 +1064,7 @@ CostEstimate CostModel::EstimatePhysicalNode(
 
         out_rows = EstimatePhysicalJoinRowsFromSelectivity(
             hj.join_type, b_est.rows, p_est.rows, total_sel,
-            /*semi_uses_right=*/true);
+            /*semi_uses_right=*/!hj.output_build_first);
         if (build_width <= 0.0) {
           build_width = EstimateSchemaRowWidthBytes(build.schema, build_srcs);
         }
@@ -1086,6 +1085,7 @@ CostEstimate CostModel::EstimatePhysicalNode(
           !unsafe_hj_expr && PhysicalSubtreeHasParallelSource(build, &ctx);
       join_ctx.right_parallel_eligible =
           !unsafe_hj_expr && PhysicalSubtreeHasParallelSource(probe, &ctx);
+      join_ctx.forced_semi_anti_build_is_outer = hj.output_build_first;
       return EstimateHashJoinStepCost(hj.join_type, b_est, p_est, out_rows,
                                       params, &join_ctx,
                                       /*forced_left_is_build=*/true);
@@ -1725,9 +1725,12 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
           hj.children[1] == nullptr) {
         return false;
       }
-      const bool build_outer =
-          (hj.join_type == JoinType::LEFT || hj.join_type == JoinType::FULL);
-      if (build_outer || HasUnsafePhysicalHashJoinExpr(hj)) {
+      const bool build_drains_on_coordinator =
+          (hj.join_type == JoinType::LEFT || hj.join_type == JoinType::FULL ||
+           ((hj.join_type == JoinType::SEMI ||
+             hj.join_type == JoinType::ANTI) &&
+            hj.output_build_first));
+      if (build_drains_on_coordinator || HasUnsafePhysicalHashJoinExpr(hj)) {
         return false;
       }
       if (ctx != nullptr && ctx->config.work_mem_bytes > 0) {

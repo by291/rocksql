@@ -237,6 +237,120 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
   // Resolve all bucket heads via two-stage prefetched SwissTable batch probe.
   ProbeKeysBatch(key_vecs, input_count, hash_seed, local);
 
+  // Flipped orientation (`RIGHT_SEMI` / `RIGHT_ANTI` with
+  // `output_build_first == true`): Probe records match existence onto the shared
+  // atomic `build_matched` bitmap and emits zero rows directly; post-EOF
+  // `Drain()` streams matched (`RIGHT_SEMI`) or unmatched (`RIGHT_ANTI`) outer
+  // build rows.
+  if (IsFlippedSemiOrAnti()) {
+    if (residual_condition == nullptr) {
+      for (size_t r = 0; r < input_count; ++r) {
+        uint64_t cur = local->probe_heads[r];
+        while (cur != kNoNext) {
+          MarkBuildMatched(cur);
+          cur = NextInChain(cur);
+        }
+      }
+      output->SetCardinality(0);
+      local->ResetCursor();
+      return OperatorResult::NEED_MORE_INPUT;
+    }
+
+    // Residual-filter path for `RIGHT_SEMI` / `RIGHT_ANTI`:
+    // Do NOT early-stop scanning a probe row's chain after one matching build
+    // entry, because distinct outer build rows sharing the same hash key must
+    // each evaluate `residual_condition` against this probe row (we may only
+    // skip individual build entries already marked matched).
+    InitResidualChunkFor(&local->cand_chunk);
+    const size_t build_offset = 0;
+    const size_t probe_offset = build_cols;
+    size_t p_cursor = 0;
+    uint64_t cur_node = kNoNext;
+    bool cur_init = false;
+
+    while (p_cursor < input_count) {
+      if (exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          local->ResetCursor();
+          return st;
+        }
+      }
+
+      local->cand_build_indices.clear();
+      local->probe_out_sel.indices.clear();
+
+      while (p_cursor < input_count &&
+             local->cand_build_indices.size() < kStandardVectorSize) {
+        if (local->probe_heads[p_cursor] == kNoNext) {
+          ++p_cursor;
+          cur_init = false;
+          continue;
+        }
+
+        if (!cur_init) {
+          cur_node = local->probe_heads[p_cursor];
+          cur_init = true;
+        }
+
+        while (cur_node != kNoNext &&
+               local->cand_build_indices.size() < kStandardVectorSize) {
+          if (!IsBuildMatched(cur_node)) {
+            local->cand_build_indices.push_back(cur_node);
+            local->probe_out_sel.indices.push_back(
+                static_cast<uint32_t>(p_cursor));
+          }
+          cur_node = NextInChain(cur_node);
+        }
+
+        if (cur_node == kNoNext) {
+          ++p_cursor;
+          cur_init = false;
+        }
+      }
+
+      if (local->cand_build_indices.empty()) {
+        break;
+      }
+
+      local->cand_chunk.Reset();
+      const size_t cand_count = local->cand_build_indices.size();
+      if (build_cols > 0) {
+        GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                           &local->cand_chunk, 0, build_offset,
+                           &local->gather_row_ptrs);
+      }
+      const TimeZoneSpec* tz =
+          (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
+      if (Status st = ProjectProbeColumns(probe_payload_vecs,
+                                          local->probe_out_sel, cand_count,
+                                          &local->cand_chunk, probe_offset, tz);
+          !st.ok()) {
+        local->ResetCursor();
+        return st;
+      }
+      local->cand_chunk.SetCardinality(cand_count);
+
+      EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                  &local->residual_exec);
+      auto sel_res =
+          local->residual_exec.Select(local->cand_chunk, &local->residual_sel);
+      if (!sel_res.ok()) {
+        local->ResetCursor();
+        return sel_res.status();
+      }
+
+      const size_t matched_count = sel_res.value();
+      for (size_t i = 0; i < matched_count; ++i) {
+        MarkBuildMatched(
+            local->cand_build_indices[local->residual_sel.get_index(i)]);
+      }
+    }
+
+    output->SetCardinality(0);
+    local->ResetCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
   auto compute_semi_anti_with_residual = [&]() -> Status {
     InitResidualChunkFor(&local->cand_chunk);
     local->semi_mark_state.assign(input_count, 0);
@@ -1544,7 +1658,7 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
     }
 
     if (build_empty) {
-      if (state_->join_type == JoinType::ANTI) {
+      if (state_->join_type == JoinType::ANTI && !state_->output_build_first) {
         CopyVectorSpanRowToChunk(input.columns(), r, output, out_row, 0);
         ++out_row;
       } else if (state_->join_type == JoinType::MARK) {
@@ -1717,15 +1831,15 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
     return OperatorResult::HAVE_MORE_OUTPUT;
   }
 
-  // 2. In-memory `!build_outer` path: nothing left to emit post-EOF.
-  if (!state_->build_outer) {
+  // 2. In-memory path without build-side drain: nothing left post-EOF.
+  if (!state_->NeedsFinalBuildEmit()) {
     output->SetCardinality(0);
     return OperatorResult::FINISHED;
   }
 
-  // 3. In-memory `build_outer` (`LEFT` / `FULL`) path: stream every build row
-  //    not marked matched during probing (including NULL-key build rows),
-  //    padded with NULLs on all probe columns.
+  // 3. In-memory build-side emit path: stream matched (`RIGHT_SEMI`) or
+  //    unmatched (`LEFT` / `FULL` / `RIGHT_ANTI`) build rows, NULL-padding
+  //    probe columns strictly when `build_outer` (`LEFT` / `FULL`).
   if (!in_mem_drain_started_) {
     // Release the hash index immediately before scanning `build_tuples` +
     // `build_matched`, lowering live query memory during the drain phase.
@@ -1755,6 +1869,7 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
 
   probe_local_.build_gather_ids.clear();
 
+  const bool emit_matched = state_->IsRightSemi();
   bool all_exhausted = false;
   if (!state_->use_partitioned_build) {
     const uint64_t build_count =
@@ -1771,7 +1886,7 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
       }
 
       const uint64_t b_idx = in_mem_build_cursor_++;
-      if (state_->IsBuildMatched(b_idx)) {
+      if (state_->IsBuildMatched(b_idx) != emit_matched) {
         continue;
       }
       probe_local_.build_gather_ids.push_back(b_idx);
@@ -1804,7 +1919,7 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
         }
         const uint64_t packed = HashJoinState::PackPartRowId(
             in_mem_drain_part_idx_, in_mem_build_cursor_++);
-        if (state_->IsBuildMatched(packed)) {
+        if (state_->IsBuildMatched(packed) != emit_matched) {
           continue;
         }
         probe_local_.build_gather_ids.push_back(packed);
@@ -1830,7 +1945,7 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
                                output, 0, build_offset,
                                &probe_local_.gather_row_ptrs);
   }
-  if (probe_cols > 0) {
+  if (state_->build_outer && probe_cols > 0) {
     for (size_t c = 0; c < probe_cols; ++c) {
       Vector& dst = output->data(probe_offset + c);
       dst.SetConstant(Value::Null(dst.type()));
@@ -1876,7 +1991,8 @@ Result<uint32_t> HashJoinProbeOp::PrepareParallelDrain(uint32_t max_workers) {
   state_->parallel_null_key_claimed.store(false, std::memory_order_relaxed);
   const size_t work_units =
       state_->pending_pairs.size() +
-      ((state_->build_outer && state_->null_key_build_file.RecordCount() > 0)
+      ((state_->PreservesUnmatchedBuild() &&
+        state_->null_key_build_file.RecordCount() > 0)
            ? 1u
            : 0u);
   if (work_units == 0) {

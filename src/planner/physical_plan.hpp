@@ -372,10 +372,9 @@ struct PhysicalProjectionNode : PhysicalPlanNode {
 
 // Hash join physical operator with explicit Build/Probe orientation:
 //   - `children[0]` is ALWAYS the Build side (materialized into the hash
-//     table, chosen by CBO as the smaller estimated input for INNER/OUTER, and
-//     ALWAYS the subquery/right side for `SEMI` / `ANTI`).
-//   - `children[1]` is ALWAYS the Probe side (streamed against the hash table;
-//     ALWAYS the outer/left side for `SEMI` / `ANTI`).
+//     table, chosen by CBO as the cheaper input for `INNER`/`OUTER` and
+//     `SEMI`/`ANTI`, or pinned to right for `MARK`/`SINGLE`).
+//   - `children[1]` is ALWAYS the Probe side (streamed against the hash table).
 //   - `build_keys` evaluate against `children[0]->schema`; `probe_keys`
 //     evaluate against `children[1]->schema` (aligned 1:1 with matching types).
 //   - `join_type` follows `(children[0], children[1])` semantics: `LEFT` means
@@ -383,9 +382,16 @@ struct PhysicalProjectionNode : PhysicalPlanNode {
 //     (Probe) is outer-preserved, `FULL` preserves both, `INNER` neither.
 //     When logical right was chosen as Build, `Planner` flips `LEFT <-> RIGHT`
 //     and sets `output_build_first = false`.
-//   - For `SEMI` and `ANTI`, `output_build_first` is ALWAYS `false`, `schema`
-//     is `children[1]->schema` (`probe`) ONLY, and `residual_condition`
-//     evaluates against `[probe_cols..., build_cols...]` (logical `left || right`).
+//   - For `SEMI` and `ANTI`:
+//     - When `output_build_first == false` (right/subquery Build): `schema` is
+//       `children[1]->schema` (`probe`) ONLY and `residual_condition` evaluates
+//       against `[probe_cols..., build_cols...]` (logical `left || right`).
+//     - When `output_build_first == true` (`RIGHT_SEMI` / `RIGHT_ANTI`,
+//       outer/left Build): `schema` is `children[0]->schema` (`build`) ONLY,
+//       `residual_condition` evaluates against `[build_cols..., probe_cols...]`,
+//       and Probe marks `build_matched` while `Drain()` emits outer rows.
+//   - For `MARK` and `SINGLE`, `output_build_first` is ALWAYS `false` and
+//     `residual_condition` evaluates against `[probe_cols..., build_cols...]`.
 //   - For other join types, when `output_build_first == true`, `schema` is
 //     `build || probe`; when `false`, `schema` is `probe || build` (preserving
 //     logical `left || right`) and `residual_condition` evaluates against

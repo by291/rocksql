@@ -139,8 +139,9 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx,
         JoinType jt = JoinType::INNER;
         bool semi_uses_right = false;
         if (node->kind == PhysicalPlanKind::HASH_JOIN) {
-          jt = static_cast<const PhysicalHashJoinNode*>(node)->join_type;
-          semi_uses_right = true;
+          const auto* hj = static_cast<const PhysicalHashJoinNode*>(node);
+          jt = hj->join_type;
+          semi_uses_right = !hj->output_build_first;
         } else if (node->kind == PhysicalPlanKind::MERGE_JOIN) {
           jt = static_cast<const PhysicalMergeJoinNode*>(node)->join_type;
         } else if (node->kind == PhysicalPlanKind::RANGE_JOIN) {

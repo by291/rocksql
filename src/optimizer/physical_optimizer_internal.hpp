@@ -92,8 +92,8 @@ void AttachRuntimeFilters(PhysicalPlanNode* root);
 // exact probe-key tracer and `ShouldSkipRuntimeFilterForTarget` filter used by
 // `AttachRuntimeFilters`. Defined in `runtime_filter_pushdown.cpp`.
 [[nodiscard]] double EstimatePhysicalHashJoinRfSavings(
-    JoinType phys_join_type, bool spilled, const PhysicalPlanNode& build_node,
-    const PhysicalPlanNode& probe_node,
+    JoinType phys_join_type, bool output_build_first, bool spilled,
+    const PhysicalPlanNode& build_node, const PhysicalPlanNode& probe_node,
     const std::vector<std::unique_ptr<BoundExpr>>& build_keys,
     const std::vector<std::unique_ptr<BoundExpr>>& probe_keys,
     const planner_detail::SlotMap& probe_slots,

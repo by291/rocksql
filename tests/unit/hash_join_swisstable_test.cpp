@@ -1646,5 +1646,462 @@ TEST(HashJoinSwissTableTest,
   }
 }
 
+TEST(HashJoinSwissTableTest,
+     RightSemiAndRightAntiExecutionMatrixSerialParallelAndSpill) {
+  auto make_col = [](uint32_t idx,
+                     LogicalType t) -> std::unique_ptr<PhysicalExpr> {
+    return std::make_unique<PhysicalColumnRefExpr>(idx, t);
+  };
+
+  auto run_right_semi_anti =
+      [&](JoinType jt, bool is_null_safe, const DataChunk& build_chunk,
+          const std::vector<DataChunk>& probe_chunks,
+          std::unique_ptr<PhysicalExpr> residual, ExecContext* ctx) {
+        auto state = std::make_shared<HashJoinState>(ctx);
+        state->join_type = jt;
+        state->output_build_first = true;
+        state->has_residual_condition = (residual != nullptr);
+        state->build_types = build_chunk.types();
+        state->probe_types = probe_chunks.front().types();
+        state->output_types = state->build_types;
+        state->null_safe_keys = {is_null_safe};
+
+        EXPECT_FALSE(state->CanDeduplicateBuildKeys());
+        EXPECT_TRUE(state->NeedsBuildMatchedBitmap());
+        EXPECT_EQ(state->PreservesUnmatchedBuild(), jt == JoinType::ANTI);
+
+        std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+        bkeys.push_back(make_col(0, state->build_types[0]));
+        HashJoinBuildSink sink(state, std::move(bkeys), ctx);
+        if (build_chunk.size() > 0) {
+          EXPECT_TRUE(sink.Consume(build_chunk).ok());
+        }
+        EXPECT_TRUE(sink.Finalize().ok());
+
+        std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+        pkeys.push_back(make_col(0, state->probe_types[0]));
+        HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(residual),
+                                 ctx);
+
+        DataChunk out;
+        out.Initialize(state->output_types, kStandardVectorSize);
+        std::vector<std::pair<int32_t, int32_t>> rows;
+
+        for (const DataChunk& pchunk : probe_chunks) {
+          while (true) {
+            auto pres = probe_op.Execute(pchunk, &out);
+            EXPECT_TRUE(pres.ok()) << pres.status().message();
+            // Flipped SEMI/ANTI (`RIGHT_SEMI`/`RIGHT_ANTI`) emits 0 rows
+            // directly from in-memory Probe (`Drain()` emits outer rows).
+            if (!state->spilled) {
+              EXPECT_EQ(out.size(), 0U);
+            } else {
+              for (size_t r = 0; r < out.size(); ++r) {
+                rows.emplace_back(
+                    out.data(0).IsNull(r) ? -999 : out.data(0).GetInt4(r),
+                    out.data(1).GetInt4(r));
+              }
+            }
+            out.Reset();
+            if (!pres.ok() || pres.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+              break;
+            }
+          }
+        }
+
+        while (true) {
+          auto dres = probe_op.Drain(&out);
+          EXPECT_TRUE(dres.ok()) << dres.status().message();
+          for (size_t r = 0; r < out.size(); ++r) {
+            rows.emplace_back(
+                out.data(0).IsNull(r) ? -999 : out.data(0).GetInt4(r),
+                out.data(1).GetInt4(r));
+          }
+          out.Reset();
+          if (!dres.ok() || dres.value() == OperatorResult::FINISHED) {
+            break;
+          }
+        }
+        probe_op.Close();
+        std::sort(rows.begin(), rows.end());
+        return rows;
+      };
+
+  const std::vector<LogicalType> row_types = {LogicalType{TypeId::INT4},
+                                              LogicalType{TypeId::INT4}};
+
+  // Build (outer): duplicate keys (10,1),(10,2),(20,3),(20,4),(NULL,5),(NULL,6),(30,7).
+  DataChunk outer_chunk;
+  outer_chunk.Initialize(row_types, 7);
+  const std::vector<std::pair<int32_t, int32_t>> outer_data = {
+      {10, 1}, {10, 2}, {20, 3}, {20, 4}, {-999, 5}, {-999, 6}, {30, 7}};
+  for (size_t i = 0; i < outer_data.size(); ++i) {
+    if (outer_data[i].first == -999) {
+      outer_chunk.data(0).SetNull(i);
+    } else {
+      outer_chunk.data(0).SetInt4(i, outer_data[i].first);
+    }
+    outer_chunk.data(1).SetInt4(i, outer_data[i].second);
+  }
+  outer_chunk.SetCardinality(7);
+
+  // Probe (inner): duplicates on 10, NULL, plus non-matching 99.
+  DataChunk inner_chunk;
+  inner_chunk.Initialize(row_types, 4);
+  inner_chunk.data(0).SetInt4(0, 10);
+  inner_chunk.data(1).SetInt4(0, 100);
+  inner_chunk.data(0).SetInt4(1, 10);
+  inner_chunk.data(1).SetInt4(1, 200);
+  inner_chunk.data(0).SetNull(2);
+  inner_chunk.data(1).SetInt4(2, 300);
+  inner_chunk.data(0).SetInt4(3, 99);
+  inner_chunk.data(1).SetInt4(3, 400);
+  inner_chunk.SetCardinality(4);
+
+  // Empty chunk preserving schema.
+  DataChunk empty_chunk;
+  empty_chunk.Initialize(row_types, 1);
+  empty_chunk.SetCardinality(0);
+
+  // 1. Standard equality `RIGHT_SEMI` and `RIGHT_ANTI`: preserves outer
+  //    multiplicity, drops outer NULLs in `RIGHT_SEMI`, retains outer NULLs in
+  //    `RIGHT_ANTI`.
+  {
+    RootMemoryPool mgr(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mgr;
+    ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+
+    EXPECT_EQ(
+        run_right_semi_anti(JoinType::SEMI, false, outer_chunk, {inner_chunk},
+                            nullptr, &ctx),
+        (std::vector<std::pair<int32_t, int32_t>>{{10, 1}, {10, 2}}));
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+
+    EXPECT_EQ(
+        run_right_semi_anti(JoinType::ANTI, false, outer_chunk, {inner_chunk},
+                            nullptr, &ctx),
+        (std::vector<std::pair<int32_t, int32_t>>{
+            {-999, 5}, {-999, 6}, {20, 3}, {20, 4}, {30, 7}}));
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+
+    // Null-safe `IS NOT DISTINCT FROM`: NULLs match inner NULL!
+    EXPECT_EQ(
+        run_right_semi_anti(JoinType::SEMI, true, outer_chunk, {inner_chunk},
+                            nullptr, &ctx),
+        (std::vector<std::pair<int32_t, int32_t>>{
+            {-999, 5}, {-999, 6}, {10, 1}, {10, 2}}));
+    EXPECT_EQ(
+        run_right_semi_anti(JoinType::ANTI, true, outer_chunk, {inner_chunk},
+                            nullptr, &ctx),
+        (std::vector<std::pair<int32_t, int32_t>>{{20, 3}, {20, 4}, {30, 7}}));
+
+    // Empty outer & empty inner edge cases.
+    EXPECT_TRUE(run_right_semi_anti(JoinType::SEMI, false, empty_chunk,
+                                    {inner_chunk}, nullptr, &ctx)
+                    .empty());
+    EXPECT_TRUE(run_right_semi_anti(JoinType::ANTI, false, empty_chunk,
+                                    {inner_chunk}, nullptr, &ctx)
+                    .empty());
+    EXPECT_TRUE(run_right_semi_anti(JoinType::SEMI, false, outer_chunk,
+                                    {empty_chunk}, nullptr, &ctx)
+                    .empty());
+    EXPECT_EQ(
+        run_right_semi_anti(JoinType::ANTI, false, outer_chunk, {empty_chunk},
+                            nullptr, &ctx),
+        (std::vector<std::pair<int32_t, int32_t>>{
+            {-999, 5}, {-999, 6}, {10, 1}, {10, 2}, {20, 3}, {20, 4}, {30, 7}}));
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+  }
+
+  // 2. Residual condition on shared-key chain (`[build_cols(0,1), probe_cols(2,3)]`):
+  //    Multiple outer rows share key `10`: `(10, 1), (10, 5), (10, 10)` vs
+  //    inner `(10, 6)`. Must NOT short-circuit after matching `(10, 1)`!
+  {
+    RootMemoryPool mgr(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mgr;
+    ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+
+    DataChunk chain_outer;
+    chain_outer.Initialize(row_types, 3);
+    chain_outer.data(0).SetInt4(0, 10);
+    chain_outer.data(1).SetInt4(0, 1);
+    chain_outer.data(0).SetInt4(1, 10);
+    chain_outer.data(1).SetInt4(1, 5);
+    chain_outer.data(0).SetInt4(2, 10);
+    chain_outer.data(1).SetInt4(2, 10);
+    chain_outer.SetCardinality(3);
+
+    DataChunk chain_inner;
+    chain_inner.Initialize(row_types, 1);
+    chain_inner.data(0).SetInt4(0, 10);
+    chain_inner.data(1).SetInt4(0, 6);
+    chain_inner.SetCardinality(1);
+
+    auto make_res = [&]() {
+      return std::make_unique<PhysicalBinaryExpr>(
+          BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+          make_col(1, LogicalType{TypeId::INT4}),
+          make_col(3, LogicalType{TypeId::INT4}));
+    };
+
+    EXPECT_EQ(run_right_semi_anti(JoinType::SEMI, false, chain_outer,
+                                  {chain_inner}, make_res(), &ctx),
+              (std::vector<std::pair<int32_t, int32_t>>{{10, 1}, {10, 5}}));
+    EXPECT_EQ(run_right_semi_anti(JoinType::ANTI, false, chain_outer,
+                                  {chain_inner}, make_res(), &ctx),
+              (std::vector<std::pair<int32_t, int32_t>>{{10, 10}}));
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+  }
+
+  // 3. Parallel 16-partition radix build (`>= 4096` outer rows) + concurrent
+  //    parallel probe workers marking `build_matched` atomically, then Drain().
+  {
+    RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
+    CooperativeScheduler pool(CooperativeSchedulerConfig{
+        .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
+    ExecContext ctx;
+    ctx.services.memory_pool = &mgr;
+    ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+    ctx.services.scheduler = &pool;
+    ctx.config.max_parallel_workers = 4;
+
+    for (JoinType jt : {JoinType::SEMI, JoinType::ANTI}) {
+      auto state = std::make_shared<HashJoinState>(&ctx);
+      state->join_type = jt;
+      state->output_build_first = true;
+      state->build_types = row_types;
+      state->probe_types = row_types;
+      state->output_types = row_types;
+      state->null_safe_keys = {false};
+
+      std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+      bkeys.push_back(make_col(0, row_types[0]));
+      HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+
+      // 4 workers x 1250 = 5000 outer rows: keys `(r % 50) + 1`, with NULLs
+      // every 100 rows. Duplicate multiplicity retained!
+      std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+      for (size_t w = 0; w < 4; ++w) {
+        workers[w] = sink.CreateWorkerSink();
+        DataChunk bc;
+        bc.Initialize(row_types, 1250);
+        for (size_t r = 0; r < 1250; ++r) {
+          const int32_t id = static_cast<int32_t>(w * 1250 + r);
+          if ((id % 100) == 0) {
+            bc.data(0).SetNull(r);
+          } else {
+            bc.data(0).SetInt4(r, (id % 50) + 1);
+          }
+          bc.data(1).SetInt4(r, id);
+        }
+        bc.SetCardinality(1250);
+        ASSERT_TRUE(workers[w]->Consume(bc).ok());
+      }
+
+      auto handled = sink.CombineAndFinalizeParallel(&workers, 4);
+      ASSERT_TRUE(handled.ok()) << handled.status().message();
+      EXPECT_TRUE(handled.value());
+      EXPECT_TRUE(state->use_partitioned_build);
+      workers.clear();
+
+      // Probe concurrently across 4 worker clones matching keys [1..25].
+      std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+      pkeys.push_back(make_col(0, row_types[0]));
+      HashJoinProbeOp coord_probe(state, std::move(pkeys), nullptr, &ctx);
+      EXPECT_TRUE(coord_probe.NeedsParallelDrain());
+
+      std::vector<std::unique_ptr<PhysicalOperator>> probe_workers;
+      for (size_t w = 0; w < 4; ++w) {
+        probe_workers.push_back(coord_probe.CloneForWorker());
+      }
+
+      Status par_st = pool.RunParallel(
+          4, WorkloadTier::L2_OLAP, []() { return Status::Ok(); },
+          [&](uint32_t wid) -> Status {
+            DataChunk pc;
+            pc.Initialize(row_types, 100);
+            for (size_t r = 0; r < 100; ++r) {
+              // Each worker probes keys [1..25] repeatedly + key 999.
+              const int32_t k = (r < 50) ? static_cast<int32_t>((r % 25) + 1)
+                                         : 999;
+              pc.data(0).SetInt4(r, k);
+              pc.data(1).SetInt4(r, static_cast<int32_t>(wid * 100 + r));
+            }
+            pc.SetCardinality(100);
+            DataChunk out;
+            out.Initialize(row_types, kStandardVectorSize);
+            auto res = probe_workers[wid]->Execute(pc, &out);
+            if (!res.ok()) {
+              return res.status();
+            }
+            EXPECT_EQ(out.size(), 0U);
+            probe_workers[wid]->Close();
+            return Status::Ok();
+          });
+      ASSERT_TRUE(par_st.ok()) << par_st.message();
+      probe_workers.clear();
+
+      uint64_t drained = 0;
+      DataChunk out;
+      out.Initialize(row_types, kStandardVectorSize);
+      while (true) {
+        auto dres = coord_probe.Drain(&out);
+        ASSERT_TRUE(dres.ok()) << dres.status().message();
+        drained += out.size();
+        out.Reset();
+        if (dres.value() == OperatorResult::FINISHED) {
+          break;
+        }
+      }
+      coord_probe.Close();
+
+      // Out of 5000 rows: 50 NULLs (`id % 100 == 0` -> id%50 == 0, key not 1..50).
+      // Remaining 4950 rows distribute uniformly across k=2..50 (100 rows each)
+      // + 50 rows for k=1 -> keys in [1..25] = 24*100 + 50 = 2450 rows.
+      const uint64_t expected_cnt =
+          (jt == JoinType::SEMI) ? 2450ULL : (5000ULL - 2450ULL);
+      EXPECT_EQ(drained, expected_cnt);
+      state.reset();
+      EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+    }
+  }
+
+  // 4. Spilled Grace-Hash `RIGHT_SEMI` and `RIGHT_ANTI` (`work_mem = 64KB`),
+  //    including NULL outer keys + residual predicate + wide rows.
+  {
+    const auto spill_dir =
+        std::filesystem::temp_directory_path() / "rocksql_ut_right_semi_spill";
+    std::error_code ec;
+    std::filesystem::remove_all(spill_dir, ec);
+    std::filesystem::create_directories(spill_dir, ec);
+
+    SpillEngine spill_engine(spill_dir.string());
+    RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
+    const std::vector<LogicalType> wide_types = {
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT}};
+
+    auto run_wide = [&](JoinType jt, uint64_t wm_bytes) {
+      ExecContext ctx;
+      ctx.services.memory_pool = &mgr;
+      ctx.services.spill_engine = &spill_engine;
+      ctx.config.spill_dir = spill_dir.string();
+      ctx.config.work_mem_bytes = wm_bytes;
+
+      auto state = std::make_shared<HashJoinState>(&ctx);
+      state->join_type = jt;
+      state->output_build_first = true;
+      state->has_residual_condition = true;
+      state->build_types = wide_types;
+      state->probe_types = wide_types;
+      state->output_types = wide_types;
+      state->null_safe_keys = {false};
+
+      DataChunk build;
+      build.Initialize(wide_types, 600);
+      const std::string pad(160, 'W');
+      for (size_t r = 0; r < 600; ++r) {
+        if ((r % 30) == 0) {
+          build.data(0).SetNull(r);
+        } else {
+          build.data(0).SetInt4(r, static_cast<int32_t>(r % 40));
+        }
+        build.data(1).SetInt4(r, static_cast<int32_t>(r % 10));
+        build.data(2).SetText(r, pad);
+      }
+      build.SetCardinality(600);
+
+      DataChunk probe;
+      probe.Initialize(wide_types, 200);
+      for (size_t r = 0; r < 200; ++r) {
+        if ((r % 25) == 0) {
+          probe.data(0).SetNull(r);
+        } else {
+          probe.data(0).SetInt4(r, static_cast<int32_t>(r % 20));
+        }
+        probe.data(1).SetInt4(r, static_cast<int32_t>(r % 7));
+        probe.data(2).SetText(r, pad);
+      }
+      probe.SetCardinality(200);
+
+      std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+      bkeys.push_back(make_col(0, LogicalType{TypeId::INT4}));
+      HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+      EXPECT_TRUE(sink.Consume(build).ok());
+      EXPECT_TRUE(sink.Finalize().ok());
+      if (wm_bytes <= 64ULL * 1024ULL) {
+        EXPECT_TRUE(state->spilled);
+      } else {
+        EXPECT_FALSE(state->spilled);
+      }
+
+      // Residual: build.col1 (1) <= probe.col1 (4) AND build.col1 >= 2
+      auto res_expr = std::make_unique<PhysicalBoolExpr>(
+          BoolOp::AND,
+          std::make_unique<PhysicalBinaryExpr>(
+              BinaryOp::LTE, LogicalType{TypeId::BOOLEAN},
+              make_col(1, LogicalType{TypeId::INT4}),
+              make_col(4, LogicalType{TypeId::INT4})),
+          std::make_unique<PhysicalBinaryExpr>(
+              BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
+              make_col(1, LogicalType{TypeId::INT4}),
+              std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(2))));
+
+      std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+      pkeys.push_back(make_col(0, LogicalType{TypeId::INT4}));
+      HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(res_expr),
+                               &ctx);
+
+      DataChunk out;
+      out.Initialize(wide_types, kStandardVectorSize);
+      std::vector<std::pair<int32_t, int32_t>> rows;
+      while (true) {
+        auto pres = probe_op.Execute(probe, &out);
+        EXPECT_TRUE(pres.ok()) << pres.status().message();
+        for (size_t r = 0; r < out.size(); ++r) {
+          rows.emplace_back(
+              out.data(0).IsNull(r) ? -999 : out.data(0).GetInt4(r),
+              out.data(1).GetInt4(r));
+        }
+        out.Reset();
+        if (!pres.ok() || pres.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+          break;
+        }
+      }
+      while (true) {
+        auto dres = probe_op.Drain(&out);
+        EXPECT_TRUE(dres.ok()) << dres.status().message();
+        for (size_t r = 0; r < out.size(); ++r) {
+          rows.emplace_back(
+              out.data(0).IsNull(r) ? -999 : out.data(0).GetInt4(r),
+              out.data(1).GetInt4(r));
+        }
+        out.Reset();
+        if (!dres.ok() || dres.value() == OperatorResult::FINISHED) {
+          break;
+        }
+      }
+      probe_op.Close();
+      std::sort(rows.begin(), rows.end());
+      return rows;
+    };
+
+    for (JoinType jt : {JoinType::SEMI, JoinType::ANTI}) {
+      auto mem_rows = run_wide(jt, 32ULL * 1024ULL * 1024ULL);
+      auto spill_rows = run_wide(jt, 64ULL * 1024ULL);
+      EXPECT_EQ(spill_rows, mem_rows);
+      if (jt == JoinType::ANTI) {
+        EXPECT_GT(mem_rows.size(), 300U);
+      } else {
+        EXPECT_GT(mem_rows.size(), 50U);
+      }
+    }
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+    std::filesystem::remove_all(spill_dir, ec);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

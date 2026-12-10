@@ -764,3 +764,148 @@ TEST(PlannerExplainTest,
     EXPECT_EQ(lr->targets[1].pk_col_positions, (std::vector<uint32_t>{0}));
   }
 }
+
+TEST(PlannerExplainTest, CostDrivenRightSemiRightAntiAndExplainResidual) {
+  TempPlanEnv env("rocksql_right_semi_anti_plan_test");
+
+  CreateTableRequest sreq;
+  sreq.table_name = "small_o";
+  sreq.columns = {{0, "o_id", {TypeId::INT4}, false},
+                  {1, "o_k", {TypeId::INT4}, true},
+                  {2, "o_val", {TypeId::INT4}, true},
+                  {3, "o_tag", {TypeId::TEXT}, true}};
+  sreq.pk_column_names = {"o_id"};
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), sreq)
+          .ok());
+
+  CreateTableRequest breq;
+  breq.table_name = "big_l";
+  breq.columns = {{0, "l_id", {TypeId::INT4}, false},
+                  {1, "l_k", {TypeId::INT4}, true},
+                  {2, "l_val", {TypeId::INT4}, true},
+                  {3, "l_note", {TypeId::TEXT}, true}};
+  breq.pk_column_names = {"l_id"};
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), breq)
+          .ok());
+
+  auto small_entry = env.catalog->GetTable("public", "small_o").value();
+  auto big_entry = env.catalog->GetTable("public", "big_l").value();
+  ASSERT_TRUE(
+      env.catalog->UpdateTableStats({small_entry->table_id, 100, {}}).ok());
+  ASSERT_TRUE(
+      env.catalog->UpdateTableStats({big_entry->table_id, 100000, {}}).ok());
+
+  auto plan_with_stats = [&](const char* sql) {
+    auto stmts = Parser::Parse(sql);
+    EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
+    auto bound = Binder::Bind(*stmts.value()[0], env.catalog->View());
+    EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
+    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value(),
+                                                  env.catalog->View());
+    auto physical =
+        Planner::CreatePhysicalPlan(*optimized, env.catalog->View());
+    EXPECT_TRUE(physical.ok()) << sql << ": " << physical.status().message();
+    return std::move(physical).value();
+  };
+
+  auto find_hj = [](const PhysicalPlanNode* node) -> const PhysicalHashJoinNode* {
+    std::vector<const PhysicalPlanNode*> stack = {node};
+    while (!stack.empty()) {
+      const PhysicalPlanNode* cur = stack.back();
+      stack.pop_back();
+      if (cur == nullptr) {
+        continue;
+      }
+      if (cur->kind == PhysicalPlanKind::HASH_JOIN) {
+        return static_cast<const PhysicalHashJoinNode*>(cur);
+      }
+      for (const auto& ch : cur->children) {
+        stack.push_back(ch.get());
+      }
+    }
+    return nullptr;
+  };
+
+  // 1. Small outer (`small_o`, 100 rows) EXISTS big inner (`big_l`, 100k rows)
+  //    picks `RIGHT_SEMI` building `small_o`, pushing RF onto `big_l`.
+  {
+    auto p = plan_with_stats(
+        "SELECT o.o_id, o.o_tag FROM small_o o "
+        "WHERE EXISTS (SELECT 1 FROM big_l l WHERE l.l_k = o.o_k)");
+    const auto* hj = find_hj(p.get());
+    ASSERT_NE(hj, nullptr);
+    EXPECT_EQ(hj->join_type, JoinType::SEMI);
+    EXPECT_TRUE(hj->output_build_first);
+    EXPECT_EQ(hj->schema.size(), hj->children[0]->schema.size());
+    EXPECT_FALSE(hj->rf_builds.empty());
+
+    const std::string exp = Planner::FormatExplain(*p);
+    EXPECT_NE(exp.find("HashJoin [RIGHT_SEMI]"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("build_first=true"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("rf_build=[rf#"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("rf=[rf#"), std::string::npos) << exp;
+  }
+
+  // 2. `RIGHT_SEMI` with residual condition formats both `o_val` and `l_val`
+  //    accurately (`[build_cols..., probe_cols...]` schema order in EXPLAIN).
+  {
+    auto p = plan_with_stats(
+        "SELECT o.o_id, o.o_tag FROM small_o o "
+        "WHERE EXISTS (SELECT 1 FROM big_l l "
+        "              WHERE l.l_k = o.o_k AND o.o_val < l.l_val)");
+    const auto* hj = find_hj(p.get());
+    ASSERT_NE(hj, nullptr);
+    EXPECT_EQ(hj->join_type, JoinType::SEMI);
+    EXPECT_TRUE(hj->output_build_first);
+    ASSERT_NE(hj->residual_condition, nullptr);
+
+    const std::string exp = Planner::FormatExplain(*p);
+    EXPECT_NE(exp.find("HashJoin [RIGHT_SEMI]"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("o_val < l_val"), std::string::npos) << exp;
+    EXPECT_EQ(exp.find("?col"), std::string::npos) << exp;
+  }
+
+  // 3. Small outer NOT EXISTS big inner picks `RIGHT_ANTI` building `small_o`
+  //    AND still pushes RF onto `big_l`!
+  {
+    auto p = plan_with_stats(
+        "SELECT o.o_id, o.o_tag FROM small_o o "
+        "WHERE NOT EXISTS (SELECT 1 FROM big_l l WHERE l.l_k = o.o_k)");
+    const auto* hj = find_hj(p.get());
+    ASSERT_NE(hj, nullptr);
+    EXPECT_EQ(hj->join_type, JoinType::ANTI);
+    EXPECT_TRUE(hj->output_build_first);
+    EXPECT_FALSE(hj->rf_builds.empty());
+
+    const std::string exp = Planner::FormatExplain(*p);
+    EXPECT_NE(exp.find("HashJoin [RIGHT_ANTI]"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("build_first=true"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("rf_build=[rf#"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("rf=[rf#"), std::string::npos) << exp;
+  }
+
+  // 4. Reverse direction (`big_l` outer 100k vs `small_o` inner 100): stays
+  //    right-build `SEMI` / `ANTI` (`output_build_first == false`).
+  {
+    auto p_semi = plan_with_stats(
+        "SELECT l.l_id FROM big_l l "
+        "WHERE EXISTS (SELECT 1 FROM small_o o WHERE o.o_k = l.l_k)");
+    const auto* hj_semi = find_hj(p_semi.get());
+    ASSERT_NE(hj_semi, nullptr);
+    EXPECT_EQ(hj_semi->join_type, JoinType::SEMI);
+    EXPECT_FALSE(hj_semi->output_build_first);
+
+    auto p_anti = plan_with_stats(
+        "SELECT l.l_id FROM big_l l "
+        "WHERE NOT EXISTS (SELECT 1 FROM small_o o WHERE o.o_k = l.l_k)");
+    const auto* hj_anti = find_hj(p_anti.get());
+    ASSERT_NE(hj_anti, nullptr);
+    EXPECT_EQ(hj_anti->join_type, JoinType::ANTI);
+    EXPECT_FALSE(hj_anti->output_build_first);
+    EXPECT_TRUE(hj_anti->rf_builds.empty());
+  }
+}
