@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -663,9 +664,9 @@ struct ParsedVarlenPlain {
   uint32_t total_bytes = 0;
 
   [[nodiscard]] std::string_view At(uint32_t idx) const noexcept {
-    const uint32_t start = binary_codec::DecodeU32Le(offsets_ptr + idx * 4u);
-    const uint32_t end =
-        binary_codec::DecodeU32Le(offsets_ptr + (idx + 1u) * 4u);
+    const size_t off_idx = static_cast<size_t>(idx) * 4u;
+    const uint32_t start = LoadU32Le(offsets_ptr + off_idx);
+    const uint32_t end = LoadU32Le(offsets_ptr + off_idx + 4u);
     return std::string_view(flat_bytes + start, end - start);
   }
 };
@@ -681,14 +682,14 @@ struct ParsedVarlenPlain {
                          "PAX decode: truncated varlen offset directory");
   }
 
-  uint32_t prev = binary_codec::DecodeU32Le(data);
+  uint32_t prev = LoadU32Le(data);
   if (prev != 0) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PAX decode: varlen offset[0] must be 0");
   }
 
   for (uint32_t i = 1; i <= count; ++i) {
-    const uint32_t cur = binary_codec::DecodeU32Le(data + i * 4u);
+    const uint32_t cur = LoadU32Le(data + static_cast<size_t>(i) * 4u);
     if (cur < prev) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "PAX decode: non-monotonic varlen offsets");
@@ -914,7 +915,9 @@ void ApplyOuterCompression(const std::string& raw,
 
 [[nodiscard]] Status VerifyAndDecompressMiniBlock(
     const MiniBlockMeta& meta, std::string_view stored_bytes,
-    std::string* decompressed_buf, std::string_view* raw_view_out) {
+    std::string* decompressed_buf,
+    std::unique_ptr<void, ZstdDCtxDeleter>* zstd_dctx,
+    std::string_view* raw_view_out) {
   if (stored_bytes.size() != meta.compressed_size) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR,
@@ -952,9 +955,30 @@ void ApplyOuterCompression(const std::string& raw,
   decompressed_buf->resize(meta.uncompressed_size);
 
   if (meta.compression == ColumnarCompression::ZSTD) {
-    const size_t res =
-        ZSTD_decompress(decompressed_buf->data(), decompressed_buf->size(),
-                        stored_bytes.data(), stored_bytes.size());
+    size_t res = 0;
+    if (zstd_dctx != nullptr) {
+      if (*zstd_dctx == nullptr) {
+        zstd_dctx->reset(ZSTD_createDCtx());
+      }
+      if (*zstd_dctx != nullptr) {
+        auto* dctx = static_cast<ZSTD_DCtx*>(zstd_dctx->get());
+        res = ZSTD_decompressDCtx(dctx, decompressed_buf->data(),
+                                  decompressed_buf->size(),
+                                  stored_bytes.data(), stored_bytes.size());
+        if (ZSTD_isError(res) || res != meta.uncompressed_size) {
+          // Reset session state defensively so subsequent frames on the same
+          // `ZSTD_DCtx` start cleanly after an error.
+          ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+        }
+      } else {
+        res = ZSTD_decompress(decompressed_buf->data(),
+                              decompressed_buf->size(), stored_bytes.data(),
+                              stored_bytes.size());
+      }
+    } else {
+      res = ZSTD_decompress(decompressed_buf->data(), decompressed_buf->size(),
+                            stored_bytes.data(), stored_bytes.size());
+    }
     if (ZSTD_isError(res) || res != meta.uncompressed_size) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
@@ -1319,6 +1343,156 @@ template <TypeId Tid, bool CheckBounds>
       }
       dst[k] = DecodeFixedAt<Tid>(dict_ptr + static_cast<size_t>(code) * kElemBytes);
     }
+  }
+  return Status::Ok();
+}
+
+// Decodes `PLAIN` byte-slice varlen values (`TEXT`/`BYTEA`/`JSONB`) directly
+// into `out_vec`'s `StringHeap`, using a single bulk `AllocateBytes` +
+// `std::memcpy` on the identity path.
+void DecodePlainVarlenBytes(const ParsedVarlenPlain& parsed,
+                            const RowMapping& row_map, Vector* out_vec) {
+  constexpr uint32_t kNull = std::numeric_limits<uint32_t>::max();
+  const uint32_t out_n = row_map.out_count;
+  std::string_view* str_dst = out_vec->GetData<std::string_view>();
+  StringHeap& heap = out_vec->GetStringHeapMutable();
+
+  if (row_map.is_identity) {
+    const uint32_t copy_bytes =
+        (out_n == parsed.count)
+            ? parsed.total_bytes
+            : LoadU32Le(parsed.offsets_ptr + static_cast<size_t>(out_n) * 4u);
+    if (copy_bytes == 0) {
+      std::fill_n(str_dst, out_n, std::string_view("", 0));
+      return;
+    }
+
+    char* bulk = heap.AllocateBytes(copy_bytes);
+    std::memcpy(bulk, parsed.flat_bytes, copy_bytes);
+
+    uint32_t prev = 0;
+    const uint8_t* offsets = parsed.offsets_ptr;
+    for (uint32_t k = 0; k < out_n; ++k) {
+      const uint32_t cur =
+          LoadU32Le(offsets + static_cast<size_t>(k + 1u) * 4u);
+      str_dst[k] = std::string_view(bulk + prev, cur - prev);
+      prev = cur;
+    }
+    return;
+  }
+
+  const uint32_t* s2d = row_map.slot_to_dense;
+  if (!row_map.has_nulls) {
+    for (uint32_t k = 0; k < out_n; ++k) {
+      str_dst[k] = heap.AddString(parsed.At(s2d[k]));
+    }
+    return;
+  }
+
+  ValidityMask& validity = out_vec->validity();
+  for (uint32_t k = 0; k < out_n; ++k) {
+    const uint32_t d = s2d[k];
+    if (d == kNull) {
+      validity.SetInvalid(k);
+    } else {
+      str_dst[k] = heap.AddString(parsed.At(d));
+    }
+  }
+}
+
+// Decodes `DICTIONARY` byte-slice varlen values (`TEXT`/`BYTEA`/`JSONB`),
+// interning dictionary strings into `out_vec`'s `StringHeap` once per distinct
+// entry via `ws->dict_views_buf` instead of copying once per row.
+template <bool CheckBounds>
+[[nodiscard]] Status DecodeDictVarlenBytesTyped(
+    const ParsedVarlenPlain& parsed_dict, uint32_t dict_size,
+    const uint64_t* codes, const RowMapping& row_map, PaxDecodeScratch* ws,
+    Vector* out_vec) {
+  constexpr uint32_t kNull = std::numeric_limits<uint32_t>::max();
+  const uint32_t out_n = row_map.out_count;
+  std::string_view* str_dst = out_vec->GetData<std::string_view>();
+  StringHeap& heap = out_vec->GetStringHeapMutable();
+
+  if (row_map.is_identity || dict_size <= out_n) {
+    ws->dict_views_buf.resize(dict_size);
+    std::string_view* dict_views = ws->dict_views_buf.data();
+    for (uint32_t i = 0; i < dict_size; ++i) {
+      dict_views[i] = heap.AddString(parsed_dict.At(i));
+    }
+
+    if (row_map.is_identity) {
+      for (uint32_t k = 0; k < out_n; ++k) {
+        const uint64_t code = codes[k];
+        if constexpr (CheckBounds) {
+          if (code >= dict_size) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "PAX decode: DICTIONARY code out of range");
+          }
+        }
+        str_dst[k] = dict_views[code];
+      }
+      return Status::Ok();
+    }
+
+    const uint32_t* s2d = row_map.slot_to_dense;
+    if (!row_map.has_nulls) {
+      for (uint32_t k = 0; k < out_n; ++k) {
+        const uint64_t code = codes[s2d[k]];
+        if constexpr (CheckBounds) {
+          if (code >= dict_size) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "PAX decode: DICTIONARY code out of range");
+          }
+        }
+        str_dst[k] = dict_views[code];
+      }
+      return Status::Ok();
+    }
+
+    ValidityMask& validity = out_vec->validity();
+    for (uint32_t k = 0; k < out_n; ++k) {
+      const uint32_t d = s2d[k];
+      if (d == kNull) {
+        validity.SetInvalid(k);
+      } else {
+        const uint64_t code = codes[d];
+        if constexpr (CheckBounds) {
+          if (code >= dict_size) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "PAX decode: DICTIONARY code out of range");
+          }
+        }
+        str_dst[k] = dict_views[code];
+      }
+    }
+    return Status::Ok();
+  }
+
+  // Sparse selection (`out_n < dict_size`): intern only referenced dictionary
+  // entries lazily (`data() == nullptr` sentinel, because
+  // `StringHeap::AddString` always returns a non-null `.data()` pointer).
+  ws->dict_views_buf.assign(dict_size, std::string_view{});
+  std::string_view* dict_views = ws->dict_views_buf.data();
+  const uint32_t* s2d = row_map.slot_to_dense;
+  ValidityMask* validity = row_map.has_nulls ? &out_vec->validity() : nullptr;
+  for (uint32_t k = 0; k < out_n; ++k) {
+    const uint32_t d = s2d[k];
+    if (d == kNull) {
+      validity->SetInvalid(k);
+      continue;
+    }
+    const uint64_t code = codes[d];
+    if constexpr (CheckBounds) {
+      if (code >= dict_size) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "PAX decode: DICTIONARY code out of range");
+      }
+    }
+    std::string_view& cached = dict_views[code];
+    if (cached.data() == nullptr) {
+      cached = heap.AddString(parsed_dict.At(static_cast<uint32_t>(code)));
+    }
+    str_dst[k] = cached;
   }
   return Status::Ok();
 }
@@ -1715,6 +1889,12 @@ ColumnZoneMap SynthesizeMissingColumnZoneMap(const ColumnDef& col_def,
 
 }  // namespace
 
+void ZstdDCtxDeleter::operator()(void* ptr) const noexcept {
+  if (ptr != nullptr) {
+    ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(ptr));
+  }
+}
+
 // =============================================================================
 // Mini-Block Encoder
 // =============================================================================
@@ -2040,15 +2220,17 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
 // Mini-Block Decoders
 // =============================================================================
 
-// Writes one decoded varlen cell (`TEXT`/`BYTEA`/`JSONB` via hoisted `str_dst`,
-// or `ARRAY`/`STRUCT` via `DecodeCompositeCell`) into `out_vec` at `out_slot`.
+// Writes one decoded varlen cell (`TEXT`/`BYTEA`/`JSONB` via hoisted `str_dst`
+// + `str_heap`, or `ARRAY`/`STRUCT` via `DecodeCompositeCell`) into `out_vec`
+// at `out_slot`.
 [[nodiscard]] inline Status WriteVarlenCell(const LogicalType& col_type,
                                             std::string_view cell,
                                             Vector* out_vec,
                                             std::string_view* str_dst,
+                                            StringHeap* str_heap,
                                             uint32_t out_slot) {
   if (str_dst != nullptr) {
-    str_dst[out_slot] = out_vec->AddString(cell);
+    str_dst[out_slot] = str_heap->AddString(cell);
     return Status::Ok();
   }
   return WriteVarlenElementToVector(col_type, cell, out_vec, out_slot);
@@ -2107,10 +2289,12 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
 
   PaxDecodeScratch local_scratch;
   PaxDecodeScratch* ws = (scratch != nullptr) ? scratch : &local_scratch;
+  std::unique_ptr<void, ZstdDCtxDeleter>* zstd_dctx =
+      (scratch != nullptr) ? &scratch->zstd_dctx : nullptr;
 
   std::string_view raw_view;
-  if (Status st = VerifyAndDecompressMiniBlock(meta, stored_bytes,
-                                               &ws->decompressed_buf, &raw_view);
+  if (Status st = VerifyAndDecompressMiniBlock(
+          meta, stored_bytes, &ws->decompressed_buf, zstd_dctx, &raw_view);
       !st.ok()) {
     return st;
   }
@@ -2163,12 +2347,14 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       }
 
       out_vec->Reset(row_map.out_count);
-      std::string_view* str_dst =
-          is_varlen_bytes ? out_vec->GetData<std::string_view>() : nullptr;
+      if (is_varlen_bytes) {
+        DecodePlainVarlenBytes(parsed, row_map, out_vec);
+        return Status::Ok();
+      }
       if (row_map.is_identity) {
         for (uint32_t k = 0; k < row_map.out_count; ++k) {
-          if (Status st = WriteVarlenCell(col_type, parsed.At(k), out_vec,
-                                          str_dst, k);
+          if (Status st = WriteVarlenElementToVector(col_type, parsed.At(k),
+                                                     out_vec, k);
               !st.ok()) {
             return st;
           }
@@ -2182,8 +2368,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
         if (d == kNull) {
           validity.SetInvalid(k);
         } else {
-          if (Status st = WriteVarlenCell(col_type, parsed.At(d), out_vec,
-                                          str_dst, k);
+          if (Status st = WriteVarlenElementToVector(col_type, parsed.At(d),
+                                                     out_vec, k);
               !st.ok()) {
             return st;
           }
@@ -2297,11 +2483,13 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       out_vec->Reset(row_map.out_count);
       std::string_view* str_dst =
           is_varlen_bytes ? out_vec->GetData<std::string_view>() : nullptr;
+      StringHeap* str_heap =
+          is_varlen_bytes ? &out_vec->GetStringHeapMutable() : nullptr;
       if (row_map.is_identity) {
         for (uint32_t k = 0; k < row_map.out_count; ++k) {
           const uint32_t run_idx = dense_to_run[k];
           if (Status st = WriteVarlenCell(col_type, parsed_vals.At(run_idx),
-                                          out_vec, str_dst, k);
+                                          out_vec, str_dst, str_heap, k);
               !st.ok()) {
             return st;
           }
@@ -2317,7 +2505,7 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
         } else {
           const uint32_t run_idx = dense_to_run[d];
           if (Status st = WriteVarlenCell(col_type, parsed_vals.At(run_idx),
-                                          out_vec, str_dst, k);
+                                          out_vec, str_dst, str_heap, k);
               !st.ok()) {
             return st;
           }
@@ -2394,8 +2582,16 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
         return decode_st;
       }
 
-      std::string_view* str_dst =
-          is_varlen_bytes ? out_vec->GetData<std::string_view>() : nullptr;
+      if (is_varlen_bytes) {
+        return codes_in_range
+                   ? DecodeDictVarlenBytesTyped<false>(parsed_dict, dict_size,
+                                                       codes, row_map, ws,
+                                                       out_vec)
+                   : DecodeDictVarlenBytesTyped<true>(parsed_dict, dict_size,
+                                                      codes, row_map, ws,
+                                                      out_vec);
+      }
+
       ValidityMask* validity =
           (!row_map.is_identity && row_map.has_nulls) ? &out_vec->validity()
                                                       : nullptr;
@@ -2414,9 +2610,9 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "PAX decode: DICTIONARY code out of range");
         }
-        if (Status st = WriteVarlenCell(
+        if (Status st = WriteVarlenElementToVector(
                 col_type, parsed_dict.At(static_cast<uint32_t>(code)), out_vec,
-                str_dst, k);
+                k);
             !st.ok()) {
           return st;
         }
@@ -2486,10 +2682,12 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
 
   PaxDecodeScratch local_scratch;
   PaxDecodeScratch* ws = (scratch != nullptr) ? scratch : &local_scratch;
+  std::unique_ptr<void, ZstdDCtxDeleter>* zstd_dctx =
+      (scratch != nullptr) ? &scratch->zstd_dctx : nullptr;
 
   std::string_view raw_view;
-  if (Status st = VerifyAndDecompressMiniBlock(meta, stored_bytes,
-                                               &ws->decompressed_buf, &raw_view);
+  if (Status st = VerifyAndDecompressMiniBlock(
+          meta, stored_bytes, &ws->decompressed_buf, zstd_dctx, &raw_view);
       !st.ok()) {
     return st;
   }

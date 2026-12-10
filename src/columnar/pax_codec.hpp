@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -83,6 +84,12 @@ struct EncodedMiniBlock {
     int zstd_level = 3,
     std::optional<PaxEncoding> forced_encoding = std::nullopt);
 
+// Custom deleter for an opaque `ZSTD_DCtx` handle stored in
+// `PaxDecodeScratch`, keeping `<zstd.h>` strictly private to `pax_codec.cpp`.
+struct ZstdDCtxDeleter {
+  void operator()(void* ptr) const noexcept;
+};
+
 // Caller-owned reusable scratch buffers for PAX Mini-Block decoding.
 // Allows `PaxSegmentReader` and `ColumnarScanSession` workers to decode
 // across Mini-Blocks with zero steady-state heap allocations and zero
@@ -94,6 +101,8 @@ struct PaxDecodeScratch {
   std::vector<uint32_t> row_to_dense;
   std::vector<uint32_t> dense_to_run;
   std::vector<uint64_t> u64_buf;
+  std::vector<std::string_view> dict_views_buf;
+  std::unique_ptr<void, ZstdDCtxDeleter> zstd_dctx;
 };
 
 // Verifies `XXH3-64` checksum, decompresses (if compressed), and decodes one

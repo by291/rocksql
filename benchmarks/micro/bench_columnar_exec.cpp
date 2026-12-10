@@ -243,10 +243,12 @@ void BM_PaxCodec_Decode(benchmark::State& state, PaxEncoding enc,
   }
 
   Vector out_vec(input.slice.type, kPaxMiniBlockBenchRows);
+  PaxDecodeScratch scratch;
 
   for (auto _ : state) {
     const Status st = DecodePaxMiniBlockToVector(
-        encoded.meta, input.slice.type, encoded.payload, &out_vec);
+        encoded.meta, input.slice.type, encoded.payload, &out_vec,
+        /*optional_sel=*/nullptr, /*sel_count=*/0, &scratch);
     if (!st.ok()) {
       state.SkipWithError(std::string(st.message()));
       break;
@@ -463,6 +465,7 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, FullScan)(benchmark::State& state) {
       Vector(LogicalType{TypeId::INT4}, kSegmentMiniBlockRows),
       Vector(LogicalType{TypeId::INT8}, kSegmentMiniBlockRows),
   };
+  PaxDecodeScratch scratch;
 
   uint64_t last_pax_bytes = 0;
   int64_t checksum = 0;
@@ -480,7 +483,7 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, FullScan)(benchmark::State& state) {
           const uint32_t col_id = proj_cols[c];
           const Status st = reader_->DecodeMiniBlockColumn(
               rg, mb, col_id, table_->columns[col_id].type, &vecs[c], nullptr,
-              0, std::nullopt, &pax_bytes);
+              0, std::nullopt, &pax_bytes, &scratch);
           if (!st.ok()) {
             state.SkipWithError(std::string(st.message()));
             return;
@@ -534,6 +537,8 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, ZoneMapPruned)(benchmark::State& state) {
       Vector(LogicalType{TypeId::INT4}, kSegmentMiniBlockRows),
       Vector(LogicalType{TypeId::INT8}, kSegmentMiniBlockRows),
   };
+  PaxDecodeScratch scratch;
+  SelectionVector sel;
 
   uint64_t last_pax_bytes = 0;
   int64_t checksum = 0;
@@ -556,13 +561,13 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, ZoneMapPruned)(benchmark::State& state) {
           const uint32_t col_id = proj_cols[c];
           const Status st = reader_->DecodeMiniBlockColumn(
               rg, mb, col_id, table_->columns[col_id].type, &vecs[c], nullptr,
-              0, std::nullopt, &pax_bytes);
+              0, std::nullopt, &pax_bytes, &scratch);
           if (!st.ok()) {
             state.SkipWithError(std::string(st.message()));
             return;
           }
         }
-        SelectionVector sel;
+        sel.clear();
         uint32_t sel_count = mb_rows;
         EvalPushedPredicateOnVector(pred, vecs[1], mb_rows, &sel, &sel_count);
         matched_rows += sel_count;
@@ -617,6 +622,8 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, LateMaterialize)(benchmark::State& state) 
       Vector(LogicalType{TypeId::TEXT}, kSegmentMiniBlockRows),
       Vector(LogicalType{TypeId::TEXT}, kSegmentMiniBlockRows),
   };
+  PaxDecodeScratch scratch;
+  SelectionVector sel;
 
   uint64_t last_pax_bytes = 0;
   int64_t checksum = 0;
@@ -637,13 +644,13 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, LateMaterialize)(benchmark::State& state) 
             reader_->FindColumn(rg, 3)->mini_blocks[mb].row_count;
         const Status st1 = reader_->DecodeMiniBlockColumn(
             rg, mb, 3, LogicalType{TypeId::INT4}, &tag_vec, nullptr, 0,
-            std::nullopt, &pax_bytes);
+            std::nullopt, &pax_bytes, &scratch);
         if (!st1.ok()) {
           state.SkipWithError(std::string(st1.message()));
           return;
         }
 
-        SelectionVector sel;
+        sel.clear();
         uint32_t sel_count = mb_rows;
         EvalPushedPredicateOnVector(pred, tag_vec, mb_rows, &sel, &sel_count);
 
@@ -651,7 +658,7 @@ BENCHMARK_DEFINE_F(PaxSegmentFixture, LateMaterialize)(benchmark::State& state) 
           const uint32_t col_id = stage2_cols[c];
           const Status st2 = reader_->DecodeMiniBlockColumn(
               rg, mb, col_id, table_->columns[col_id].type, &stage2_vecs[c],
-              &sel, sel_count, std::nullopt, &pax_bytes);
+              &sel, sel_count, std::nullopt, &pax_bytes, &scratch);
           if (!st2.ok()) {
             state.SkipWithError(std::string(st2.message()));
             return;

@@ -2341,5 +2341,354 @@ TEST(ColumnarPaxTest, PaxDecodeScratchReaderParityAndBufferReuse) {
   EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
 }
 
+TEST(ColumnarPaxTest, ZstdDCtxReuseAndErrorRecovery) {
+  constexpr uint32_t kRows = 4096;
+
+  // 1. Encode two genuinely ZSTD-compressed Mini-Blocks (`INT8` and `TEXT`).
+  std::vector<int64_t> expected_i8(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    expected_i8[i] = static_cast<int64_t>(i % 64u) * 100LL;
+  }
+  PaxRawColumnSlice i8_slice;
+  i8_slice.type = LogicalType{TypeId::INT8};
+  i8_slice.row_count = kRows;
+  i8_slice.i64s = expected_i8.data();
+
+  auto enc1_res = EncodePaxMiniBlock(i8_slice, ColumnarCompression::ZSTD,
+                                     /*zstd_level=*/3, PaxEncoding::PLAIN);
+  ASSERT_TRUE(enc1_res.ok()) << enc1_res.status().message();
+  const EncodedMiniBlock& enc1 = enc1_res.value();
+  ASSERT_EQ(enc1.meta.compression, ColumnarCompression::ZSTD);
+
+  std::vector<std::string> expected_text(kRows);
+  std::string flat_text;
+  std::vector<uint64_t> text_offsets;
+  text_offsets.reserve(kRows + 1u);
+  text_offsets.push_back(0);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    expected_text[i] =
+        "zstd_row_" + std::to_string(i) + "_padding_aaaaaaaaaaaaaaaaaaaa";
+    flat_text.append(expected_text[i]);
+    text_offsets.push_back(flat_text.size());
+  }
+  PaxRawColumnSlice text_slice;
+  text_slice.type = LogicalType{TypeId::TEXT};
+  text_slice.row_count = kRows;
+  text_slice.varlen_bytes = flat_text.data();
+  text_slice.varlen_offsets = text_offsets.data();
+
+  auto enc2_res = EncodePaxMiniBlock(text_slice, ColumnarCompression::ZSTD,
+                                     /*zstd_level=*/3, PaxEncoding::PLAIN);
+  ASSERT_TRUE(enc2_res.ok()) << enc2_res.status().message();
+  const EncodedMiniBlock& enc2 = enc2_res.value();
+  ASSERT_EQ(enc2.meta.compression, ColumnarCompression::ZSTD);
+
+  // 2. Decode first ZSTD Mini-Block with a shared scratch and capture `dctx`.
+  PaxDecodeScratch scratch;
+  Vector out_i8(LogicalType{TypeId::INT8}, kRows);
+  ASSERT_TRUE(DecodePaxMiniBlockToVector(enc1.meta, LogicalType{TypeId::INT8},
+                                         enc1.payload, &out_i8, nullptr, 0,
+                                         &scratch)
+                  .ok());
+  ASSERT_NE(scratch.zstd_dctx.get(), nullptr);
+  void* dctx1 = scratch.zstd_dctx.get();
+  for (uint32_t r = 0; r < kRows; ++r) {
+    ASSERT_FALSE(out_i8.IsNull(r));
+    EXPECT_EQ(out_i8.GetInt8(r), expected_i8[r]);
+  }
+
+  // 3. Feed corrupted ZSTD bytes with a valid XXH3 checksum so decompression
+  //    exercises `ZSTD_decompressDCtx` error handling and leaves `dctx` intact.
+  std::string bad_payload = enc1.payload;
+  ASSERT_GE(bad_payload.size(), 8u);
+  bad_payload[0] ^= static_cast<char>(0xFF);
+  bad_payload[4] ^= static_cast<char>(0xFF);
+  MiniBlockMeta bad_meta = enc1.meta;
+  bad_meta.checksum_xxh3 = HashBytes64(bad_payload);
+
+  Vector bad_out(LogicalType{TypeId::INT8}, kRows);
+  Status bad_st = DecodePaxMiniBlockToVector(
+      bad_meta, LogicalType{TypeId::INT8}, bad_payload, &bad_out, nullptr, 0,
+      &scratch);
+  EXPECT_FALSE(bad_st.ok());
+  EXPECT_EQ(scratch.zstd_dctx.get(), dctx1);
+
+  // 4. Decode second valid ZSTD Mini-Block with the SAME scratch and verify
+  //    both `ZSTD_DCtx` reuse and exact decoded contents.
+  Vector out_text(LogicalType{TypeId::TEXT}, kRows);
+  ASSERT_TRUE(DecodePaxMiniBlockToVector(enc2.meta, LogicalType{TypeId::TEXT},
+                                         enc2.payload, &out_text, nullptr, 0,
+                                         &scratch)
+                  .ok());
+  EXPECT_EQ(scratch.zstd_dctx.get(), dctx1);
+  for (uint32_t r = 0; r < kRows; ++r) {
+    ASSERT_FALSE(out_text.IsNull(r));
+    EXPECT_EQ(out_text.GetText(r), expected_text[r]);
+  }
+}
+
+TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
+  constexpr uint32_t kRows = 4096;
+  const std::string embedded_nul("a\0b", 3);
+
+  auto encode_varlen =
+      [](const LogicalType& type, const std::vector<std::optional<std::string>>& rows,
+         PaxEncoding forced_enc, ColumnarCompression comp) -> EncodedMiniBlock {
+    std::string flat;
+    std::vector<uint64_t> offsets;
+    std::vector<uint8_t> valid(rows.size(), 1);
+    offsets.reserve(rows.size() + 1u);
+    offsets.push_back(0);
+    bool has_null = false;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (!rows[i].has_value()) {
+        valid[i] = 0;
+        has_null = true;
+      } else {
+        flat.append(*rows[i]);
+      }
+      offsets.push_back(flat.size());
+    }
+    PaxRawColumnSlice slice;
+    slice.type = type;
+    slice.row_count = static_cast<uint32_t>(rows.size());
+    slice.valid = has_null ? valid.data() : nullptr;
+    slice.varlen_bytes = flat.data();
+    slice.varlen_offsets = offsets.data();
+
+    auto res = EncodePaxMiniBlock(slice, comp, /*zstd_level=*/3, forced_enc);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value().meta.encoding, forced_enc);
+    return std::move(res).value();
+  };
+
+  auto check_decoded = [&](const LogicalType& type, const Vector& vec,
+                           const std::vector<std::optional<std::string>>& rows,
+                           const SelectionVector* sel) {
+    const uint32_t count =
+        sel ? static_cast<uint32_t>(sel->size()) : static_cast<uint32_t>(rows.size());
+    for (uint32_t k = 0; k < count; ++k) {
+      const uint32_t src_idx = sel ? sel->get_index(k) : k;
+      const auto& expected = rows[src_idx];
+      if (!expected.has_value()) {
+        EXPECT_TRUE(vec.IsNull(k)) << "slot=" << k << " src=" << src_idx;
+      } else {
+        ASSERT_FALSE(vec.IsNull(k)) << "slot=" << k << " src=" << src_idx;
+        const std::string_view got =
+            (type.id == TypeId::TEXT) ? vec.GetText(k) : vec.GetBytea(k);
+        EXPECT_EQ(got, std::string_view(*expected))
+            << "slot=" << k << " src=" << src_idx;
+      }
+    }
+  };
+
+  PaxDecodeScratch scratch;
+
+  // 1. DICTIONARY TEXT without NULLs (identity fast path + heap bound check):
+  //    16 distinct entries (~15B each, plus "" and "a\0b") across 4,096 rows.
+  {
+    std::vector<std::string> dict(16);
+    dict[0] = "";
+    dict[1] = embedded_nul;
+    for (size_t d = 2; d < 16; ++d) {
+      dict[d] = "dict_val_0000" + std::to_string(10 + d);  // 15 bytes each
+    }
+
+    std::vector<std::optional<std::string>> rows(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      rows[i] = dict[i % 16u];
+    }
+    // Ensure first/last include edge cases.
+    rows[0] = "";
+    rows[1] = embedded_nul;
+    rows[kRows - 1u] = embedded_nul;
+
+    const LogicalType type{TypeId::TEXT};
+    const EncodedMiniBlock enc =
+        encode_varlen(type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::ZSTD);
+
+    Vector full_vec(type, kRows);
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
+                                           &full_vec, nullptr, 0, &scratch)
+                    .ok());
+    check_decoded(type, full_vec, rows, nullptr);
+    EXPECT_LE(full_vec.StringHeapAllocatedBytes(), StringHeap::kDefaultBlockSize);
+
+    SelectionVector sel{{0, 1, 2, 17, 1024, 2048, kRows - 1u}};
+    Vector sparse_vec(type, sel.size());
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(
+                    enc.meta, type, enc.payload, &sparse_vec, &sel,
+                    static_cast<uint32_t>(sel.size()), &scratch)
+                    .ok());
+    check_decoded(type, sparse_vec, rows, &sel);
+    EXPECT_LE(sparse_vec.StringHeapAllocatedBytes(), StringHeap::kDefaultBlockSize);
+  }
+
+  // 2. DICTIONARY BYTEA with NULLs, "", embedded '\0', and repeated 15B entries.
+  {
+    std::vector<std::string> dict(16);
+    dict[0] = "";
+    dict[1] = embedded_nul;
+    for (size_t d = 2; d < 16; ++d) {
+      dict[d] = std::string("bin\0payload_", 12) +
+                static_cast<char>('A' + d) + std::string(2, '\x7f');
+    }
+
+    std::vector<std::optional<std::string>> rows(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      if (i % 7u == 3u) {
+        rows[i] = std::nullopt;
+      } else {
+        rows[i] = dict[i % 16u];
+      }
+    }
+    rows[0] = std::nullopt;
+    rows[1] = "";
+    rows[2] = embedded_nul;
+    rows[kRows - 1u] = embedded_nul;
+
+    const LogicalType type{TypeId::BYTEA};
+    const EncodedMiniBlock enc =
+        encode_varlen(type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::LZ4);
+
+    Vector full_vec(type, kRows);
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
+                                           &full_vec, nullptr, 0, &scratch)
+                    .ok());
+    check_decoded(type, full_vec, rows, nullptr);
+    EXPECT_LE(full_vec.StringHeapAllocatedBytes(), StringHeap::kDefaultBlockSize);
+
+    // 7 indices: NULL (0), empty (1), embedded-NUL (2), NULL (3), regular (4),
+    // regular (100), last/embedded-NUL (4095).
+    SelectionVector sel{{0, 1, 2, 3, 4, 100, kRows - 1u}};
+    Vector sparse_vec(type, sel.size());
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(
+                    enc.meta, type, enc.payload, &sparse_vec, &sel,
+                    static_cast<uint32_t>(sel.size()), &scratch)
+                    .ok());
+    check_decoded(type, sparse_vec, rows, &sel);
+    EXPECT_LE(sparse_vec.StringHeapAllocatedBytes(), StringHeap::kDefaultBlockSize);
+  }
+
+  // 3. DICTIONARY TEXT sparse decode where `out_n < dict_size` (32 entries, 7 selected).
+  {
+    std::vector<std::string> dict(32);
+    dict[0] = "";
+    dict[1] = embedded_nul;
+    for (size_t d = 2; d < 32; ++d) {
+      dict[d] = "sparse_dict_entry_" + std::to_string(100 + d);
+    }
+    std::vector<std::optional<std::string>> rows(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      rows[i] = (i % 11u == 0u) ? std::nullopt : std::optional<std::string>(dict[i % 32u]);
+    }
+    rows[0] = std::nullopt;
+    rows[1] = "";
+    rows[2] = embedded_nul;
+    rows[kRows - 1u] = dict[5];
+
+    const LogicalType type{TypeId::TEXT};
+    const EncodedMiniBlock enc =
+        encode_varlen(type, rows, PaxEncoding::DICTIONARY, ColumnarCompression::NONE);
+
+    SelectionVector sel{{0, 1, 2, 2, 5, 33, kRows - 1u}};
+    Vector sparse_vec(type, sel.size());
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(
+                    enc.meta, type, enc.payload, &sparse_vec, &sel,
+                    static_cast<uint32_t>(sel.size()), &scratch)
+                    .ok());
+    check_decoded(type, sparse_vec, rows, &sel);
+  }
+
+  // 4. PLAIN TEXT without NULLs (identity bulk-copy fast path + sparse).
+  {
+    std::vector<std::optional<std::string>> rows(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      if (i % 5u == 0u) {
+        rows[i] = "";
+      } else if (i % 5u == 1u) {
+        rows[i] = embedded_nul;
+      } else {
+        rows[i] = "plain_row_" + std::to_string(i) + "_tail_" +
+                  std::string((i % 13u) + 1u, static_cast<char>('a' + (i % 26u)));
+      }
+    }
+    rows[0] = "";
+    rows[1] = embedded_nul;
+    rows[kRows - 1u] = embedded_nul;
+
+    const LogicalType type{TypeId::TEXT};
+    const EncodedMiniBlock enc =
+        encode_varlen(type, rows, PaxEncoding::PLAIN, ColumnarCompression::ZSTD);
+
+    Vector full_vec(type, kRows);
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
+                                           &full_vec, nullptr, 0, &scratch)
+                    .ok());
+    check_decoded(type, full_vec, rows, nullptr);
+
+    SelectionVector sel{{0, 1, 2, 3, 5, 2049, kRows - 1u}};
+    Vector sparse_vec(type, sel.size());
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(
+                    enc.meta, type, enc.payload, &sparse_vec, &sel,
+                    static_cast<uint32_t>(sel.size()), &scratch)
+                    .ok());
+    check_decoded(type, sparse_vec, rows, &sel);
+  }
+
+  // 5. PLAIN BYTEA with NULLs, "", embedded '\0', and varied binary payloads.
+  {
+    std::vector<std::optional<std::string>> rows(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      if (i % 9u == 0u) {
+        rows[i] = std::nullopt;
+      } else if (i % 9u == 1u) {
+        rows[i] = "";
+      } else if (i % 9u == 2u) {
+        rows[i] = embedded_nul;
+      } else {
+        rows[i] = std::string("raw\0bytes_", 10) + std::to_string(i);
+      }
+    }
+    rows[0] = std::nullopt;
+    rows[1] = "";
+    rows[2] = embedded_nul;
+    rows[kRows - 1u] = std::string("end\0", 4);
+
+    const LogicalType type{TypeId::BYTEA};
+    const EncodedMiniBlock enc =
+        encode_varlen(type, rows, PaxEncoding::PLAIN, ColumnarCompression::NONE);
+
+    Vector full_vec(type, kRows);
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
+                                           &full_vec, nullptr, 0, &scratch)
+                    .ok());
+    check_decoded(type, full_vec, rows, nullptr);
+
+    SelectionVector sel{{0, 1, 2, 3, 9, 1000, kRows - 1u}};
+    Vector sparse_vec(type, sel.size());
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(
+                    enc.meta, type, enc.payload, &sparse_vec, &sel,
+                    static_cast<uint32_t>(sel.size()), &scratch)
+                    .ok());
+    check_decoded(type, sparse_vec, rows, &sel);
+  }
+
+  // 6. PLAIN TEXT with 4,096 all-empty strings (`total_bytes == 0`): verifies
+  //    zero UB on bulk copy when `AllocateBytes(0)` returns `nullptr`.
+  {
+    std::vector<std::optional<std::string>> rows(kRows, std::string(""));
+    const LogicalType type{TypeId::TEXT};
+    const EncodedMiniBlock enc =
+        encode_varlen(type, rows, PaxEncoding::PLAIN, ColumnarCompression::NONE);
+
+    Vector full_vec(type, kRows);
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, type, enc.payload,
+                                           &full_vec, nullptr, 0, &scratch)
+                    .ok());
+    check_decoded(type, full_vec, rows, nullptr);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
