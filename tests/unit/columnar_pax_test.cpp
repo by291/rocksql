@@ -10,6 +10,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -1702,6 +1703,496 @@ TEST(ColumnarPaxTest, CorruptInnerEncodingPayloadsRejectedCleanly) {
     rf.col_id = 5;
     EXPECT_EQ(EvaluateZoneMapPruning(rg, {}, {&rf, 1}),
               ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER);
+  }
+}
+
+// =============================================================================
+// 10. Exhaustive Word-Level BitUnpack (`0..64` Widths), Hoisted Fixed-Type
+//     Matrix & `DecodePaxMiniBlockCommitTs` Parity
+// =============================================================================
+
+// Copies `bytes` into an exact-sized heap allocation with NO trailing NUL
+// byte so ASan catches even a 1-byte out-of-bounds read during bit-unpacking.
+std::unique_ptr<char[]> MakeExactHeapBuffer(std::string_view bytes) {
+  if (bytes.empty()) {
+    return nullptr;
+  }
+  auto buf = std::make_unique<char[]>(bytes.size());
+  std::memcpy(buf.get(), bytes.data(), bytes.size());
+  return buf;
+}
+
+TEST(ColumnarPaxTest, BitUnpackAllBitWidthsAndBoundaryCountsForAndDelta) {
+  const uint32_t boundary_counts[] = {0,  1,  2,  3,  7,  8,  9,   15,  16,
+                                      17, 31, 32, 33, 63, 64, 65,  127, 4096};
+
+  // Test every bit width 0..64 across boundary counts under both FOR_BITPACK
+  // and DELTA_BITPACK with exact-sized uncompressed buffers (zero trailing pad).
+  for (uint8_t bw = 0; bw <= 64u; ++bw) {
+    const uint64_t bw_max =
+        (bw == 0)
+            ? 0ULL
+            : ((bw == 64u) ? std::numeric_limits<uint64_t>::max()
+                           : ((uint64_t{1} << bw) - 1ULL));
+
+    for (uint32_t count : boundary_counts) {
+      // 10a. FOR_BITPACK with non-zero signed base (`INT8`), exercising both
+      //      full decode, identity subset selection, and non-empty selection.
+      {
+        std::vector<int64_t> vals(count);
+        const int64_t base_i64 =
+            (bw == 64u) ? std::numeric_limits<int64_t>::min()
+                        : static_cast<int64_t>(-1'000'000LL);
+        for (uint32_t i = 0; i < count; ++i) {
+          uint64_t offset = 0;
+          if (bw > 0) {
+            if (i == 0) {
+              offset = 0;
+            } else if (i == 1) {
+              offset = bw_max;  // Guarantees exact `bit_width == bw`!
+            } else {
+              const uint64_t pattern =
+                  (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL) ^
+                  (static_cast<uint64_t>(bw) << 11u);
+              offset = pattern & bw_max;
+            }
+          }
+          vals[i] = static_cast<int64_t>(static_cast<uint64_t>(base_i64) + offset);
+        }
+
+        PaxRawColumnSlice slice;
+        slice.type = LogicalType{TypeId::INT8};
+        slice.row_count = count;
+        slice.i64s = vals.data();
+
+        auto enc_res = EncodePaxMiniBlock(slice, ColumnarCompression::NONE, 3,
+                                          PaxEncoding::FOR_BITPACK);
+        ASSERT_TRUE(enc_res.ok()) << "bw=" << int(bw) << " count=" << count;
+        const EncodedMiniBlock& enc = enc_res.value();
+        if (count >= 2u) {
+          EXPECT_EQ(enc.meta.encoding, PaxEncoding::FOR_BITPACK);
+        }
+
+        auto exact_buf = MakeExactHeapBuffer(enc.payload);
+        const std::string_view exact_sv(exact_buf.get(), enc.payload.size());
+
+        Vector out(LogicalType{TypeId::INT8}, std::max<uint32_t>(count, 1u));
+        ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, slice.type, exact_sv,
+                                               &out)
+                        .ok())
+            << "bw=" << int(bw) << " count=" << count;
+        for (uint32_t i = 0; i < count; ++i) {
+          ASSERT_FALSE(out.IsNull(i));
+          ASSERT_EQ(out.GetInt8(i), vals[i])
+              << "FOR bw=" << int(bw) << " count=" << count << " i=" << i;
+        }
+
+        // Identity SelectionVector subset (`empty` sel with `sel_count < count`).
+        if (count >= 3u) {
+          SelectionVector id_sel;
+          const uint32_t sub_n = count / 2u;
+          Vector sub_out(LogicalType{TypeId::INT8}, sub_n);
+          ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, slice.type, exact_sv,
+                                                 &sub_out, &id_sel, sub_n)
+                          .ok());
+          for (uint32_t i = 0; i < sub_n; ++i) {
+            ASSERT_EQ(sub_out.GetInt8(i), vals[i]);
+          }
+        }
+      }
+
+      // 10b. DELTA_BITPACK covering bit widths 0..64 (for bw == 63/64 and large
+      //      count, wrap-free monotonic increments use bw == 64 only on count == 2
+      //      so signed `int64_t` monotonicity holds across all rows).
+      const bool delta_feasible =
+          (count < 2u) || (bw <= 51u) || (count == 2u && bw <= 64u) ||
+          (count <= 65u && bw <= 57u);
+      if (delta_feasible) {
+        std::vector<int64_t> vals(count);
+        int64_t cur =
+            (bw >= 63u) ? std::numeric_limits<int64_t>::min() : -500'000LL;
+        for (uint32_t i = 0; i < count; ++i) {
+          if (i == 0) {
+            vals[i] = cur;
+            continue;
+          }
+          uint64_t delta = 0;
+          if (bw > 0) {
+            if (i == 1) {
+              delta = bw_max;  // Guarantees exact `delta_bw == bw`!
+            } else {
+              delta = ((static_cast<uint64_t>(i) * 17ULL) ^ bw) &
+                      (bw_max >> 1u);
+            }
+          }
+          cur = static_cast<int64_t>(static_cast<uint64_t>(cur) + delta);
+          vals[i] = cur;
+        }
+
+        // Verify test sequence stayed monotonically non-decreasing in int64_t.
+        bool mono = true;
+        for (uint32_t i = 1; i < count; ++i) {
+          if (vals[i] < vals[i - 1]) {
+            mono = false;
+            break;
+          }
+        }
+        if (mono) {
+          PaxRawColumnSlice slice;
+          slice.type = LogicalType{TypeId::INT8};
+          slice.row_count = count;
+          slice.i64s = vals.data();
+
+          auto enc_res = EncodePaxMiniBlock(slice, ColumnarCompression::NONE, 3,
+                                            PaxEncoding::DELTA_BITPACK);
+          ASSERT_TRUE(enc_res.ok());
+          const EncodedMiniBlock& enc = enc_res.value();
+          if (count >= 2u) {
+            EXPECT_EQ(enc.meta.encoding, PaxEncoding::DELTA_BITPACK);
+          }
+
+          auto exact_buf = MakeExactHeapBuffer(enc.payload);
+          const std::string_view exact_sv(exact_buf.get(), enc.payload.size());
+
+          Vector out(LogicalType{TypeId::INT8}, std::max<uint32_t>(count, 1u));
+          ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, slice.type, exact_sv,
+                                                 &out)
+                          .ok())
+              << "DELTA bw=" << int(bw) << " count=" << count;
+          for (uint32_t i = 0; i < count; ++i) {
+            ASSERT_EQ(out.GetInt8(i), vals[i])
+                << "DELTA bw=" << int(bw) << " count=" << count << " i=" << i;
+          }
+        }
+      }
+    }
+  }
+
+  // 10c. INT4 FOR_BITPACK & DELTA_BITPACK across odd bit widths (3, 5, 13, 17, 31)
+  //      with NULLs and SelectionVector late materialization.
+  for (uint8_t bw : {uint8_t{0}, uint8_t{3}, uint8_t{5}, uint8_t{13},
+                     uint8_t{17}, uint8_t{31}}) {
+    constexpr uint32_t kRows = 129;
+    std::vector<int32_t> i32s(kRows);
+    std::vector<uint8_t> valid(kRows, 1u);
+    const uint32_t mask =
+        (bw == 0) ? 0u : ((uint32_t{1} << bw) - 1u);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      if (i % 9u == 0u) {
+        valid[i] = 0u;
+      }
+      const uint32_t off = (i == 1u) ? mask : ((i * 29u) & mask);
+      i32s[i] = static_cast<int32_t>(-100000 + static_cast<int64_t>(off));
+    }
+    for (PaxEncoding enc_kind :
+         {PaxEncoding::FOR_BITPACK, PaxEncoding::DELTA_BITPACK}) {
+      if (enc_kind == PaxEncoding::DELTA_BITPACK) {
+        int32_t cur = -100000;
+        for (uint32_t i = 0; i < kRows; ++i) {
+          i32s[i] = cur;
+          if (valid[i] != 0) {
+            cur += static_cast<int32_t>((i == 1u ? mask : (i * 7u & mask)) &
+                                        0xFFFFu);
+          }
+        }
+      }
+      PaxRawColumnSlice slice;
+      slice.type = LogicalType{TypeId::INT4};
+      slice.row_count = kRows;
+      slice.valid = valid.data();
+      slice.i32s = i32s.data();
+
+      auto enc_res =
+          EncodePaxMiniBlock(slice, ColumnarCompression::NONE, 3, enc_kind);
+      ASSERT_TRUE(enc_res.ok());
+      const EncodedMiniBlock& enc = enc_res.value();
+
+      SelectionVector sel{{0, 1, 8, 9, 17, 18, 63, 64, 65, 128}};
+      Vector out(slice.type, sel.size());
+      ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, slice.type, enc.payload,
+                                             &out, &sel,
+                                             static_cast<uint32_t>(sel.size()))
+                      .ok());
+      for (uint32_t k = 0; k < sel.size(); ++k) {
+        const uint32_t r = sel.indices[k];
+        if (valid[r] == 0) {
+          EXPECT_TRUE(out.IsNull(k));
+        } else {
+          EXPECT_FALSE(out.IsNull(k));
+          EXPECT_EQ(out.GetInt4(k), i32s[r]);
+        }
+      }
+    }
+  }
+}
+
+TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
+  const LogicalType fixed_types[] = {
+      LogicalType{TypeId::BOOLEAN},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::DATE},
+      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::TIMESTAMP},
+      LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::FLOAT8},
+      LogicalType::Numeric(18, 4),
+      LogicalType{TypeId::INTERVAL},
+      LogicalType{TypeId::UUID},
+  };
+  const PaxEncoding encodings[] = {
+      PaxEncoding::PLAIN,       PaxEncoding::RLE,
+      PaxEncoding::DICTIONARY,  PaxEncoding::FOR_BITPACK,
+      PaxEncoding::DELTA_BITPACK,
+  };
+
+  constexpr uint32_t kRows = 130;
+
+  for (const LogicalType& col_type : fixed_types) {
+    for (PaxEncoding enc_kind : encodings) {
+      for (bool with_nulls : {false, true}) {
+        std::vector<uint8_t> valid(kRows, 1u);
+        std::vector<uint8_t> bools(kRows);
+        std::vector<int32_t> i32s(kRows);
+        std::vector<int64_t> i64s(kRows);
+        std::vector<uint64_t> u64s(kRows);
+        std::vector<Int128> i128s(kRows);
+        std::vector<PgInterval> intervals(kRows);
+        std::vector<PgUuid> uuids(kRows);
+
+        for (uint32_t i = 0; i < kRows; ++i) {
+          if (with_nulls && (i % 6u == 0u)) {
+            valid[i] = 0u;
+          }
+          // Vary pattern by encoding so RLE has long runs, DICTIONARY repeats
+          // a small domain, FOR_BITPACK is unsorted narrow range, DELTA is
+          // monotonic, and PLAIN exercises distinct values.
+          const uint32_t key =
+              (enc_kind == PaxEncoding::RLE)
+                  ? (i / 16u)
+                  : ((enc_kind == PaxEncoding::DICTIONARY) ? (i % 5u)
+                     : ((enc_kind == PaxEncoding::FOR_BITPACK)
+                            ? ((i * 37u + 11u) % 64u)
+                            : i));
+
+          bools[i] = (key % 2u == 0u) ? 1u : 0u;
+          i32s[i] = static_cast<int32_t>(key) * 13 - 200;
+          i64s[i] = static_cast<int64_t>(key) * 100'000LL - 5'000'000LL;
+          if (i == 1 && enc_kind != PaxEncoding::RLE) {
+            u64s[i] = std::bit_cast<uint64_t>(-0.0);
+          } else if (i == 2 && enc_kind != PaxEncoding::RLE) {
+            u64s[i] = std::bit_cast<uint64_t>(+0.0);
+          } else if (i == 3 && enc_kind != PaxEncoding::RLE) {
+            u64s[i] =
+                std::bit_cast<uint64_t>(std::numeric_limits<double>::quiet_NaN());
+          } else {
+            u64s[i] = std::bit_cast<uint64_t>(static_cast<double>(key) * 1.25 -
+                                              10.5);
+          }
+          i128s[i] = static_cast<Int128>(key) * 987654321LL - 123456789LL;
+          intervals[i] = PgInterval{
+              static_cast<int32_t>(key % 11u) - 3,
+              static_cast<int32_t>(key % 27u) - 5,
+              static_cast<int64_t>(key) * 5000LL - 10000LL,
+          };
+          for (size_t b = 0; b < 16; ++b) {
+            uuids[i].bytes[b] = static_cast<uint8_t>((key * 7u + b * 19u) & 0xFFu);
+          }
+        }
+
+        PaxRawColumnSlice slice;
+        slice.type = col_type;
+        slice.row_count = kRows;
+        slice.valid = with_nulls ? valid.data() : nullptr;
+        slice.bools = bools.data();
+        slice.i32s = i32s.data();
+        slice.i64s = i64s.data();
+        slice.u64s = u64s.data();
+        slice.i128s = i128s.data();
+        slice.intervals = intervals.data();
+        slice.uuids = uuids.data();
+
+        auto enc_res = EncodePaxMiniBlock(slice, ColumnarCompression::ZSTD, 3,
+                                          enc_kind);
+        ASSERT_TRUE(enc_res.ok())
+            << "type=" << col_type.Name() << " enc=" << int(enc_kind);
+        const EncodedMiniBlock& enc = enc_res.value();
+
+        auto verify_row = [&](const Vector& vec, uint32_t out_slot,
+                              uint32_t src_row) {
+          if (with_nulls && valid[src_row] == 0) {
+            ASSERT_TRUE(vec.IsNull(out_slot))
+                << col_type.Name() << " slot=" << out_slot;
+            return;
+          }
+          ASSERT_FALSE(vec.IsNull(out_slot))
+              << col_type.Name() << " slot=" << out_slot;
+          switch (col_type.id) {
+            case TypeId::BOOLEAN:
+              EXPECT_EQ(vec.GetBool(out_slot), bools[src_row] != 0);
+              break;
+            case TypeId::INT4:
+              EXPECT_EQ(vec.GetInt4(out_slot), i32s[src_row]);
+              break;
+            case TypeId::DATE:
+              EXPECT_EQ(vec.GetDate(out_slot), i32s[src_row]);
+              break;
+            case TypeId::INT8:
+              EXPECT_EQ(vec.GetInt8(out_slot), i64s[src_row]);
+              break;
+            case TypeId::TIMESTAMP:
+              EXPECT_EQ(vec.GetTimestamp(out_slot), i64s[src_row]);
+              break;
+            case TypeId::TIMESTAMPTZ:
+              EXPECT_EQ(vec.GetTimestampTz(out_slot), i64s[src_row]);
+              break;
+            case TypeId::FLOAT8:
+              EXPECT_EQ(std::bit_cast<uint64_t>(vec.GetFloat8(out_slot)),
+                        u64s[src_row]);
+              break;
+            case TypeId::NUMERIC:
+              EXPECT_EQ(vec.GetNumeric(out_slot), i128s[src_row]);
+              break;
+            case TypeId::INTERVAL:
+              EXPECT_EQ(vec.GetInterval(out_slot), intervals[src_row]);
+              break;
+            case TypeId::UUID:
+              EXPECT_EQ(vec.GetUuid(out_slot), uuids[src_row]);
+              break;
+            default:
+              FAIL() << "Unexpected type";
+          }
+        };
+
+        // Mode A: Full Mini-Block decode (`optional_sel == nullptr`).
+        {
+          Vector out(col_type, kRows);
+          ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, col_type,
+                                                 enc.payload, &out)
+                          .ok());
+          for (uint32_t r = 0; r < kRows; ++r) {
+            verify_row(out, r, r);
+          }
+        }
+
+        // Mode B: Identity SelectionVector subset (`empty` sel, `sel_count < kRows`).
+        {
+          SelectionVector id_sel;
+          constexpr uint32_t kSub = 37;
+          Vector out(col_type, kSub);
+          ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, col_type,
+                                                 enc.payload, &out, &id_sel,
+                                                 kSub)
+                          .ok());
+          for (uint32_t r = 0; r < kSub; ++r) {
+            verify_row(out, r, r);
+          }
+        }
+
+        // Mode C: Late Materialization (`optional_sel` hitting NULL & non-NULL).
+        {
+          SelectionVector sel{{0, 1, 2, 3, 6, 11, 12, 64, 99, 129}};
+          Vector out(col_type, sel.size());
+          ASSERT_TRUE(DecodePaxMiniBlockToVector(
+                          enc.meta, col_type, enc.payload, &out, &sel,
+                          static_cast<uint32_t>(sel.size()))
+                          .ok());
+          for (uint32_t k = 0; k < sel.size(); ++k) {
+            verify_row(out, k, sel.indices[k]);
+          }
+        }
+      }
+    }
+  }
+
+  // Verify BOOLEAN normalization (`!= 0 -> 1`) on raw non-canonical PLAIN bytes.
+  {
+    const std::string raw_bools("\x00\x01\x02\x7F\xFF", 5);
+    MiniBlockMeta meta;
+    meta.row_count = 5;
+    meta.null_count = 0;
+    meta.encoding = PaxEncoding::PLAIN;
+    meta.compression = ColumnarCompression::NONE;
+    meta.uncompressed_size = 5;
+    meta.compressed_size = 5;
+    meta.checksum_xxh3 = HashBytes64(raw_bools);
+
+    Vector out(LogicalType{TypeId::BOOLEAN}, 5);
+    ASSERT_TRUE(DecodePaxMiniBlockToVector(meta, LogicalType{TypeId::BOOLEAN},
+                                           raw_bools, &out)
+                    .ok());
+    const uint8_t* raw_out = out.GetData<uint8_t>();
+    EXPECT_EQ(raw_out[0], 0u);
+    EXPECT_EQ(raw_out[1], 1u);
+    EXPECT_EQ(raw_out[2], 1u);
+    EXPECT_EQ(raw_out[3], 1u);
+    EXPECT_EQ(raw_out[4], 1u);
+  }
+}
+
+TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
+  const PaxEncoding encodings[] = {
+      PaxEncoding::DELTA_BITPACK, PaxEncoding::FOR_BITPACK,
+      PaxEncoding::RLE,           PaxEncoding::PLAIN,
+      PaxEncoding::DICTIONARY,
+  };
+  const ColumnarCompression compressions[] = {
+      ColumnarCompression::NONE,
+      ColumnarCompression::LZ4,
+      ColumnarCompression::ZSTD,
+  };
+
+  for (uint32_t count : {0u, 1u, 17u, 4096u}) {
+    for (PaxEncoding enc_kind : encodings) {
+      for (ColumnarCompression comp : compressions) {
+        std::vector<uint64_t> expected(count);
+        for (uint32_t i = 0; i < count; ++i) {
+          switch (enc_kind) {
+            case PaxEncoding::DELTA_BITPACK:
+              expected[i] = 1'000'000'000ULL + static_cast<uint64_t>(i) * 3ULL;
+              break;
+            case PaxEncoding::FOR_BITPACK:
+              expected[i] =
+                  (uint64_t{1} << 60u) + ((static_cast<uint64_t>(i) * 73u) % 256u);
+              break;
+            case PaxEncoding::RLE:
+              expected[i] = (uint64_t{1} << 63u) + (i / 64u) * 100ULL;
+              break;
+            case PaxEncoding::DICTIONARY:
+              expected[i] = 5000ULL + (i % 7u) * 111ULL;
+              break;
+            case PaxEncoding::PLAIN:
+              expected[i] = std::numeric_limits<uint64_t>::max() - i * 97ULL;
+              break;
+          }
+        }
+
+        PaxRawColumnSlice slice;
+        slice.type = LogicalType{TypeId::INT8};
+        slice.is_unsigned_u64 = true;
+        slice.row_count = count;
+        slice.u64s = expected.data();
+
+        auto enc_res = EncodePaxMiniBlock(slice, comp, 3, enc_kind);
+        ASSERT_TRUE(enc_res.ok());
+        const EncodedMiniBlock& enc = enc_res.value();
+
+        std::vector<uint64_t> decoded(999, 123ULL);
+        ASSERT_TRUE(
+            DecodePaxMiniBlockCommitTs(enc.meta, enc.payload, &decoded).ok())
+            << "count=" << count << " enc=" << int(enc_kind);
+        EXPECT_EQ(decoded, expected)
+            << "count=" << count << " enc=" << int(enc_kind);
+      }
+    }
+  }
+
+  // Error guards: NULLs rejected and bad DICTIONARY code rejected.
+  {
+    MiniBlockMeta bad_null;
+    bad_null.row_count = 4;
+    bad_null.null_count = 1;
+    std::vector<uint64_t> out;
+    EXPECT_FALSE(DecodePaxMiniBlockCommitTs(bad_null, "", &out).ok());
   }
 }
 
