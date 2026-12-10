@@ -303,3 +303,139 @@ progress: 3.0 s, 58000.0 tps, lat 0.068 ms stddev 0.018, 0 failed
     assert entry["counters"]["transactions"] == pytest.approx(171054.0)
     assert entry["counters"]["error_count"] == pytest.approx(0.0)
     assert entry["explain_top_ops"] == []
+
+
+def test_parse_macos_sample_hot_frames() -> None:
+    """Extract sorted top self-sampled C++ and `rocksql::` frames from sample text."""
+    from benchmarks.lib.profiler import parse_macos_sample_hot_frames
+
+    sample_fixture = """Analysis of sampling rocksql_bench_macro (pid 12345) every 1 millisecond
+Call graph:
+    200 Thread_9001   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 200 start  (in dyld) + 6652  [0x183b30d7c]
+    +   200 rocksql::Pipeline::Execute()  (in rocksql_bench_macro) + 120  [0x1001000]  pipeline.cpp:100
+    +     140 rocksql::ColumnarScanSession::NextChunk(unsigned long, rocksql::DataChunk*)  (in rocksql_bench_macro) + 412  [0x1002000]  columnar_scan_session.cpp:368
+    +     ! 95 rocksql::DecodePaxMiniBlockToVector(rocksql::MiniBlockMeta const&, rocksql::Vector*)  (in rocksql_bench_macro) + 200  [0x1003000]  pax_codec.cpp:420
+    +     ! 45 rocksql::EvalPushedPredicateOnVector(rocksql::Vector const&)  (in rocksql_bench_macro) + 88  [0x1004000]  table_scan_session.cpp:346
+    +     60 rocksql::HashAggregateSink::Sink(rocksql::DataChunk const&)  (in rocksql_bench_macro) + 50  [0x1005000]  hash_agg.cpp:210
+    +       25 rocksql::SwissHashTable::FindOrInsert(unsigned long long)  (in rocksql_bench_macro) + 64  [0x1006000]  hash_table.hpp:180
+    +       10 std::__1::vector<int>::push_back(int const&)  (in rocksql_bench_macro) + 16  [0x1007000]
+    50 Thread_9002
+    + 50 _pthread_start  (in libsystem_pthread.dylib) + 136
+    +   50 __psynch_cvwait  (in libsystem_kernel.dylib) + 0
+
+Sort by top of stack, same collapsed (when >= 5):
+        rocksql::DecodePaxMiniBlockToVector(rocksql::MiniBlockMeta const&, rocksql::Vector*)  (in rocksql_bench_macro)        95
+        __psynch_cvwait  (in libsystem_kernel.dylib)        50
+        rocksql::EvalPushedPredicateOnVector(rocksql::Vector const&)  (in rocksql_bench_macro)        45
+        rocksql::HashAggregateSink::Sink(rocksql::DataChunk const&)  (in rocksql_bench_macro)        25
+        rocksql::SwissHashTable::FindOrInsert(unsigned long long)  (in rocksql_bench_macro)        25
+        std::__1::vector<int>::push_back(int const&)  (in rocksql_bench_macro)        10
+
+Binary Images:
+"""
+    frames = parse_macos_sample_hot_frames(sample_fixture, top_n=15)
+    assert frames
+    # Idle `__psynch_cvwait` must be filtered out when CPU frames are present.
+    assert all("__psynch_cvwait" not in sym for _, sym in frames)
+    # Counts must be sorted descending and exact self-samples match call tree.
+    counts = [cnt for cnt, _ in frames]
+    assert counts == sorted(counts, reverse=True)
+    assert frames[0][0] == 95
+    assert "rocksql::DecodePaxMiniBlockToVector" in frames[0][1]
+    assert frames[1][0] == 45
+    assert "rocksql::EvalPushedPredicateOnVector" in frames[1][1]
+    rocksql_frames = [(cnt, sym) for cnt, sym in frames if "rocksql::" in sym]
+    assert len(rocksql_frames) == 4
+    # Verify internal frame self-time (`HashAggregateSink`: 60 - (25 + 10) = 25).
+    sink_matches = [cnt for cnt, sym in rocksql_frames if "HashAggregateSink" in sym]
+    assert sink_matches == [25]
+
+    # Fallback when only `Sort by top of stack` is provided.
+    top_only = """Sort by top of stack, same collapsed (when >= 5):
+        rocksql::Alpha()  (in rocksql_bench_macro)        30
+        rocksql::Beta()  (in rocksql_bench_macro)        12
+"""
+    assert parse_macos_sample_hot_frames(top_only, top_n=5) == [
+        (30, "rocksql::Alpha()"),
+        (12, "rocksql::Beta()"),
+    ]
+
+    # Verify Linux `perf report --stdio -n` parser too.
+    from benchmarks.lib.profiler import parse_linux_perf_hot_frames
+
+    perf_sample = """# Overhead  Samples  Command  Shared Object  Symbol
+    42.10%      421  macro    macro          [.] rocksql::PaxScan()
+    18.50%      185  macro    macro          [.] rocksql::FilterVec()
+"""
+    assert parse_linux_perf_hot_frames(perf_sample, top_n=5) == [
+        (421, "rocksql::PaxScan()"),
+        (185, "rocksql::FilterVec()"),
+    ]
+
+
+def test_profiler_handles_missing_tool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Missing `sample`/`perf` returns degraded report while preserving EXPLAIN output."""
+    import json
+
+    import benchmarks.lib.profiler as profiler_mod
+
+    monkeypatch.setattr(profiler_mod, "find_profiler_tool", lambda: None)
+
+    build_dir = tmp_path / "build-bench"
+    build_dir.mkdir()
+    results_dir = tmp_path / "results"
+
+    fake_macro = build_dir / "rocksql_bench_macro"
+    fake_macro.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "out_idx = args.index('--json-out') + 1\n"
+        "payload = {\n"
+        "    'suite_layer': 'macro',\n"
+        "    'results': [{\n"
+        "        'id': 'olap/tpch_q06/columnar',\n"
+        "        'suite': 'olap',\n"
+        "        'unit': 'ms',\n"
+        "        'primary_metric': 'median',\n"
+        "        'lower_is_better': True,\n"
+        "        'stats': {'median': 1.4, 'mean': 1.4, 'p50': 1.4, 'p95': 1.4, 'p99': 1.4, 'min': 1.4, 'max': 1.4, 'stddev': 0.0, 'cv_pct': 0.0, 'iterations': 1},\n"
+        "        'counters': {'pax_bytes': 113226.0},\n"
+        "        'explain_top_ops': [\n"
+        "            {'op': 'ColumnarScan on lineitem', 'time_ms': 1.12, 'rows': 33192},\n"
+        "            {'op': 'Filter', 'time_ms': 0.25, 'rows': 2283},\n"
+        "        ],\n"
+        "    }],\n"
+        "}\n"
+        "pathlib.Path(args[out_idx]).write_text(json.dumps(payload), encoding='utf-8')\n"
+        "print('olap/tpch_q06/columnar 1.40 ms')\n",
+        encoding="utf-8",
+    )
+    fake_macro.chmod(0o755)
+
+    report = profiler_mod.profile_benchmark(
+        layer="macro",
+        filter_regex=r"olap/tpch_q06/columnar",
+        build_dir=build_dir,
+        results_dir=results_dir,
+        duration_sec=2,
+        scale="quick",
+        guardrails=GuardrailConfig(timeout_sec=10.0),
+    )
+
+    assert report["status"] == "degraded_no_profiler"
+    assert report["trace_path"] is None
+    assert report["hot_frames"] == []
+    assert len(report["explain_top_ops"]) == 2
+    assert report["explain_top_ops"][0]["op"] == "ColumnarScan on lineitem"
+    assert report["explain_top_ops"][0]["time_ms"] == pytest.approx(1.12)
+    assert json.loads(json.dumps(report))["status"] == "degraded_no_profiler"
+
+    captured = capsys.readouterr()
+    assert "ColumnarScan on lineitem" in captured.out
+    assert "sample" in captured.err.lower() or "perf" in captured.err.lower()
