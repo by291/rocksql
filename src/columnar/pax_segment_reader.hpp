@@ -38,6 +38,8 @@
 
 namespace rocksql {
 
+struct PaxDecodeScratch;
+
 class PaxSegmentReader {
  public:
   // Opens and validates an immutable `.pax` file on disk.
@@ -100,19 +102,22 @@ class PaxSegmentReader {
       const LogicalType& col_type, Vector* out_vec,
       const SelectionVector* optional_sel = nullptr, uint32_t sel_count = 0,
       const std::optional<Value>& missing_default = std::nullopt,
-      uint64_t* bytes_read_out = nullptr) const;
+      uint64_t* bytes_read_out = nullptr,
+      PaxDecodeScratch* scratch = nullptr) const;
 
   // Convenience decoder for system `_commit_ts` (`kSystemCommitTsColId`).
   [[nodiscard]] Status DecodeMiniBlockCommitTs(
       uint32_t rg_idx, uint32_t mb_idx, std::vector<uint64_t>* out_ts,
-      uint64_t* bytes_read_out = nullptr) const;
+      uint64_t* bytes_read_out = nullptr,
+      PaxDecodeScratch* scratch = nullptr) const;
 
   // Convenience decoder for system `_pk_bytes` (`kSystemPkColId`) into a
   // `TypeId::BYTEA` `Vector`.
   [[nodiscard]] Status DecodeMiniBlockPkBytes(
       uint32_t rg_idx, uint32_t mb_idx, Vector* out_bytea_vec,
       const SelectionVector* optional_sel = nullptr, uint32_t sel_count = 0,
-      uint64_t* bytes_read_out = nullptr) const;
+      uint64_t* bytes_read_out = nullptr,
+      PaxDecodeScratch* scratch = nullptr) const;
 
  private:
   PaxSegmentReader(std::string file_path, int fd, uint64_t file_size,

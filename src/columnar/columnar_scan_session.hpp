@@ -36,6 +36,7 @@
 
 #include "columnar/columnar_replica.hpp"
 #include "columnar/delta_store.hpp"
+#include "columnar/pax_codec.hpp"
 #include "columnar/table_scan_session.hpp"
 #include "common/hash_utils.hpp"
 #include "common/status.hpp"
@@ -140,6 +141,7 @@ class ColumnarScanSession final : public TableScanSession {
     size_t row_cursor = 0;
 
     // Reusable per-worker scratch buffers (zero steady-state allocations).
+    PaxDecodeScratch decode_scratch;
     std::vector<uint64_t> commit_ts_buf;
     SelectionVector mb_sel;
     SelectionVector slice_sel;

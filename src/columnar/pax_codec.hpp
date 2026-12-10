@@ -83,6 +83,19 @@ struct EncodedMiniBlock {
     int zstd_level = 3,
     std::optional<PaxEncoding> forced_encoding = std::nullopt);
 
+// Caller-owned reusable scratch buffers for PAX Mini-Block decoding.
+// Allows `PaxSegmentReader` and `ColumnarScanSession` workers to decode
+// across Mini-Blocks with zero steady-state heap allocations and zero
+// `thread_local` state.
+struct PaxDecodeScratch {
+  std::string raw_io_buf;
+  std::string decompressed_buf;
+  std::vector<uint32_t> slot_to_dense;
+  std::vector<uint32_t> row_to_dense;
+  std::vector<uint32_t> dense_to_run;
+  std::vector<uint64_t> u64_buf;
+};
+
 // Verifies `XXH3-64` checksum, decompresses (if compressed), and decodes one
 // Mini-Block directly into `out_vec`.
 //
@@ -96,14 +109,15 @@ struct EncodedMiniBlock {
 [[nodiscard]] Status DecodePaxMiniBlockToVector(
     const MiniBlockMeta& meta, const LogicalType& col_type,
     std::string_view stored_bytes, Vector* out_vec,
-    const SelectionVector* optional_sel = nullptr, uint32_t sel_count = 0);
+    const SelectionVector* optional_sel = nullptr, uint32_t sel_count = 0,
+    PaxDecodeScratch* scratch = nullptr);
 
 // Verifies `XXH3-64` checksum, decompresses, and decodes a `_commit_ts`
 // (`kSystemCommitTsColId`) Mini-Block directly into `*out_ts` (`meta.row_count`
 // elements).
 [[nodiscard]] Status DecodePaxMiniBlockCommitTs(
     const MiniBlockMeta& meta, std::string_view stored_bytes,
-    std::vector<uint64_t>* out_ts);
+    std::vector<uint64_t>* out_ts, PaxDecodeScratch* scratch = nullptr);
 
 // Serializes `PaxSegmentFooter` into compact Protobuf bytes.
 [[nodiscard]] Result<std::string> EncodePaxFooter(

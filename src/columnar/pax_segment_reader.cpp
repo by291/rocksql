@@ -402,8 +402,8 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
     uint32_t rg_idx, uint32_t mb_idx, uint32_t col_id,
     const LogicalType& col_type, Vector* out_vec,
     const SelectionVector* optional_sel, uint32_t sel_count,
-    const std::optional<Value>& missing_default,
-    uint64_t* bytes_read_out) const {
+    const std::optional<Value>& missing_default, uint64_t* bytes_read_out,
+    PaxDecodeScratch* scratch) const {
   if (fd_ < 0) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PaxSegmentReader::DecodeMiniBlockColumn: segment is "
@@ -500,10 +500,13 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
   // and fill NULLs without issuing a `pread`.
   if (mb.null_count == mb.row_count && mb.compressed_size == 0) {
     return DecodePaxMiniBlockToVector(mb, col_type, std::string_view{}, out_vec,
-                                      optional_sel, sel_count);
+                                      optional_sel, sel_count, scratch);
   }
 
-  std::string stored_buf(mb.compressed_size, '\0');
+  std::string local_buf;
+  std::string& stored_buf =
+      (scratch != nullptr) ? scratch->raw_io_buf : local_buf;
+  stored_buf.resize(mb.compressed_size);
   ScopedColumnarCacheBytes io_guard(memory_pool_, mb.compressed_size);
 
   if (mb.compressed_size > 0) {
@@ -517,12 +520,12 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
   }
 
   return DecodePaxMiniBlockToVector(mb, col_type, stored_buf, out_vec,
-                                    optional_sel, sel_count);
+                                    optional_sel, sel_count, scratch);
 }
 
 Status PaxSegmentReader::DecodeMiniBlockCommitTs(
     uint32_t rg_idx, uint32_t mb_idx, std::vector<uint64_t>* out_ts,
-    uint64_t* bytes_read_out) const {
+    uint64_t* bytes_read_out, PaxDecodeScratch* scratch) const {
   if (fd_ < 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -551,7 +554,10 @@ Status PaxSegmentReader::DecodeMiniBlockCommitTs(
   }
 
   const MiniBlockMeta& mb = col->mini_blocks[mb_idx];
-  std::string stored_buf(mb.compressed_size, '\0');
+  std::string local_buf;
+  std::string& stored_buf =
+      (scratch != nullptr) ? scratch->raw_io_buf : local_buf;
+  stored_buf.resize(mb.compressed_size);
   ScopedColumnarCacheBytes io_guard(memory_pool_, mb.compressed_size);
 
   if (mb.compressed_size > 0) {
@@ -564,17 +570,17 @@ Status PaxSegmentReader::DecodeMiniBlockCommitTs(
     }
   }
 
-  return DecodePaxMiniBlockCommitTs(mb, stored_buf, out_ts);
+  return DecodePaxMiniBlockCommitTs(mb, stored_buf, out_ts, scratch);
 }
 
 Status PaxSegmentReader::DecodeMiniBlockPkBytes(
     uint32_t rg_idx, uint32_t mb_idx, Vector* out_bytea_vec,
     const SelectionVector* optional_sel, uint32_t sel_count,
-    uint64_t* bytes_read_out) const {
+    uint64_t* bytes_read_out, PaxDecodeScratch* scratch) const {
   return DecodeMiniBlockColumn(rg_idx, mb_idx, kSystemPkColId,
                                LogicalType{TypeId::BYTEA}, out_bytea_vec,
                                optional_sel, sel_count, std::nullopt,
-                               bytes_read_out);
+                               bytes_read_out, scratch);
 }
 
 }  // namespace rocksql

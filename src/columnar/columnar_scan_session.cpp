@@ -21,6 +21,35 @@ namespace {
 
 constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 
+// Filters `[0, count)` using `keep_fn(idx)` while keeping `sel->indices`
+// empty (identity representation) whenever every element survives.
+template <typename KeepFn>
+uint32_t CompactIdentitySelection(uint32_t count, SelectionVector* sel,
+                                  KeepFn&& keep_fn) {
+  sel->indices.clear();
+  uint32_t first_rejected = count;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!keep_fn(i)) {
+      first_rejected = i;
+      break;
+    }
+  }
+  if (first_rejected == count) {
+    return count;
+  }
+
+  sel->indices.reserve(count);
+  for (uint32_t i = 0; i < first_rejected; ++i) {
+    sel->indices.push_back(i);
+  }
+  for (uint32_t i = first_rejected + 1u; i < count; ++i) {
+    if (keep_fn(i)) {
+      sel->indices.push_back(i);
+    }
+  }
+  return static_cast<uint32_t>(sel->indices.size());
+}
+
 }  // namespace
 
 ColumnarScanSession::ColumnarScanSession(ColumnarManager* manager) noexcept
@@ -603,7 +632,8 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     // Step 1: Build Initial MVCC + DeleteMap Live Selection
     // -------------------------------------------------------------------------
     if (Status st = reader.DecodeMiniBlockCommitTs(
-            rg_idx, mb_idx, &w->commit_ts_buf, &w->telemetry.pax_bytes_read);
+            rg_idx, mb_idx, &w->commit_ts_buf, &w->telemetry.pax_bytes_read,
+            &w->decode_scratch);
         !st.ok()) {
       return st;
     }
@@ -614,15 +644,15 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       seg->delete_map->FilterVisibleMiniBlockRows(
           mb_base_row_id, mb_rows, w->commit_ts_buf.data(), read_ts_,
           &w->mb_sel, &mb_sel_count);
-    } else {
-      w->mb_sel.indices.clear();
-      w->mb_sel.indices.reserve(mb_rows);
-      for (uint32_t r = 0; r < mb_rows; ++r) {
-        if (w->commit_ts_buf[r] <= read_ts_) {
-          w->mb_sel.indices.push_back(r);
-        }
+      // Preserve empty `w->mb_sel` (identity) when every row survives so
+      // Stage-1 PAX decoding hits the zero-mapping `is_identity` fast path.
+      if (mb_sel_count == mb_rows) {
+        w->mb_sel.indices.clear();
       }
-      mb_sel_count = static_cast<uint32_t>(w->mb_sel.indices.size());
+    } else {
+      mb_sel_count = CompactIdentitySelection(
+          mb_rows, &w->mb_sel,
+          [&](uint32_t r) { return w->commit_ts_buf[r] <= read_ts_; });
     }
 
     if (mb_sel_count == 0) {
@@ -634,7 +664,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     if (need_pk_suppression) {
       if (Status st = reader.DecodeMiniBlockPkBytes(
               rg_idx, mb_idx, &w->pk_vec, &w->mb_sel, mb_sel_count,
-              &w->telemetry.pax_bytes_read);
+              &w->telemetry.pax_bytes_read, &w->decode_scratch);
           !st.ok()) {
         return st;
       }
@@ -643,18 +673,31 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       w->pk_vec.ToUnifiedFormat(mb_sel_count, &pk_uf);
       const auto* pk_views = pk_uf.GetData<std::string_view>();
 
-      uint32_t out_n = 0;
-      for (uint32_t k = 0; k < mb_sel_count; ++k) {
-        const uint32_t phys = pk_uf.get_index(k);
-        const std::string_view pk = pk_views[phys];
-        if (delta_snapshot_.override_pks.contains(pk) ||
-            ryow_overlay_.contains(pk)) {
-          continue;
+      if (w->mb_sel.empty()) {
+        mb_sel_count = CompactIdentitySelection(
+            mb_sel_count, &w->mb_sel, [&](uint32_t k) {
+              const uint32_t phys = pk_uf.get_index(k);
+              const std::string_view pk = pk_views[phys];
+              return !delta_snapshot_.override_pks.contains(pk) &&
+                     !ryow_overlay_.contains(pk);
+            });
+      } else {
+        uint32_t out_n = 0;
+        for (uint32_t k = 0; k < mb_sel_count; ++k) {
+          const uint32_t phys = pk_uf.get_index(k);
+          const std::string_view pk = pk_views[phys];
+          if (delta_snapshot_.override_pks.contains(pk) ||
+              ryow_overlay_.contains(pk)) {
+            continue;
+          }
+          w->mb_sel.indices[out_n++] = w->mb_sel.indices[k];
         }
-        w->mb_sel.indices[out_n++] = w->mb_sel.indices[k];
+        w->mb_sel.indices.resize(out_n);
+        mb_sel_count = out_n;
+        if (mb_sel_count == mb_rows) {
+          w->mb_sel.indices.clear();
+        }
       }
-      w->mb_sel.indices.resize(out_n);
-      mb_sel_count = out_n;
       if (mb_sel_count == 0) {
         continue;
       }
@@ -682,7 +725,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       if (Status st = reader.DecodeMiniBlockColumn(
               rg_idx, mb_idx, grp.col_id, col.type, &filter_vec, &w->mb_sel,
               mb_sel_count, col.missing_default_value,
-              &w->telemetry.pax_bytes_read);
+              &w->telemetry.pax_bytes_read, &w->decode_scratch);
           !st.ok()) {
         return st;
       }
@@ -743,10 +786,14 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       }
 
       if (!local_sel.empty()) {
-        for (uint32_t k = 0; k < local_count; ++k) {
-          w->mb_sel.indices[k] = w->mb_sel.indices[local_sel.get_index(k)];
+        if (w->mb_sel.empty()) {
+          w->mb_sel.indices.swap(local_sel.indices);
+        } else {
+          for (uint32_t k = 0; k < local_count; ++k) {
+            w->mb_sel.indices[k] = w->mb_sel.indices[local_sel.get_index(k)];
+          }
+          w->mb_sel.indices.resize(local_count);
         }
-        w->mb_sel.indices.resize(local_count);
         mb_sel_count = local_count;
       }
     }
@@ -773,7 +820,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       if (Status st = reader.DecodeMiniBlockColumn(
               rg_idx, mb_idx, col.col_id, col.type, &w->mb_chunk.data(out_slot),
               &w->mb_sel, mb_sel_count, col.missing_default_value,
-              &w->telemetry.pax_bytes_read);
+              &w->telemetry.pax_bytes_read, &w->decode_scratch);
           !st.ok()) {
         return st;
       }

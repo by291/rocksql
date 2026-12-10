@@ -997,13 +997,11 @@ void ApplyOuterCompression(const std::string& raw,
 
 struct RowMapping {
   uint32_t out_count = 0;
-  // For each output slot `k in [0, out_count)` when `!is_identity`:
-  //   - `UINT32_MAX` if NULL
-  //   - Otherwise dense non-NULL index in `[0, non_null_count)`
+  // Points into `scratch->slot_to_dense` when `!is_identity`.
   // When `is_identity` is true (`null_count == 0` and selection is absent or
   // empty), slot `k` maps directly to dense index `k` and `slot_to_dense` is
-  // left untouched.
-  std::vector<uint32_t> slot_to_dense;
+  // untouched.
+  const uint32_t* slot_to_dense = nullptr;
   bool is_identity = false;
   bool has_nulls = false;
 };
@@ -1043,7 +1041,9 @@ struct RowMapping {
 [[nodiscard]] Status BuildRowMapping(const MiniBlockMeta& meta,
                                      const uint8_t* raw_data, size_t raw_size,
                                      const SelectionVector* optional_sel,
-                                     uint32_t sel_count, RowMapping* out_map,
+                                     uint32_t sel_count,
+                                     PaxDecodeScratch* scratch,
+                                     RowMapping* out_map,
                                      size_t* payload_offset) {
   const uint32_t row_count = meta.row_count;
   const uint32_t null_count = meta.null_count;
@@ -1074,6 +1074,7 @@ struct RowMapping {
   const bool use_sel = (optional_sel != nullptr);
   const uint32_t out_n = use_sel ? sel_count : row_count;
   out_map->out_count = out_n;
+  out_map->slot_to_dense = nullptr;
   out_map->is_identity = false;
   out_map->has_nulls = false;
 
@@ -1082,7 +1083,8 @@ struct RowMapping {
     // row_count`).
     if (null_count == row_count) {
       out_map->has_nulls = (out_n > 0);
-      out_map->slot_to_dense.assign(out_n, kNull);
+      scratch->slot_to_dense.assign(out_n, kNull);
+      out_map->slot_to_dense = scratch->slot_to_dense.data();
       return Status::Ok();
     }
 
@@ -1091,17 +1093,19 @@ struct RowMapping {
       return Status::Ok();
     }
 
-    out_map->slot_to_dense.resize(out_n);
+    scratch->slot_to_dense.resize(out_n);
     if (out_n > 0) {
-      std::memcpy(out_map->slot_to_dense.data(), optional_sel->indices.data(),
+      std::memcpy(scratch->slot_to_dense.data(), optional_sel->indices.data(),
                   static_cast<size_t>(out_n) * sizeof(uint32_t));
     }
+    out_map->slot_to_dense = scratch->slot_to_dense.data();
     return Status::Ok();
   }
 
   // Decode the compact validity bitmap into a row -> dense non-NULL index
   // lookup table, verifying exact `non_null_count` consistency.
-  std::vector<uint32_t> row_to_dense(row_count, kNull);
+  scratch->row_to_dense.assign(row_count, kNull);
+  uint32_t* row_to_dense = scratch->row_to_dense.data();
   uint32_t running_dense = 0;
   const uint32_t full_bytes = row_count >> 3u;
   for (uint32_t b = 0; b < full_bytes; ++b) {
@@ -1132,11 +1136,12 @@ struct RowMapping {
         running_dense, non_null_count);
   }
 
-  out_map->slot_to_dense.resize(out_n);
-  uint32_t* dst = out_map->slot_to_dense.data();
+  scratch->slot_to_dense.resize(out_n);
+  uint32_t* dst = scratch->slot_to_dense.data();
+  out_map->slot_to_dense = dst;
   if (!use_sel || optional_sel->empty()) {
     if (out_n > 0) {
-      std::memcpy(dst, row_to_dense.data(),
+      std::memcpy(dst, row_to_dense,
                   static_cast<size_t>(out_n) * sizeof(uint32_t));
       for (uint32_t k = 0; k < out_n; ++k) {
         if (dst[k] == kNull) {
@@ -1185,7 +1190,7 @@ void DecodePlainFixedTyped(const uint8_t* payload, const RowMapping& row_map,
     return;
   }
 
-  const uint32_t* s2d = row_map.slot_to_dense.data();
+  const uint32_t* s2d = row_map.slot_to_dense;
   if (!row_map.has_nulls) {
     for (uint32_t k = 0; k < out_n; ++k) {
       dst[k] =
@@ -1235,7 +1240,7 @@ void DecodeRleFixedMappedTyped(const uint8_t* val_ptr,
   const uint32_t out_n = row_map.out_count;
 
   StorageT* dst = out_vec->GetData<StorageT>();
-  const uint32_t* s2d = row_map.slot_to_dense.data();
+  const uint32_t* s2d = row_map.slot_to_dense;
   if (!row_map.has_nulls) {
     for (uint32_t k = 0; k < out_n; ++k) {
       const uint32_t run_idx = dense_to_run[s2d[k]];
@@ -1284,7 +1289,7 @@ template <TypeId Tid, bool CheckBounds>
     return Status::Ok();
   }
 
-  const uint32_t* s2d = row_map.slot_to_dense.data();
+  const uint32_t* s2d = row_map.slot_to_dense;
   if (!row_map.has_nulls) {
     for (uint32_t k = 0; k < out_n; ++k) {
       const uint64_t code = codes[s2d[k]];
@@ -1422,7 +1427,7 @@ void ScatterBitpackedTyped(const uint64_t* dense_vals,
                            const RowMapping& row_map, Vector* out_vec) {
   constexpr uint32_t kNull = std::numeric_limits<uint32_t>::max();
   const uint32_t out_n = row_map.out_count;
-  const uint32_t* s2d = row_map.slot_to_dense.data();
+  const uint32_t* s2d = row_map.slot_to_dense;
   DstT* dst = out_vec->GetData<DstT>();
 
   if (!row_map.has_nulls) {
@@ -2035,12 +2040,27 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
 // Mini-Block Decoders
 // =============================================================================
 
+// Writes one decoded varlen cell (`TEXT`/`BYTEA`/`JSONB` via hoisted `str_dst`,
+// or `ARRAY`/`STRUCT` via `DecodeCompositeCell`) into `out_vec` at `out_slot`.
+[[nodiscard]] inline Status WriteVarlenCell(const LogicalType& col_type,
+                                            std::string_view cell,
+                                            Vector* out_vec,
+                                            std::string_view* str_dst,
+                                            uint32_t out_slot) {
+  if (str_dst != nullptr) {
+    str_dst[out_slot] = out_vec->AddString(cell);
+    return Status::Ok();
+  }
+  return WriteVarlenElementToVector(col_type, cell, out_vec, out_slot);
+}
+
 Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
                                   const LogicalType& col_type,
                                   std::string_view stored_bytes,
                                   Vector* out_vec,
                                   const SelectionVector* optional_sel,
-                                  uint32_t sel_count) {
+                                  uint32_t sel_count,
+                                  PaxDecodeScratch* scratch) {
   if (out_vec == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DecodePaxMiniBlockToVector: null output vector");
@@ -2085,10 +2105,12 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
     return Status::Ok();
   }
 
-  std::string decompressed_buf;
+  PaxDecodeScratch local_scratch;
+  PaxDecodeScratch* ws = (scratch != nullptr) ? scratch : &local_scratch;
+
   std::string_view raw_view;
   if (Status st = VerifyAndDecompressMiniBlock(meta, stored_bytes,
-                                               &decompressed_buf, &raw_view);
+                                               &ws->decompressed_buf, &raw_view);
       !st.ok()) {
     return st;
   }
@@ -2097,7 +2119,7 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
   RowMapping row_map;
   size_t payload_off = 0;
   if (Status st = BuildRowMapping(meta, raw_ptr, raw_view.size(), optional_sel,
-                                  sel_count, &row_map, &payload_off);
+                                  sel_count, ws, &row_map, &payload_off);
       !st.ok()) {
     return st;
   }
@@ -2106,6 +2128,7 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
   const size_t avail = raw_view.size() - payload_off;
   const uint32_t non_null_count = meta.row_count - meta.null_count;
   const bool is_varlen = IsVarLenPaxType(col_type.id);
+  const bool is_varlen_bytes = col_type.IsVarLenBytes();
   const size_t elem_bytes = FixedElementBytes(col_type.id);
   const uint32_t kNull = std::numeric_limits<uint32_t>::max();
 
@@ -2140,10 +2163,12 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       }
 
       out_vec->Reset(row_map.out_count);
+      std::string_view* str_dst =
+          is_varlen_bytes ? out_vec->GetData<std::string_view>() : nullptr;
       if (row_map.is_identity) {
         for (uint32_t k = 0; k < row_map.out_count; ++k) {
-          if (Status st = WriteVarlenElementToVector(col_type, parsed.At(k),
-                                                     out_vec, k);
+          if (Status st = WriteVarlenCell(col_type, parsed.At(k), out_vec,
+                                          str_dst, k);
               !st.ok()) {
             return st;
           }
@@ -2157,8 +2182,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
         if (d == kNull) {
           validity.SetInvalid(k);
         } else {
-          if (Status st = WriteVarlenElementToVector(col_type, parsed.At(d),
-                                                     out_vec, k);
+          if (Status st = WriteVarlenCell(col_type, parsed.At(d), out_vec,
+                                          str_dst, k);
               !st.ok()) {
             return st;
           }
@@ -2223,7 +2248,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
 
       // Build dense non-NULL index -> run index mapping while verifying that
       // the run lengths sum to exact `non_null_count`.
-      std::vector<uint32_t> dense_to_run(non_null_count);
+      ws->dense_to_run.resize(non_null_count);
+      uint32_t* dense_to_run = ws->dense_to_run.data();
       uint64_t total_len = 0;
       for (uint32_t r = 0; r < num_runs; ++r) {
         const uint32_t run_len =
@@ -2232,7 +2258,7 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "PAX decode: corrupt RLE run length sum");
         }
-        std::fill_n(dense_to_run.data() + total_len, run_len, r);
+        std::fill_n(dense_to_run + total_len, run_len, r);
         total_len += run_len;
       }
       if (total_len != non_null_count) {
@@ -2249,8 +2275,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
         out_vec->Reset(row_map.out_count);
         const bool handled =
             VisitFixedType(col_type.id, [&]<TypeId Tid>(TypeTag<Tid>) {
-              DecodeRleFixedMappedTyped<Tid>(val_ptr, dense_to_run.data(),
-                                             row_map, out_vec);
+              DecodeRleFixedMappedTyped<Tid>(val_ptr, dense_to_run, row_map,
+                                             out_vec);
             });
         if (!handled) {
           return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -2269,11 +2295,13 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       }
 
       out_vec->Reset(row_map.out_count);
+      std::string_view* str_dst =
+          is_varlen_bytes ? out_vec->GetData<std::string_view>() : nullptr;
       if (row_map.is_identity) {
         for (uint32_t k = 0; k < row_map.out_count; ++k) {
           const uint32_t run_idx = dense_to_run[k];
-          if (Status st = WriteVarlenElementToVector(
-                  col_type, parsed_vals.At(run_idx), out_vec, k);
+          if (Status st = WriteVarlenCell(col_type, parsed_vals.At(run_idx),
+                                          out_vec, str_dst, k);
               !st.ok()) {
             return st;
           }
@@ -2288,8 +2316,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
           validity.SetInvalid(k);
         } else {
           const uint32_t run_idx = dense_to_run[d];
-          if (Status st = WriteVarlenElementToVector(
-                  col_type, parsed_vals.At(run_idx), out_vec, k);
+          if (Status st = WriteVarlenCell(col_type, parsed_vals.At(run_idx),
+                                          out_vec, str_dst, k);
               !st.ok()) {
             return st;
           }
@@ -2334,13 +2362,13 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
                              "PAX decode: truncated DICTIONARY code width");
       }
       const uint8_t code_bw = dict_ptr[dict_bytes];
-      std::vector<uint64_t> codes;
       if (Status st = BitUnpackU64(dict_ptr + dict_bytes + 1u,
                                    dict_avail - dict_bytes - 1u, non_null_count,
-                                   code_bw, &codes);
+                                   code_bw, &ws->u64_buf);
           !st.ok()) {
         return st;
       }
+      const uint64_t* codes = ws->u64_buf.data();
 
       out_vec->Reset(row_map.out_count);
       const bool codes_in_range =
@@ -2352,10 +2380,10 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
             VisitFixedType(col_type.id, [&]<TypeId Tid>(TypeTag<Tid>) {
               if (codes_in_range) {
                 decode_st = DecodeDictFixedTyped<Tid, false>(
-                    dict_ptr, dict_size, codes.data(), row_map, out_vec);
+                    dict_ptr, dict_size, codes, row_map, out_vec);
               } else {
                 decode_st = DecodeDictFixedTyped<Tid, true>(
-                    dict_ptr, dict_size, codes.data(), row_map, out_vec);
+                    dict_ptr, dict_size, codes, row_map, out_vec);
               }
             });
         if (!handled) {
@@ -2366,6 +2394,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
         return decode_st;
       }
 
+      std::string_view* str_dst =
+          is_varlen_bytes ? out_vec->GetData<std::string_view>() : nullptr;
       ValidityMask* validity =
           (!row_map.is_identity && row_map.has_nulls) ? &out_vec->validity()
                                                       : nullptr;
@@ -2384,9 +2414,9 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "PAX decode: DICTIONARY code out of range");
         }
-        if (Status st = WriteVarlenElementToVector(
+        if (Status st = WriteVarlenCell(
                 col_type, parsed_dict.At(static_cast<uint32_t>(code)), out_vec,
-                k);
+                str_dst, k);
             !st.ok()) {
           return st;
         }
@@ -2422,10 +2452,10 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
         return Status::Ok();
       }
 
-      std::vector<uint64_t> dense_vals(non_null_count);
+      ws->u64_buf.resize(non_null_count);
       UnpackBitpackedToPtr<uint64_t>(meta.encoding, hdr, non_null_count,
-                                     dense_vals.data());
-      return ScatterBitpackedIntsToVector(col_type, dense_vals, row_map,
+                                     ws->u64_buf.data());
+      return ScatterBitpackedIntsToVector(col_type, ws->u64_buf, row_map,
                                           out_vec);
     }
   }
@@ -2436,7 +2466,8 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
 
 Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
                                   std::string_view stored_bytes,
-                                  std::vector<uint64_t>* out_ts) {
+                                  std::vector<uint64_t>* out_ts,
+                                  PaxDecodeScratch* scratch) {
   if (out_ts == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DecodePaxMiniBlockCommitTs: null output vector");
@@ -2453,10 +2484,12 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
     return Status::Ok();
   }
 
-  std::string decompressed_buf;
+  PaxDecodeScratch local_scratch;
+  PaxDecodeScratch* ws = (scratch != nullptr) ? scratch : &local_scratch;
+
   std::string_view raw_view;
   if (Status st = VerifyAndDecompressMiniBlock(meta, stored_bytes,
-                                               &decompressed_buf, &raw_view);
+                                               &ws->decompressed_buf, &raw_view);
       !st.ok()) {
     return st;
   }
@@ -2548,13 +2581,13 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
             "PAX decode: truncated DICTIONARY _commit_ts entries");
       }
       const uint8_t code_bw = dict_ptr[dict_bytes];
-      std::vector<uint64_t> codes;
       if (Status st = BitUnpackU64(dict_ptr + dict_bytes + 1u,
                                    dict_avail - dict_bytes - 1u, n, code_bw,
-                                   &codes);
+                                   &ws->u64_buf);
           !st.ok()) {
         return st;
       }
+      const uint64_t* codes = ws->u64_buf.data();
       const bool codes_in_range =
           (code_bw < 64u) && ((uint64_t{1} << code_bw) <= dict_size);
       out_ts->resize(n);

@@ -1947,6 +1947,8 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
 
   constexpr uint32_t kRows = 130;
 
+  PaxDecodeScratch reused_scratch;
+
   for (const LogicalType& col_type : fixed_types) {
     for (PaxEncoding enc_kind : encodings) {
       for (bool with_nulls : {false, true}) {
@@ -2063,11 +2065,14 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
           }
         };
 
-        // Mode A: Full Mini-Block decode (`optional_sel == nullptr`).
-        {
+        // Mode A: Full Mini-Block decode (`optional_sel == nullptr`) with both
+        // `scratch == nullptr` and `reused_scratch`.
+        for (PaxDecodeScratch* sc :
+             {static_cast<PaxDecodeScratch*>(nullptr), &reused_scratch}) {
           Vector out(col_type, kRows);
           ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, col_type,
-                                                 enc.payload, &out)
+                                                 enc.payload, &out, nullptr, 0,
+                                                 sc)
                           .ok());
           for (uint32_t r = 0; r < kRows; ++r) {
             verify_row(out, r, r);
@@ -2075,13 +2080,14 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
         }
 
         // Mode B: Identity SelectionVector subset (`empty` sel, `sel_count < kRows`).
-        {
+        for (PaxDecodeScratch* sc :
+             {static_cast<PaxDecodeScratch*>(nullptr), &reused_scratch}) {
           SelectionVector id_sel;
           constexpr uint32_t kSub = 37;
           Vector out(col_type, kSub);
           ASSERT_TRUE(DecodePaxMiniBlockToVector(enc.meta, col_type,
                                                  enc.payload, &out, &id_sel,
-                                                 kSub)
+                                                 kSub, sc)
                           .ok());
           for (uint32_t r = 0; r < kSub; ++r) {
             verify_row(out, r, r);
@@ -2089,12 +2095,13 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
         }
 
         // Mode C: Late Materialization (`optional_sel` hitting NULL & non-NULL).
-        {
+        for (PaxDecodeScratch* sc :
+             {static_cast<PaxDecodeScratch*>(nullptr), &reused_scratch}) {
           SelectionVector sel{{0, 1, 2, 3, 6, 11, 12, 64, 99, 129}};
           Vector out(col_type, sel.size());
           ASSERT_TRUE(DecodePaxMiniBlockToVector(
                           enc.meta, col_type, enc.payload, &out, &sel,
-                          static_cast<uint32_t>(sel.size()))
+                          static_cast<uint32_t>(sel.size()), sc)
                           .ok());
           for (uint32_t k = 0; k < sel.size(); ++k) {
             verify_row(out, k, sel.indices[k]);
@@ -2141,6 +2148,7 @@ TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
       ColumnarCompression::ZSTD,
   };
 
+  PaxDecodeScratch reused_scratch;
   for (uint32_t count : {0u, 1u, 17u, 4096u}) {
     for (PaxEncoding enc_kind : encodings) {
       for (ColumnarCompression comp : compressions) {
@@ -2176,12 +2184,16 @@ TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
         ASSERT_TRUE(enc_res.ok());
         const EncodedMiniBlock& enc = enc_res.value();
 
-        std::vector<uint64_t> decoded(999, 123ULL);
-        ASSERT_TRUE(
-            DecodePaxMiniBlockCommitTs(enc.meta, enc.payload, &decoded).ok())
-            << "count=" << count << " enc=" << int(enc_kind);
-        EXPECT_EQ(decoded, expected)
-            << "count=" << count << " enc=" << int(enc_kind);
+        for (PaxDecodeScratch* sc :
+             {static_cast<PaxDecodeScratch*>(nullptr), &reused_scratch}) {
+          std::vector<uint64_t> decoded(999, 123ULL);
+          ASSERT_TRUE(DecodePaxMiniBlockCommitTs(enc.meta, enc.payload,
+                                                 &decoded, sc)
+                          .ok())
+              << "count=" << count << " enc=" << int(enc_kind);
+          EXPECT_EQ(decoded, expected)
+              << "count=" << count << " enc=" << int(enc_kind);
+        }
       }
     }
   }
@@ -2194,6 +2206,139 @@ TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
     std::vector<uint64_t> out;
     EXPECT_FALSE(DecodePaxMiniBlockCommitTs(bad_null, "", &out).ok());
   }
+}
+
+TEST(ColumnarPaxTest, PaxDecodeScratchReaderParityAndBufferReuse) {
+  TempDirGuard tmp("pax_scratch_reader");
+  RootMemoryPool pool;
+
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 77;
+  tbl->storage_id = 77;
+  tbl->schema_name = "public";
+  tbl->table_name = "scratch_tbl";
+  const LogicalType arr_i4 = LogicalType::Array(LogicalType{TypeId::INT4});
+  tbl->columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT8}, false},
+      ColumnDef{1, "rle_i4", LogicalType{TypeId::INT4}, true},
+      ColumnDef{2, "dict_txt", LogicalType{TypeId::TEXT}, true},
+      ColumnDef{3, "for_i8", LogicalType{TypeId::INT8}, true},
+      ColumnDef{4, "arr", arr_i4, true},
+  };
+  tbl->pk_col_indices = {0};
+
+  const std::string seg_path = tmp.File("scratch_parity.pax");
+  PaxWriterOptions opts;
+  opts.row_group_target_rows = 200;
+  opts.mini_block_rows = 80;
+  opts.compression = ColumnarCompression::ZSTD;
+
+  constexpr uint32_t kTotalRows = 280;
+  {
+    PaxSegmentWriter writer(tbl, 1, seg_path, opts, &pool);
+    ASSERT_TRUE(writer.Open().ok());
+    for (uint32_t i = 0; i < kTotalRows; ++i) {
+      std::string pk;
+      KeyCodec::EncodeValueAsc(Value::MakeInt8(static_cast<int64_t>(i)), &pk);
+      const bool is_null = (i % 7u == 0u);
+      std::vector<Value> row = {
+          Value::MakeInt8(static_cast<int64_t>(i) * 11LL),
+          is_null ? Value::Null(TypeId::INT4)
+                  : Value::MakeInt4(static_cast<int32_t>(i / 16u)),
+          is_null ? Value::Null(TypeId::TEXT)
+                  : Value::MakeText("cat_" + std::to_string(i % 4u) + "_" +
+                                    std::string(32, 'x')),
+          is_null ? Value::Null(TypeId::INT8)
+                  : Value::MakeInt8(1'000'000LL +
+                                    static_cast<int64_t>((i * 29u) % 64u)),
+          is_null ? Value::Null(arr_i4)
+                  : Value::MakeArray(
+                        arr_i4, {Value::MakeInt4(static_cast<int32_t>(i)),
+                                 Value::MakeInt4(static_cast<int32_t>(i + 1))}),
+      };
+      ASSERT_TRUE(writer.AppendRow(pk, 1000ULL + i * 5ULL, row).ok());
+    }
+    ASSERT_TRUE(writer.Finish().ok());
+  }
+
+  auto reader = PaxSegmentReader::Open(seg_path, &pool).value();
+  PaxDecodeScratch scratch;
+
+  for (uint32_t rg = 0; rg < reader->RowGroupCount(); ++rg) {
+    const uint32_t mb_count = reader->RowGroup(rg).MiniBlockCount();
+    for (uint32_t mb = 0; mb < mb_count; ++mb) {
+      std::vector<uint64_t> ts_no_sc;
+      std::vector<uint64_t> ts_sc;
+      uint64_t bytes_no_sc = 0;
+      uint64_t bytes_sc = 0;
+      ASSERT_TRUE(
+          reader->DecodeMiniBlockCommitTs(rg, mb, &ts_no_sc, &bytes_no_sc).ok());
+      ASSERT_TRUE(
+          reader
+              ->DecodeMiniBlockCommitTs(rg, mb, &ts_sc, &bytes_sc, &scratch)
+              .ok());
+      EXPECT_EQ(ts_no_sc, ts_sc);
+      EXPECT_EQ(bytes_no_sc, bytes_sc);
+
+      const uint32_t mb_rows = static_cast<uint32_t>(ts_no_sc.size());
+      Vector pk_no_sc(LogicalType{TypeId::BYTEA}, mb_rows);
+      Vector pk_sc(LogicalType{TypeId::BYTEA}, mb_rows);
+      ASSERT_TRUE(
+          reader->DecodeMiniBlockPkBytes(rg, mb, &pk_no_sc).ok());
+      ASSERT_TRUE(reader
+                      ->DecodeMiniBlockPkBytes(rg, mb, &pk_sc, nullptr, 0,
+                                               nullptr, &scratch)
+                      .ok());
+      for (uint32_t r = 0; r < mb_rows; ++r) {
+        EXPECT_EQ(pk_no_sc.GetBytea(r), pk_sc.GetBytea(r));
+      }
+
+      SelectionVector sel{{0, 3, 7, static_cast<uint32_t>(mb_rows - 1u)}};
+      for (const ColumnDef& col : tbl->columns) {
+        Vector full_no_sc(col.type, mb_rows);
+        Vector full_sc(col.type, mb_rows);
+        ASSERT_TRUE(reader
+                        ->DecodeMiniBlockColumn(rg, mb, col.col_id, col.type,
+                                                &full_no_sc)
+                        .ok());
+        ASSERT_TRUE(reader
+                        ->DecodeMiniBlockColumn(rg, mb, col.col_id, col.type,
+                                                &full_sc, nullptr, 0,
+                                                std::nullopt, nullptr, &scratch)
+                        .ok());
+        for (uint32_t r = 0; r < mb_rows; ++r) {
+          EXPECT_EQ(full_no_sc.GetValue(r), full_sc.GetValue(r));
+        }
+
+        Vector sel_no_sc(col.type, sel.size());
+        Vector sel_sc(col.type, sel.size());
+        ASSERT_TRUE(reader
+                        ->DecodeMiniBlockColumn(rg, mb, col.col_id, col.type,
+                                                &sel_no_sc, &sel,
+                                                static_cast<uint32_t>(sel.size()))
+                        .ok());
+        ASSERT_TRUE(reader
+                        ->DecodeMiniBlockColumn(
+                            rg, mb, col.col_id, col.type, &sel_sc, &sel,
+                            static_cast<uint32_t>(sel.size()), std::nullopt,
+                            nullptr, &scratch)
+                        .ok());
+        for (uint32_t k = 0; k < sel.size(); ++k) {
+          EXPECT_EQ(sel_no_sc.GetValue(k), sel_sc.GetValue(k));
+        }
+      }
+    }
+  }
+
+  // Scratch buffers grew to accommodate the decoded blocks and retain capacity.
+  EXPECT_GT(scratch.raw_io_buf.capacity(), 0u);
+  EXPECT_GT(scratch.slot_to_dense.capacity(), 0u);
+  EXPECT_GT(scratch.row_to_dense.capacity(), 0u);
+  EXPECT_GT(scratch.dense_to_run.capacity(), 0u);
+  EXPECT_GT(scratch.u64_buf.capacity(), 0u);
+
+  reader->Close();
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
 }
 
 }  // namespace
