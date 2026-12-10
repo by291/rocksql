@@ -78,6 +78,7 @@ python3 benchmarks/bench.py compare main latest --threshold 5.0 --noise-cv 10.0 
 # Operator EXPLAIN (ANALYZE, BUFFERS) breakdown + macOS `sample` / Linux `perf` CPU hotspot profile
 python3 benchmarks/bench.py profile macro 'olap/tpch_q06/columnar' --duration 5 --scale quick
 python3 benchmarks/bench.py profile micro 'PaxSegment/FullScan' --duration 5
+python3 benchmarks/bench.py profile wire 'pgbench_oltp_rw_async_c16' --duration 5 --scale quick
 
 # Clean temporary scratch dirs & reusable dataset caches (never deletes baselines/)
 python3 benchmarks/bench.py clean

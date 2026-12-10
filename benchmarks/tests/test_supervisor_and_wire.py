@@ -960,3 +960,303 @@ def test_run_wire_suite_allocates_uds_dir_only_when_needed(
     assert uds_path.startswith(("/tmp/rsql_uds_", "/private/tmp/rsql_uds_"))
     assert recorded_pgbench_hosts == [("wire/pgbench_pk_select_uds_c4", uds_path)]
     assert not Path(uds_path).exists()
+
+
+def test_parse_macos_sample_thread_roles_distinguishes_reactor_and_worker() -> None:
+    """Classify threads by top entry frames so workers using asio::post stay workers."""
+    from benchmarks.lib.profiler import parse_macos_sample_thread_roles
+
+    sample_fixture = """Analysis of sampling rocksql-server (pid 4242) every 1 millisecond
+Call graph:
+    200 Thread_1001   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 200 start  (in dyld) + 2840
+    +   200 main  (in rocksql-server) + 412
+    +     200 __psynch_cvwait  (in libsystem_kernel.dylib) + 0
+    200 Thread_2001
+    + 200 thread_start  (in libsystem_pthread.dylib) + 8
+    +   200 _pthread_start  (in libsystem_pthread.dylib) + 136
+    +     200 void* std::__1::__thread_proxy<void>(void*)  (in rocksql-server) + 64
+    +       200 rocksql::PgServer::Impl::Start()::$_0::operator()() const  (in rocksql-server) + 48
+    +         200 asio::io_context::run()  (in rocksql-server) + 32
+    +           200 asio::detail::scheduler::run(std::error_code&)  (in rocksql-server) + 216
+    +             130 asio::detail::kqueue_reactor::run(long, asio::detail::op_queue<asio::detail::scheduler_operation>&)  (in rocksql-server) + 280
+    +             ! 130 kevent  (in libsystem_kernel.dylib) + 8
+    +             45 asio::detail::reactive_socket_recv_op_base::do_perform()  (in rocksql-server) + 44
+    +             ! 45 __recvfrom  (in libsystem_kernel.dylib) + 8
+    +             25 asio::detail::reactive_socket_send_op_base::do_perform()  (in rocksql-server) + 44
+    +               25 __sendto  (in libsystem_kernel.dylib) + 8
+    200 Thread_3001
+    + 200 thread_start  (in libsystem_pthread.dylib) + 8
+    +   200 _pthread_start  (in libsystem_pthread.dylib) + 136
+    +     200 void* std::__1::__thread_proxy<void>(void*)  (in rocksql-server) + 64
+    +       200 rocksql::CooperativeScheduler::WorkerLoop(unsigned long long)  (in rocksql-server) + 120
+    +         160 rocksql::CooperativeScheduler::RunNextTask()  (in rocksql-server) + 88
+    +         ! 160 rocksql::RunOnScheduler::Execute()  (in rocksql-server) + 64
+    +         !   160 rocksql::PgConnection::ExecuteStatement()  (in rocksql-server) + 96
+    +         !     160 rocksql::Session::Execute()  (in rocksql-server) + 112
+    +         !       160 rocksql::PointExecutor::Lookup()  (in rocksql-server) + 80
+    +         !         160 rocksql::StorageEngine::Get()  (in rocksql-server) + 44
+    +         !           100 rocksdb::DBImpl::Get()  (in rocksql-server) + 180
+    +         !           60 rocksql::PgConnection::FlushOutbound()  (in rocksql-server) + 52
+    +         !             60 asio::post(asio::io_context&, rocksql::SendBatch)  (in rocksql-server) + 24
+    +         40 __psynch_cvwait  (in libsystem_kernel.dylib) + 0
+    200 Thread_4001
+    + 200 thread_start  (in libsystem_pthread.dylib) + 8
+    +   200 _pthread_start  (in libsystem_pthread.dylib) + 136
+    +     200 void* std::__1::__thread_proxy<void>(void*)  (in rocksql-server) + 64
+    +       200 rocksdb::ThreadPoolImpl::Impl::BGThreadWrapper(void*)  (in rocksql-server) + 92
+    +         180 __psynch_cvwait  (in libsystem_kernel.dylib) + 0
+    +         20 rocksdb::CompactionJob::Run()  (in rocksql-server) + 210
+
+Binary Images:
+"""
+    roles = parse_macos_sample_thread_roles(sample_fixture)
+    by_id = {entry["thread_id"]: entry for entry in roles}
+    assert set(by_id.keys()) == {
+        "Thread_1001",
+        "Thread_2001",
+        "Thread_3001",
+        "Thread_4001",
+    }
+
+    assert by_id["Thread_1001"]["role"] == "main"
+    assert by_id["Thread_1001"]["total_samples"] == 200
+    assert by_id["Thread_1001"]["active_samples"] == 0
+    assert by_id["Thread_1001"]["idle_samples"] == 200
+
+    assert by_id["Thread_2001"]["role"] == "reactor"
+    assert by_id["Thread_2001"]["total_samples"] == 200
+    assert by_id["Thread_2001"]["active_samples"] == 70
+    assert by_id["Thread_2001"]["idle_samples"] == 130
+
+    assert by_id["Thread_3001"]["role"] == "worker"
+    assert by_id["Thread_3001"]["total_samples"] == 200
+    assert by_id["Thread_3001"]["active_samples"] == 160
+    assert by_id["Thread_3001"]["idle_samples"] == 40
+
+    assert by_id["Thread_4001"]["role"] == "rocksdb_bg"
+    assert by_id["Thread_4001"]["total_samples"] == 200
+    assert by_id["Thread_4001"]["active_samples"] == 20
+    assert by_id["Thread_4001"]["idle_samples"] == 180
+
+
+def test_bench_profile_accepts_wire_layer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `bench.py profile wire <filter>` parses cleanly and requires rocksql-server."""
+    import benchmarks.bench as bench_mod
+
+    args = bench_mod.build_parser().parse_args(
+        ["profile", "wire", "pgbench_oltp_rw_async_c16"]
+    )
+    assert args.subcommand == "profile"
+    assert args.layer == "wire"
+    assert args.filter == "pgbench_oltp_rw_async_c16"
+    assert bench_mod._required_binaries_for_suite("wire") == ["rocksql-server"]
+
+    bench_dir = tmp_path / "build-bench"
+    default_dir = tmp_path / "build"
+    results_dir = tmp_path / "results"
+    bench_dir.mkdir()
+    default_dir.mkdir()
+    results_dir.mkdir()
+
+    monkeypatch.setattr(
+        bench_mod,
+        "_PRESET_BUILD_DIRS",
+        {"bench": bench_dir, "default": default_dir},
+    )
+    monkeypatch.setattr(bench_mod, "_RESULTS_DIR", results_dir)
+
+    # Missing rocksql-server in both presets fails clearly.
+    rc_missing = bench_mod.main(["profile", "wire", "pgbench_oltp_rw_async_c16"])
+    assert rc_missing == 1
+    assert "rocksql-server" in capsys.readouterr().err
+
+    # Present rocksql-server invokes profile_benchmark with layer='wire'.
+    fake_server = bench_dir / "rocksql-server"
+    fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_server.chmod(0o755)
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_profile_benchmark(**kwargs: object) -> dict[str, object]:
+        captured_calls.append(dict(kwargs))
+        return {
+            "status": "ok",
+            "profiler_tool": "sample",
+            "trace_path": str(results_dir / "profiles" / "trace.txt"),
+            "rocksql_hot_frames": [(10, "rocksql::PgServer::Impl")],
+        }
+
+    monkeypatch.setattr(bench_mod, "profile_benchmark", _fake_profile_benchmark)
+    rc_ok = bench_mod.main(
+        ["profile", "wire", "pgbench_oltp_rw_async_c16", "--duration", "3"]
+    )
+    assert rc_ok == 0
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["layer"] == "wire"
+    assert captured_calls[0]["filter_regex"] == "pgbench_oltp_rw_async_c16"
+    assert captured_calls[0]["build_dir"] == bench_dir
+    assert captured_calls[0]["duration_sec"] == 3
+
+
+def test_profile_wire_end_to_end_tcp_cache_and_uds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise `profile_benchmark(..., layer='wire')` for TCP cache reuse and UDS."""
+    import benchmarks.lib.profiler as profiler_mod
+
+    build_dir = tmp_path / "build-bench"
+    build_dir.mkdir()
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+
+    fake_server_bin = build_dir / "rocksql-server"
+    fake_server_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_server_bin.chmod(0o755)
+
+    # Fake pgbench emits valid TPS/latency lines after sleeping briefly so sample attaches.
+    fake_pgbench = tmp_path / "pgbench"
+    fake_pgbench.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "host = args[args.index('-h') + 1]\n"
+        "port = args[args.index('-p') + 1]\n"
+        "sys.stderr.write(f'host={host} port={port}\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(1.3)\n"
+        "sys.stdout.write(\n"
+        "    'latency average = 0.250 ms\\n'\n"
+        "    'latency stddev = 0.050 ms\\n'\n"
+        "    'number of transactions actually processed: 40000\\n'\n"
+        "    'number of failed transactions: 0 (0.000%)\\n'\n"
+        "    'tps = 40000.0 (without initial connection time)\\n'\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    fake_pgbench.chmod(0o755)
+
+    sample_fixture = """Analysis of sampling rocksql-server (pid 9999) every 1 millisecond
+Call graph:
+    100 Thread_5001
+    + 100 thread_start
+    +   100 _pthread_start
+    +     100 rocksql::PgServer::Impl::Start()
+    +       100 asio::detail::scheduler::run()
+    +         60 kevent
+    +         40 __recvfrom
+    100 Thread_5002
+    + 100 thread_start
+    +   100 _pthread_start
+    +     100 rocksql::CooperativeScheduler::WorkerLoop()
+    +       80 rocksql::PointExecutor::Lookup()
+    +       ! 50 asio::post(asio::io_context&)
+    +       20 __psynch_cvwait
+
+Binary Images:
+"""
+    fake_sample = tmp_path / "sample"
+    fake_sample.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "out_path = pathlib.Path(sys.argv[sys.argv.index('-file') + 1])\n"
+        f"out_path.write_text({sample_fixture!r}, encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_sample.chmod(0o755)
+
+    seen_servers: list[dict[str, object]] = []
+    init_calls: list[int] = []
+
+    class _FakeManagedServer:
+        def __init__(self, **kwargs: object) -> None:
+            seen_servers.append(dict(kwargs))
+            self.port = 54321
+            self.pid = 9999
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    monkeypatch.setattr(profiler_mod, "find_pgbench_binary", lambda: fake_pgbench)
+    monkeypatch.setattr(
+        profiler_mod, "find_profiler_tool", lambda: ("sample", fake_sample)
+    )
+    monkeypatch.setattr(profiler_mod, "_ManagedWireServer", _FakeManagedServer)
+    monkeypatch.setattr(
+        profiler_mod,
+        "_initialize_wire_dataset",
+        lambda **kwargs: init_calls.append(int(kwargs["port"])),
+    )
+
+    # 1. TCP with matching `.data_cache/wire` fingerprint reuses cache (skips init).
+    cached_wire = results_dir / ".data_cache" / "wire"
+    cached_wire.mkdir(parents=True)
+    (cached_wire / ".wire_bench_fingerprint").write_text(
+        "wire_v1:scale=quick:rows=50000\n",
+        encoding="utf-8",
+    )
+
+    tcp_report = profiler_mod.profile_benchmark(
+        layer="wire",
+        filter_regex=r"^wire/pgbench_oltp_rw_async_c16$",
+        build_dir=build_dir,
+        results_dir=results_dir,
+        duration_sec=1,
+        scale="quick",
+        guardrails=GuardrailConfig(timeout_sec=15.0),
+    )
+    assert tcp_report["status"] == "ok"
+    assert tcp_report["pgbench_summary"]["stats"]["mean"] == pytest.approx(40000.0)
+    assert len(tcp_report["thread_roles"]) == 2
+    assert tcp_report["thread_roles"][0]["role"] == "reactor"
+    assert tcp_report["thread_roles"][1]["role"] == "worker"
+    assert tcp_report["hot_frames"]
+    assert any("rocksql::" in sym for _, sym in tcp_report["rocksql_hot_frames"])
+    assert Path(tcp_report["trace_path"]).is_file()
+    assert init_calls == []
+    assert seen_servers[-1]["data_dir"] == cached_wire
+    assert seen_servers[-1]["unix_socket_dir"] == ""
+
+    tcp_out = capsys.readouterr().out
+    assert "Wire Workload Summary" in tcp_out
+    assert "Thread Role Breakdown" in tcp_out
+    assert "Reactor Per-Thread Busy %" in tcp_out
+
+    # 2. UDS without matching cache initializes into scratch & cleans `/tmp/rsql_uds_*`.
+    (cached_wire / ".wire_bench_fingerprint").unlink()
+    uds_report = profiler_mod.profile_benchmark(
+        layer="wire",
+        filter_regex=r"^wire/pgbench_pk_select_uds_c4$",
+        build_dir=build_dir,
+        results_dir=results_dir,
+        duration_sec=1,
+        scale="quick",
+        guardrails=GuardrailConfig(timeout_sec=15.0),
+    )
+    assert uds_report["status"] == "ok"
+    assert init_calls == [54321]
+    uds_arg = str(seen_servers[-1]["unix_socket_dir"])
+    assert uds_arg.startswith(("/tmp/rsql_uds_", "/private/tmp/rsql_uds_"))
+    assert not Path(uds_arg).exists()
+    assert seen_servers[-1]["data_dir"] != cached_wire
+
+    # 3. Unmatched filter raises ValueError cleanly.
+    with pytest.raises(ValueError, match="No wire pgbench case matched"):
+        profiler_mod.profile_benchmark(
+            layer="wire",
+            filter_regex=r"^wire/does_not_exist$",
+            build_dir=build_dir,
+            results_dir=results_dir,
+            duration_sec=1,
+            scale="quick",
+            guardrails=GuardrailConfig(timeout_sec=15.0),
+        )

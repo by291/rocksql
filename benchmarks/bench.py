@@ -922,7 +922,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 
 def _cmd_profile(args: argparse.Namespace) -> int:
-    """Handle `bench.py profile <micro|macro> <filter>`."""
+    """Handle `bench.py profile <micro|macro|wire> <filter>`."""
     try:
         filter_regex = _validate_regex(args.filter, "<filter>")
     except ValueError as exc:
@@ -949,11 +949,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         print(f"ERROR [{exc.reason}]: {exc}", file=sys.stderr)
         return 1
 
-    required_bins = (
-        [binary for _, binary in _MICRO_SUITES]
-        if args.layer == "micro"
-        else ["rocksql_bench_macro"]
-    )
+    required_bins = _required_binaries_for_suite(args.layer)
     try:
         # Micro profiling accepts partial single-target builds; `profile_benchmark`
         # validates that `--filter` matches one of the compiled binaries.
@@ -994,7 +990,14 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         )
         return 0
     if status == "degraded_no_profiler":
-        print("Profile completed without CPU sampling (EXPLAIN telemetry only).")
+        if args.layer == "wire":
+            print(
+                "Profile completed without CPU sampling (wire workload summary only)."
+            )
+        elif args.layer == "macro":
+            print("Profile completed without CPU sampling (EXPLAIN telemetry only).")
+        else:
+            print("Profile completed without CPU sampling.")
         return 0
     return 1
 
@@ -1201,12 +1204,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     prof_p = subparsers.add_parser(
         "profile",
-        help="Run EXPLAIN operator breakdown + OS CPU hotspot sampling (`sample`/`perf`)",
+        help="Run EXPLAIN/wire summary + OS CPU hotspot sampling (`sample`/`perf`)",
     )
     prof_p.add_argument(
         "layer",
-        choices=("micro", "macro"),
-        help="Target benchmark layer (`micro` or `macro`)",
+        choices=("micro", "macro", "wire"),
+        help="Target benchmark layer (`micro`, `macro`, or `wire`)",
     )
     prof_p.add_argument(
         "filter",
@@ -1222,7 +1225,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scale",
         choices=("quick", "standard", "large"),
         default="standard",
-        help="Dataset scale for Macro profiling (default: standard)",
+        help="Dataset scale for Macro/Wire profiling (default: standard)",
     )
     prof_p.add_argument(
         "--preset",
