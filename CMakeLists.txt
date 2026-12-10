@@ -920,6 +920,7 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   add_executable(rocksql_bench_macro
     benchmarks/macro/macro_harness.cpp
     benchmarks/macro/workload_oltp.cpp
+    benchmarks/macro/workload_olap.cpp
     benchmarks/macro/main.cpp
   )
   target_include_directories(rocksql_bench_macro PRIVATE

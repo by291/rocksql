@@ -32,15 +32,9 @@
 #endif
 
 // -----------------------------------------------------------------------------
-// Temporary Task 4 No-Op Stubs
-// Removed by Task 5 when `workload_olap.cpp` and `workload_htap.cpp` are linked.
+// Temporary Task 4 No-Op Stub (removed alongside workload_htap.cpp link)
 // -----------------------------------------------------------------------------
 namespace rocksql {
-
-void RunOlapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) {
-  (void)opts;
-  (void)out;
-}
 
 void RunHtapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) {
   (void)opts;
