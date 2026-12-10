@@ -1,12 +1,12 @@
 # RockSQL Execution Runtime Infrastructure Design: MemoryPool Fast-Path, Vectorized RuntimeFilter & Dense Bitset, and Hash/RowLayout Hot-Path Upgrades (Iteration F / 2A)
 
 **Date:** 2026-12-11
-**Status:** Draft (Builder-Checked — Pending User Approval)
+**Status:** Implemented (2026-12-11)
 **Scope:**
 - **F1 (`OperatorMemoryPool` Fast-Path & Growth-Gated Spill Checks):** `src/common/memory_pool.{hpp,cpp}`, `src/runtime/tuple_data_collection.{hpp,cpp}` (`NextDataBlockGrowthBytes`), `src/execution/operators/{hash_agg_internal.hpp,hash_agg_sink.cpp,hash_agg_combine.cpp,hash_join_build.cpp}`
 - **F2 (Vectorized In-Place `RuntimeFilterState::FilterChunk`, Prefetched Bloom, & Expanded Dense Integer Bitset):** `src/execution/runtime_filter.{hpp,cpp}`, `src/execution/operators/{seq_scan.cpp,hash_join_build.cpp}`, `src/columnar/columnar_scan_session.{hpp,cpp}`
 - **F3 (Fast 64-Bit `RowLayout` Hashing, `LinearProbingHashTable::ReserveBounded()` + Zero-Rehash Parallel Combine, Inline `Vector::IsNull` & Power-of-2 `RowPtr`, & Hoisted `TupleDataCollection`/`HashAgg` Loops):** `src/common/hash_utils.hpp`, `src/runtime/{vector.hpp,vector.cpp,hash_table.hpp,tuple_data_collection.hpp,tuple_data_collection.cpp}`, `src/execution/operators/{hash_agg_distinct_operators.hpp,hash_agg_sink.cpp,hash_agg_combine.cpp,join_operators.hpp,hash_join_build.cpp}`, `src/execution/{pipeline_builder_analytics.cpp,pipeline_builder_joins.cpp}`
-- **Tests & Docs:** `tests/unit/{memory_governance_test,range_asof_join_rf_test,agg_radix_sort_test,compact_agg_join_unit_test}.cpp`, `docs/execution-engine.md`
+- **Tests & Docs:** `tests/unit/{memory_governance_test,range_asof_join_rf_test,agg_radix_sort_test,compact_agg_join_test}.cpp`, `docs/execution-engine.md`
 
 ---
 
@@ -247,7 +247,7 @@ After completing Iterations A+B, C, D, and E (1A), CPU profiling of `olap/tpch_q
 1. **Unit & Integration Tests:**
    - `tests/unit/memory_governance_test.cpp`: `olap_soft_cap_` parity, `ShouldSpill` under `STANDARD` and `OLTP_SHIELDED` (including `cur_oltp <= shield < cur_oltp + additional_bytes`), updated `tdc.block_bytes() + tdc.heap_block_bytes()`.
    - `tests/unit/range_asof_join_rf_test.cpp`: preserve existing sparse exact-IN-list test (`<= 128` keys, `span = 499,995` stays exact IN-list); add tests for in-place `FilterChunk` (`out_sel == in_sel`), `in_sel != nullptr` with `chunk.size() > 1024`, `in_sel == nullptr` pass-through `[0..in_count)` contract, expanded dense bitset (`> 128` keys up to `span <= 2'097'151`, serial & multi-collection parallel, `INT64_MIN`/`INT64_MAX` probe safety, null-safe multi-key join, tight `TryReserve` Bloom fallback), and vectorized prefetched `Min/Max + Bloom` parity.
-   - `tests/unit/compact_agg_join_unit_test.cpp` & `tests/unit/agg_radix_sort_test.cpp`: 17-type cross-path hash parity (`HashVectorTuple` == `HashVectorTupleBatch` == `HashVectorTupleBatchUnified` == `HashCompactRowRange` == `HashSingleFixedValue`), `ForEachEntry` & `ReserveBounded` (including tight `work_mem` cap), power-of-2 `RowPtr` (`rows_per_block == 1` wide rows & move ctor/assign), `EqualCompactRowRangeToUnified`, `AppendRowFromUnified`, column-major `AppendChunk`, and `TryAppendChunk` mid-chunk `OUT_OF_MEMORY` rollback.
+   - `tests/unit/compact_agg_join_test.cpp` & `tests/unit/agg_radix_sort_test.cpp`: 17-type cross-path hash parity (`HashVectorTuple` == `HashVectorTupleBatch` == `HashVectorTupleBatchUnified` == `HashCompactRowRange` == `HashSingleFixedValue`), `ForEachEntry` & `ReserveBounded` (including tight `work_mem` cap), power-of-2 `RowPtr` (`rows_per_block == 1` wide rows & move ctor/assign), `EqualCompactRowRangeToUnified`, `AppendRowFromUnified`, column-major `AppendChunk`, and `TryAppendChunk` mid-chunk `OUT_OF_MEMORY` rollback.
    - Full `rocksql_execution_tests`, `rocksql_engine_unit_tests`, `AggJoinSpillTest`, `AggRadixSortIntegrationTest`, `HashJoin*`, `Spill*`, ASan+UBSan, `-Wall -Wextra -Wpedantic` (0 warnings), `scripts/check_layer_deps.py` (0 SCCs).
 2. **`-O3` OLAP Macro Benchmarks & CPU Profiles (`opt-olap-numeric-cse` → `opt-olap-runtime-infra`):**
    - `python3 benchmarks/bench.py run --suite macro --scale quick --filter 'olap/' --compare benchmarks/baselines/opt-olap-numeric-cse.json --save opt-olap-runtime-infra`
