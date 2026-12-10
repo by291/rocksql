@@ -888,8 +888,22 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   )
   target_compile_options(rocksql_bench_storage_runtime PRIVATE -Wall -Wextra -Wpedantic)
 
+  # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Columnar & Vectorized Execution (`PaxCodec`, `PaxSegment`, `VectorExpr`)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_columnar_exec
+    benchmarks/micro/bench_columnar_exec.cpp
+  )
+  target_link_libraries(rocksql_bench_columnar_exec
+    PRIVATE
+      rocksql_execution
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_columnar_exec PRIVATE -Wall -Wextra -Wpedantic)
+
   add_custom_target(rocksql_benchmarks DEPENDS
     rocksql-server
     rocksql_bench_storage_runtime
+    rocksql_bench_columnar_exec
   )
 endif()
