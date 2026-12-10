@@ -14,18 +14,38 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import psycopg
 import pytest
 
 from conftest import RockSqlServer
 
 
+def _parse_pg_size_bytes(raw: str) -> int:
+    if raw.endswith("GB"):
+        return int(raw[:-2]) * 1024 * 1024 * 1024
+    if raw.endswith("MB"):
+        return int(raw[:-2]) * 1024 * 1024
+    if raw.endswith("kB"):
+        return int(raw[:-2]) * 1024
+    if raw.endswith("B"):
+        return int(raw[:-1])
+    raise ValueError(f"unexpected PG size string: {raw!r}")
+
+
 def test_work_mem_guc_and_spilled_sort_distinct_e2e(
     server: RockSqlServer,
+    server_factory: Callable[..., RockSqlServer],
 ) -> None:
     """Verify work_mem GUC and spilled Sort/Distinct over live TCP psycopg."""
     with server.connect(autocommit=True) as conn:
-        assert conn.execute("SHOW work_mem").fetchone() == ("4MB",)
+        max_qm_row = conn.execute("SHOW max_query_memory").fetchone()
+        assert max_qm_row is not None
+        max_qm_bytes = _parse_pg_size_bytes(max_qm_row[0])
+        expected_wm_mib = min(64, max(4, (max_qm_bytes // 16) // (1024 * 1024)))
+        expected_default_wm = f"{expected_wm_mib}MB"
+        assert conn.execute("SHOW work_mem").fetchone() == (expected_default_wm,)
 
         conn.execute("SET work_mem = '64kB'")
         assert conn.execute("SHOW work_mem").fetchone() == ("64kB",)
@@ -82,4 +102,8 @@ def test_work_mem_guc_and_spilled_sort_distinct_e2e(
         assert "spill=" in explain_dist
 
         conn.execute("RESET work_mem")
+        assert conn.execute("SHOW work_mem").fetchone() == (expected_default_wm,)
+
+    explicit_srv = server_factory(extra_args=["--work-mem=4194304"])
+    with explicit_srv.connect(autocommit=True) as conn:
         assert conn.execute("SHOW work_mem").fetchone() == ("4MB",)

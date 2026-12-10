@@ -68,6 +68,7 @@ When `--total-memory-budget` (`total_memory_budget_bytes`, range `[32 MiB, 144 G
             └── RootMemoryPool:      max_query_memory = min(clamp(50% of T, 4 MiB, 64 GiB),
                                                             remaining - block_cache_min)
                                      with oltp_shield = min(max_query_memory / 4, 16 MiB)
+                                     and auto work_mem = floor_1MiB(clamp(max_query_memory / 16, 4 MiB, 64 MiB)) (unless explicit)
 ```
 
 When `block_cache_bytes` is not explicitly fixed by the user, `Database::Open()` installs an `ElasticCacheConfig` callback (`RocksEngine::SetBlockCacheCapacity()`) on `RootMemoryPool`:
@@ -238,7 +239,7 @@ Blocking engine wait sites (`LockManager`, `SsiManager`, `TxnManager` Group Comm
 | `block_cache_bytes` | `128 MiB` (or elastic `[25%, 50%]` of `total_memory_budget`) | `[1 MiB, 64 GiB]` |
 | `rocksdb_write_buffer_bytes` | `64 MiB` (or `15%` of `total_memory_budget`) | `[4 MiB, 16 GiB]` |
 | `max_query_memory_bytes` | `0` (unlimited) or up to `50%` of `total_memory_budget` | `0` or `[4 MiB, 64 GiB]` |
-| `work_mem_bytes` | `4 MiB` per operator (session GUC `SET work_mem`) | `[64 KiB, 1 GiB]` |
+| `work_mem_bytes` | `4 MiB` (`total_memory_budget == 0`), or `floor_1MiB(clamp(max_query_memory / 16, 4 MiB, 64 MiB))` when `total_memory_budget > 0` unless explicit (session GUC `SET work_mem`) | `[64 KiB, 1 GiB]` |
 | `temp_file_limit_bytes` | `0` in embedded `DbConfig{}`; `4 GiB` in `rocksql-server` CLI | `[0, 1 TiB]` (`53100` on exceed) |
 | `spill_io_limit_bytes_per_sec` | `0` (unlimited) | `[0, 10 GiB/s]` |
 | `rocksdb_rate_limit_bytes_per_sec` | `0` in embedded `DbConfig{}`; `100 MiB/s` in `rocksql-server` CLI | `[0, 10 GiB/s]` |

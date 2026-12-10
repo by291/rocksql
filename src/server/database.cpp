@@ -287,6 +287,18 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       elastic_shared_budget =
           std::min(remaining_after_wbm, (total * 75u) / 100u);
     }
+
+    if (!normalized.work_mem_bytes_explicit &&
+        normalized.work_mem_bytes == kDefaultWorkMemBytes) {
+      constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
+      uint64_t auto_work_mem = std::clamp<uint64_t>(
+          normalized.max_query_memory_bytes / 16ULL, kDefaultWorkMemBytes,
+          kMaxAutoWorkMemBytes);
+      auto_work_mem = (auto_work_mem / kOneMiB) * kOneMiB;
+      auto_work_mem = std::min(auto_work_mem, normalized.max_query_memory_bytes);
+      normalized.work_mem_bytes =
+          std::clamp(auto_work_mem, kMinWorkMemBytes, kMaxWorkMemBytes);
+    }
   } else {
     if (normalized.block_cache_bytes == 0) {
       normalized.block_cache_bytes = kDefaultBlockCacheBytes;
@@ -567,7 +579,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       "database_opened data_dir=\"{}\" tables={} global_ts={} sync_wal={} "
       "gc_interval_ms={} group_commit_delay_us={} "
       "group_commit_max_batch_size={} group_commit_max_batch_bytes={} "
-      "total_memory_budget_bytes={} max_query_memory_bytes={} "
+      "total_memory_budget_bytes={} max_query_memory_bytes={} work_mem_bytes={} "
       "block_cache_bytes={} block_cache_min_bytes={} block_cache_max_bytes={} "
       "write_buffer_bytes={} rocksdb_rate_limit_bps={} "
       "rocksdb_background_jobs={} temp_file_limit_bytes={} "
@@ -578,6 +590,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       normalized.group_commit_max_batch_size,
       normalized.group_commit_max_batch_bytes,
       normalized.total_memory_budget_bytes, normalized.max_query_memory_bytes,
+      normalized.work_mem_bytes,
       normalized.block_cache_bytes, block_cache_min_bytes,
       block_cache_max_bytes, normalized.rocksdb_write_buffer_bytes,
       normalized.rocksdb_rate_limit_bytes_per_sec,

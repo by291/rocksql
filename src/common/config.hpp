@@ -25,10 +25,11 @@ enum class SpillCompressionCodec : uint8_t {
 
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
-// 1 GiB].
+// 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.
 inline constexpr uint64_t kMinWorkMemBytes = 64ULL * 1024ULL;
 inline constexpr uint64_t kDefaultWorkMemBytes = 4ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxWorkMemBytes = 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxAutoWorkMemBytes = 64ULL * 1024ULL * 1024ULL;
 
 // PostgreSQL-compatible `max_parallel_workers_per_gather` GUC bounds:
 // default 2, range [0, 64] (0 disables intra-query parallelism).
@@ -304,6 +305,7 @@ struct DbConfig {
   uint64_t total_memory_budget_bytes = 0;
   bool block_cache_bytes_explicit = false;
   bool rocksdb_write_buffer_bytes_explicit = false;
+  bool work_mem_bytes_explicit = false;
 
   // Bounded per-session compiled plan-cache LRU caps (`0` disables the
   // corresponding cap). Evicting an entry frees its compiled plan payloads

@@ -548,13 +548,15 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   }
   cfg.default_spill_compression = codec_res.value();
 
-  // Record explicit non-zero CLI/env overrides so `Database::Open()` preserves
-  // user-chosen storage budgets even when they happen to match the default.
+  // Record explicit CLI/env/config overrides so `Database::Open()` preserves
+  // user-chosen storage and query memory budgets even when they happen to match
+  // the default.
   cfg.block_cache_bytes_explicit =
       (opt_block_cache_bytes->count() > 0 && cfg.block_cache_bytes != 0);
   cfg.rocksdb_write_buffer_bytes_explicit =
       (opt_rocksdb_write_buffer_bytes->count() > 0 &&
        cfg.rocksdb_write_buffer_bytes != 0);
+  cfg.work_mem_bytes_explicit = (opt_work_mem->count() > 0);
 
   // `CLI::Range(0.0, 10.0)` allows IEEE-754 NaN because NaN comparisons return
   // false; explicitly reject non-finite scale factors here.

@@ -569,6 +569,7 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
 
   const std::string logs = log_stream.str();
   EXPECT_NE(logs.find("[info] database_opened"), std::string::npos);
+  EXPECT_NE(logs.find("work_mem_bytes=4194304"), std::string::npos);
   EXPECT_NE(logs.find("[info] ddl_create_table conn_id=42"), std::string::npos);
   EXPECT_NE(logs.find("[info] analyze_complete conn_id=42"), std::string::npos);
   EXPECT_NE(logs.find("[info] mvcc_gc trigger=vacuum"), std::string::npos);
@@ -953,7 +954,17 @@ TEST(LoggingCliTest, WorkMemAndMaxQueryMemoryCliEnvAndRangeValidation) {
   DbConfig defaults;
   ASSERT_EQ(RunCli({"rocksql-server"}, &defaults).status, CliParseStatus::OK);
   EXPECT_EQ(defaults.work_mem_bytes, 4ULL * 1024ULL * 1024ULL);
+  EXPECT_FALSE(defaults.work_mem_bytes_explicit);
   EXPECT_EQ(defaults.max_query_memory_bytes, 0ULL);
+
+  // Explicit `--work-mem 4194304` matching the default still marks explicit.
+  DbConfig explicit_default_wm;
+  ASSERT_EQ(RunCli({"rocksql-server", "--work-mem", "4194304"},
+                   &explicit_default_wm)
+                .status,
+            CliParseStatus::OK);
+  EXPECT_EQ(explicit_default_wm.work_mem_bytes, 4ULL * 1024ULL * 1024ULL);
+  EXPECT_TRUE(explicit_default_wm.work_mem_bytes_explicit);
 
   // Environment variables populate both knobs; CLI flags override env vars.
   {
@@ -963,6 +974,7 @@ TEST(LoggingCliTest, WorkMemAndMaxQueryMemoryCliEnvAndRangeValidation) {
     DbConfig from_env;
     ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
     EXPECT_EQ(from_env.work_mem_bytes, 131072ULL);
+    EXPECT_TRUE(from_env.work_mem_bytes_explicit);
     EXPECT_EQ(from_env.max_query_memory_bytes, 2097152ULL);
 
     DbConfig overridden;
@@ -972,7 +984,25 @@ TEST(LoggingCliTest, WorkMemAndMaxQueryMemoryCliEnvAndRangeValidation) {
                   .status,
               CliParseStatus::OK);
     EXPECT_EQ(overridden.work_mem_bytes, 65536ULL);
+    EXPECT_TRUE(overridden.work_mem_bytes_explicit);
     EXPECT_EQ(overridden.max_query_memory_bytes, 1048576ULL);
+  }
+
+  // TOML `--config` setting `work-mem` also marks `work_mem_bytes_explicit`.
+  {
+    ScopedTempDir tmp("cli_work_mem_toml");
+    const fs::path wm_cfg = tmp.path() / "wm.toml";
+    {
+      std::ofstream ofs(wm_cfg);
+      ofs << "work-mem = \"4MiB\"\n";
+    }
+    DbConfig from_toml;
+    ASSERT_EQ(
+        RunCli({"rocksql-server", "--config", wm_cfg.string()}, &from_toml)
+            .status,
+        CliParseStatus::OK);
+    EXPECT_EQ(from_toml.work_mem_bytes, 4ULL * 1024ULL * 1024ULL);
+    EXPECT_TRUE(from_toml.work_mem_bytes_explicit);
   }
 
   // Out-of-range CLI and env values must be rejected loudly.

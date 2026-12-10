@@ -34,6 +34,7 @@ When `--total-memory-budget` (`B`, clamped to `[32 MiB, 144 GiB]`) is active in 
   - `min_oltp_block_cache = clamp(0.25 * B, 1 MiB, 64 GiB)`
   - `max_block_cache = clamp(0.50 * B, min_oltp_block_cache, 64 GiB)`
   - `max_query_memory = clamp(0.50 * B, 4 MiB, 64 GiB)` (capped to `usable_budget - wbm - min_oltp_block_cache`)
+  - **Auto-derived `work_mem`**: When `work_mem` is not explicitly overridden (`!work_mem_bytes_explicit && work_mem_bytes == 4 MiB`), `Database::Open()` sets default session `work_mem = floor_1MiB(clamp(max_query_memory / 16, 4 MiB, 64 MiB))` (clamped `<= max_query_memory` and `[64 KiB, 1 GiB]`), while leaving embedded `DbConfig{}` (`total_memory_budget_bytes == 0`) at `4 MiB`.
   - **OLTP shield reserve**: `eff_oltp_shield = min(max_query_memory / 4, 16 MiB)` reserved for `MemoryClass::OLTP_SHIELDED` queries.
   - **Elastic BlockCache resizing**: `RootMemoryPool` dynamically adjusts RocksDB's BlockCache capacity within `[min_oltp_block_cache, max_block_cache]` based on `shared_budget - total_tracked_bytes_`, guarded by a `100 ms` throttle and `max(4 MiB, max_cache / 32)` hysteresis to prevent thrashing.
 
@@ -80,7 +81,7 @@ Byte-size flags use `CLI::AsSizeValue(false)` (binary IEC suffixes `KiB`/`MiB`/`
 | CLI Flag | Env Variable | Default | Valid Range | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `--total-memory-budget` | `ROCKSQL_TOTAL_MEMORY_BUDGET` | `RAM/2` (`512MiB..144GiB`) | `0` or `32MiB..144GiB` | Unified instance memory budget; `0` selects independent sub-knobs. |
-| `--work-mem` | `ROCKSQL_WORK_MEM` | `4MiB` | `64KiB..1GiB` | Default per-operator `work_mem` before spilling (`Sort`, `Distinct`, `HashAgg`, `HashJoin`, `Window`). |
+| `--work-mem` | `ROCKSQL_WORK_MEM` | `4MiB` (auto `4MiB..64MiB` if budget set) | `64KiB..1GiB` | Default per-operator `work_mem` before spilling (`Sort`, `Distinct`, `HashAgg`, `HashJoin`, `Window`). |
 | `--max-query-memory` | `ROCKSQL_MAX_QUERY_MEMORY` | `0` (derived if budget set) | `0..64GiB` | Instance-wide `RootMemoryPool` resident ceiling (`0` = unlimited). |
 | `--block-cache-bytes` | `ROCKSQL_BLOCK_CACHE_BYTES` | `128MiB` (derived if budget set) | `0` or `1MiB..64GiB` | RocksDB shared LRU BlockCache size (`0` = `128MiB`). |
 | `--rocksdb-write-buffer-bytes` | `ROCKSQL_ROCKSDB_WRITE_BUFFER_BYTES` | `64MiB` (derived if budget set) | `0` or `4MiB..16GiB` | RocksDB shared `WriteBufferManager` capacity (`0` = `64MiB`). |
@@ -147,7 +148,7 @@ log-file = "/var/log/rocksql/server.log"
 | `statement_timeout` | `0` (from CLI) | `0..2147483647ms` (`ms`, `s`, `min`, `h`, `d`) | Per-statement execution timeout (`0` disables; `57014` on expiry). |
 | `idle_in_transaction_session_timeout` | `5min` (CLI) / `0` (embedded) | `0..2147483647ms` | Max idle time inside an open transaction (`25P03` on expiry). |
 | `lock_timeout` | `0` (from CLI) | `0..2147483647ms` | Max wait time for row locks and table MDL (`55P03` on expiry). |
-| `work_mem` | `4MB` (from CLI) | `64kB..1GB` (bare integer = `kB`; units `B`, `kB`, `MB`, `GB`) | Per-operator memory threshold before spilling to `SpillEngine`. |
+| `work_mem` | `4MB` (or auto `4MB..64MB` from budget) | `64kB..1GB` (bare integer = `kB`; units `B`, `kB`, `MB`, `GB`) | Per-operator memory threshold before spilling to `SpillEngine`. |
 | `max_parallel_workers_per_gather` | `2` (from CLI) | `0..64` | Max intra-query parallel workers (`0` disables parallelism; further capped by `olap_max_cores`). |
 | `enable_seqscan` | `on` | PG bool (`on/off`, `true/false`, `t/f`, `yes/no`, `y/n`, `1/0`) | Soft-disables (`+1e10` cost) row-store `SeqScan`. |
 | `enable_columnar_scan` | `on` | PG bool | Enables/disables optimizer routing to `ColumnarScan` on PAX replicas. |

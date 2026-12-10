@@ -975,6 +975,109 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
   }
 }
 
+TEST(MemoryGovernanceTest, RamAwareWorkMemAutoSizingAndExplicitOverrides) {
+  TempDirGuard63 dir("ram_aware_work_mem");
+  constexpr uint64_t kGiB = 1024ULL * kMiB;
+
+  auto open_and_check = [&](const std::string& subdir, const DbConfig& base_cfg,
+                            uint64_t expected_work_mem_bytes,
+                            const std::string& expected_show_work_mem) {
+    DbConfig cfg = base_cfg;
+    cfg.data_dir = dir.Path() + "/" + subdir;
+    cfg.sync_wal = false;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    EXPECT_EQ(db->config().work_mem_bytes, expected_work_mem_bytes);
+
+    auto sess = db->CreateSession();
+    auto show_res = sess->Execute("SHOW work_mem");
+    ASSERT_TRUE(show_res.ok()) << show_res.status().message();
+    EXPECT_EQ(show_res.value().back().rows[0][0].GetText(),
+              expected_show_work_mem);
+
+    // `SET` + `RESET work_mem` preserves the instance baseline.
+    ASSERT_TRUE(sess->Execute("SET work_mem = '128kB'").ok());
+    ASSERT_TRUE(sess->Execute("RESET work_mem").ok());
+    auto reset_res = sess->Execute("SHOW work_mem");
+    ASSERT_TRUE(reset_res.ok()) << reset_res.status().message();
+    EXPECT_EQ(reset_res.value().back().rows[0][0].GetText(),
+              expected_show_work_mem);
+  };
+
+  // 1. Embedded `total_memory_budget_bytes == 0` stays at 4 MiB.
+  {
+    DbConfig cfg;
+    open_and_check("zero_budget", cfg, 4ULL * kMiB, "4MB");
+  }
+
+  // 2. `total_memory_budget_bytes = 128 MiB` -> `max_query_memory = 64 MiB`
+  //    -> `auto work_mem = 4 MiB`.
+  {
+    DbConfig cfg;
+    cfg.total_memory_budget_bytes = 128ULL * kMiB;
+    open_and_check("128m_budget", cfg, 4ULL * kMiB, "4MB");
+  }
+
+  // 3. `total_memory_budget_bytes = 1 GiB` -> `max_query_memory = 512 MiB`
+  //    -> `auto work_mem = 32 MiB`.
+  {
+    DbConfig cfg;
+    cfg.total_memory_budget_bytes = 1ULL * kGiB;
+    open_and_check("1g_budget", cfg, 32ULL * kMiB, "32MB");
+  }
+
+  // 4. `total_memory_budget_bytes = 8 GiB` -> `max_query_memory = 4 GiB`
+  //    -> `auto work_mem = 64 MiB` (capped at `kMaxAutoWorkMemBytes`).
+  {
+    DbConfig cfg;
+    cfg.total_memory_budget_bytes = 8ULL * kGiB;
+    open_and_check("8g_budget", cfg, kMaxAutoWorkMemBytes, "64MB");
+  }
+
+  // 5. Non-multiple-of-16MiB budget (`200 MiB` -> `100 MiB` query budget
+  //    -> `100 MiB / 16 = 6.25 MiB` rounded down to whole `6 MiB`).
+  {
+    DbConfig cfg;
+    cfg.total_memory_budget_bytes = 200ULL * kMiB;
+    open_and_check("200m_budget", cfg, 6ULL * kMiB, "6MB");
+  }
+
+  // 6. Tight explicit `max_query_memory = 2 MiB` under `total_memory_budget =
+  //    64 MiB` clamps `auto_work_mem <= max_query_memory`.
+  {
+    DbConfig cfg;
+    cfg.total_memory_budget_bytes = 64ULL * kMiB;
+    cfg.max_query_memory_bytes = 2ULL * kMiB;
+    open_and_check("tight_qm", cfg, 2ULL * kMiB, "2MB");
+  }
+
+  // 7. Explicit CLI `--work-mem 4194304` sets `work_mem_bytes_explicit = true`,
+  //    keeping `work_mem = 4 MiB` even with an 8 GiB total budget.
+  {
+    DbConfig cli_cfg;
+    const char* argv[] = {"rocksql-server", "--total-memory-budget=8589934592",
+                          "--work-mem", "4194304"};
+    auto parse_res = ParseServerConfig(4, argv, &cli_cfg);
+    ASSERT_EQ(parse_res.status, CliParseStatus::OK) << parse_res.message;
+    EXPECT_TRUE(cli_cfg.work_mem_bytes_explicit);
+    EXPECT_EQ(cli_cfg.work_mem_bytes, 4ULL * kMiB);
+    open_and_check("cli_explicit_4m", cli_cfg, 4ULL * kMiB, "4MB");
+  }
+
+  // 8. Explicit programmatic `work_mem_bytes = 2 MiB` (without setting
+  //    `work_mem_bytes_explicit`) is honored even with an 8 GiB total budget.
+  {
+    DbConfig cfg;
+    cfg.total_memory_budget_bytes = 8ULL * kGiB;
+    cfg.work_mem_bytes = 2ULL * kMiB;
+    EXPECT_FALSE(cfg.work_mem_bytes_explicit);
+    open_and_check("prog_custom_2m", cfg, 2ULL * kMiB, "2MB");
+  }
+}
+
 TEST(MemoryBlindSpotsUnit, SpillStreamScratchBuffersTrackedAndZeroLeak) {
   ScopedUnitTempDir dir("spill_stream_scratch");
   RootMemoryPool root(/*max_query_memory_bytes=*/512 * kKiB,
