@@ -350,6 +350,20 @@ class Vector {
   // Shares `other`'s buffer, type, vector layout, and selection indices.
   void Reference(const Vector& other);
 
+  // Zero-copy aliases `other`'s underlying `Int128` `VectorBuffer` and
+  // selection vector while stamping a wider same-scale `NUMERIC` `LogicalType`
+  // (`target_type` must be a valid normalized `NUMERIC(p, s)` with
+  // `target_type.scale == src_norm.scale` and
+  // `target_type.precision >= src_norm.precision`, where `NUMERIC(0, 0)` on
+  // `other` normalizes to `NUMERIC(18, 6)`).
+  // Safe across every `Vector` consumer: `Vector::buffer_` is private, only
+  // `Vector::Reset()` and `Vector::SetConstant()` inspect `buffer_->type`
+  // (both detach when `buffer_->type != type_`), and all readers (`GetValue`,
+  // `ToUnifiedFormat`, `CopySlotFrom`, `DetachForWrite`, `Flatten`,
+  // `RowLayout`, `TupleDataCollection`) consult `vec.type_`.
+  void ReferenceReinterpretingNumericPrecision(const Vector& other,
+                                               LogicalType target_type);
+
   // Shares `other`'s storage and applies `Slice(sel, count)` in one step.
   void ReferenceAndSlice(const Vector& other, const SelectionVector& sel,
                          size_t count);

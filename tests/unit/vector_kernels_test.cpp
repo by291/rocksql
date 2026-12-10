@@ -1901,5 +1901,629 @@ TEST(VectorKernelsTest,
   }
 }
 
+// =============================================================================
+// Task 1 (E1): Hoisted Columnar NUMERIC Arithmetic & Zero-Copy Widening Cast
+// =============================================================================
+
+namespace {
+
+Int128 Pow10Signed(uint32_t exp) {
+  Int128 v = 1;
+  for (uint32_t i = 0; i < exp; ++i) {
+    v *= Int128{10};
+  }
+  return v;
+}
+
+}  // namespace
+
+TEST(VectorKernelsTest, HoistedNumericArithmeticLayoutsBoundariesAndNullSafety) {
+  UnifiedVectorFormat l_fmt;
+  UnifiedVectorFormat r_fmt;
+  const LogicalType n4_2 = LogicalType::Numeric(4, 2);
+  const LogicalType n12_2 = LogicalType::Numeric(12, 2);
+  const LogicalType n38_0 = LogicalType::Numeric(38, 0);
+
+  // ---------------------------------------------------------------------------
+  // 1. ADD / SUB across FLAT+FLAT, FLAT+CONST, CONST+FLAT, DICTIONARY, nullable
+  //    plus exact 10^p - 1 max valid and 10^p overflow boundaries
+  // ---------------------------------------------------------------------------
+  {
+    const Int128 kMaxN4 = 9999;   // 99.99 (10^4 - 1)
+    const Int128 kMinN4 = -9999;  // -99.99
+
+    Vector l_flat = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(kMaxN4, 4, 2), Value::MakeNumeric(kMinN4, 4, 2),
+               Value::MakeNumeric(1234, 4, 2), Value::MakeNumeric(-500, 4, 2)});
+    Vector r_flat = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(0, 4, 2), Value::MakeNumeric(0, 4, 2),
+               Value::MakeNumeric(-1234, 4, 2), Value::MakeNumeric(-500, 4, 2)});
+    Vector out(n4_2, 4);
+
+    // FLAT + FLAT (exact 10^4 - 1, -10^4 + 1, exact zero canonicalization).
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::ADD, l_flat, r_flat,
+                                                    4, &l_fmt, &r_fmt, &out)
+                    .ok());
+    EXPECT_EQ(out.GetValue(0), Value::MakeNumeric(kMaxN4, 4, 2));
+    EXPECT_EQ(out.GetValue(1), Value::MakeNumeric(kMinN4, 4, 2));
+    EXPECT_EQ(out.GetValue(2), Value::MakeNumeric(0, 4, 2));
+    EXPECT_EQ(out.GetValue(3), Value::MakeNumeric(-1000, 4, 2));
+
+    // FLAT + CONST (`x - 1.00`).
+    Vector c_one(n4_2, 4);
+    c_one.SetConstant(Value::MakeNumeric(100, 4, 2));
+    Vector l_sub_ok = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(100, 4, 2), Value::MakeNumeric(-9899, 4, 2),
+               Value::MakeNumeric(500, 4, 2)});
+    Vector out3(n4_2, 3);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::SUB, l_sub_ok,
+                                                    c_one, 3, &l_fmt, &r_fmt,
+                                                    &out3)
+                    .ok());
+    EXPECT_EQ(out3.GetValue(0), Value::MakeNumeric(0, 4, 2));
+    EXPECT_EQ(out3.GetValue(1), Value::MakeNumeric(kMinN4, 4, 2));
+    EXPECT_EQ(out3.GetValue(2), Value::MakeNumeric(400, 4, 2));
+
+    // CONST + FLAT (`1.00 - l_discount` TPC-H Q01 pattern).
+    Vector l_disc = MakeFlatVector(
+        n12_2, {Value::MakeNumeric(0, 12, 2), Value::MakeNumeric(5, 12, 2),
+                Value::MakeNumeric(10, 12, 2)});
+    Vector c_100(n12_2, 3);
+    c_100.SetConstant(Value::MakeNumeric(100, 12, 2));
+    Vector out_q1(n12_2, 3);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::SUB, c_100, l_disc,
+                                                    3, &l_fmt, &r_fmt, &out_q1)
+                    .ok());
+    EXPECT_EQ(out_q1.GetValue(0), Value::MakeNumeric(100, 12, 2));
+    EXPECT_EQ(out_q1.GetValue(1), Value::MakeNumeric(95, 12, 2));
+    EXPECT_EQ(out_q1.GetValue(2), Value::MakeNumeric(90, 12, 2));
+
+    // DICTIONARY + DICTIONARY ADD & SUB.
+    Vector d_l = MakeDictVector(
+        n4_2,
+        {Value::MakeNumeric(100, 4, 2), Value::MakeNumeric(-250, 4, 2),
+         Value::MakeNumeric(400, 4, 2)},
+        {2, 0, 1});
+    Vector d_r = MakeDictVector(
+        n4_2,
+        {Value::MakeNumeric(50, 4, 2), Value::MakeNumeric(250, 4, 2),
+         Value::MakeNumeric(-100, 4, 2)},
+        {0, 2, 1});
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::ADD, d_l, d_r, 3,
+                                                    &l_fmt, &r_fmt, &out3)
+                    .ok());
+    EXPECT_EQ(out3.GetValue(0), Value::MakeNumeric(450, 4, 2));
+    EXPECT_EQ(out3.GetValue(1), Value::MakeNumeric(0, 4, 2));
+    EXPECT_EQ(out3.GetValue(2), Value::MakeNumeric(0, 4, 2));
+
+    // Exact overflow at +10^4 (99.99 + 0.01) and -10^4 (-99.99 - 0.01).
+    Vector c_penny(n4_2, 2);
+    c_penny.SetConstant(Value::MakeNumeric(1, 4, 2));
+    Vector l_pos_ovf = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(10, 4, 2), Value::MakeNumeric(kMaxN4, 4, 2)});
+    Vector out2(n4_2, 2);
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(BinaryOp::ADD, l_pos_ovf,
+                                                  c_penny, 2, &l_fmt, &r_fmt,
+                                                  &out2)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+
+    Vector l_neg_ovf = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(kMinN4, 4, 2), Value::MakeNumeric(0, 4, 2)});
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(BinaryOp::SUB, l_neg_ovf,
+                                                  c_penny, 2, &l_fmt, &r_fmt,
+                                                  &out2)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // 128-bit NUMERIC(38, 0) exact max valid (10^38 - 1) and overflow (10^38).
+    const Int128 kMaxN38 = Pow10Signed(38) - Int128{1};
+    Vector n38_l = MakeFlatVector(
+        n38_0,
+        {Value::MakeNumeric(kMaxN38, 38, 0), Value::MakeNumeric(-kMaxN38, 38, 0)});
+    Vector n38_zero = MakeFlatVector(
+        n38_0, {Value::MakeNumeric(0, 38, 0), Value::MakeNumeric(0, 38, 0)});
+    Vector out38(n38_0, 2);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::ADD, n38_l,
+                                                    n38_zero, 2, &l_fmt, &r_fmt,
+                                                    &out38)
+                    .ok());
+    EXPECT_EQ(out38.GetValue(0), Value::MakeNumeric(kMaxN38, 38, 0));
+    EXPECT_EQ(out38.GetValue(1), Value::MakeNumeric(-kMaxN38, 38, 0));
+
+    Vector n38_one(n38_0, 2);
+    n38_one.SetConstant(Value::MakeNumeric(1, 38, 0));
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(BinaryOp::ADD, n38_l, n38_one,
+                                                  2, &l_fmt, &r_fmt, &out38)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // Nullable NULL-before-overflow: overflowing payload in NULL slot is skipped.
+    Vector l_null_ovf(n4_2, 2);
+    l_null_ovf.SetNumeric(0, kMaxN4);
+    l_null_ovf.SetNull(0);
+    l_null_ovf.SetNumeric(1, 100);
+    Vector r_null_ovf = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(500, 4, 2), Value::MakeNumeric(200, 4, 2)});
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::ADD, l_null_ovf,
+                                                    r_null_ovf, 2, &l_fmt,
+                                                    &r_fmt, &out2)
+                    .ok());
+    EXPECT_TRUE(out2.IsNull(0));
+    EXPECT_EQ(out2.GetValue(1), Value::MakeNumeric(300, 4, 2));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. DIV & MOD across layouts, rounding, div-by-zero, NULL-before-error,
+  //    and invalid spec / invalid division scale guards
+  // ---------------------------------------------------------------------------
+  {
+    // DIV: NUMERIC(6, 2) / NUMERIC(6, 2) -> NUMERIC(10, 4) (shift = 4).
+    const LogicalType n6_2 = LogicalType::Numeric(6, 2);
+    const LogicalType n10_4 = LogicalType::Numeric(10, 4);
+    Vector dl = MakeFlatVector(
+        n6_2, {Value::MakeNumeric(100, 6, 2), Value::MakeNumeric(-100, 6, 2),
+               Value::MakeNumeric(50, 6, 2)});
+    Vector dr = MakeFlatVector(
+        n6_2, {Value::MakeNumeric(300, 6, 2), Value::MakeNumeric(300, 6, 2),
+               Value::MakeNumeric(200, 6, 2)});
+    Vector out_div(n10_4, 3);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::DIV, dl, dr, 3,
+                                                    &l_fmt, &r_fmt, &out_div)
+                    .ok());
+    // 1.00 / 3.00 = 0.3333, -1.00 / 3.00 = -0.3333, 0.50 / 2.00 = 0.2500.
+    EXPECT_EQ(out_div.GetValue(0), Value::MakeNumeric(3333, 10, 4));
+    EXPECT_EQ(out_div.GetValue(1), Value::MakeNumeric(-3333, 10, 4));
+    EXPECT_EQ(out_div.GetValue(2), Value::MakeNumeric(2500, 10, 4));
+
+    // Half-away-from-zero in DIV: 2.00 / 3.00 -> 0.6667, -2.00 / 3.00 -> -0.6667.
+    Vector c_three(n6_2, 2);
+    c_three.SetConstant(Value::MakeNumeric(300, 6, 2));
+    Vector dl2 = MakeFlatVector(
+        n6_2, {Value::MakeNumeric(200, 6, 2), Value::MakeNumeric(-200, 6, 2)});
+    Vector out_div2(n10_4, 2);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::DIV, dl2, c_three,
+                                                    2, &l_fmt, &r_fmt, &out_div2)
+                    .ok());
+    EXPECT_EQ(out_div2.GetValue(0), Value::MakeNumeric(6667, 10, 4));
+    EXPECT_EQ(out_div2.GetValue(1), Value::MakeNumeric(-6667, 10, 4));
+
+    // DIV by zero -> 22012 (FLAT+CONST), but all-NULL LHS -> NULL (no error).
+    Vector c_zero(n6_2, 2);
+    c_zero.SetConstant(Value::MakeNumeric(0, 6, 2));
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(BinaryOp::DIV, dl2, c_zero, 2,
+                                                  &l_fmt, &r_fmt, &out_div2)
+                  .sql_state(),
+              SqlState::DIVISION_BY_ZERO);
+
+    Vector all_null_l =
+        MakeFlatVector(n6_2, {Value::Null(n6_2), Value::Null(n6_2)});
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::DIV, all_null_l, c_zero, 2, &l_fmt, &r_fmt,
+                    &out_div2)
+                    .ok());
+    EXPECT_TRUE(out_div2.IsNull(0));
+    EXPECT_TRUE(out_div2.IsNull(1));
+
+    // Invalid DIV scale (`out_s + rhs_s < lhs_s`): all-NULL -> OK, valid -> INTERNAL_ERROR.
+    const LogicalType n6_4 = LogicalType::Numeric(6, 4);
+    const LogicalType n6_1 = LogicalType::Numeric(6, 1);
+    Vector bad_div_l_null = MakeFlatVector(n6_4, {Value::Null(n6_4)});
+    Vector bad_div_r = MakeFlatVector(n6_1, {Value::MakeNumeric(10, 6, 1)});
+    Vector bad_div_out(n6_1, 1);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::DIV, bad_div_l_null, bad_div_r, 1, &l_fmt, &r_fmt,
+                    &bad_div_out)
+                    .ok());
+    EXPECT_TRUE(bad_div_out.IsNull(0));
+
+    Vector bad_div_l = MakeFlatVector(n6_4, {Value::MakeNumeric(10000, 6, 4)});
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(BinaryOp::DIV, bad_div_l,
+                                                  bad_div_r, 1, &l_fmt, &r_fmt,
+                                                  &bad_div_out)
+                  .sql_state(),
+              SqlState::INTERNAL_ERROR);
+
+    // Invalid NUMERIC spec (`NUMERIC(39, 0)`): all-NULL -> OK, valid -> INTERNAL_ERROR.
+    const LogicalType bad_spec = LogicalType::Numeric(39, 0);
+    Vector bad_spec_null(bad_spec, 1);
+    bad_spec_null.SetNull(0);
+    Vector bad_spec_out(bad_spec, 1);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::ADD, bad_spec_null, bad_spec_null, 1, &l_fmt,
+                    &r_fmt, &bad_spec_out)
+                    .ok());
+    EXPECT_TRUE(bad_spec_out.IsNull(0));
+
+    Vector bad_spec_val(bad_spec, 1);
+    bad_spec_val.SetNumeric(0, 1);
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(
+                  BinaryOp::ADD, bad_spec_val, bad_spec_val, 1, &l_fmt, &r_fmt,
+                  &bad_spec_out)
+                  .sql_state(),
+              SqlState::INTERNAL_ERROR);
+
+    // MOD across DICTIONARY, nullable (NULL-before-div0), and zero divisor.
+    Vector mod_l = MakeFlatVector(
+        n6_2, {Value::MakeNumeric(750, 6, 2), Value::Null(n6_2),
+               Value::MakeNumeric(-750, 6, 2)});
+    Vector mod_r = MakeFlatVector(
+        n6_2, {Value::MakeNumeric(200, 6, 2), Value::MakeNumeric(0, 6, 2),
+               Value::MakeNumeric(200, 6, 2)});
+    Vector out_mod(n6_2, 3);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::MOD, mod_l, mod_r,
+                                                    3, &l_fmt, &r_fmt, &out_mod)
+                    .ok());
+    EXPECT_EQ(out_mod.GetValue(0), Value::MakeNumeric(150, 6, 2));
+    EXPECT_TRUE(out_mod.IsNull(1));
+    EXPECT_EQ(out_mod.GetValue(2), Value::MakeNumeric(-150, 6, 2));
+
+    Vector mod_l_valid = MakeFlatVector(
+        n6_2, {Value::MakeNumeric(750, 6, 2), Value::MakeNumeric(100, 6, 2),
+               Value::MakeNumeric(-750, 6, 2)});
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(BinaryOp::MOD, mod_l_valid,
+                                                  mod_r, 3, &l_fmt, &r_fmt,
+                                                  &out_mod)
+                  .sql_state(),
+              SqlState::DIVISION_BY_ZERO);
+  }
+}
+
+TEST(VectorKernelsTest, HoistedNumericMulAllThreeTiersAndSyntheticEdgeCases) {
+  UnifiedVectorFormat l_fmt;
+  UnifiedVectorFormat r_fmt;
+
+  // ---------------------------------------------------------------------------
+  // 1. Tier 1 (`total_scale <= out_s && lhs_p + rhs_p <= out_p`):
+  //    TPC-H Q01 chain: NUMERIC(12,2) * NUMERIC(12,2) -> NUMERIC(24,4),
+  //    then NUMERIC(24,4) * NUMERIC(12,2) -> NUMERIC(36,6)
+  // ---------------------------------------------------------------------------
+  {
+    const LogicalType n12_2 = LogicalType::Numeric(12, 2);
+    const LogicalType n24_4 = LogicalType::Numeric(24, 4);
+    const LogicalType n36_6 = LogicalType::Numeric(36, 6);
+
+    Vector price = MakeFlatVector(
+        n12_2, {Value::MakeNumeric(1234567, 12, 2),
+                Value::MakeNumeric(-999999999999LL, 12, 2),
+                Value::MakeNumeric(0, 12, 2)});
+    Vector disc_factor = MakeFlatVector(
+        n12_2, {Value::MakeNumeric(95, 12, 2),
+                Value::MakeNumeric(999999999999LL, 12, 2),
+                Value::MakeNumeric(-50, 12, 2)});
+    Vector out24(n24_4, 3);
+
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::MUL, price, disc_factor, 3, &l_fmt, &r_fmt,
+                    &out24)
+                    .ok());
+    EXPECT_EQ(out24.GetValue(0), Value::MakeNumeric(Int128{1234567} * 95, 24, 4));
+    EXPECT_EQ(out24.GetValue(1),
+              Value::MakeNumeric(-Int128{999999999999LL} * Int128{999999999999LL},
+                                 24, 4));
+    EXPECT_EQ(out24.GetValue(2), Value::MakeNumeric(0, 24, 4));
+
+    // Multiply NUMERIC(24, 4) * CONSTANT NUMERIC(12, 2) -> NUMERIC(36, 6).
+    Vector tax_factor(n12_2, 3);
+    tax_factor.SetConstant(Value::MakeNumeric(108, 12, 2));
+    Vector out36(n36_6, 3);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::MUL, out24, tax_factor, 3, &l_fmt, &r_fmt, &out36)
+                    .ok());
+    EXPECT_EQ(out36.GetValue(0),
+              Value::MakeNumeric(Int128{1234567} * 95 * 108, 36, 6));
+    EXPECT_EQ(
+        out36.GetValue(1),
+        Value::MakeNumeric(
+            -Int128{999999999999LL} * Int128{999999999999LL} * 108, 36, 6));
+    EXPECT_EQ(out36.GetValue(2), Value::MakeNumeric(0, 36, 6));
+
+    // Tier-1 synthetic out-of-range raw payload fallback:
+    //   - `x * 0 == 0` MUST succeed via exact 256-bit re-pass.
+    //   - `x * 1.00` overflowing `10^8` MUST fail with `22003`.
+    //   - Out-of-range raw payload in a NULL slot MUST remain NULL without error.
+    const LogicalType n4_2 = LogicalType::Numeric(4, 2);
+    const LogicalType n8_4 = LogicalType::Numeric(8, 4);
+    Vector syn_l(n4_2, 2);
+    syn_l.SetNumeric(0, Pow10Signed(10));  // Out-of-range for NUMERIC(4, 2)
+    syn_l.SetNumeric(1, 250);
+    Vector syn_r_zero = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(0, 4, 2), Value::MakeNumeric(400, 4, 2)});
+    Vector out8(n8_4, 2);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::MUL, syn_l, syn_r_zero, 2, &l_fmt, &r_fmt, &out8)
+                    .ok());
+    EXPECT_EQ(out8.GetValue(0), Value::MakeNumeric(0, 8, 4));
+    EXPECT_EQ(out8.GetValue(1), Value::MakeNumeric(100000, 8, 4));
+
+    Vector syn_r_one = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(100, 4, 2), Value::MakeNumeric(100, 4, 2)});
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(
+                  BinaryOp::MUL, syn_l, syn_r_one, 2, &l_fmt, &r_fmt, &out8)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // Nullable Tier-1: out-of-range payload in NULL slot does not error,
+    // and valid out-of-range * 0 in row 1 still succeeds via fallback.
+    Vector syn_l_null(n4_2, 2);
+    syn_l_null.SetNumeric(0, Pow10Signed(20));
+    syn_l_null.SetNull(0);
+    syn_l_null.SetNumeric(1, Pow10Signed(10));
+    Vector syn_r_mixed = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(999, 4, 2), Value::MakeNumeric(0, 4, 2)});
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::MUL, syn_l_null, syn_r_mixed, 2, &l_fmt, &r_fmt,
+                    &out8)
+                    .ok());
+    EXPECT_TRUE(out8.IsNull(0));
+    EXPECT_EQ(out8.GetValue(1), Value::MakeNumeric(0, 8, 4));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Tier 2a (`lhs_p <= 18 && rhs_p <= 18 && lhs_p + rhs_p > out_p`)
+  //    & Tier 2b (`lhs_p > 18 || rhs_p > 18`, `p1 + p2 > 38`)
+  // ---------------------------------------------------------------------------
+  {
+    // Tier 2a: NUMERIC(12, 2) * NUMERIC(12, 2) -> NUMERIC(18, 4).
+    const LogicalType n12_2 = LogicalType::Numeric(12, 2);
+    const LogicalType n18_4 = LogicalType::Numeric(18, 4);
+    Vector t2a_l = MakeFlatVector(
+        n12_2, {Value::MakeNumeric(1'000'000'000LL, 12, 2),
+                Value::MakeNumeric(-1'000'000'000LL, 12, 2)});
+    Vector t2a_r = MakeFlatVector(
+        n12_2, {Value::MakeNumeric(999'999'999LL, 12, 2),
+                Value::MakeNumeric(999'999'999LL, 12, 2)});
+    Vector out18(n18_4, 2);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::MUL, t2a_l, t2a_r, 2, &l_fmt, &r_fmt, &out18)
+                    .ok());
+    EXPECT_EQ(out18.GetValue(0),
+              Value::MakeNumeric(Int128{999'999'999'000'000'000LL}, 18, 4));
+    EXPECT_EQ(out18.GetValue(1),
+              Value::MakeNumeric(-Int128{999'999'999'000'000'000LL}, 18, 4));
+
+    // Exact overflow at 10^18 in Tier 2a.
+    Vector c_1e9(n12_2, 2);
+    c_1e9.SetConstant(Value::MakeNumeric(1'000'000'000LL, 12, 2));
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(
+                  BinaryOp::MUL, t2a_l, c_1e9, 2, &l_fmt, &r_fmt, &out18)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // Tier 2b: NUMERIC(24, 2) * NUMERIC(20, 2) -> NUMERIC(38, 4) (`p1+p2=44`).
+    const LogicalType n24_2 = LogicalType::Numeric(24, 2);
+    const LogicalType n20_2 = LogicalType::Numeric(20, 2);
+    const LogicalType n38_4 = LogicalType::Numeric(38, 4);
+    Vector t2b_l = MakeFlatVector(
+        n24_2, {Value::MakeNumeric(Pow10Signed(20), 24, 2),
+                Value::MakeNumeric(-Pow10Signed(19), 24, 2)});
+    Vector t2b_r = MakeFlatVector(
+        n20_2, {Value::MakeNumeric(Pow10Signed(17), 20, 2),
+                Value::MakeNumeric(Pow10Signed(18), 20, 2)});
+    Vector out38(n38_4, 2);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::MUL, t2b_l, t2b_r, 2, &l_fmt, &r_fmt, &out38)
+                    .ok());
+    EXPECT_EQ(out38.GetValue(0), Value::MakeNumeric(Pow10Signed(37), 38, 4));
+    EXPECT_EQ(out38.GetValue(1), Value::MakeNumeric(-Pow10Signed(37), 38, 4));
+
+    // Tier 2b overflow (`10^20 * 10^18 = 10^38` -> 22003).
+    Vector t2b_r_ovf = MakeFlatVector(
+        n20_2, {Value::MakeNumeric(Pow10Signed(18), 20, 2),
+                Value::MakeNumeric(1, 20, 2)});
+    EXPECT_EQ(expr_detail::EvalNumericBinaryBatch(
+                  BinaryOp::MUL, t2b_l, t2b_r_ovf, 2, &l_fmt, &r_fmt, &out38)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Tier 3 (`total_scale > out_s`):
+  //    - `excess <= 38`: half-away-from-zero rounding & carry-into-overflow
+  //    - Synthetic `excess > 38`: NUMERIC(38, 38) * NUMERIC(38, 38) -> NUMERIC(38, 0)
+  // ---------------------------------------------------------------------------
+  {
+    // `excess = 4`: NUMERIC(10, 4) * NUMERIC(10, 4) -> NUMERIC(10, 4).
+    const LogicalType n10_4 = LogicalType::Numeric(10, 4);
+    Vector t3_l = MakeFlatVector(
+        n10_4, {Value::MakeNumeric(10000, 10, 4),   // 1.0000 * 0.00005? Use 0.5 * 0.0001
+                Value::MakeNumeric(5000, 10, 4),    // 0.5000 * 0.0001 = 0.00005 -> 0.0001
+                Value::MakeNumeric(-5000, 10, 4),   // -0.5000 * 0.0001 = -0.00005 -> -0.0001
+                Value::MakeNumeric(4999, 10, 4)});  // 0.4999 * 0.0001 = 0.00004999 -> 0.0000
+    Vector t3_r = MakeFlatVector(
+        n10_4, {Value::MakeNumeric(10000, 10, 4),
+                Value::MakeNumeric(1, 10, 4),
+                Value::MakeNumeric(1, 10, 4),
+                Value::MakeNumeric(1, 10, 4)});
+    Vector out10(n10_4, 4);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::MUL, t3_l, t3_r, 4, &l_fmt, &r_fmt, &out10)
+                    .ok());
+    EXPECT_EQ(out10.GetValue(0), Value::MakeNumeric(10000, 10, 4));
+    EXPECT_EQ(out10.GetValue(1), Value::MakeNumeric(1, 10, 4));
+    EXPECT_EQ(out10.GetValue(2), Value::MakeNumeric(-1, 10, 4));
+    EXPECT_EQ(out10.GetValue(3), Value::MakeNumeric(0, 10, 4));
+
+    // Synthetic `excess = 76` (`> 38`): NUMERIC(38, 38) * NUMERIC(38, 38) -> NUMERIC(38, 0).
+    const LogicalType n38_38 = LogicalType::Numeric(38, 38);
+    const LogicalType n38_0 = LogicalType::Numeric(38, 0);
+    const Int128 k08 = Int128{8} * Pow10Signed(37);          // 0.8
+    const Int128 k0625 = Int128{625} * Pow10Signed(35);      // 0.625 (0.8 * 0.625 == 0.5)
+    const Int128 k05 = Int128{5} * Pow10Signed(37);          // 0.5
+    Vector ex_l = MakeFlatVector(
+        n38_38, {Value::MakeNumeric(k08, 38, 38),
+                 Value::MakeNumeric(-k08, 38, 38),
+                 Value::MakeNumeric(k08, 38, 38),
+                 Value::MakeNumeric(k08, 38, 38),
+                 Value::MakeNumeric(k05, 38, 38)});
+    Vector ex_r = MakeFlatVector(
+        n38_38, {Value::MakeNumeric(k0625, 38, 38),        // +0.5 -> +1
+                 Value::MakeNumeric(k0625, 38, 38),        // -0.5 -> -1
+                 Value::MakeNumeric(k0625 - 1, 38, 38),    // < 0.5 -> 0
+                 Value::MakeNumeric(k0625 + 1, 38, 38),    // > 0.5 -> +1
+                 Value::MakeNumeric(k05, 38, 38)});        // 0.25 -> 0
+    Vector out_ex(n38_0, 5);
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(
+                    BinaryOp::MUL, ex_l, ex_r, 5, &l_fmt, &r_fmt, &out_ex)
+                    .ok());
+    EXPECT_EQ(out_ex.GetValue(0), Value::MakeNumeric(1, 38, 0));
+    EXPECT_EQ(out_ex.GetValue(1), Value::MakeNumeric(-1, 38, 0));
+    EXPECT_EQ(out_ex.GetValue(2), Value::MakeNumeric(0, 38, 0));
+    EXPECT_EQ(out_ex.GetValue(3), Value::MakeNumeric(1, 38, 0));
+    EXPECT_EQ(out_ex.GetValue(4), Value::MakeNumeric(0, 38, 0));
+
+    // Cold scalar entry point parity on `excess = 76`.
+    bool dummy_b = false;
+    Int128 scalar_res = 0;
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryOp(
+                    BinaryOp::MUL, n38_38, n38_38, n38_0, -k08, k0625, &dummy_b,
+                    &scalar_res)
+                    .ok());
+    EXPECT_EQ(scalar_res, Int128{-1});
+  }
+}
+
+TEST(VectorKernelsTest, ZeroCopyWideningNumericCastAndDiffZeroNarrowing) {
+  UnifiedVectorFormat fmt;
+  const LogicalType n4_2 = LogicalType::Numeric(4, 2);
+  const LogicalType n12_2 = LogicalType::Numeric(12, 2);
+  const LogicalType n18_6 = LogicalType::Numeric(18, 6);
+  const LogicalType n24_6 = LogicalType::Numeric(24, 6);
+
+  // ---------------------------------------------------------------------------
+  // 1. Zero-copy same-scale widening `NUMERIC(4, 2) -> NUMERIC(12, 2)` (FLAT)
+  // ---------------------------------------------------------------------------
+  {
+    Vector src = MakeFlatVector(
+        n4_2, {Value::MakeNumeric(0, 4, 2), Value::MakeNumeric(5, 4, 2),
+               Value::MakeNumeric(-9999, 4, 2), Value::Null(n4_2)});
+    EXPECT_FALSE(src.HasSharedBuffer());
+    const Int128* src_ptr = static_cast<const Vector&>(src).GetData<Int128>();
+
+    Vector out(LogicalType{TypeId::INT4}, 0);  // Deliberately mismatched initial type
+    ASSERT_TRUE(
+        expr_detail::EvalCastVectorized(src, n12_2, 4, &fmt, &out).ok());
+    EXPECT_EQ(out.type(), n12_2);
+    EXPECT_EQ(out.vector_type(), VectorType::FLAT);
+    EXPECT_TRUE(src.HasSharedBuffer());
+    EXPECT_TRUE(out.HasSharedBuffer());
+    // Must alias the exact same backing `Int128` payload (zero copy).
+    EXPECT_EQ(static_cast<const Vector&>(out).GetData<Int128>(), src_ptr);
+
+    EXPECT_EQ(out.GetValue(0), Value::MakeNumeric(0, 12, 2));
+    EXPECT_EQ(out.GetValue(1), Value::MakeNumeric(5, 12, 2));
+    EXPECT_EQ(out.GetValue(2), Value::MakeNumeric(-9999, 12, 2));
+    EXPECT_TRUE(out.IsNull(3));
+    EXPECT_EQ(out.GetValue(3).Type(), n12_2);
+
+    // CoW safety: mutating `out` detaches cleanly without mutating `src`.
+    out.SetNumeric(1, 123456);
+    EXPECT_FALSE(src.HasSharedBuffer());
+    EXPECT_EQ(src.GetValue(1), Value::MakeNumeric(5, 4, 2));
+    EXPECT_EQ(out.GetValue(1), Value::MakeNumeric(123456, 12, 2));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Zero-copy `NUMERIC(0, 0) -> NUMERIC(18, 6)` and `NUMERIC(24, 6)`
+  // ---------------------------------------------------------------------------
+  {
+    Vector src_unparam(LogicalType{TypeId::NUMERIC}, 2);
+    src_unparam.SetNumeric(0, 1'500'000);
+    src_unparam.SetNumeric(1, -2'250'000);
+    const Int128* raw_ptr =
+        static_cast<const Vector&>(src_unparam).GetData<Int128>();
+
+    Vector out18(n18_6, 0);
+    ASSERT_TRUE(
+        expr_detail::EvalCastVectorized(src_unparam, n18_6, 2, &fmt, &out18)
+            .ok());
+    EXPECT_EQ(out18.type(), n18_6);
+    EXPECT_TRUE(src_unparam.HasSharedBuffer());
+    EXPECT_EQ(static_cast<const Vector&>(out18).GetData<Int128>(), raw_ptr);
+    EXPECT_EQ(out18.GetValue(0), Value::MakeNumeric(1'500'000, 18, 6));
+    EXPECT_EQ(out18.GetValue(1), Value::MakeNumeric(-2'250'000, 18, 6));
+
+    Vector out24(n24_6, 0);
+    ASSERT_TRUE(
+        expr_detail::EvalCastVectorized(src_unparam, n24_6, 2, &fmt, &out24)
+            .ok());
+    EXPECT_EQ(out24.type(), n24_6);
+    EXPECT_EQ(static_cast<const Vector&>(out24).GetData<Int128>(), raw_ptr);
+    EXPECT_EQ(out24.GetValue(0), Value::MakeNumeric(1'500'000, 24, 6));
+    EXPECT_EQ(out24.GetValue(1), Value::MakeNumeric(-2'250'000, 24, 6));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Zero-copy `DICTIONARY` widening cast `NUMERIC(4, 2) -> NUMERIC(12, 2)`
+  // ---------------------------------------------------------------------------
+  {
+    Vector dict_src = MakeDictVector(
+        n4_2,
+        {Value::MakeNumeric(10, 4, 2), Value::Null(n4_2),
+         Value::MakeNumeric(-42, 4, 2)},
+        {2, 1, 0, 2});
+    Vector out(n12_2, 0);
+    ASSERT_TRUE(
+        expr_detail::EvalCastVectorized(dict_src, n12_2, 4, &fmt, &out).ok());
+    EXPECT_EQ(out.type(), n12_2);
+    EXPECT_EQ(out.vector_type(), VectorType::DICTIONARY);
+    EXPECT_TRUE(dict_src.HasSharedBuffer());
+    EXPECT_EQ(out.GetValue(0), Value::MakeNumeric(-42, 12, 2));
+    EXPECT_TRUE(out.IsNull(1));
+    EXPECT_EQ(out.GetValue(2), Value::MakeNumeric(10, 12, 2));
+    EXPECT_EQ(out.GetValue(3), Value::MakeNumeric(-42, 12, 2));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. `diff == 0` narrowing `NUMERIC(12, 2) -> NUMERIC(4, 2)` & `INT4 -> NUMERIC(4, 0)`
+  // ---------------------------------------------------------------------------
+  {
+    Vector narrow_ok = MakeFlatVector(
+        n12_2, {Value::MakeNumeric(9999, 12, 2),
+                Value::MakeNumeric(-9999, 12, 2), Value::MakeNumeric(0, 12, 2),
+                Value::Null(n12_2)});
+    ExpectCastParity(narrow_ok, 4, n4_2);
+    ExpectCastParity(
+        MakeDictVector(n12_2,
+                       {Value::MakeNumeric(9999, 12, 2),
+                        Value::MakeNumeric(-9999, 12, 2)},
+                       {1, 0, 1}),
+        3, n4_2);
+
+    // Overflow at +100.00 (10000) and -100.00 (-10000).
+    ExpectCastError(
+        MakeFlatVector(n12_2, {Value::MakeNumeric(100, 12, 2),
+                               Value::MakeNumeric(10000, 12, 2)}),
+        2, n4_2, SqlState::NUMERIC_OUT_OF_RANGE);
+    ExpectCastError(
+        MakeFlatVector(n12_2, {Value::MakeNumeric(-10000, 12, 2)}), 1, n4_2,
+        SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // Nullable NULL-before-overflow: overflowing payload in NULL slot is skipped.
+    Vector narrow_null_ovf(n12_2, 2);
+    narrow_null_ovf.SetNumeric(0, 1'000'000);
+    narrow_null_ovf.SetNull(0);
+    narrow_null_ovf.SetNumeric(1, -9999);
+    Vector out_narrow(n4_2, 2);
+    ASSERT_TRUE(
+        expr_detail::EvalCastVectorized(narrow_null_ovf, n4_2, 2, &fmt,
+                                        &out_narrow)
+            .ok());
+    EXPECT_TRUE(out_narrow.IsNull(0));
+    EXPECT_EQ(out_narrow.GetValue(1), Value::MakeNumeric(-9999, 4, 2));
+
+    // `INT4 -> NUMERIC(4, 0)` (`diff == 0`): valid boundaries & negative overflow.
+    const LogicalType n4_0 = LogicalType::Numeric(4, 0);
+    ExpectCastParity(
+        MakeFlatVector(LogicalType{TypeId::INT4},
+                       {Value::MakeInt4(9999), Value::MakeInt4(-9999),
+                        Value::MakeInt4(0)}),
+        3, n4_0);
+    ExpectCastError(
+        MakeFlatVector(LogicalType{TypeId::INT4}, {Value::MakeInt4(-10000)}), 1,
+        n4_0, SqlState::NUMERIC_OUT_OF_RANGE);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

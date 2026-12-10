@@ -445,6 +445,36 @@ void Vector::Reference(const Vector& other) {
   sel_ = other.sel_;
 }
 
+void Vector::ReferenceReinterpretingNumericPrecision(const Vector& other,
+                                                     LogicalType target_type) {
+#ifndef NDEBUG
+  LogicalType src_norm = other.type_;
+  if (src_norm.id == TypeId::NUMERIC && src_norm.precision == 0 &&
+      src_norm.scale == 0) {
+    src_norm = LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
+                                    LogicalType::kDefaultNumericScale);
+  }
+  assert(other.type_.id == TypeId::NUMERIC &&
+         "ReferenceReinterpretingNumericPrecision requires NUMERIC source");
+  assert(target_type.id == TypeId::NUMERIC &&
+         "ReferenceReinterpretingNumericPrecision requires NUMERIC target");
+  assert(LogicalType::IsValidNumericSpec(src_norm.precision, src_norm.scale) &&
+         "ReferenceReinterpretingNumericPrecision requires valid source spec");
+  assert(LogicalType::IsValidNumericSpec(target_type.precision,
+                                         target_type.scale) &&
+         "ReferenceReinterpretingNumericPrecision requires valid target spec");
+  assert(target_type.scale == src_norm.scale &&
+         "ReferenceReinterpretingNumericPrecision requires equal scale");
+  assert(target_type.precision >= src_norm.precision &&
+         "ReferenceReinterpretingNumericPrecision requires widening precision");
+#endif
+
+  type_ = std::move(target_type);
+  vector_type_ = other.vector_type_;
+  buffer_ = other.buffer_;
+  sel_ = other.sel_;
+}
+
 void Vector::ReferenceAndSlice(const Vector& other, const SelectionVector& sel,
                                size_t count) {
   Reference(other);

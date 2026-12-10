@@ -61,42 +61,14 @@ inline constexpr UInt128 kCastMaxUInt128 = ~UInt128{0};
   return t;
 }
 
-// Hoisted fast path for widening/exact `INT4`/`INT8`/`NUMERIC -> NUMERIC`
-// conversions when `target.scale >= src_scale`: validates `target` modifiers
-// and precomputes `factor = 10^(target.scale - src_scale)`, `limit = 10^p`,
-// and `max_before_mul = UINT128_MAX / factor` ONCE per batch instead of
-// calling out-of-line `scalar_cast::RescaleNumericRaw` on every row.
-template <typename SrcT>
-Status EvalNumericScaleUpCast(const Vector& src, uint8_t src_scale,
-                              LogicalType target, size_t count,
-                              const UnifiedVectorFormat& fmt, Vector* out) {
-  if (!LogicalType::IsValidNumericSpec(target.precision, target.scale)) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "invalid NUMERIC precision/scale specification");
-  }
-
-  const uint8_t diff = static_cast<uint8_t>(target.scale - src_scale);
-  const UInt128 factor = kCastPow10[diff];
-  const UInt128 max_before_mul = kCastMaxUInt128 / factor;
-  const UInt128 limit = kCastPow10[target.precision];
-
-  auto convert_one = [&](SrcT raw, Int128* dst_val) noexcept -> bool {
-    const Int128 v = static_cast<Int128>(raw);
-    const bool neg = (v < 0);
-    UInt128 mag = neg ? (UInt128{0} - static_cast<UInt128>(v))
-                      : static_cast<UInt128>(v);
-    if (mag > max_before_mul) {
-      return false;
-    }
-    mag *= factor;
-    if (mag >= limit) {
-      return false;
-    }
-    *dst_val = (neg && mag != 0) ? -static_cast<Int128>(mag)
-                                 : static_cast<Int128>(mag);
-    return true;
-  };
-
+// Layout runner shared by `EvalNumericScaleUpCast` (`diff == 0` and `diff > 0`
+// specializations) so `FLAT && all_valid` and `DICTIONARY && all_valid` paths
+// accumulate overflow branchlessly while nullable batches preserve exact
+// NULL-before-error semantics.
+template <typename SrcT, typename ConvertFn>
+Status RunNumericScaleUpLoop(const Vector& src, size_t count,
+                             const UnifiedVectorFormat& fmt, Vector* out,
+                             ConvertFn&& convert_one) {
   out->Reset(count);
   Int128* __restrict dst = out->GetData<Int128>();
   const SrcT* __restrict s = fmt.GetData<SrcT>();
@@ -140,6 +112,62 @@ Status EvalNumericScaleUpCast(const Vector& src, uint8_t src_scale,
     }
   }
   return Status::Ok();
+}
+
+// Hoisted fast path for `INT4`/`INT8`/`NUMERIC -> NUMERIC` conversions when
+// `target.scale >= src_scale`:
+//   - `diff == 0` (same-scale narrowing `NUMERIC(p1, s) -> NUMERIC(p2, s)` or
+//     `INT4`/`INT8` -> `NUMERIC(p, 0)`): skips `factor = 1` multiplication and
+//     uses the exact branchless two's-complement range check
+//     `(UInt128(v) + max_abs) <= two_max_abs` (safe across all `Int128` values
+//     since `max_abs <= 10^38 - 1 < 2^127` and `(2^127 - 1) + max_abs < 2^128`).
+//   - `diff > 0`: precomputes `factor = 10^diff`, `max_before_mul =
+//     UINT128_MAX / factor`, and `limit = 10^p` once per batch.
+template <typename SrcT>
+Status EvalNumericScaleUpCast(const Vector& src, uint8_t src_scale,
+                              LogicalType target, size_t count,
+                              const UnifiedVectorFormat& fmt, Vector* out) {
+  if (!LogicalType::IsValidNumericSpec(target.precision, target.scale)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "invalid NUMERIC precision/scale specification");
+  }
+
+  const uint8_t diff = static_cast<uint8_t>(target.scale - src_scale);
+  const UInt128 limit = kCastPow10[target.precision];
+
+  if (diff == 0) {
+    const UInt128 max_abs = limit - UInt128{1};
+    const UInt128 two_max_abs = max_abs + max_abs;
+    return RunNumericScaleUpLoop<SrcT>(
+        src, count, fmt, out,
+        [max_abs, two_max_abs](SrcT raw, Int128* dst_val) noexcept -> bool {
+          const Int128 v = static_cast<Int128>(raw);
+          *dst_val = v;
+          return (static_cast<UInt128>(v) + max_abs) <= two_max_abs;
+        });
+  }
+
+  const UInt128 factor = kCastPow10[diff];
+  const UInt128 max_before_mul = kCastMaxUInt128 / factor;
+  return RunNumericScaleUpLoop<SrcT>(
+      src, count, fmt, out,
+      [factor, max_before_mul, limit](SrcT raw,
+                                      Int128* dst_val) noexcept -> bool {
+        const Int128 v = static_cast<Int128>(raw);
+        const bool neg = (v < 0);
+        UInt128 mag = neg ? (UInt128{0} - static_cast<UInt128>(v))
+                          : static_cast<UInt128>(v);
+        if (mag > max_before_mul) {
+          return false;
+        }
+        mag *= factor;
+        if (mag >= limit) {
+          return false;
+        }
+        *dst_val = (neg && mag != 0) ? -static_cast<Int128>(mag)
+                                     : static_cast<Int128>(mag);
+        return true;
+      });
 }
 
 // Evaluates an infallible fixed-width cast `SrcT -> DstT` with a tight
@@ -397,20 +425,12 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
   target = NormalizeNumericCastType(target);
   const LogicalType src_type = NormalizeNumericCastType(src.type());
 
-  if (out->type() != target) {
-    *out = Vector(target, count);
-  }
-
-  // Zero-copy identity fast path (only when underlying `src.type()` already
-  // matches `out->type()`, preventing `Reference()` from regressing normalized
-  // `NUMERIC(18, 6)` back to `NUMERIC(0, 0)`).
-  if (src_type == target && src.type() == out->type()) {
-    out->Reference(src);
-    return Status::Ok();
-  }
-
   if (count == 0) {
-    out->Reset(0);
+    if (out->type() != target) {
+      *out = Vector(target, 0);
+    } else {
+      out->Reset(0);
+    }
     return Status::Ok();
   }
 
@@ -420,7 +440,8 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
     return Status::Ok();
   }
 
-  // Constant input fast path: compute row 0 once and broadcast.
+  // Constant input fast path: compute row 0 once and broadcast without
+  // allocating a `count`-sized flat output buffer.
   if (src.vector_type() == VectorType::CONSTANT) {
     if (src.IsNull(0)) {
       out->SetConstant(Value::Null(target));
@@ -433,6 +454,32 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
     }
     out->SetConstant(casted.value());
     return Status::Ok();
+  }
+
+  // Zero-copy identity fast path (only when underlying `src.type()` already
+  // matches normalized `target`, preventing `Reference()` from regressing
+  // normalized `NUMERIC(18, 6)` back to `NUMERIC(0, 0)`).
+  if (src_type == target && src.type() == target) {
+    out->Reference(src);
+    return Status::Ok();
+  }
+
+  // Zero-copy same-scale widening `NUMERIC` fast path (e.g., `NUMERIC(4, 2) ->
+  // NUMERIC(12, 2)` or `NUMERIC(0, 0) -> NUMERIC(18, 6)` / `NUMERIC(24, 6)`):
+  // the underlying `Int128` payload is bit-identical and cannot overflow when
+  // `target.precision >= src_type.precision`, so alias the backing buffer and
+  // selection vector directly with zero allocation or row copies.
+  if (src_type.id == TypeId::NUMERIC && target.id == TypeId::NUMERIC &&
+      LogicalType::IsValidNumericSpec(src_type.precision, src_type.scale) &&
+      LogicalType::IsValidNumericSpec(target.precision, target.scale) &&
+      target.scale == src_type.scale &&
+      target.precision >= src_type.precision) {
+    out->ReferenceReinterpretingNumericPrecision(src, target);
+    return Status::Ok();
+  }
+
+  if (out->type() != target) {
+    *out = Vector(target, count);
   }
 
   src.ToUnifiedFormat(count, fmt);
