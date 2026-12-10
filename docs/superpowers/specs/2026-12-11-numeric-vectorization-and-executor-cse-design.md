@@ -1,7 +1,7 @@
 # RockSQL Vectorized NUMERIC Kernels, Two's-Complement SUM/AVG Aggregates, & ExpressionExecutor DAG CSE Design (Iteration E / 1A)
 
 **Date:** 2026-12-11
-**Status:** Draft (Builder-Checked — Pending User Approval)
+**Status:** Implemented (2026-12-11)
 **Scope:**
 - **E1 (Vectorized `NUMERIC` Arithmetic & Zero-Copy Widening Cast):** `src/execution/expr/numeric_ops.cpp`, `src/execution/expr/vector_cast.cpp`, `src/runtime/vector.{hpp,cpp}`
 - **E2 (Branchless Two's-Complement `SUM`/`AVG` `NUMERIC` Aggregates):** `src/execution/functions/aggregate_kernels.cpp`
