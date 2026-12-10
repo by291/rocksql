@@ -144,6 +144,7 @@ class ColumnarScanSession final : public TableScanSession {
     PaxDecodeScratch decode_scratch;
     std::vector<uint64_t> commit_ts_buf;
     SelectionVector mb_sel;
+    SelectionVector comp_sel;
     SelectionVector slice_sel;
     Vector pk_vec{LogicalType{TypeId::BYTEA}, kMiniBlockRows};
     std::vector<Vector> stage1_vecs;

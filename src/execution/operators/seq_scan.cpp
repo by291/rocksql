@@ -507,12 +507,10 @@ void BuildPushedRuntimeFilters(
         }
         const SelectionVector* cur_sel =
             in_out_sel->empty() ? nullptr : in_out_sel;
-        SelectionVector next_sel;
         std::string jsonb_scratch;
         const size_t surviving = state->FilterChunkComposite(
-            chunk, probe_cols, cur_sel, *in_out_count, &next_sel,
+            chunk, probe_cols, cur_sel, *in_out_count, in_out_sel,
             &jsonb_scratch);
-        *in_out_sel = std::move(next_sel);
         *in_out_count = static_cast<uint32_t>(surviving);
       };
     } else {
@@ -536,7 +534,9 @@ void BuildPushedRuntimeFilters(
 
       std::shared_ptr<const RuntimeFilterState> state = rf.state;
       const uint32_t probe_col = rf.probe_col_idx;
-      prf.eval_fn = [state = std::move(state), probe_col](
+      const bool needs_jsonb_scratch =
+          (state != nullptr && state->key_type.id == TypeId::JSONB);
+      prf.eval_fn = [state = std::move(state), probe_col, needs_jsonb_scratch](
                         const DataChunk& chunk, SelectionVector* in_out_sel,
                         uint32_t* in_out_count) {
         if (state == nullptr || in_out_sel == nullptr ||
@@ -547,11 +547,16 @@ void BuildPushedRuntimeFilters(
             in_out_sel->empty() ? nullptr : in_out_sel;
         const uint32_t eval_col =
             (chunk.column_count() == 1u) ? 0u : probe_col;
-        SelectionVector next_sel;
-        std::string jsonb_scratch;
-        const size_t surviving = state->FilterChunk(
-            chunk, eval_col, cur_sel, *in_out_count, &next_sel, &jsonb_scratch);
-        *in_out_sel = std::move(next_sel);
+        size_t surviving = 0;
+        if (needs_jsonb_scratch) {
+          std::string jsonb_scratch;
+          surviving = state->FilterChunk(chunk, eval_col, cur_sel,
+                                         *in_out_count, in_out_sel,
+                                         &jsonb_scratch);
+        } else {
+          surviving = state->FilterChunk(chunk, eval_col, cur_sel,
+                                         *in_out_count, in_out_sel, nullptr);
+        }
         *in_out_count = static_cast<uint32_t>(surviving);
       };
     }

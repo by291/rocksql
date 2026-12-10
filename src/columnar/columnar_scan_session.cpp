@@ -999,7 +999,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
 
     // Evaluate any composite Runtime Filters over the materialized chunk.
     if (!composite_rf_indices_.empty()) {
-      SelectionVector comp_sel;
+      w->comp_sel.clear();
       uint32_t comp_count = mb_sel_count;
       for (uint32_t rf_idx : composite_rf_indices_) {
         const PushedRuntimeFilter& rf = pushed_rfs_[rf_idx];
@@ -1010,7 +1010,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
         }
         if (rf.eval_fn) {
           const uint32_t before = comp_count;
-          rf.eval_fn(w->mb_chunk, &comp_sel, &comp_count);
+          rf.eval_fn(w->mb_chunk, &w->comp_sel, &comp_count);
           w->telemetry.rows_filtered_rf += (before - comp_count);
           if (comp_count == 0) {
             break;
@@ -1021,8 +1021,8 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       if (comp_count == 0) {
         continue;
       }
-      if (!comp_sel.empty()) {
-        w->mb_chunk.Slice(comp_sel, comp_count);
+      if (comp_count < mb_sel_count && !w->comp_sel.empty()) {
+        w->mb_chunk.Slice(w->comp_sel, comp_count);
       }
     }
 

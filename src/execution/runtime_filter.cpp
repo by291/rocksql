@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <span>
 #include <utility>
 
@@ -367,31 +370,49 @@ bool TryExtractInt64Value(const Value& val, int64_t* out) noexcept {
   }
 }
 
-bool TryExtractInt64FromVector(const Vector& vec, size_t row,
-                               int64_t* out) noexcept {
-  switch (vec.type().id) {
+bool TypeSupportsDenseBitset(TypeId id) noexcept {
+  return id == TypeId::INT4 || id == TypeId::INT8 || id == TypeId::DATE ||
+         id == TypeId::TIMESTAMP || id == TypeId::TIMESTAMPTZ;
+}
+
+inline bool TryReadCompactInt64(const RowLayout& layout, const uint8_t* ptr,
+                                size_t col, TypeId id, int64_t* out) noexcept {
+  switch (id) {
     case TypeId::INT4:
-      *out = static_cast<int64_t>(vec.GetInt4(row));
+      *out = static_cast<int64_t>(layout.GetInt4(ptr, col));
       return true;
     case TypeId::INT8:
-      *out = vec.GetInt8(row);
+      *out = layout.GetInt8(ptr, col);
       return true;
     case TypeId::DATE:
-      *out = static_cast<int64_t>(vec.GetDate(row));
+      *out = static_cast<int64_t>(layout.GetDate(ptr, col));
       return true;
     case TypeId::TIMESTAMP:
-      *out = vec.GetTimestamp(row);
+      *out = layout.GetTimestamp(ptr, col);
       return true;
     case TypeId::TIMESTAMPTZ:
-      *out = vec.GetTimestampTz(row);
+      *out = layout.GetTimestampTz(ptr, col);
       return true;
     default:
       return false;
   }
 }
 
-bool TypeSupportsDenseBitset(TypeId id) noexcept {
-  return id == TypeId::INT4 || id == TypeId::INT8 || id == TypeId::DATE;
+Value MakeInt64BackedValue(TypeId id, int64_t v) {
+  switch (id) {
+    case TypeId::INT4:
+      return Value::MakeInt4(static_cast<int32_t>(v));
+    case TypeId::INT8:
+      return Value::MakeInt8(v);
+    case TypeId::DATE:
+      return Value::MakeDate(static_cast<int32_t>(v));
+    case TypeId::TIMESTAMP:
+      return Value::MakeTimestamp(v);
+    case TypeId::TIMESTAMPTZ:
+      return Value::MakeTimestampTz(v);
+    default:
+      return Value::Null();
+  }
 }
 
 uint64_t EstimateExactValueBytes(const Value& val) noexcept {
@@ -413,18 +434,17 @@ uint64_t HashSingleValueCanonical(const RowLayout& single_layout,
   return single_layout.HashVectorTuple(sp, 0, /*seed=*/0, jsonb_scratch);
 }
 
-bool BitsetContains(int64_t v, int64_t min_val,
-                    const std::vector<uint64_t>& words) noexcept {
-  if (v < min_val) {
+// UB-free O(1) dense integer bitset probe across the full `int64_t` domain
+// (`INT64_MIN..INT64_MAX`) using order-preserving sign-bit flip to `uint64_t`.
+inline bool BitsetContains(int64_t v, int64_t min_val, uint64_t span,
+                           const std::vector<uint64_t>& words) noexcept {
+  const uint64_t u_lo = static_cast<uint64_t>(min_val) ^ (uint64_t{1} << 63);
+  const uint64_t u_v = static_cast<uint64_t>(v) ^ (uint64_t{1} << 63);
+  const uint64_t off = u_v - u_lo;
+  if (u_v < u_lo || off > span) {
     return false;
   }
-  const Int128 diff = static_cast<Int128>(v) - static_cast<Int128>(min_val);
-  const Int128 max_bits = static_cast<Int128>(words.size()) * 64;
-  if (diff < 0 || diff >= max_bits) {
-    return false;
-  }
-  const uint64_t bit = static_cast<uint64_t>(diff);
-  return ((words[static_cast<size_t>(bit >> 6)] >> (bit & 63u)) & 1ULL) != 0;
+  return ((words[static_cast<size_t>(off >> 6)] >> (off & 63u)) & 1ULL) != 0u;
 }
 
 }  // namespace
@@ -513,6 +533,7 @@ void RuntimeFilterState::ClearExactStorage() noexcept {
 void RuntimeFilterState::ClearBitsetStorage() noexcept {
   dense_bitset_enabled = false;
   bitset_min_val = 0;
+  bitset_span = 0;
   std::vector<uint64_t>().swap(bitset_words);
   if (tracked_bitset_bytes > 0) {
     tracker.Release(tracked_bitset_bytes);
@@ -654,6 +675,7 @@ void RuntimeFilterState::FinalizeExactOrBitset() {
           tracked_bitset_bytes = bit_bytes;
           bitset_words.assign(n_words, 0ULL);
           bitset_min_val = lo;
+          bitset_span = static_cast<uint64_t>(span);
           for (int64_t iv : exact_int64_values) {
             const uint64_t bit = static_cast<uint64_t>(
                 static_cast<Int128>(iv) - static_cast<Int128>(lo));
@@ -665,6 +687,91 @@ void RuntimeFilterState::FinalizeExactOrBitset() {
       }
     }
   }
+}
+
+bool RuntimeFilterState::TryBuildDenseBitsetFromCollections(
+    const RowLayout& build_layout,
+    std::span<const TupleDataCollection* const> collections, size_t key_col_idx,
+    const std::vector<bool>& null_safe_keys, size_t num_join_keys,
+    size_t max_bitset_bytes) {
+  if (is_composite || !min_max_valid || !TypeSupportsDenseBitset(key_type.id)) {
+    return false;
+  }
+  if (key_col_idx >= build_layout.column_count() ||
+      build_layout.types()[key_col_idx].id != key_type.id) {
+    return false;
+  }
+
+  int64_t lo = 0;
+  int64_t hi = 0;
+  if (!TryExtractInt64Value(min_val, &lo) ||
+      !TryExtractInt64Value(max_val, &hi)) {
+    return false;
+  }
+
+  const Int128 span128 = static_cast<Int128>(hi) - static_cast<Int128>(lo);
+  if (span128 < 0 ||
+      span128 > static_cast<Int128>(kMaxLargeDenseBitsetSpan)) {
+    return false;
+  }
+
+  const uint64_t span = static_cast<uint64_t>(span128);
+  const size_t n_words = static_cast<size_t>((span >> 6) + 1u);
+  const uint64_t bit_bytes = static_cast<uint64_t>(n_words) * sizeof(uint64_t);
+  if (bit_bytes > max_bitset_bytes) {
+    return false;
+  }
+
+  // Reserve via `TryReserve` BEFORE clearing any active Bloom filter so tight
+  // query memory caps degrade cleanly back to Bloom + Min/Max.
+  if (!tracker.TryReserve(bit_bytes)) {
+    return false;
+  }
+
+  ClearBitsetStorage();
+  tracked_bitset_bytes = bit_bytes;
+  bitset_words.assign(n_words, 0ULL);
+  bitset_min_val = lo;
+  bitset_span = span;
+
+  const uint64_t u_lo = static_cast<uint64_t>(lo) ^ (uint64_t{1} << 63);
+  const TypeId key_id = key_type.id;
+  uint64_t* words = bitset_words.data();
+
+  for (const TupleDataCollection* coll : collections) {
+    if (coll == nullptr) {
+      continue;
+    }
+    const uint64_t n_rows = coll->RowCount();
+    for (uint64_t row_id = 0; row_id < n_rows; ++row_id) {
+      const uint8_t* ptr = coll->RowPtr(row_id);
+      // Check BOTH disqualified join keys AND `RowLayout::IsNull(ptr,
+      // key_col_idx)` so `IS NOT DISTINCT FROM` null-safe multi-key joins never
+      // read garbage payloads from NULL key slots.
+      if (CompactRowHasDisqualifiedNullKey(build_layout, ptr, num_join_keys,
+                                           null_safe_keys) ||
+          RowLayout::IsNull(ptr, key_col_idx)) {
+        continue;
+      }
+      int64_t iv = 0;
+      if (!TryReadCompactInt64(build_layout, ptr, key_col_idx, key_id, &iv)) {
+        continue;
+      }
+      const uint64_t u_v = static_cast<uint64_t>(iv) ^ (uint64_t{1} << 63);
+      if (u_v < u_lo) {
+        continue;
+      }
+      const uint64_t off = u_v - u_lo;
+      if (off <= span) {
+        words[static_cast<size_t>(off >> 6)] |= (uint64_t{1} << (off & 63u));
+      }
+    }
+  }
+
+  dense_bitset_enabled = true;
+  // Exact 0%-FP dense bitset completely supersedes Bloom; release its RAM now.
+  bloom.Reset();
+  return true;
 }
 
 void RuntimeFilterState::BuildFromInMemoryBuild(
@@ -697,6 +804,82 @@ void RuntimeFilterState::BuildFromInMemoryBuild(
       std::max<size_t>(1, distinct_key_estimate > 0
                               ? distinct_key_estimate
                               : static_cast<size_t>(row_count));
+
+  // Fast two-pass integer dense-bitset path for large (`> kMaxExactRfKeys`)
+  // in-memory builds: computes unboxed `(min_i64, max_i64)` first and builds a
+  // 0%-FP dense bitset directly whenever `span <= kMaxLargeDenseBitsetSpan`,
+  // avoiding Bloom allocation and per-row hashing completely.
+  if (!is_composite && TypeSupportsDenseBitset(key_type.id) &&
+      est > kMaxExactRfKeys && key_col_idx < build_layout.column_count() &&
+      build_layout.types()[key_col_idx].id == key_type.id) {
+    const TypeId key_id = key_type.id;
+    int64_t min_i64 = std::numeric_limits<int64_t>::max();
+    int64_t max_i64 = std::numeric_limits<int64_t>::min();
+
+    for (uint64_t row_id = 0; row_id < row_count; ++row_id) {
+      const uint8_t* ptr = build_tuples.RowPtr(row_id);
+      if (CompactRowHasDisqualifiedNullKey(build_layout, ptr, num_join_keys,
+                                           null_safe_keys) ||
+          RowLayout::IsNull(ptr, key_col_idx)) {
+        continue;
+      }
+      int64_t iv = 0;
+      (void)TryReadCompactInt64(build_layout, ptr, key_col_idx, key_id, &iv);
+      if (!has_non_null_key) {
+        has_non_null_key = true;
+        min_i64 = iv;
+        max_i64 = iv;
+      } else {
+        if (iv < min_i64) {
+          min_i64 = iv;
+        }
+        if (iv > max_i64) {
+          max_i64 = iv;
+        }
+      }
+    }
+
+    if (!has_non_null_key) {
+      published = true;
+      return;
+    }
+
+    min_val = MakeInt64BackedValue(key_id, min_i64);
+    max_val = MakeInt64BackedValue(key_id, max_i64);
+    min_max_valid = true;
+    exact_overflowed = true;
+
+    const size_t max_bitset_bytes =
+        std::min<size_t>(256ULL * 1024ULL, max_bloom_bytes);
+    const TupleDataCollection* tuples_ptr = &build_tuples;
+    if (TryBuildDenseBitsetFromCollections(
+            build_layout,
+            std::span<const TupleDataCollection* const>(&tuples_ptr, 1u),
+            key_col_idx, null_safe_keys, num_join_keys, max_bitset_bytes)) {
+      published = true;
+      return;
+    }
+
+    // Sparse span (`> kMaxLargeDenseBitsetSpan`) or tight `TryReserve` cap:
+    // fall back cleanly to `BlockedBloomFilter` + exact Min/Max.
+    bloom.Init(est, &tracker, max_bloom_bytes);
+    if (bloom.enabled()) {
+      for (uint64_t row_id = 0; row_id < row_count; ++row_id) {
+        const uint8_t* ptr = build_tuples.RowPtr(row_id);
+        if (CompactRowHasDisqualifiedNullKey(build_layout, ptr, num_join_keys,
+                                             null_safe_keys) ||
+            RowLayout::IsNull(ptr, key_col_idx)) {
+          continue;
+        }
+        const uint64_t h = build_layout.HashCompactRowRange(
+            ptr, key_col_idx, 1, /*seed=*/0, nullptr);
+        bloom.InsertHash(h);
+      }
+      bloom.CheckSaturation();
+    }
+    published = true;
+    return;
+  }
 
   if (exact_overflowed || est > kMaxExactRfKeys) {
     bloom.Init(est, &tracker, max_bloom_bytes);
@@ -1166,7 +1349,7 @@ bool RuntimeFilterState::MayContainValue(const Value& val,
   if (dense_bitset_enabled) {
     int64_t iv = 0;
     if (TryExtractInt64Value(val, &iv)) {
-      return BitsetContains(iv, bitset_min_val, bitset_words);
+      return BitsetContains(iv, bitset_min_val, bitset_span, bitset_words);
     }
   }
 
@@ -1206,71 +1389,221 @@ size_t RuntimeFilterState::FilterChunk(const DataChunk& chunk, uint32_t col_idx,
                                        size_t in_count,
                                        SelectionVector* out_sel,
                                        std::string* jsonb_scratch) const {
-  out_sel->clear();
   if (in_count == 0) {
+    out_sel->clear();
     return 0;
   }
 
+  // Pass-through when unpublished: preserve the `[0..in_count)` population
+  // contract when `in_sel == nullptr` (required by BKA
+  // `RunRuntimeFilterCascadeMask`), while performing zero copies when
+  // `in_sel == out_sel`.
   if (!published) {
-    out_sel->reserve(in_count);
-    for (size_t i = 0; i < in_count; ++i) {
-      out_sel->indices.push_back(
-          in_sel != nullptr ? in_sel->indices[i] : static_cast<uint32_t>(i));
+    if (in_sel == out_sel) {
+      assert(out_sel->indices.size() >= in_count);
+      out_sel->indices.resize(in_count);
+      return in_count;
+    }
+    out_sel->indices.resize(in_count);
+    uint32_t* out_ptr = out_sel->indices.data();
+    if (in_sel != nullptr) {
+      std::memcpy(out_ptr, in_sel->indices.data(), in_count * sizeof(uint32_t));
+    } else {
+      for (size_t i = 0; i < in_count; ++i) {
+        out_ptr[i] = static_cast<uint32_t>(i);
+      }
     }
     return in_count;
   }
 
   if (IsAlwaysFalse()) {
+    out_sel->clear();
     return 0;
   }
 
   const Vector& vec = chunk.data(col_idx);
-  if (vec.type().id == TypeId::SQL_NULL) {
+  if (vec.type().id == TypeId::SQL_NULL ||
+      (vec.vector_type() == VectorType::CONSTANT && vec.IsNull(0))) {
+    out_sel->clear();
     return 0;
   }
 
-  out_sel->reserve(in_count);
+  // Unpack `UnifiedVectorFormat` ONCE over the full addressable logical range:
+  // when `in_sel != nullptr`, indices may reach `chunk.size() - 1` (e.g., 4096
+  // rows in a PAX Mini-Block), so unpacking `chunk.size()` prevents OOB reads
+  // on the static 1024-entry `IdentitySelTable`/`ZeroSelTable`.
+  UnifiedVectorFormat fmt;
+  const size_t unpack_count = (in_sel != nullptr) ? chunk.size() : in_count;
+  vec.ToUnifiedFormat(unpack_count, &fmt);
+  if (fmt.validity == nullptr) {
+    out_sel->clear();
+    return 0;
+  }
+
+  const uint32_t* in_ptr = nullptr;
+  if (in_sel == out_sel) {
+    assert(out_sel->indices.size() >= in_count);
+    in_ptr = out_sel->indices.data();
+  } else {
+    out_sel->indices.resize(in_count);
+    in_ptr = (in_sel != nullptr) ? in_sel->indices.data() : nullptr;
+  }
+  uint32_t* out_ptr = out_sel->indices.data();
+  size_t out_n = 0;
+
+  const bool all_valid = fmt.all_valid;
+  const bool is_flat = (fmt.vector_type == VectorType::FLAT);
+  const uint32_t* v_sel = fmt.sel;
+  const ValidityMask* validity = fmt.validity;
 
   // Fast path 1: O(1) dense integer bitset (zero hashing, 0% FP).
   if (dense_bitset_enabled) {
-    for (size_t i = 0; i < in_count; ++i) {
-      const uint32_t row =
-          (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
-      if (vec.IsNull(row)) {
-        continue;
-      }
-      int64_t iv = 0;
-      if (TryExtractInt64FromVector(vec, row, &iv) &&
-          BitsetContains(iv, bitset_min_val, bitset_words)) {
-        out_sel->indices.push_back(row);
+    if (fmt.data != nullptr) {
+      const uint64_t u_lo =
+          static_cast<uint64_t>(bitset_min_val) ^ (uint64_t{1} << 63);
+      const uint64_t max_bit = bitset_span;
+      const uint64_t* words = bitset_words.data();
+
+      auto run_dense = [&]<typename StorageT>() {
+        const StorageT* data = fmt.GetData<StorageT>();
+        if (is_flat && all_valid && in_ptr == nullptr) {
+          for (size_t i = 0; i < in_count; ++i) {
+            const uint64_t u_v =
+                static_cast<uint64_t>(static_cast<int64_t>(data[i])) ^
+                (uint64_t{1} << 63);
+            const uint64_t off = u_v - u_lo;
+            if (u_v >= u_lo && off <= max_bit &&
+                ((words[static_cast<size_t>(off >> 6)] >> (off & 63u)) &
+                 uint64_t{1}) != 0u) {
+              out_ptr[out_n++] = static_cast<uint32_t>(i);
+            }
+          }
+          return;
+        }
+        if (is_flat && all_valid) {
+          for (size_t i = 0; i < in_count; ++i) {
+            const uint32_t row = in_ptr[i];
+            const uint64_t u_v =
+                static_cast<uint64_t>(static_cast<int64_t>(data[row])) ^
+                (uint64_t{1} << 63);
+            const uint64_t off = u_v - u_lo;
+            if (u_v >= u_lo && off <= max_bit &&
+                ((words[static_cast<size_t>(off >> 6)] >> (off & 63u)) &
+                 uint64_t{1}) != 0u) {
+              out_ptr[out_n++] = row;
+            }
+          }
+          return;
+        }
+        if (all_valid) {
+          for (size_t i = 0; i < in_count; ++i) {
+            const uint32_t row =
+                (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+            const uint32_t phys = v_sel[row];
+            const uint64_t u_v =
+                static_cast<uint64_t>(static_cast<int64_t>(data[phys])) ^
+                (uint64_t{1} << 63);
+            const uint64_t off = u_v - u_lo;
+            if (u_v >= u_lo && off <= max_bit &&
+                ((words[static_cast<size_t>(off >> 6)] >> (off & 63u)) &
+                 uint64_t{1}) != 0u) {
+              out_ptr[out_n++] = row;
+            }
+          }
+          return;
+        }
+        for (size_t i = 0; i < in_count; ++i) {
+          const uint32_t row =
+              (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+          const uint32_t phys = is_flat ? row : v_sel[row];
+          if (!validity->RowIsValid(phys)) {
+            continue;
+          }
+          const uint64_t u_v =
+              static_cast<uint64_t>(static_cast<int64_t>(data[phys])) ^
+              (uint64_t{1} << 63);
+          const uint64_t off = u_v - u_lo;
+          if (u_v >= u_lo && off <= max_bit &&
+              ((words[static_cast<size_t>(off >> 6)] >> (off & 63u)) &
+               uint64_t{1}) != 0u) {
+            out_ptr[out_n++] = row;
+          }
+        }
+      };
+
+      switch (vec.type().id) {
+        case TypeId::INT4:
+        case TypeId::DATE:
+          run_dense.operator()<int32_t>();
+          break;
+        case TypeId::INT8:
+        case TypeId::TIMESTAMP:
+        case TypeId::TIMESTAMPTZ:
+          run_dense.operator()<int64_t>();
+          break;
+        default:
+          break;
       }
     }
-    return out_sel->size();
+    out_sel->indices.resize(out_n);
+    return out_n;
   }
 
   // Fast path 2: exact sorted `IN`-list binary search (0% FP).
   if (exact_in_list_enabled) {
     if (!exact_int64_values.empty()) {
-      for (size_t i = 0; i < in_count; ++i) {
-        const uint32_t row =
-            (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
-        if (vec.IsNull(row)) {
-          continue;
-        }
-        int64_t iv = 0;
-        if (TryExtractInt64FromVector(vec, row, &iv) &&
-            std::binary_search(exact_int64_values.begin(),
-                               exact_int64_values.end(), iv)) {
-          out_sel->indices.push_back(row);
+      if (fmt.data != nullptr) {
+        const auto begin = exact_int64_values.begin();
+        const auto end = exact_int64_values.end();
+
+        auto run_exact_i64 = [&]<typename StorageT>() {
+          const StorageT* data = fmt.GetData<StorageT>();
+          if (is_flat && all_valid && in_ptr == nullptr) {
+            for (size_t i = 0; i < in_count; ++i) {
+              const int64_t iv = static_cast<int64_t>(data[i]);
+              if (std::binary_search(begin, end, iv)) {
+                out_ptr[out_n++] = static_cast<uint32_t>(i);
+              }
+            }
+            return;
+          }
+          for (size_t i = 0; i < in_count; ++i) {
+            const uint32_t row =
+                (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+            const uint32_t phys = is_flat ? row : v_sel[row];
+            if (!all_valid && !validity->RowIsValid(phys)) {
+              continue;
+            }
+            const int64_t iv = static_cast<int64_t>(data[phys]);
+            if (std::binary_search(begin, end, iv)) {
+              out_ptr[out_n++] = row;
+            }
+          }
+        };
+
+        switch (vec.type().id) {
+          case TypeId::INT4:
+          case TypeId::DATE:
+            run_exact_i64.operator()<int32_t>();
+            break;
+          case TypeId::INT8:
+          case TypeId::TIMESTAMP:
+          case TypeId::TIMESTAMPTZ:
+            run_exact_i64.operator()<int64_t>();
+            break;
+          default:
+            break;
         }
       }
-      return out_sel->size();
+      out_sel->indices.resize(out_n);
+      return out_n;
     }
 
     for (size_t i = 0; i < in_count; ++i) {
       const uint32_t row =
-          (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
-      if (vec.IsNull(row)) {
+          (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+      const uint32_t phys = is_flat ? row : v_sel[row];
+      if (!all_valid && !validity->RowIsValid(phys)) {
         continue;
       }
       const Value val = vec.GetValue(row);
@@ -1280,56 +1613,294 @@ size_t RuntimeFilterState::FilterChunk(const DataChunk& chunk, uint32_t col_idx,
             return CompareNonNullPgValues(a, b) < 0;
           });
       if (it != exact_values.end() && CompareNonNullPgValues(*it, val) == 0) {
-        out_sel->indices.push_back(row);
+        out_ptr[out_n++] = row;
       }
     }
-    return out_sel->size();
+    out_sel->indices.resize(out_n);
+    return out_n;
   }
 
+  // Fast path 3: hoisted Min/Max range pruning + two-stage software-prefetched
+  // BlockedBloomFilter probe.
   const bool check_minmax = min_max_valid;
   const bool check_bloom = bloom.enabled();
-  const std::span<const Vector> span_vec(&vec, 1);
+  constexpr size_t kPrefetchDist = 16;
 
-  for (size_t i = 0; i < in_count; ++i) {
-    const uint32_t row =
-        (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
-    if (vec.IsNull(row)) {
-      continue;
+  if (vec.type() == key_type && fmt.data != nullptr) {
+    auto run_fixed_minmax_bloom = [&]<TypeId T>(
+        typename TypeTraits<T>::VectorStorageType lo,
+        typename TypeTraits<T>::VectorStorageType hi) {
+      using StorageT = typename TypeTraits<T>::VectorStorageType;
+      const StorageT* data = fmt.GetData<StorageT>();
+
+      if (!check_bloom) {
+        if (is_flat && all_valid && in_ptr == nullptr) {
+          if (!check_minmax) {
+            for (size_t i = 0; i < in_count; ++i) {
+              out_ptr[i] = static_cast<uint32_t>(i);
+            }
+            out_n = in_count;
+            return;
+          }
+          for (size_t i = 0; i < in_count; ++i) {
+            StorageT v = data[i];
+            if constexpr (T == TypeId::BOOLEAN) {
+              v = (v != 0u) ? uint8_t{1} : uint8_t{0};
+            }
+            if (v >= lo && v <= hi) {
+              out_ptr[out_n++] = static_cast<uint32_t>(i);
+            }
+          }
+          return;
+        }
+
+        for (size_t i = 0; i < in_count; ++i) {
+          const uint32_t row =
+              (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+          const uint32_t phys = is_flat ? row : v_sel[row];
+          if (!all_valid && !validity->RowIsValid(phys)) {
+            continue;
+          }
+          if (check_minmax) {
+            StorageT v = data[phys];
+            if constexpr (T == TypeId::BOOLEAN) {
+              v = (v != 0u) ? uint8_t{1} : uint8_t{0};
+            }
+            if (!(v >= lo && v <= hi)) {
+              continue;
+            }
+          }
+          out_ptr[out_n++] = row;
+        }
+        return;
+      }
+
+      // Process in L1-resident `kStandardVectorSize` tiles so even 4096-row
+      // PAX Mini-Blocks incur zero heap allocations while remaining 100% safe
+      // for in-place compaction (`in_sel == out_sel`, since `out_n <= base`
+      // before each tile and `out_n <= tile_end` after Stage B).
+      std::array<uint32_t, kStandardVectorSize> cand_rows;
+      std::array<uint64_t, kStandardVectorSize> cand_hashes;
+
+      for (size_t base = 0; base < in_count; base += kStandardVectorSize) {
+        const size_t tile_end = std::min(in_count, base + kStandardVectorSize);
+        size_t cand_count = 0;
+
+        // Stage A: filter non-NULL + Min/Max and compute exact canonical
+        // 64-bit hashes via `RowLayout::HashSingleFixedValue<T>`.
+        if (is_flat && all_valid && in_ptr == nullptr) {
+          if (check_minmax) {
+            for (size_t i = base; i < tile_end; ++i) {
+              StorageT v = data[i];
+              if constexpr (T == TypeId::BOOLEAN) {
+                v = (v != 0u) ? uint8_t{1} : uint8_t{0};
+              }
+              if (v >= lo && v <= hi) {
+                cand_rows[cand_count] = static_cast<uint32_t>(i);
+                cand_hashes[cand_count] =
+                    RowLayout::HashSingleFixedValue<T>(v, /*seed=*/0);
+                ++cand_count;
+              }
+            }
+          } else {
+            for (size_t i = base; i < tile_end; ++i) {
+              StorageT v = data[i];
+              if constexpr (T == TypeId::BOOLEAN) {
+                v = (v != 0u) ? uint8_t{1} : uint8_t{0};
+              }
+              cand_rows[cand_count] = static_cast<uint32_t>(i);
+              cand_hashes[cand_count] =
+                  RowLayout::HashSingleFixedValue<T>(v, /*seed=*/0);
+              ++cand_count;
+            }
+          }
+        } else {
+          for (size_t i = base; i < tile_end; ++i) {
+            const uint32_t row =
+                (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+            const uint32_t phys = is_flat ? row : v_sel[row];
+            if (!all_valid && !validity->RowIsValid(phys)) {
+              continue;
+            }
+            StorageT v = data[phys];
+            if constexpr (T == TypeId::BOOLEAN) {
+              v = (v != 0u) ? uint8_t{1} : uint8_t{0};
+            }
+            if (check_minmax && !(v >= lo && v <= hi)) {
+              continue;
+            }
+            cand_rows[cand_count] = row;
+            cand_hashes[cand_count] =
+                RowLayout::HashSingleFixedValue<T>(v, /*seed=*/0);
+            ++cand_count;
+          }
+        }
+
+        // Stage B: software-prefetched BlockedBloomFilter probe.
+        for (size_t k = 0; k < cand_count; ++k) {
+          if (k + kPrefetchDist < cand_count) {
+            bloom.PrefetchBlock(cand_hashes[k + kPrefetchDist]);
+          }
+          if (bloom.MayContainHash(cand_hashes[k])) {
+            out_ptr[out_n++] = cand_rows[k];
+          }
+        }
+      }
+    };
+
+    switch (vec.type().id) {
+      case TypeId::INT4: {
+        const int32_t lo = check_minmax ? min_val.GetInt4() : 0;
+        const int32_t hi = check_minmax ? max_val.GetInt4() : 0;
+        run_fixed_minmax_bloom.operator()<TypeId::INT4>(lo, hi);
+        out_sel->indices.resize(out_n);
+        return out_n;
+      }
+      case TypeId::INT8: {
+        const int64_t lo = check_minmax ? min_val.GetInt8() : 0;
+        const int64_t hi = check_minmax ? max_val.GetInt8() : 0;
+        run_fixed_minmax_bloom.operator()<TypeId::INT8>(lo, hi);
+        out_sel->indices.resize(out_n);
+        return out_n;
+      }
+      case TypeId::DATE: {
+        const int32_t lo = check_minmax ? min_val.GetDate() : 0;
+        const int32_t hi = check_minmax ? max_val.GetDate() : 0;
+        run_fixed_minmax_bloom.operator()<TypeId::DATE>(lo, hi);
+        out_sel->indices.resize(out_n);
+        return out_n;
+      }
+      case TypeId::TIMESTAMP: {
+        const int64_t lo = check_minmax ? min_val.GetTimestamp() : 0;
+        const int64_t hi = check_minmax ? max_val.GetTimestamp() : 0;
+        run_fixed_minmax_bloom.operator()<TypeId::TIMESTAMP>(lo, hi);
+        out_sel->indices.resize(out_n);
+        return out_n;
+      }
+      case TypeId::TIMESTAMPTZ: {
+        const int64_t lo = check_minmax ? min_val.GetTimestampTz() : 0;
+        const int64_t hi = check_minmax ? max_val.GetTimestampTz() : 0;
+        run_fixed_minmax_bloom.operator()<TypeId::TIMESTAMPTZ>(lo, hi);
+        out_sel->indices.resize(out_n);
+        return out_n;
+      }
+      case TypeId::FLOAT8: {
+        // When `min_max_valid` is true, neither `min_val` nor `max_val` is NaN
+        // (`RecordNonNullValue` disables Min/Max on NaN), so IEEE 754 `v >= lo
+        // && v <= hi` rejects probe NaN and treats `-0.0 == +0.0` identically
+        // to `CompareFloat8Canonical`.
+        const double lo = check_minmax ? min_val.GetFloat8() : 0.0;
+        const double hi = check_minmax ? max_val.GetFloat8() : 0.0;
+        run_fixed_minmax_bloom.operator()<TypeId::FLOAT8>(lo, hi);
+        out_sel->indices.resize(out_n);
+        return out_n;
+      }
+      case TypeId::NUMERIC: {
+        const Int128 lo = check_minmax ? min_val.GetNumeric() : Int128{0};
+        const Int128 hi = check_minmax ? max_val.GetNumeric() : Int128{0};
+        run_fixed_minmax_bloom.operator()<TypeId::NUMERIC>(lo, hi);
+        out_sel->indices.resize(out_n);
+        return out_n;
+      }
+      case TypeId::BOOLEAN: {
+        const uint8_t lo =
+            check_minmax ? static_cast<uint8_t>(min_val.GetBool() ? 1u : 0u)
+                         : uint8_t{0};
+        const uint8_t hi =
+            check_minmax ? static_cast<uint8_t>(max_val.GetBool() ? 1u : 0u)
+                         : uint8_t{0};
+        run_fixed_minmax_bloom.operator()<TypeId::BOOLEAN>(lo, hi);
+        out_sel->indices.resize(out_n);
+        return out_n;
+      }
+      default:
+        break;
     }
-    if (check_minmax && !VectorRowInMinMaxRange(vec, row, min_val, max_val)) {
-      continue;
-    }
-    if (check_bloom) {
-      const uint64_t h = single_key_layout.HashVectorTuple(
-          span_vec, row, /*seed=*/0, jsonb_scratch);
-      if (!bloom.MayContainHash(h)) {
+  }
+
+  // Varlen, composite, or mismatched-type fallback: hoisted `UnifiedVectorFormat`
+  // validity checks + Min/Max + tiled prefetched Bloom probing.
+  const std::span<const Vector> span_vec(&vec, 1);
+  if (!check_bloom) {
+    for (size_t i = 0; i < in_count; ++i) {
+      const uint32_t row =
+          (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+      const uint32_t phys = is_flat ? row : v_sel[row];
+      if (!all_valid && !validity->RowIsValid(phys)) {
         continue;
       }
+      if (check_minmax && !VectorRowInMinMaxRange(vec, row, min_val, max_val)) {
+        continue;
+      }
+      out_ptr[out_n++] = row;
     }
-    out_sel->indices.push_back(row);
+    out_sel->indices.resize(out_n);
+    return out_n;
   }
-  return out_sel->size();
+
+  std::array<uint32_t, kStandardVectorSize> cand_rows;
+  std::array<uint64_t, kStandardVectorSize> cand_hashes;
+  for (size_t base = 0; base < in_count; base += kStandardVectorSize) {
+    const size_t tile_end = std::min(in_count, base + kStandardVectorSize);
+    size_t cand_count = 0;
+    for (size_t i = base; i < tile_end; ++i) {
+      const uint32_t row =
+          (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+      const uint32_t phys = is_flat ? row : v_sel[row];
+      if (!all_valid && !validity->RowIsValid(phys)) {
+        continue;
+      }
+      if (check_minmax && !VectorRowInMinMaxRange(vec, row, min_val, max_val)) {
+        continue;
+      }
+      cand_rows[cand_count] = row;
+      cand_hashes[cand_count] = single_key_layout.HashVectorTuple(
+          span_vec, row, /*seed=*/0, jsonb_scratch);
+      ++cand_count;
+    }
+    for (size_t k = 0; k < cand_count; ++k) {
+      if (k + kPrefetchDist < cand_count) {
+        bloom.PrefetchBlock(cand_hashes[k + kPrefetchDist]);
+      }
+      if (bloom.MayContainHash(cand_hashes[k])) {
+        out_ptr[out_n++] = cand_rows[k];
+      }
+    }
+  }
+
+  out_sel->indices.resize(out_n);
+  return out_n;
 }
 
 size_t RuntimeFilterState::FilterChunkComposite(
     const DataChunk& chunk, std::span<const uint32_t> probe_col_indices,
     const SelectionVector* in_sel, size_t in_count, SelectionVector* out_sel,
     std::string* scratch) const {
-  out_sel->clear();
   if (in_count == 0) {
+    out_sel->clear();
     return 0;
   }
 
   if (!published || probe_col_indices.size() != composite_key_types.size()) {
-    out_sel->reserve(in_count);
-    for (size_t i = 0; i < in_count; ++i) {
-      out_sel->indices.push_back(
-          in_sel != nullptr ? in_sel->indices[i] : static_cast<uint32_t>(i));
+    if (in_sel == out_sel) {
+      assert(out_sel->indices.size() >= in_count);
+      out_sel->indices.resize(in_count);
+      return in_count;
+    }
+    out_sel->indices.resize(in_count);
+    uint32_t* out_ptr = out_sel->indices.data();
+    if (in_sel != nullptr) {
+      std::memcpy(out_ptr, in_sel->indices.data(), in_count * sizeof(uint32_t));
+    } else {
+      for (size_t i = 0; i < in_count; ++i) {
+        out_ptr[i] = static_cast<uint32_t>(i);
+      }
     }
     return in_count;
   }
 
   if (IsAlwaysFalse()) {
+    out_sel->clear();
     return 0;
   }
 
@@ -1345,7 +1916,9 @@ size_t RuntimeFilterState::FilterChunkComposite(
   if (k <= kInlineCompositeCols) {
     for (size_t c = 0; c < k; ++c) {
       const Vector& src = chunk.data(probe_col_indices[c]);
-      if (src.type().id == TypeId::SQL_NULL) {
+      if (src.type().id == TypeId::SQL_NULL ||
+          (src.vector_type() == VectorType::CONSTANT && src.IsNull(0))) {
+        out_sel->clear();
         return 0;
       }
       stack_vecs[c] = &src;
@@ -1355,7 +1928,9 @@ size_t RuntimeFilterState::FilterChunkComposite(
     heap_vecs.resize(k);
     for (size_t c = 0; c < k; ++c) {
       const Vector& src = chunk.data(probe_col_indices[c]);
-      if (src.type().id == TypeId::SQL_NULL) {
+      if (src.type().id == TypeId::SQL_NULL ||
+          (src.vector_type() == VectorType::CONSTANT && src.IsNull(0))) {
+        out_sel->clear();
         return 0;
       }
       heap_vecs[c] = &src;
@@ -1363,14 +1938,23 @@ size_t RuntimeFilterState::FilterChunkComposite(
     probe_vecs = std::span<const Vector* const>(heap_vecs.data(), k);
   }
 
-  out_sel->reserve(in_count);
+  const uint32_t* in_ptr = nullptr;
+  if (in_sel == out_sel) {
+    assert(out_sel->indices.size() >= in_count);
+    in_ptr = out_sel->indices.data();
+  } else {
+    out_sel->indices.resize(in_count);
+    in_ptr = (in_sel != nullptr) ? in_sel->indices.data() : nullptr;
+  }
+  uint32_t* out_ptr = out_sel->indices.data();
+  size_t out_n = 0;
 
   if (exact_in_list_enabled) {
     std::string local_key;
     std::string* enc_key = (scratch != nullptr) ? scratch : &local_key;
     for (size_t i = 0; i < in_count; ++i) {
       const uint32_t row =
-          (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
+          (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
       bool any_null = false;
       for (size_t c = 0; c < k; ++c) {
         if (probe_vecs[c]->IsNull(row)) {
@@ -1384,37 +1968,69 @@ size_t RuntimeFilterState::FilterChunkComposite(
       EncodeVectorTupleKey(probe_vecs, row, enc_key);
       if (std::binary_search(exact_composite_keys.begin(),
                              exact_composite_keys.end(), *enc_key)) {
-        out_sel->indices.push_back(row);
+        out_ptr[out_n++] = row;
       }
     }
-    return out_sel->size();
+    out_sel->indices.resize(out_n);
+    return out_n;
   }
 
   const bool check_bloom = bloom.enabled();
-  for (size_t i = 0; i < in_count; ++i) {
-    const uint32_t row =
-        (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
-    bool any_null = false;
-    for (size_t c = 0; c < k; ++c) {
-      if (probe_vecs[c]->IsNull(row)) {
-        any_null = true;
-        break;
+  if (!check_bloom) {
+    for (size_t i = 0; i < in_count; ++i) {
+      const uint32_t row =
+          (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+      bool any_null = false;
+      for (size_t c = 0; c < k; ++c) {
+        if (probe_vecs[c]->IsNull(row)) {
+          any_null = true;
+          break;
+        }
+      }
+      if (!any_null) {
+        out_ptr[out_n++] = row;
       }
     }
-    if (any_null) {
-      continue;
-    }
-    if (check_bloom) {
-      const uint64_t h =
-          composite_layout.HashVectorTuple(probe_vecs, row, /*seed=*/0, scratch);
-      if (!bloom.MayContainHash(h)) {
-        continue;
-      }
-    }
-    out_sel->indices.push_back(row);
+    out_sel->indices.resize(out_n);
+    return out_n;
   }
 
-  return out_sel->size();
+  constexpr size_t kPrefetchDist = 16;
+  std::array<uint32_t, kStandardVectorSize> cand_rows;
+  std::array<uint64_t, kStandardVectorSize> cand_hashes;
+  for (size_t base = 0; base < in_count; base += kStandardVectorSize) {
+    const size_t tile_end = std::min(in_count, base + kStandardVectorSize);
+    size_t cand_count = 0;
+    for (size_t i = base; i < tile_end; ++i) {
+      const uint32_t row =
+          (in_ptr != nullptr) ? in_ptr[i] : static_cast<uint32_t>(i);
+      bool any_null = false;
+      for (size_t c = 0; c < k; ++c) {
+        if (probe_vecs[c]->IsNull(row)) {
+          any_null = true;
+          break;
+        }
+      }
+      if (any_null) {
+        continue;
+      }
+      cand_rows[cand_count] = row;
+      cand_hashes[cand_count] = composite_layout.HashVectorTuple(
+          probe_vecs, row, /*seed=*/0, scratch);
+      ++cand_count;
+    }
+    for (size_t j = 0; j < cand_count; ++j) {
+      if (j + kPrefetchDist < cand_count) {
+        bloom.PrefetchBlock(cand_hashes[j + kPrefetchDist]);
+      }
+      if (bloom.MayContainHash(cand_hashes[j])) {
+        out_ptr[out_n++] = cand_rows[j];
+      }
+    }
+  }
+
+  out_sel->indices.resize(out_n);
+  return out_n;
 }
 
 // =============================================================================

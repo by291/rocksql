@@ -1531,5 +1531,679 @@ TEST(RangeAsOfJoinRfTest, ZeroAllocCompositeRuntimeFilterAndInljEndToEnd) {
   }
 }
 
+// -----------------------------------------------------------------------------
+// F2: Vectorized In-Place `FilterChunk` / `FilterChunkComposite`, Expanded
+// Dense Integer Bitset (`> 128` keys, `span <= 2'097'151`), `INT64_MIN`/
+// `INT64_MAX` Safety, Null-Safe Multi-Key Joins, & Prefetched Min/Max + Bloom
+// -----------------------------------------------------------------------------
+
+TEST(RangeAsOfJoinRfTest, RuntimeFilterInPlaceAndLargeChunkSelection) {
+  RootMemoryPool mem_mgr;
+
+  // 1. Unpublished pass-through contract:
+  //    - `in_sel == nullptr` MUST populate `out_sel->indices` with `[0..in_count)`
+  //      (required by BKA `RunRuntimeFilterCascadeMask`).
+  //    - `in_sel == out_sel` preserves indices in place with zero corruption.
+  {
+    RuntimeFilterState unpub_single(100, LogicalType{TypeId::INT4}, &mem_mgr);
+    DataChunk chunk;
+    const std::array<LogicalType, 1> single_int4{LogicalType{TypeId::INT4}};
+    chunk.Initialize(single_int4, 8);
+    for (int32_t i = 0; i < 8; ++i) {
+      chunk.data(0).SetInt4(i, i * 10);
+    }
+    chunk.SetCardinality(8);
+
+    SelectionVector out_sel;
+    EXPECT_EQ(unpub_single.FilterChunk(chunk, 0, nullptr, 8, &out_sel, nullptr),
+              8u);
+    ASSERT_EQ(out_sel.size(), 8u);
+    for (uint32_t i = 0; i < 8; ++i) {
+      EXPECT_EQ(out_sel.indices[i], i);
+    }
+
+    SelectionVector in_place;
+    in_place.indices = {1u, 3u, 5u, 7u};
+    EXPECT_EQ(unpub_single.FilterChunk(chunk, 0, &in_place, 4, &in_place,
+                                       nullptr),
+              4u);
+    EXPECT_EQ(in_place.indices, (std::vector<uint32_t>{1u, 3u, 5u, 7u}));
+
+    RuntimeFilterState unpub_comp(
+        101, std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                      LogicalType{TypeId::INT4}},
+        &mem_mgr);
+    DataChunk cchunk;
+    const std::array<LogicalType, 2> pair_int4{LogicalType{TypeId::INT4},
+                                               LogicalType{TypeId::INT4}};
+    cchunk.Initialize(pair_int4, 4);
+    cchunk.SetCardinality(4);
+    out_sel.clear();
+    const std::vector<uint32_t> pcols{0u, 1u};
+    EXPECT_EQ(unpub_comp.FilterChunkComposite(cchunk, pcols, nullptr, 4,
+                                              &out_sel, nullptr),
+              4u);
+    EXPECT_EQ(out_sel.indices, (std::vector<uint32_t>{0u, 1u, 2u, 3u}));
+
+    in_place.indices = {0u, 2u};
+    EXPECT_EQ(unpub_comp.FilterChunkComposite(cchunk, pcols, &in_place, 2,
+                                              &in_place, nullptr),
+              2u);
+    EXPECT_EQ(in_place.indices, (std::vector<uint32_t>{0u, 2u}));
+  }
+
+  // 2. Large chunk (`chunk.size() == 2048 > kStandardVectorSize`) with
+  //    `in_sel != nullptr` holding indices `>= 1500` and in-place compaction
+  //    (`in_sel == out_sel`) across FLAT, DICTIONARY, and CONSTANT vectors.
+  {
+    std::vector<LogicalType> types{LogicalType{TypeId::INT8}};
+    RowLayout lay(types);
+    TupleDataCollection build_tc(lay);
+    DataChunk bchunk;
+    bchunk.Initialize(types, 500);
+    for (int64_t i = 0; i < 500; ++i) {
+      bchunk.data(0).SetInt8(static_cast<size_t>(i), 1500 + i * 2);
+    }
+    bchunk.SetCardinality(500);
+    build_tc.AppendChunk(bchunk);
+
+    RuntimeFilterState rf(102, LogicalType{TypeId::INT8}, &mem_mgr);
+    rf.BuildFromInMemoryBuild(lay, build_tc, 0, 500, 500, {false}, 1,
+                              kDefaultWorkMemBytes);
+    ASSERT_TRUE(rf.dense_bitset_enabled);
+    ASSERT_FALSE(rf.bloom.enabled());
+
+    // Build a 2048-row probe chunk with FLAT, DICTIONARY, CONSTANT (hit), and
+    // CONSTANT NULL columns.
+    DataChunk pchunk;
+    const std::array<LogicalType, 4> four_int8{
+        LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
+        LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8}};
+    pchunk.Initialize(four_int8, 2048);
+    for (size_t r = 0; r < 2048; ++r) {
+      pchunk.data(0).SetInt8(r, static_cast<int64_t>(r));
+      pchunk.data(1).SetInt8(r, static_cast<int64_t>(r));
+    }
+    SelectionVector dict_sel;
+    dict_sel.indices.resize(2048);
+    for (size_t r = 0; r < 2048; ++r) {
+      // Reverse-mapped dictionary so physical index != logical row index.
+      dict_sel.indices[r] = static_cast<uint32_t>(2047 - r);
+    }
+    pchunk.data(1).Slice(dict_sel, 2048);
+    pchunk.data(2).SetConstant(Value::MakeInt8(1502));
+    pchunk.data(3).SetConstant(Value::Null(LogicalType{TypeId::INT8}));
+    pchunk.SetCardinality(2048);
+
+    // Pre-select rows `[1500..2047]` (indices strictly `> 1024`).
+    SelectionVector sel;
+    sel.indices.reserve(548);
+    for (uint32_t r = 1500; r < 2048; ++r) {
+      sel.indices.push_back(r);
+    }
+
+    // In-place FLAT filter (`in_sel == out_sel`): keeps even rows in
+    // `[1500..2046]` (`274` rows).
+    SelectionVector flat_sel = sel;
+    const size_t flat_n =
+        rf.FilterChunk(pchunk, 0, &flat_sel, flat_sel.size(), &flat_sel,
+                       nullptr);
+    ASSERT_EQ(flat_n, 274u);
+    ASSERT_EQ(flat_sel.size(), 274u);
+    for (size_t i = 0; i < flat_n; ++i) {
+      EXPECT_EQ(flat_sel.indices[i], 1500u + static_cast<uint32_t>(i * 2));
+    }
+
+    // In-place DICTIONARY filter (`2047 - r` is in `[0..547]`, none in
+    // `[1500..2498]`): must return 0 cleanly without OOB.
+    SelectionVector d_sel = sel;
+    EXPECT_EQ(rf.FilterChunk(pchunk, 1, &d_sel, d_sel.size(), &d_sel, nullptr),
+              0u);
+    EXPECT_TRUE(d_sel.empty());
+
+    // In-place CONSTANT non-NULL hit (`1502` is in bitset): all 548 survive.
+    SelectionVector c_sel = sel;
+    EXPECT_EQ(rf.FilterChunk(pchunk, 2, &c_sel, c_sel.size(), &c_sel, nullptr),
+              548u);
+    EXPECT_EQ(c_sel.indices, sel.indices);
+
+    // In-place CONSTANT NULL short-circuit: clears `out_sel` and returns 0.
+    SelectionVector n_sel = sel;
+    EXPECT_EQ(rf.FilterChunk(pchunk, 3, &n_sel, n_sel.size(), &n_sel, nullptr),
+              0u);
+    EXPECT_TRUE(n_sel.empty());
+  }
+
+  // 3. In-place `FilterChunkComposite` (`in_sel == out_sel`) compaction.
+  {
+    std::vector<LogicalType> c_types{LogicalType{TypeId::INT4},
+                                     LogicalType{TypeId::INT4}};
+    RowLayout lay(c_types);
+    TupleDataCollection tc(lay);
+    DataChunk build_chunk;
+    build_chunk.Initialize(c_types, 3);
+    build_chunk.data(0).SetInt4(0, 1);
+    build_chunk.data(1).SetInt4(0, 10);
+    build_chunk.data(0).SetInt4(1, 2);
+    build_chunk.data(1).SetInt4(1, 20);
+    build_chunk.data(0).SetInt4(2, 3);
+    build_chunk.data(1).SetInt4(2, 30);
+    build_chunk.SetCardinality(3);
+    tc.AppendChunk(build_chunk);
+
+    RuntimeFilterState crf(103, c_types, &mem_mgr);
+    const std::vector<size_t> bcols{0u, 1u};
+    crf.BuildCompositeFromInMemoryBuild(lay, tc, bcols, 3, 3, {false, false}, 2,
+                                        kDefaultWorkMemBytes);
+    ASSERT_TRUE(crf.exact_in_list_enabled);
+
+    DataChunk pchunk;
+    pchunk.Initialize(c_types, 5);
+    pchunk.data(0).SetInt4(0, 1);
+    pchunk.data(1).SetInt4(0, 10);  // hit
+    pchunk.data(0).SetInt4(1, 1);
+    pchunk.data(1).SetInt4(1, 20);  // miss
+    pchunk.data(0).SetInt4(2, 2);
+    pchunk.data(1).SetInt4(2, 20);  // hit
+    pchunk.data(0).SetInt4(3, 3);
+    pchunk.data(1).SetInt4(3, 99);  // miss
+    pchunk.data(0).SetInt4(4, 3);
+    pchunk.data(1).SetInt4(4, 30);  // hit
+    pchunk.SetCardinality(5);
+
+    SelectionVector sel;
+    sel.indices = {0u, 1u, 2u, 3u, 4u};
+    std::string scratch;
+    const std::vector<uint32_t> pcols{0u, 1u};
+    const size_t n = crf.FilterChunkComposite(pchunk, pcols, &sel, sel.size(),
+                                              &sel, &scratch);
+    ASSERT_EQ(n, 3u);
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{0u, 2u, 4u}));
+  }
+
+  EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
+}
+
+TEST(RangeAsOfJoinRfTest, RuntimeFilterExpandedDenseBitsetEdgeCases) {
+  RootMemoryPool mem_mgr;
+
+  // 1. Serial `BuildFromInMemoryBuild` with `5,000` keys and `span = 99,980`
+  //    (`> kMaxExactRfKeys`, `<= kMaxLargeDenseBitsetSpan`): builds 0%-FP dense
+  //    bitset without allocating Bloom.
+  {
+    std::vector<LogicalType> types{LogicalType{TypeId::INT8}};
+    RowLayout lay(types);
+    TupleDataCollection tc(lay);
+    DataChunk chunk;
+    chunk.Initialize(types, 1000);
+    for (int64_t batch = 0; batch < 5; ++batch) {
+      chunk.Reset();
+      for (int64_t j = 0; j < 1000; ++j) {
+        const int64_t k = (batch * 1000 + j) * 20;
+        chunk.data(0).SetInt8(static_cast<size_t>(j), k);
+      }
+      chunk.SetCardinality(1000);
+      tc.AppendChunk(chunk);
+    }
+
+    RuntimeFilterState rf(200, LogicalType{TypeId::INT8}, &mem_mgr);
+    rf.BuildFromInMemoryBuild(lay, tc, 0, 5000, 5000, {false}, 1,
+                              kDefaultWorkMemBytes);
+    EXPECT_TRUE(rf.published);
+    EXPECT_TRUE(rf.dense_bitset_enabled);
+    EXPECT_FALSE(rf.bloom.enabled());
+    EXPECT_TRUE(rf.min_max_valid);
+    EXPECT_EQ(rf.bitset_min_val, 0);
+    EXPECT_EQ(rf.bitset_span, 99980u);
+    EXPECT_EQ(rf.min_val.GetInt8(), 0);
+    EXPECT_EQ(rf.max_val.GetInt8(), 99980);
+
+    // Zero false positives and zero false negatives across the entire range.
+    for (int64_t v = -20; v <= 100020; v += 5) {
+      const bool expected = (v >= 0 && v <= 99980 && (v % 20 == 0));
+      EXPECT_EQ(rf.MayContainValue(Value::MakeInt8(v)), expected) << "v=" << v;
+    }
+  }
+
+  // 2. Multi-collection `TryBuildDenseBitsetFromCollections` (parallel radix
+  //    combine path) + `TIMESTAMP` support: supersedes Bloom and frees its RAM.
+  {
+    std::vector<LogicalType> types{LogicalType{TypeId::TIMESTAMP}};
+    RowLayout lay(types);
+    TupleDataCollection tc0(lay), tc1(lay), tc2(lay);
+    RuntimeFilterState merged(201, LogicalType{TypeId::TIMESTAMP}, &mem_mgr);
+    merged.BeginIncrementalSpilled(kDefaultWorkMemBytes);
+
+    auto append_range = [&](TupleDataCollection* tc, int64_t start,
+                            int64_t count) {
+      DataChunk c;
+      c.Initialize(types, static_cast<size_t>(count));
+      for (int64_t i = 0; i < count; ++i) {
+        const int64_t ts = 1'000'000'000LL + (start + i) * 100;
+        c.data(0).SetTimestamp(static_cast<size_t>(i), ts);
+        const uint64_t h =
+            RowLayout::HashSingleFixedValue<TypeId::TIMESTAMP>(ts, 0);
+        merged.AddIncrementalKey(Value::MakeTimestamp(ts), h);
+        ++merged.total_build_rows;
+      }
+      c.SetCardinality(static_cast<size_t>(count));
+      tc->AppendChunk(c);
+    };
+    append_range(&tc0, 0, 100);
+    append_range(&tc1, 100, 100);
+    append_range(&tc2, 200, 100);
+
+    merged.FinalizeExactOrBitset();
+    ASSERT_FALSE(merged.exact_in_list_enabled);
+    ASSERT_FALSE(merged.dense_bitset_enabled);
+    ASSERT_TRUE(merged.bloom.enabled());
+
+    const std::array<const TupleDataCollection*, 3> colls{&tc0, &tc1, &tc2};
+    ASSERT_TRUE(merged.TryBuildDenseBitsetFromCollections(
+        lay, colls, 0, {false}, 1, 256ULL * 1024ULL));
+    merged.published = true;
+
+    EXPECT_TRUE(merged.dense_bitset_enabled);
+    EXPECT_FALSE(merged.bloom.enabled());
+    EXPECT_TRUE(merged.MayContainValue(Value::MakeTimestamp(1'000'000'000LL)));
+    EXPECT_TRUE(merged.MayContainValue(
+        Value::MakeTimestamp(1'000'000'000LL + 299 * 100)));
+    EXPECT_FALSE(merged.MayContainValue(Value::MakeTimestamp(1'000'000'050LL)));
+    EXPECT_FALSE(merged.MayContainValue(Value::MakeTimestamp(999'999'900LL)));
+  }
+
+  // 3. `INT64_MIN` / `INT64_MAX` probe safety (UB-free sign-bit flip):
+  //    (a) `lo = INT64_MAX - 10`, probed with `INT64_MIN`
+  //    (b) `lo = INT64_MIN`, probed with `INT64_MAX`
+  {
+    std::vector<LogicalType> types{LogicalType{TypeId::INT8}};
+    RowLayout lay(types);
+
+    // (a) Upper extreme `[INT64_MAX - 10, INT64_MAX]`.
+    {
+      constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+      constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+      TupleDataCollection tc(lay);
+      DataChunk c;
+      c.Initialize(types, 200);
+      for (size_t i = 0; i < 200; ++i) {
+        // Populate endpoints and interior even offsets with > 128 rows.
+        const int64_t v = (i % 2 == 0) ? (kMax - 10 + static_cast<int64_t>(i % 11))
+                                       : kMax;
+        c.data(0).SetInt8(i, v);
+      }
+      c.SetCardinality(200);
+      tc.AppendChunk(c);
+
+      RuntimeFilterState rf(202, LogicalType{TypeId::INT8}, &mem_mgr);
+      rf.BuildFromInMemoryBuild(lay, tc, 0, 200, 200, {false}, 1,
+                                kDefaultWorkMemBytes);
+      ASSERT_TRUE(rf.dense_bitset_enabled);
+      EXPECT_EQ(rf.bitset_min_val, kMax - 10);
+      EXPECT_EQ(rf.bitset_span, 10u);
+
+      EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(kMin)));
+      EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(kMin + 1)));
+      EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(kMax - 11)));
+      EXPECT_TRUE(rf.MayContainValue(Value::MakeInt8(kMax - 10)));
+      EXPECT_TRUE(rf.MayContainValue(Value::MakeInt8(kMax)));
+
+      DataChunk probe;
+      probe.Initialize(types, 5);
+      probe.data(0).SetInt8(0, kMin);
+      probe.data(0).SetInt8(1, kMax - 11);
+      probe.data(0).SetInt8(2, kMax - 10);
+      probe.data(0).SetInt8(3, 0);
+      probe.data(0).SetInt8(4, kMax);
+      probe.SetCardinality(5);
+      SelectionVector out;
+      EXPECT_EQ(rf.FilterChunk(probe, 0, nullptr, 5, &out, nullptr), 2u);
+      EXPECT_EQ(out.indices, (std::vector<uint32_t>{2u, 4u}));
+    }
+
+    // (b) Lower extreme `[INT64_MIN, INT64_MIN + 10]`.
+    {
+      constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+      constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+      TupleDataCollection tc(lay);
+      DataChunk c;
+      c.Initialize(types, 200);
+      for (size_t i = 0; i < 200; ++i) {
+        const int64_t v =
+            (i == 0) ? kMin : (kMin + 10);
+        c.data(0).SetInt8(i, v);
+      }
+      c.SetCardinality(200);
+      tc.AppendChunk(c);
+
+      RuntimeFilterState rf(203, LogicalType{TypeId::INT8}, &mem_mgr);
+      rf.BuildFromInMemoryBuild(lay, tc, 0, 200, 200, {false}, 1,
+                                kDefaultWorkMemBytes);
+      ASSERT_TRUE(rf.dense_bitset_enabled);
+      EXPECT_EQ(rf.bitset_min_val, kMin);
+      EXPECT_EQ(rf.bitset_span, 10u);
+
+      EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(kMax)));
+      EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(kMax - 1)));
+      EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(kMin + 11)));
+      EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(kMin + 5)));
+      EXPECT_TRUE(rf.MayContainValue(Value::MakeInt8(kMin)));
+      EXPECT_TRUE(rf.MayContainValue(Value::MakeInt8(kMin + 10)));
+
+      DataChunk probe;
+      probe.Initialize(types, 5);
+      probe.data(0).SetInt8(0, kMax);
+      probe.data(0).SetInt8(1, kMin + 5);
+      probe.data(0).SetInt8(2, kMin);
+      probe.data(0).SetInt8(3, kMin + 11);
+      probe.data(0).SetInt8(4, kMin + 10);
+      probe.SetCardinality(5);
+      SelectionVector out;
+      EXPECT_EQ(rf.FilterChunk(probe, 0, nullptr, 5, &out, nullptr), 2u);
+      EXPECT_EQ(out.indices, (std::vector<uint32_t>{2u, 4u}));
+    }
+  }
+
+  // 4. Null-safe multi-key join (`null_safe_keys = {true, false}`): rows where
+  //    `key_col_idx == 0` is NULL MUST be skipped cleanly (never reading
+  //    uninitialized slot payloads into the bitset!).
+  {
+    std::vector<LogicalType> types{LogicalType{TypeId::INT8},
+                                   LogicalType{TypeId::INT8}};
+    RowLayout lay(types);
+    TupleDataCollection tc(lay);
+    DataChunk c;
+    c.Initialize(types, 260);
+    for (size_t i = 0; i < 200; ++i) {
+      c.data(0).SetInt8(i, 1000 + static_cast<int64_t>(i));
+      c.data(1).SetInt8(i, static_cast<int64_t>(i));
+    }
+    // Rows 200..229: col 0 is NULL (null-safe!), col 1 is non-NULL.
+    for (size_t i = 200; i < 230; ++i) {
+      c.data(0).SetInt8(i, 1005);  // payload overwritten before setting NULL
+      c.data(0).SetNull(i);
+      c.data(1).SetInt8(i, static_cast<int64_t>(i));
+    }
+    // Rows 230..259: col 0 has sentinel value 5000, col 1 is NULL
+    // (disqualified non-null-safe key!).
+    for (size_t i = 230; i < 260; ++i) {
+      c.data(0).SetInt8(i, 5000);
+      c.data(1).SetNull(i);
+    }
+    c.SetCardinality(260);
+    tc.AppendChunk(c);
+
+    const std::vector<bool> null_safe{true, false};
+    RuntimeFilterState rf(204, LogicalType{TypeId::INT8}, &mem_mgr);
+    rf.BuildFromInMemoryBuild(lay, tc, 0, 260, 260, null_safe, 2,
+                              kDefaultWorkMemBytes);
+    ASSERT_TRUE(rf.dense_bitset_enabled);
+    EXPECT_EQ(rf.bitset_min_val, 1000);
+    EXPECT_EQ(rf.bitset_span, 199u);
+    EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(5000)));
+    EXPECT_FALSE(rf.MayContainValue(Value::Null(LogicalType{TypeId::INT8})));
+    EXPECT_TRUE(rf.MayContainValue(Value::MakeInt8(1000)));
+    EXPECT_TRUE(rf.MayContainValue(Value::MakeInt8(1199)));
+  }
+
+  // 5. Tight `TryReserve` memory cap & sparse span fallback cleanly retain
+  //    `BlockedBloomFilter` without losing coverage.
+  {
+    // (a) Tight global cap refuses 12.5 KiB bitset (`span = 100,000`) while
+    //     leaving existing 4 KiB Bloom active!
+    RootMemoryPool tight_mgr(/*max_query_memory_bytes=*/8ULL * 1024ULL);
+    std::vector<LogicalType> types{LogicalType{TypeId::INT8}};
+    RowLayout lay(types);
+    TupleDataCollection tc(lay);
+    DataChunk c;
+    c.Initialize(types, 200);
+    RuntimeFilterState rf(205, LogicalType{TypeId::INT8}, &tight_mgr,
+                          4ULL * 1024ULL);
+    rf.BeginIncrementalSpilled(4ULL * 1024ULL);
+    ASSERT_TRUE(rf.bloom.enabled());
+    for (int64_t i = 0; i < 200; ++i) {
+      const int64_t v = i * 500;  // span = 99,500 -> ~12.5 KiB bitset (> 8 KiB)
+      c.data(0).SetInt8(static_cast<size_t>(i), v);
+      rf.AddIncrementalKey(Value::MakeInt8(v),
+                           RowLayout::HashSingleFixedValue<TypeId::INT8>(v, 0));
+      ++rf.total_build_rows;
+    }
+    c.SetCardinality(200);
+    tc.AppendChunk(c);
+    rf.FinalizeExactOrBitset();
+    ASSERT_TRUE(rf.bloom.enabled());
+
+    const TupleDataCollection* tc_ptr = &tc;
+    EXPECT_FALSE(rf.TryBuildDenseBitsetFromCollections(
+        lay, std::span<const TupleDataCollection* const>(&tc_ptr, 1u), 0,
+        {false}, 1, 256ULL * 1024ULL));
+    EXPECT_FALSE(rf.dense_bitset_enabled);
+    EXPECT_TRUE(rf.bloom.enabled());  // Bloom MUST remain intact!
+    rf.published = true;
+    for (int64_t i = 0; i < 200; ++i) {
+      EXPECT_TRUE(rf.MayContainValue(Value::MakeInt8(i * 500)));
+    }
+  }
+  {
+    // (b) Sparse serial build (`span > kMaxLargeDenseBitsetSpan`) falls back
+    //     cleanly to Bloom + exact Min/Max.
+    std::vector<LogicalType> types{LogicalType{TypeId::INT8}};
+    RowLayout lay(types);
+    TupleDataCollection tc(lay);
+    DataChunk c;
+    c.Initialize(types, 200);
+    for (int64_t i = 0; i < 200; ++i) {
+      c.data(0).SetInt8(static_cast<size_t>(i), i * 100'000LL);
+    }
+    c.SetCardinality(200);
+    tc.AppendChunk(c);
+
+    RuntimeFilterState rf(206, LogicalType{TypeId::INT8}, &mem_mgr);
+    rf.BuildFromInMemoryBuild(lay, tc, 0, 200, 200, {false}, 1,
+                              kDefaultWorkMemBytes);
+    EXPECT_FALSE(rf.dense_bitset_enabled);
+    EXPECT_TRUE(rf.bloom.enabled());
+    EXPECT_TRUE(rf.min_max_valid);
+    for (int64_t i = 0; i < 200; ++i) {
+      EXPECT_TRUE(rf.MayContainValue(Value::MakeInt8(i * 100'000LL)));
+    }
+    EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(-1)));
+    EXPECT_FALSE(rf.MayContainValue(Value::MakeInt8(20'000'000LL)));
+  }
+
+  EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
+}
+
+TEST(RangeAsOfJoinRfTest, RuntimeFilterPrefetchedMinMaxBloomParity) {
+  RootMemoryPool mem_mgr;
+
+  // 1. Multi-tile (`1500 > kStandardVectorSize`) sparse `INT8` Bloom probe
+  //    across FLAT, DICTIONARY, CONSTANT, nullable, and in-place compaction.
+  {
+    std::vector<LogicalType> types{LogicalType{TypeId::INT8}};
+    RowLayout lay(types);
+    TupleDataCollection tc(lay);
+    DataChunk bchunk;
+    bchunk.Initialize(types, 300);
+    for (int64_t i = 0; i < 300; ++i) {
+      bchunk.data(0).SetInt8(static_cast<size_t>(i), i * 1'000'000LL);
+    }
+    bchunk.SetCardinality(300);
+    tc.AppendChunk(bchunk);
+
+    RuntimeFilterState rf(300, LogicalType{TypeId::INT8}, &mem_mgr);
+    rf.BuildFromInMemoryBuild(lay, tc, 0, 300, 300, {false}, 1,
+                              kDefaultWorkMemBytes);
+    ASSERT_FALSE(rf.dense_bitset_enabled);
+    ASSERT_TRUE(rf.bloom.enabled());
+
+    DataChunk pchunk;
+    const std::array<LogicalType, 3> three_int8{LogicalType{TypeId::INT8},
+                                                LogicalType{TypeId::INT8},
+                                                LogicalType{TypeId::INT8}};
+    pchunk.Initialize(three_int8, 1500);
+    for (size_t r = 0; r < 1500; ++r) {
+      if (r % 5 == 0) {
+        pchunk.data(0).SetInt8(r, static_cast<int64_t>(r / 5) * 1'000'000LL);
+      } else if (r % 5 == 1) {
+        pchunk.data(0).SetNull(r);
+      } else {
+        pchunk.data(0).SetInt8(r, -100 - static_cast<int64_t>(r));
+      }
+      pchunk.data(1).SetInt8(r, pchunk.data(0).IsNull(r) ? 0
+                                                        : pchunk.data(0).GetInt8(r));
+      if (r % 5 == 1) {
+        pchunk.data(1).SetNull(r);
+      }
+    }
+    SelectionVector dict_sel;
+    dict_sel.indices.resize(1500);
+    for (size_t r = 0; r < 1500; ++r) {
+      dict_sel.indices[r] = static_cast<uint32_t>(1499 - r);
+    }
+    pchunk.data(1).Slice(dict_sel, 1500);
+    pchunk.data(2).SetConstant(Value::MakeInt8(50'000'000LL));
+    pchunk.SetCardinality(1500);
+
+    SelectionVector flat_out;
+    const size_t flat_n =
+        rf.FilterChunk(pchunk, 0, nullptr, 1500, &flat_out, nullptr);
+    ASSERT_EQ(flat_n, 300u);
+    for (size_t i = 0; i < flat_n; ++i) {
+      EXPECT_EQ(flat_out.indices[i], static_cast<uint32_t>(i * 5));
+    }
+
+    // Re-filter the surviving selection in-place: must remain identical.
+    const size_t inplace_n = rf.FilterChunk(pchunk, 0, &flat_out,
+                                            flat_out.size(), &flat_out,
+                                            nullptr);
+    EXPECT_EQ(inplace_n, 300u);
+
+    // DICTIONARY column must select `r` where `(1499 - r) % 5 == 0`.
+    SelectionVector dict_out;
+    const size_t dict_n =
+        rf.FilterChunk(pchunk, 1, nullptr, 1500, &dict_out, nullptr);
+    ASSERT_EQ(dict_n, 300u);
+    for (uint32_t idx : dict_out.indices) {
+      EXPECT_EQ((1499u - idx) % 5u, 0u);
+    }
+
+    // CONSTANT hit column must pass all 1500 rows.
+    SelectionVector const_out;
+    EXPECT_EQ(rf.FilterChunk(pchunk, 2, nullptr, 1500, &const_out, nullptr),
+              1500u);
+  }
+
+  // 2. `FLOAT8` Bloom + Min/Max parity (`-0.0 == +0.0`, probe NaN rejected when
+  //    `min_max_valid`, and build NaN keeping Bloom active for NaN probes).
+  {
+    std::vector<LogicalType> types{LogicalType{TypeId::FLOAT8}};
+    RowLayout lay(types);
+    TupleDataCollection tc(lay);
+    DataChunk bchunk;
+    bchunk.Initialize(types, 200);
+    bchunk.data(0).SetFloat8(0, +0.0);
+    for (size_t i = 1; i < 200; ++i) {
+      bchunk.data(0).SetFloat8(i, static_cast<double>(i) * 1.5);
+    }
+    bchunk.SetCardinality(200);
+    tc.AppendChunk(bchunk);
+
+    RuntimeFilterState rf(301, LogicalType{TypeId::FLOAT8}, &mem_mgr);
+    rf.BuildFromInMemoryBuild(lay, tc, 0, 200, 200, {false}, 1,
+                              kDefaultWorkMemBytes);
+    ASSERT_TRUE(rf.min_max_valid);
+    ASSERT_TRUE(rf.bloom.enabled());
+
+    DataChunk pchunk;
+    pchunk.Initialize(types, 5);
+    pchunk.data(0).SetFloat8(0, -0.0);                                // hit (+0.0)
+    pchunk.data(0).SetFloat8(1, 15.0);                                // hit (10*1.5)
+    pchunk.data(0).SetFloat8(2, std::numeric_limits<double>::quiet_NaN());  // miss
+    pchunk.data(0).SetFloat8(3, -1.0);                                // < min
+    pchunk.data(0).SetNull(4);                                        // NULL
+    pchunk.SetCardinality(5);
+
+    SelectionVector out;
+    const size_t n = rf.FilterChunk(pchunk, 0, nullptr, 5, &out, nullptr);
+    ASSERT_EQ(n, 2u);
+    EXPECT_EQ(out.indices, (std::vector<uint32_t>{0u, 1u}));
+  }
+
+  // 3. `NUMERIC(18, 2)` prefetched Bloom + Min/Max parity.
+  {
+    const LogicalType num_t = LogicalType::Numeric(18, 2);
+    std::vector<LogicalType> types{num_t};
+    RowLayout lay(types);
+    TupleDataCollection tc(lay);
+    DataChunk bchunk;
+    bchunk.Initialize(types, 200);
+    for (size_t i = 0; i < 200; ++i) {
+      bchunk.data(0).SetNumeric(i, static_cast<Int128>(i * 100));
+    }
+    bchunk.SetCardinality(200);
+    tc.AppendChunk(bchunk);
+
+    RuntimeFilterState rf(302, num_t, &mem_mgr);
+    rf.BuildFromInMemoryBuild(lay, tc, 0, 200, 200, {false}, 1,
+                              kDefaultWorkMemBytes);
+    ASSERT_TRUE(rf.min_max_valid);
+    ASSERT_TRUE(rf.bloom.enabled());
+
+    DataChunk pchunk;
+    pchunk.Initialize(types, 5);
+    pchunk.data(0).SetNumeric(0, Int128{0});       // hit
+    pchunk.data(0).SetNumeric(1, Int128{19900});   // hit
+    pchunk.data(0).SetNumeric(2, Int128{-1});      // < min
+    pchunk.data(0).SetNumeric(3, Int128{20000});   // > max
+    pchunk.data(0).SetNull(4);                     // NULL
+    pchunk.SetCardinality(5);
+
+    SelectionVector out;
+    const size_t n = rf.FilterChunk(pchunk, 0, nullptr, 5, &out, nullptr);
+    ASSERT_EQ(n, 2u);
+    EXPECT_EQ(out.indices, (std::vector<uint32_t>{0u, 1u}));
+  }
+
+  // 4. `TEXT` varlen prefetched Bloom + Min/Max parity (with in-place filter).
+  {
+    std::vector<LogicalType> types{LogicalType{TypeId::TEXT}};
+    RowLayout lay(types);
+    TupleDataCollection tc(lay);
+    DataChunk bchunk;
+    bchunk.Initialize(types, 200);
+    for (size_t i = 0; i < 200; ++i) {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "key_%04zu", i);
+      bchunk.data(0).SetText(i, buf);
+    }
+    bchunk.SetCardinality(200);
+    tc.AppendChunk(bchunk);
+
+    RuntimeFilterState rf(303, LogicalType{TypeId::TEXT}, &mem_mgr);
+    rf.BuildFromInMemoryBuild(lay, tc, 0, 200, 200, {false}, 1,
+                              kDefaultWorkMemBytes);
+    ASSERT_TRUE(rf.min_max_valid);
+    ASSERT_TRUE(rf.bloom.enabled());
+
+    DataChunk pchunk;
+    pchunk.Initialize(types, 5);
+    pchunk.data(0).SetText(0, "key_0000");  // hit
+    pchunk.data(0).SetText(1, "key_0199");  // hit
+    pchunk.data(0).SetText(2, "aaa_0000");  // < min
+    pchunk.data(0).SetText(3, "zzz_9999");  // > max
+    pchunk.data(0).SetNull(4);              // NULL
+    pchunk.SetCardinality(5);
+
+    SelectionVector sel;
+    sel.indices = {0u, 1u, 2u, 3u, 4u};
+    const size_t n = rf.FilterChunk(pchunk, 0, &sel, sel.size(), &sel, nullptr);
+    ASSERT_EQ(n, 2u);
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{0u, 1u}));
+  }
+
+  EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

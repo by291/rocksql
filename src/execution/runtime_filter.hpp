@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -72,6 +73,16 @@ class BlockedBloomFilter {
   // is disabled or all 4 probe bits are set (zero false negatives).
   [[nodiscard]] bool MayContainHash(uint64_t hash) const noexcept;
 
+  // Issues a read prefetch for the 64-byte cache-line block probed by
+  // `MayContainHash(hash)` to hide L2/L3 cache latency during batch probing.
+  inline void PrefetchBlock(uint64_t hash) const noexcept {
+    if (enabled_ && num_blocks_ > 0) {
+      const size_t block_idx =
+          static_cast<size_t>(hash >> 32) & (num_blocks_ - 1);
+      __builtin_prefetch(&blocks_[block_idx], 0, 1);
+    }
+  }
+
   // Disables the Bloom filter if inserted key count saturates the bit array
   // (`inserted_count > bit_count / 2`), preserving zero false negatives while
   // letting exact Min/Max bounds remain active.
@@ -109,8 +120,14 @@ struct RuntimeFilterState {
   static constexpr size_t kMaxExactRfKeys = 128;
 
   // Maximum integer value span (`max - min`) eligible for a branchless O(1)
-  // dense `uint64_t` bitset (`<= 520` bytes per filter).
+  // dense `uint64_t` bitset on small (`<= kMaxExactRfKeys`) exact sets
+  // (`<= 520` bytes per filter).
   static constexpr int64_t kMaxDenseBitsetSpan = 4096;
+
+  // Maximum integer value span (`max - min`) eligible for a 0%-FP dense
+  // `uint64_t` bitset on large (`> kMaxExactRfKeys`) in-memory builds
+  // (`(1LL << 21) - 1`, exact `32,768` words = `256 KiB`).
+  static constexpr int64_t kMaxLargeDenseBitsetSpan = 2'097'151;
 
   // Single-column Runtime Filter constructors.
   explicit RuntimeFilterState(uint32_t id, LogicalType type,
@@ -183,6 +200,18 @@ struct RuntimeFilterState {
   // redundant Bloom when exact mode covers 100% of build keys with 0% FP).
   void FinalizeExactOrBitset();
 
+  // Builds an exact 0%-FP dense integer bitset covering `[min_val, max_val]`
+  // across 1 (serial) or up to 16 (parallel) in-memory `TupleDataCollection`s.
+  // Checks BOTH `CompactRowHasDisqualifiedNullKey` AND `RowLayout::IsNull(ptr,
+  // key_col_idx)` (safe even on `IS NOT DISTINCT FROM` null-safe multi-key
+  // joins). Reserves memory via `tracker.TryReserve` BEFORE modifying `bloom`,
+  // releasing any redundant `bloom` only on success.
+  [[nodiscard]] bool TryBuildDenseBitsetFromCollections(
+      const RowLayout& build_layout,
+      std::span<const TupleDataCollection* const> collections,
+      size_t key_col_idx, const std::vector<bool>& null_safe_keys,
+      size_t num_join_keys, size_t max_bitset_bytes);
+
   // Merges a parallel worker-local runtime filter state into `*this`.
   // When merging two exact-mode states overflows `kMaxExactRfKeys` and `bloom`
   // was not yet initialized, synthesizes `BlockedBloomFilter` directly from the
@@ -201,14 +230,16 @@ struct RuntimeFilterState {
       const Value& val, std::string* jsonb_scratch = nullptr) const;
 
   // Vectorized single-column chunk filter over `col_idx`, writing surviving
-  // row indices into `out_sel` and returning surviving count.
+  // row indices into `out_sel` and returning surviving count. Supports
+  // in-place compaction (`in_sel == out_sel`) with zero heap allocations.
   [[nodiscard]] size_t FilterChunk(const DataChunk& chunk, uint32_t col_idx,
                                    const SelectionVector* in_sel,
                                    size_t in_count, SelectionVector* out_sel,
                                    std::string* jsonb_scratch) const;
 
   // Vectorized multi-column composite chunk filter over `probe_col_indices`
-  // (aligned 1:1 with `composite_key_types`).
+  // (aligned 1:1 with `composite_key_types`). Supports in-place compaction
+  // (`in_sel == out_sel`) with zero heap allocations.
   [[nodiscard]] size_t FilterChunkComposite(
       const DataChunk& chunk, std::span<const uint32_t> probe_col_indices,
       const SelectionVector* in_sel, size_t in_count, SelectionVector* out_sel,
@@ -244,6 +275,7 @@ struct RuntimeFilterState {
   std::vector<uint64_t> exact_composite_hashes;
   bool dense_bitset_enabled = false;
   int64_t bitset_min_val = 0;
+  uint64_t bitset_span = 0;
   std::vector<uint64_t> bitset_words;
   uint64_t tracked_exact_bytes = 0;
   uint64_t tracked_bitset_bytes = 0;

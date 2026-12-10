@@ -1769,6 +1769,21 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   }
 
   if (want_rf) {
+    const size_t max_bloom_bytes = std::min<size_t>(
+        2ULL * 1024ULL * 1024ULL,
+        std::max<size_t>(64ULL * 1024ULL, static_cast<size_t>(wm / 4ULL)));
+    const size_t max_bitset_bytes =
+        std::min<size_t>(256ULL * 1024ULL, max_bloom_bytes);
+
+    std::vector<const TupleDataCollection*> part_colls;
+    part_colls.reserve(state_->in_mem_partitions.size());
+    for (const auto& part : state_->in_mem_partitions) {
+      if (part != nullptr && part->build_tuples != nullptr &&
+          part->build_tuples->RowCount() > 0) {
+        part_colls.push_back(part->build_tuples.get());
+      }
+    }
+
     for (size_t rf_i = 0; rf_i < state_->rf_builds.size(); ++rf_i) {
       const RuntimeFilterBuildSpec& spec = state_->rf_builds[rf_i];
       auto merged_rf =
@@ -1777,10 +1792,21 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
       for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
         if (rf_i < part_rfs[p].size() && part_rfs[p][rf_i] != nullptr) {
           merged_rf->MergeFrom(*part_rfs[p][rf_i]);
+          // Release per-partition Bloom memory immediately after folding so
+          // global query memory headroom is available for any dense bitset.
+          part_rfs[p][rf_i].reset();
         }
       }
       merged_rf->total_build_rows = state_->total_build_rows;
       merged_rf->FinalizeExactOrBitset();
+      if (!merged_rf->is_composite && merged_rf->has_non_null_key &&
+          !merged_rf->dense_bitset_enabled &&
+          !merged_rf->exact_in_list_enabled && merged_rf->min_max_valid &&
+          !part_colls.empty()) {
+        (void)merged_rf->TryBuildDenseBitsetFromCollections(
+            build_layout, part_colls, spec.build_key_idx,
+            state_->null_safe_keys, k, max_bitset_bytes);
+      }
       merged_rf->published = true;
       exec_ctx_->state.runtime_filters->Publish(spec.filter_id,
                                                 std::move(merged_rf));
