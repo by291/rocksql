@@ -31,18 +31,6 @@
 #define ROCKSQL_BENCH_SQL_DIR "benchmarks/macro/sql"
 #endif
 
-// -----------------------------------------------------------------------------
-// Temporary Task 4 No-Op Stub (removed alongside workload_htap.cpp link)
-// -----------------------------------------------------------------------------
-namespace rocksql {
-
-void RunHtapSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out) {
-  (void)opts;
-  (void)out;
-}
-
-}  // namespace rocksql
-
 namespace {
 
 std::string ToLowerAscii(std::string s) {
