@@ -2635,4 +2635,272 @@ TEST(LockManagerTest,
   }
 }
 
+TEST(LockManagerTest, ObjectMdlWeakFastPathAndStrongTransfer) {
+  LockManager lm;
+  const std::string sch_key = LockManager::EncodeSchemaMdlKey("public");
+  const std::string type_key =
+      LockManager::EncodeTypeMdlKey("public", "order_status");
+  const std::string seq_key =
+      LockManager::EncodeSequenceMdlKey("public", "orders_id_seq");
+  const std::string stat_key =
+      LockManager::EncodeStatisticMdlKey("public", "orders_stats");
+
+  // Weak OBJECT MDLs (`ACCESS_SHARE`, `ROW_EXCLUSIVE`) hit Phase 0 fast path
+  // with zero KeyShard transfers and surface accurately as `OBJECT`.
+  ASSERT_TRUE(lm.Acquire(1, 101, 0, sch_key, RowLockMode::ACCESS_SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(1, 101, 77, type_key, RowLockMode::ACCESS_SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(2, 102, 77, type_key, RowLockMode::ROW_EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(2, 102, 88, seq_key, RowLockMode::ACCESS_SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+
+  EXPECT_EQ(lm.GetStats().fast_path_acquires, 4u);
+  EXPECT_EQ(lm.GetStats().fast_path_transfers, 0u);
+  {
+    auto snap = lm.Snapshot();
+    ASSERT_EQ(snap.size(), 4u);
+    for (const auto& entry : snap) {
+      EXPECT_EQ(entry.kind, LockResourceKind::OBJECT);
+      EXPECT_TRUE(entry.granted);
+    }
+    EXPECT_EQ(snap[0].txn_id, 1u);
+    EXPECT_EQ(snap[0].table_id, 0u);
+    EXPECT_EQ(snap[0].mode, RowLockMode::ACCESS_SHARE);
+    EXPECT_EQ(snap[1].txn_id, 1u);
+    EXPECT_EQ(snap[1].table_id, 77u);
+    EXPECT_EQ(snap[2].txn_id, 2u);
+    EXPECT_EQ(snap[2].table_id, 77u);
+    EXPECT_EQ(snap[2].mode, RowLockMode::ROW_EXCLUSIVE);
+    EXPECT_EQ(snap[3].txn_id, 2u);
+    EXPECT_EQ(snap[3].table_id, 88u);
+  }
+
+  // `CaptureUndoMark` + `RollbackToUndoMark` unwinds fast-path OBJECT acquire
+  // and fast-path upgrade completely under `TxnShard::mu` (zero transfers).
+  const size_t undo_mark = lm.CaptureUndoMark(1);
+  ASSERT_TRUE(lm.Acquire(1, 101, 99, stat_key, RowLockMode::ACCESS_SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(1, 101, 0, sch_key, RowLockMode::ROW_EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  EXPECT_EQ(lm.GetStats().fast_path_acquires, 6u);
+  EXPECT_EQ(lm.GetStats().fast_path_transfers, 0u);
+  EXPECT_EQ(lm.Snapshot().size(), 5u);
+
+  lm.RollbackToUndoMark(1, undo_mark);
+  EXPECT_EQ(lm.GetStats().fast_path_transfers, 0u);
+  {
+    auto snap = lm.Snapshot();
+    ASSERT_EQ(snap.size(), 4u);
+    EXPECT_EQ(snap[0].txn_id, 1u);
+    EXPECT_EQ(snap[0].table_id, 0u);
+    EXPECT_EQ(snap[0].kind, LockResourceKind::OBJECT);
+    EXPECT_EQ(snap[0].mode, RowLockMode::ACCESS_SHARE);
+  }
+
+  // Strong `ACCESS_EXCLUSIVE` OBJECT lock (`NOWAIT`) transfers T1's fast-path
+  // slot, returns 55P03, and restores `strong_lock_counts_` so T4 still hits
+  // Phase 0 fast path.
+  auto nowait_excl = lm.Acquire(3, 103, 0, sch_key, RowLockMode::ACCESS_EXCLUSIVE,
+                                LockWaitPolicy::NOWAIT, nullptr, 0,
+                                LockResourceKind::OBJECT);
+  EXPECT_FALSE(nowait_excl.ok());
+  EXPECT_EQ(nowait_excl.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
+  EXPECT_EQ(lm.GetStats().fast_path_transfers, 1u);
+
+  ASSERT_TRUE(lm.Acquire(4, 104, 0, sch_key, RowLockMode::ACCESS_SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  EXPECT_EQ(lm.GetStats().fast_path_acquires, 7u);
+
+  // Blocking strong `ACCESS_EXCLUSIVE` OBJECT lock transfers T4, waits behind
+  // T1 and T4 in `KeyShard`, and grants immediately once both release.
+  std::atomic<bool> t3_acquired{false};
+  std::thread t3([&]() {
+    auto res = lm.Acquire(3, 103, 0, sch_key, RowLockMode::ACCESS_EXCLUSIVE,
+                          LockWaitPolicy::BLOCK, nullptr, 0,
+                          LockResourceKind::OBJECT);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    t3_acquired.store(res.ok(), std::memory_order_release);
+  });
+
+  while (!lm.HasWaiterOnKey(sch_key)) {
+    std::this_thread::yield();
+  }
+  EXPECT_EQ(lm.GetStats().fast_path_transfers, 2u);
+  EXPECT_FALSE(t3_acquired.load(std::memory_order_acquire));
+
+  {
+    auto snap = lm.Snapshot();
+    bool saw_t1 = false;
+    bool saw_t4 = false;
+    bool saw_t3_waiter = false;
+    for (const auto& entry : snap) {
+      if (entry.txn_id == 1u && entry.table_id == 0u &&
+          entry.kind == LockResourceKind::OBJECT &&
+          entry.mode == RowLockMode::ACCESS_SHARE && entry.granted) {
+        saw_t1 = true;
+      } else if (entry.txn_id == 4u && entry.table_id == 0u &&
+                 entry.kind == LockResourceKind::OBJECT &&
+                 entry.mode == RowLockMode::ACCESS_SHARE && entry.granted) {
+        saw_t4 = true;
+      } else if (entry.txn_id == 3u && entry.table_id == 0u &&
+                 entry.kind == LockResourceKind::OBJECT &&
+                 entry.mode == RowLockMode::ACCESS_EXCLUSIVE &&
+                 !entry.granted) {
+        saw_t3_waiter = true;
+      }
+    }
+    EXPECT_TRUE(saw_t1);
+    EXPECT_TRUE(saw_t4);
+    EXPECT_TRUE(saw_t3_waiter);
+  }
+
+  lm.ReleaseAll(1);
+  lm.ReleaseAll(4);
+  t3.join();
+  EXPECT_TRUE(t3_acquired.load(std::memory_order_acquire));
+
+  // While T3 holds strong `ACCESS_EXCLUSIVE`, weak `OBJECT` `NOWAIT` skips
+  // Phase 0 and observes 55P03.
+  auto t5_blocked = lm.Acquire(5, 105, 0, sch_key, RowLockMode::ACCESS_SHARE,
+                               LockWaitPolicy::NOWAIT, nullptr, 0,
+                               LockResourceKind::OBJECT);
+  EXPECT_FALSE(t5_blocked.ok());
+  EXPECT_EQ(t5_blocked.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
+
+  lm.ReleaseAll(3);
+  lm.ReleaseAll(2);
+  EXPECT_TRUE(lm.Snapshot().empty());
+
+  // After T3 releases, Phase 0 fast path resumes cleanly for `OBJECT`.
+  ASSERT_TRUE(lm.Acquire(6, 106, 0, sch_key, RowLockMode::ACCESS_SHARE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::OBJECT)
+                  .ok());
+  EXPECT_EQ(lm.GetStats().fast_path_acquires, 8u);
+  lm.ReleaseAll(6);
+  EXPECT_TRUE(lm.Snapshot().empty());
+}
+
+TEST(LockManagerTest, ShardedStatsExactUnderMultiThreadContention) {
+  constexpr int kThreads = 8;
+  constexpr int kIters = 1000;
+
+  // 1. 8 concurrent threads acquiring/releasing fast-path OBJECT + RELATION +
+  //    TUPLE locks across all 64 TxnShards while a reader continuously calls
+  //    lock-free `GetStats()`.
+  {
+    LockManager lm(LockManagerConfig{.row_lock_escalation_threshold = 64});
+    const std::string sch_key = LockManager::EncodeSchemaMdlKey("public");
+    const std::string tbl_key =
+        LockManager::EncodeTableMdlKey("public", "bench_tbl");
+
+    std::atomic<bool> stop_reader{false};
+    std::thread reader([&]() {
+      while (!stop_reader.load(std::memory_order_acquire)) {
+        const LockManagerStats s = lm.GetStats();
+        EXPECT_EQ(s.fast_path_transfers, 0u);
+        EXPECT_EQ(s.row_lock_escalations, 0u);
+        EXPECT_EQ(s.row_lock_escalation_skips, 0u);
+      }
+    });
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int w = 0; w < kThreads; ++w) {
+      workers.emplace_back([&, w]() {
+        const uint32_t pid = static_cast<uint32_t>(w + 1);
+        for (int iter = 0; iter < kIters; ++iter) {
+          const uint64_t txn_id =
+              (static_cast<uint64_t>(iter) << 6u) | static_cast<uint64_t>(w + 1);
+          ASSERT_TRUE(lm.Acquire(txn_id, pid, 0, sch_key,
+                                 RowLockMode::ACCESS_SHARE,
+                                 LockWaitPolicy::BLOCK, nullptr, 0,
+                                 LockResourceKind::OBJECT)
+                          .ok());
+          ASSERT_TRUE(lm.Acquire(txn_id, pid, 100, tbl_key,
+                                 RowLockMode::ROW_EXCLUSIVE,
+                                 LockWaitPolicy::BLOCK, nullptr, 0,
+                                 LockResourceKind::RELATION)
+                          .ok());
+          ASSERT_TRUE(lm.Acquire(txn_id, pid, 100,
+                                 MakeRowKey(100, w * 10000 + iter),
+                                 RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+                          .ok());
+          lm.ReleaseAll(txn_id);
+        }
+      });
+    }
+
+    for (auto& t : workers) {
+      t.join();
+    }
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+
+    const LockManagerStats final_stats = lm.GetStats();
+    EXPECT_EQ(final_stats.fast_path_acquires,
+              static_cast<uint64_t>(kThreads) * static_cast<uint64_t>(kIters) *
+                  3u);
+    EXPECT_EQ(final_stats.fast_path_transfers, 0u);
+    EXPECT_EQ(final_stats.row_lock_count, 0u);
+    EXPECT_EQ(final_stats.row_lock_memory_bytes, 0u);
+    EXPECT_EQ(final_stats.row_lock_escalations, 0u);
+    EXPECT_EQ(final_stats.row_lock_escalation_skips, 0u);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+
+  // 2. Concurrent per-thread escalation accounting across 8 threads remains
+  //    exact (`fast_path_acquires`, `fast_path_transfers`,
+  //    `row_lock_escalations`, `row_lock_count == 0`,
+  //    `row_lock_memory_bytes == 0`).
+  {
+    constexpr int kThreshold = 4;
+    LockManager lm(LockManagerConfig{.row_lock_escalation_threshold = kThreshold});
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int w = 0; w < kThreads; ++w) {
+      workers.emplace_back([&, w]() {
+        const uint32_t table_id = static_cast<uint32_t>(200 + w);
+        const uint64_t txn_id = static_cast<uint64_t>(1000 + w);
+        const uint32_t pid = static_cast<uint32_t>(w + 1);
+        for (int i = 0; i < kThreshold; ++i) {
+          ASSERT_TRUE(lm.Acquire(txn_id, pid, table_id,
+                                 MakeRowKey(table_id, i),
+                                 RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK)
+                          .ok());
+        }
+        lm.ReleaseAll(txn_id);
+      });
+    }
+    for (auto& t : workers) {
+      t.join();
+    }
+
+    const LockManagerStats stats = lm.GetStats();
+    EXPECT_EQ(stats.fast_path_acquires, static_cast<uint64_t>(kThreads));
+    EXPECT_EQ(stats.fast_path_transfers, static_cast<uint64_t>(kThreads));
+    EXPECT_EQ(stats.row_lock_escalations, static_cast<uint64_t>(kThreads));
+    EXPECT_EQ(stats.row_lock_escalation_skips, 0u);
+    EXPECT_EQ(stats.row_lock_count, 0u);
+    EXPECT_EQ(stats.row_lock_memory_bytes, 0u);
+    EXPECT_TRUE(lm.Snapshot().empty());
+  }
+}
+
 }  // namespace

@@ -503,7 +503,7 @@ void LockManager::RestoreTableDataIntentLocked(
     } else {
       held_it->second.mode_mask = target_mask;
       if (held_it->second.has_strong_ref &&
-          (target_mask & StrongRelationModeMask()) == 0) {
+          (target_mask & StrongFastPathModeMask()) == 0) {
         held_it->second.has_strong_ref = false;
         RecordStrongBucketDecrementLocked(
             txn, StrongLockBucketIndex(table_data_key), strong_decrements);
@@ -791,7 +791,7 @@ void LockManager::UndoEntryLocked(
         old_mask = held_it->second.mode_mask;
         held_it->second.mode_mask = entry.prev_mask;
         if (held_it->second.has_strong_ref &&
-            (entry.prev_mask & StrongRelationModeMask()) == 0) {
+            (entry.prev_mask & StrongFastPathModeMask()) == 0) {
           held_it->second.has_strong_ref = false;
           RecordStrongBucketDecrementLocked(
               txn, StrongLockBucketIndex(entry.key), strong_decrements);
@@ -1260,15 +1260,21 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
   TxnShard& txn_shard = state_->txn_shards[txn_shard_idx];
   KeyShard& key_shard = state_->key_shards[key_shard_idx];
 
-  const bool is_weak_relation =
-      (kind == LockResourceKind::RELATION && IsWeakFastPathMode(mode));
-  const bool is_strong_relation =
-      (kind == LockResourceKind::RELATION && IsStrongRelationMode(mode));
+  const bool is_weak_fast_path_mdl =
+      IsFastPathMdlKind(kind) && IsWeakFastPathMode(mode);
+  const bool is_strong_fast_path_mdl =
+      IsFastPathMdlKind(kind) && IsStrongFastPathMode(mode);
 
   // ---------------------------------------------------------------------------
-  // Phase 0: Weak Relation Fast Path (`TxnShard::mu` L1 ONLY, ZERO L2 locking)
+  // Phase 0: Weak MDL Fast Path (`RELATION` + `OBJECT`, `TxnShard::mu` L1 ONLY)
   // ---------------------------------------------------------------------------
-  if (is_weak_relation) {
+  // Both `RELATION` (`mdl:tbl:...`) and `OBJECT` (`mdl:sch:...`, `mdl:idx:...`,
+  // `mdl:seq:...`, `mdl:typ:...`, `mdl:stx:...`) weak locks (`ACCESS_SHARE`,
+  // `ROW_EXCLUSIVE`) are eligible whenever no strong locker (`SHARE_LOCK`,
+  // `SHARE_ROW_EXCLUSIVE`, `ACCESS_EXCLUSIVE`) holds/requests `strong_bucket`.
+  // `FastPathSlot::kind` preserves `RELATION` vs `OBJECT` verbatim across
+  // `Snapshot()` and lazy `TransferFastPathLocksForKey()`.
+  if (is_weak_fast_path_mdl) {
     const size_t strong_bucket = StrongLockBucketIndex(logical_key);
     std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
 
@@ -1331,13 +1337,13 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
   }
 
   // ---------------------------------------------------------------------------
-  // Strong Relation Lock Preparation: Pin `strong_lock_counts_[b]` & Transfer
+  // Strong MDL Lock Preparation: Pin `strong_lock_counts_[b]` & Transfer
   // ---------------------------------------------------------------------------
   // Declared strictly before any Phase 1 / Phase 2 mutexes so error exits
   // always unlock `KeyShard::mu`, `TxnShard::mu`, and `wfg_mu` BEFORE
   // decrementing `strong_lock_counts_[b]`.
   std::optional<ScopedStrongBucketGuard> strong_guard;
-  if (is_strong_relation) {
+  if (is_strong_fast_path_mdl) {
     strong_guard.emplace(*state_, StrongLockBucketIndex(logical_key));
     TransferFastPathLocksForKey(*state_, logical_key);
   }
@@ -2070,9 +2076,9 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
   }
 
   // Pass 2: Scan each `TxnShard` one at a time (L1 only) to surface live
-  // fast-path weak `RELATION` locks that have never been transferred to a
-  // `KeyShard`, skipping internal table data-lock intents and any slot already
-  // seen in Pass 1 due to a concurrent transfer.
+  // fast-path weak `RELATION` and `OBJECT` locks that have never been
+  // transferred to a `KeyShard`, skipping internal table data-lock intents and
+  // any slot already seen in Pass 1 due to a concurrent transfer.
   for (size_t i = 0; i < kNumTxnShards; ++i) {
     std::lock_guard<std::mutex> txn_lock(state_->txn_shards[i].mu);
 

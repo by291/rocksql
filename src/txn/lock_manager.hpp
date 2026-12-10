@@ -36,14 +36,16 @@
 //          `HasWaiterForHolder()`.
 //        - Unified PostgreSQL-style `FastPathStrongRelationLocks` (`1024`
 //          atomic strong-lock buckets + `16` per-transaction fast-path slots)
-//          serves weak `RELATION` locks (`ACCESS_SHARE`, `ROW_EXCLUSIVE`) and
-//          internal table data-lock intents strictly under `TxnShard::mu` (L1)
-//          with ZERO `KeyShard::mu` contention when no strong locker is active.
-//        - Strong `RELATION` lockers (`SHARE_LOCK`, `SHARE_ROW_EXCLUSIVE`,
-//          `ACCESS_EXCLUSIVE`) increment `strong_lock_counts_[b]` (`seq_cst`)
-//          and lazily transfer matching fast-path slots from `TxnShard[0..63]`
-//          (ascending L1) into `KeyShard[ks]` (L2) before entering the normal
-//          conflict/wait/WFG path.
+//          serves weak `RELATION` and `OBJECT` metadata locks (`ACCESS_SHARE`,
+//          `ROW_EXCLUSIVE`) and internal table data-lock intents strictly under
+//          `TxnShard::mu` (L1) with ZERO `KeyShard::mu` contention when no
+//          strong locker is active.
+//        - Strong `RELATION` and `OBJECT` lockers (`SHARE_LOCK`,
+//          `SHARE_ROW_EXCLUSIVE`, `ACCESS_EXCLUSIVE`) increment
+//          `strong_lock_counts_[b]` (`seq_cst`) and lazily transfer matching
+//          fast-path slots from `TxnShard[0..63]` (ascending L1) into
+//          `KeyShard[ks]` (L2) before entering the normal conflict/wait/WFG
+//          path.
 //        - Strict 3-level lock DAG (zero mutex cycles):
 //            `wfg_mu` (L0) -> `TxnShard[0..63]` (L1, asc) -> `KeyShard[0..63]` (L2, asc)
 //   3. Non-Blocking Row-to-Table Lock Escalation & Non-Destructive Undo:
@@ -449,20 +451,26 @@ class LockManager {
     return static_cast<size_t>(HashBytes64(key)) & (kStrongLockBuckets - 1);
   }
 
+  [[nodiscard]] static constexpr bool IsFastPathMdlKind(
+      LockResourceKind kind) noexcept {
+    return kind == LockResourceKind::RELATION ||
+           kind == LockResourceKind::OBJECT;
+  }
+
   [[nodiscard]] static constexpr bool IsWeakFastPathMode(
       RowLockMode mode) noexcept {
     return mode == RowLockMode::ACCESS_SHARE ||
            mode == RowLockMode::ROW_EXCLUSIVE;
   }
 
-  [[nodiscard]] static constexpr bool IsStrongRelationMode(
+  [[nodiscard]] static constexpr bool IsStrongFastPathMode(
       RowLockMode mode) noexcept {
     return mode == RowLockMode::SHARE_LOCK ||
            mode == RowLockMode::SHARE_ROW_EXCLUSIVE ||
            mode == RowLockMode::ACCESS_EXCLUSIVE;
   }
 
-  [[nodiscard]] static constexpr uint8_t StrongRelationModeMask() noexcept {
+  [[nodiscard]] static constexpr uint8_t StrongFastPathModeMask() noexcept {
     return static_cast<uint8_t>(LockModeBit(RowLockMode::SHARE_LOCK) |
                                 LockModeBit(RowLockMode::SHARE_ROW_EXCLUSIVE) |
                                 LockModeBit(RowLockMode::ACCESS_EXCLUSIVE));
@@ -547,8 +555,9 @@ class LockManager {
       uint32_t session_pid, uint32_t table_id, LockResourceKind kind,
       std::string_view logical_key, RowLockMode mode, const GrantContext& ctx);
 
-  // Core lock acquisition path supporting fast-path weak `RELATION` locks,
-  // strong `RELATION` lazy transfers, and full L0 -> L1 -> L2 blocking waits.
+  // Core lock acquisition path supporting fast-path weak `RELATION` / `OBJECT`
+  // MDL locks, strong MDL lazy transfers, and full L0 -> L1 -> L2 blocking
+  // waits.
   [[nodiscard]] Result<LockAcquireOutcome> AcquireInternal(
       uint64_t txn_id, uint32_t session_pid, uint32_t table_id,
       std::string_view logical_key, RowLockMode mode,
