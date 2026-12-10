@@ -24,6 +24,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
 #include "common/blocking_wait_scope.hpp"
 #include "common/session_activity.hpp"
 
@@ -144,6 +149,21 @@ std::chrono::milliseconds ResolveIdleTimeout(uint64_t timeout_ms) noexcept {
   // `wait_for` cannot overflow `int64_t` nanoseconds on extreme configs.
   constexpr uint64_t kMaxTimeoutMs = uint64_t{100} * 365 * 24 * 3600 * 1000;
   return std::chrono::milliseconds(std::min(timeout_ms, kMaxTimeoutMs));
+}
+
+// Architecture-specific spin-wait pause hint that avoids pipeline speculation
+// penalties and memory-order clear storms during bounded direct-handoff spins.
+inline void CpuPause() noexcept {
+#if defined(__aarch64__) && defined(__APPLE__)
+  asm volatile("isb" ::: "memory");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+  _mm_pause();
+#else
+  std::this_thread::yield();
+#endif
 }
 
 }  // namespace
@@ -525,6 +545,21 @@ CooperativeSchedulerStats CooperativeScheduler::GetStats() const noexcept {
 CooperativeScheduler::SubmitStatus CooperativeScheduler::TrySubmit(
     WorkloadTier tier, std::function<void()> task, uint64_t fair_key,
     bool bypass_queue_cap) {
+  // Lock-free `L0_OLTP` direct handoff fast path: bypasses `mu_` and
+  // `general_cv_` when the pool is running, no `L0` slow-path queues are
+  // waiting, queue backpressure permits admission, and a core slot is spinning.
+  if (tier == WorkloadTier::L0_OLTP &&
+      slow_hints_.started.load(std::memory_order_acquire) &&
+      !slow_hints_.stopping.load(std::memory_order_acquire) &&
+      slow_hints_.l0_waiting_count.load(std::memory_order_acquire) == 0u &&
+      (bypass_queue_cap ||
+       slow_hints_.total_queued.load(std::memory_order_acquire) <
+           cold_config_.max_queued_tasks.load(std::memory_order_acquire))) {
+    if (TryDirectHandoffL0Oltp(&task)) {
+      return SubmitStatus::ACCEPTED;
+    }
+  }
+
   // Note: `ReapExitedThreads()` is intentionally NOT invoked here so
   // non-blocking callers (e.g., Asio `io_thread_`) never stall on
   // `std::thread::join()`. Retired elastic threads are reaped on worker ticks
@@ -638,6 +673,7 @@ Status CooperativeScheduler::RunParallel(
 
   std::vector<SpawnTicket> spawn_tickets;
   uint32_t effective_helpers = 0;
+  bool notify_general_all = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (!stopping_) {
@@ -713,10 +749,25 @@ Status CooperativeScheduler::RunParallel(
 
         SyncSlowPathHintsLocked();
 
+        // Spinner-aware wake suppression: `SyncSlowPathHintsLocked()` already
+        // published `slow_eligible_count` / `slow_tier_runnable_count` with
+        // `seq_cst`; reading `active_compute` (`seq_cst` inside
+        // `EligibleGeneralDemandLocked`) and `spinning_mask` (`seq_cst`)
+        // completes the Dekker handshake against entering/leaving spinners.
+        const size_t eligible = EligibleGeneralDemandLocked();
+        const size_t spinners = static_cast<size_t>(std::popcount(
+            handoff_hot_.spinning_mask.load(std::memory_order_seq_cst)));
+        if (sleeping_general_workers_ > 0u) {
+          if (eligible > spinners) {
+            notify_general_all = true;
+          } else {
+            ++wakeup_suppressions_;
+          }
+        }
+
         // If permanent core threads were already started and some are blocked
         // or yielded, spawn elastic general threads up to eligible demand.
         if (spawn_tickets.empty()) {
-          const size_t eligible = EligibleGeneralDemandLocked();
           const uint32_t avail = AvailableGeneralLocked();
           if (eligible > avail) {
             size_t deficit = eligible - avail;
@@ -749,7 +800,9 @@ Status CooperativeScheduler::RunParallel(
     (void)FinishSpawnWorker(ticket);
   }
 
-  general_cv_.notify_all();
+  if (notify_general_all) {
+    general_cv_.notify_all();
+  }
   if (tier == WorkloadTier::L0_TXN_CONTROL) {
     control_cv_.notify_all();
   }
@@ -1148,6 +1201,197 @@ bool CooperativeScheduler::TryAcquireComputeToken(uint32_t limit) noexcept {
   return false;
 }
 
+bool CooperativeScheduler::TryDirectHandoffL0Oltp(
+    std::function<void()>* task) noexcept {
+  if (task == nullptr) {
+    return false;
+  }
+
+  // Zero-write hint check before attempting any atomic RMW on `spinning_mask`.
+  const uint32_t compute_limit =
+      cold_config_.compute_cores.load(std::memory_order_acquire);
+  if (handoff_hot_.active_compute.load(std::memory_order_relaxed) >=
+      compute_limit) {
+    return false;
+  }
+
+  // Claim the lowest-index spinning core slot so steady-state `L0_OLTP` packs
+  // onto hot cores `0..K-1` while unused cores stay parked.
+  uint64_t mask = handoff_hot_.spinning_mask.load(std::memory_order_acquire);
+  uint32_t slot_idx = kNoHandoffSlot;
+  while (mask != 0u) {
+    const uint32_t candidate = static_cast<uint32_t>(std::countr_zero(mask));
+    const uint64_t bit = uint64_t{1} << candidate;
+    if (handoff_hot_.spinning_mask.compare_exchange_weak(
+            mask, mask & ~bit, std::memory_order_seq_cst,
+            std::memory_order_acquire)) {
+      slot_idx = candidate;
+      break;
+    }
+  }
+  if (slot_idx >= kMaxHandoffSlots) {
+    return false;
+  }
+
+  CoreWorkerSlot& slot = handoff_slots_[slot_idx];
+
+  // Re-check `stopping` and `l0_waiting_count` with `seq_cst` strictly after
+  // claiming the spin bit to close `Stop()` and `L0_TXN_CONTROL`
+  // priority-inversion races, then acquire a compute token before touching
+  // `general_running` or `slot.task`.
+  if (slow_hints_.stopping.load(std::memory_order_seq_cst) ||
+      slow_hints_.l0_waiting_count.load(std::memory_order_seq_cst) > 0u ||
+      !TryAcquireComputeToken(
+          cold_config_.compute_cores.load(std::memory_order_acquire))) {
+    slot.state.store(static_cast<uint8_t>(HandoffSlotState::CANCELLED),
+                     std::memory_order_release);
+    return false;
+  }
+
+  // Publish `general_running` with `release` strictly before `READY` so
+  // `HandleEnterBlocking()` / `AvailableGeneralLocked()` never observe the
+  // worker executing a task while `general_running` excludes it.
+  handoff_hot_.general_running.fetch_add(1, std::memory_order_release);
+  slot.task = std::move(*task);
+  slot.state.store(static_cast<uint8_t>(HandoffSlotState::READY),
+                   std::memory_order_release);
+
+  // Total-order Dekker check against slow-path wake suppression: if a
+  // concurrent slow-path producer suppressed `notify_one()` relying on our
+  // stolen spinner before we cleared its bit with `seq_cst`, wake one sleeping
+  // worker now.
+  if (slow_hints_.slow_eligible_count.load(std::memory_order_seq_cst) > 0u) {
+    general_cv_.notify_one();
+  }
+  return true;
+}
+
+CooperativeScheduler::HandoffResult CooperativeScheduler::SpinForHandoff(
+    uint32_t slot_idx, uint32_t local_reconfig_epoch,
+    std::function<void()>* out_task) noexcept {
+  assert(slot_idx < kMaxHandoffSlots);
+  assert(out_task != nullptr);
+
+  const uint32_t spin_us =
+      cold_config_.spin_before_park_us.load(std::memory_order_acquire);
+  if (spin_us == 0u) {
+    return HandoffResult::FALLBACK_TO_SLOW_PATH;
+  }
+
+  CoreWorkerSlot& slot = handoff_slots_[slot_idx];
+  const uint64_t bit = uint64_t{1} << slot_idx;
+
+  auto has_slow_work = [this](std::memory_order mo) noexcept -> bool {
+    if (slow_hints_.slow_eligible_count.load(mo) > 0u) {
+      return true;
+    }
+    if (slow_hints_.slow_tier_runnable_count.load(mo) == 0u) {
+      return false;
+    }
+    const std::memory_order compute_mo = (mo == std::memory_order_seq_cst)
+                                             ? std::memory_order_seq_cst
+                                             : std::memory_order_relaxed;
+    return handoff_hot_.active_compute.load(compute_mo) <
+           cold_config_.compute_cores.load(std::memory_order_acquire);
+  };
+
+  auto consume_ready_slot = [&]() noexcept -> HandoffResult {
+    *out_task = std::move(slot.task);
+    slot.task = nullptr;
+    slot.state.store(static_cast<uint8_t>(HandoffSlotState::IDLE),
+                     std::memory_order_relaxed);
+    slot.direct_handoffs.fetch_add(1, std::memory_order_relaxed);
+    g_tls_state.current_tier = WorkloadTier::L0_OLTP;
+    g_tls_state.holding_token = true;
+    return HandoffResult::GOT_TASK;
+  };
+
+  auto publish_and_dekker_check = [&]() noexcept -> bool {
+    slot.state.store(static_cast<uint8_t>(HandoffSlotState::SPINNING),
+                     std::memory_order_relaxed);
+    // Publish `spinning_mask` bit with `seq_cst` strictly before reading
+    // slow-path hints so either a concurrent slow-path producer sees our bit
+    // and suppresses its CV wakeup or we observe its hint store and withdraw.
+    handoff_hot_.spinning_mask.fetch_or(bit, std::memory_order_seq_cst);
+    return !slow_hints_.stopping.load(std::memory_order_seq_cst) &&
+           !has_slow_work(std::memory_order_seq_cst) &&
+           cold_config_.reconfigure_epoch.load(std::memory_order_seq_cst) ==
+               local_reconfig_epoch;
+  };
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+
+  if (publish_and_dekker_check()) {
+    constexpr uint32_t kPauseItersPerClockCheck = 32;
+    while (std::chrono::steady_clock::now() < deadline) {
+      bool withdraw = false;
+      for (uint32_t iter = 0; iter < kPauseItersPerClockCheck; ++iter) {
+        const uint8_t st = slot.state.load(std::memory_order_acquire);
+        if (st == static_cast<uint8_t>(HandoffSlotState::READY)) {
+          return consume_ready_slot();
+        }
+        if (st == static_cast<uint8_t>(HandoffSlotState::CANCELLED)) {
+          // Producer already cleared `bit` before writing `CANCELLED`;
+          // reset to `IDLE` and only re-publish if no slow work/stop raced.
+          slot.state.store(static_cast<uint8_t>(HandoffSlotState::IDLE),
+                           std::memory_order_relaxed);
+          if (slow_hints_.stopping.load(std::memory_order_seq_cst) ||
+              has_slow_work(std::memory_order_seq_cst) ||
+              slow_hints_.l0_waiting_count.load(std::memory_order_seq_cst) >
+                  0u ||
+              cold_config_.reconfigure_epoch.load(std::memory_order_seq_cst) !=
+                  local_reconfig_epoch ||
+              std::chrono::steady_clock::now() >= deadline) {
+            return HandoffResult::FALLBACK_TO_SLOW_PATH;
+          }
+          if (!publish_and_dekker_check()) {
+            withdraw = true;
+            break;
+          }
+          continue;
+        }
+
+        if (slow_hints_.stopping.load(std::memory_order_relaxed) ||
+            has_slow_work(std::memory_order_relaxed) ||
+            cold_config_.reconfigure_epoch.load(std::memory_order_relaxed) !=
+                local_reconfig_epoch) {
+          withdraw = true;
+          break;
+        }
+        CpuPause();
+      }
+      if (withdraw) {
+        break;
+      }
+    }
+  }
+
+  // Withdraw: reclaim ownership of `bit` with `seq_cst`. If `(prev_mask & bit)
+  // == 0`, a producer already claimed `bit` and is guaranteed to publish
+  // `READY` or `CANCELLED` within nanoseconds; wait so accepted tasks drain.
+  const uint64_t prev_mask =
+      handoff_hot_.spinning_mask.fetch_and(~bit, std::memory_order_seq_cst);
+  if ((prev_mask & bit) != 0u) {
+    slot.state.store(static_cast<uint8_t>(HandoffSlotState::IDLE),
+                     std::memory_order_relaxed);
+    return HandoffResult::FALLBACK_TO_SLOW_PATH;
+  }
+
+  for (;;) {
+    const uint8_t st = slot.state.load(std::memory_order_acquire);
+    if (st == static_cast<uint8_t>(HandoffSlotState::READY)) {
+      return consume_ready_slot();
+    }
+    if (st == static_cast<uint8_t>(HandoffSlotState::CANCELLED)) {
+      slot.state.store(static_cast<uint8_t>(HandoffSlotState::IDLE),
+                       std::memory_order_relaxed);
+      return HandoffResult::FALLBACK_TO_SLOW_PATH;
+    }
+    CpuPause();
+  }
+}
+
 void CooperativeScheduler::SyncColdConfigLocked() noexcept {
   cold_config_.compute_cores.store(compute_cores_, std::memory_order_release);
   cold_config_.interactive_max_cores.store(interactive_max_cores_,
@@ -1514,11 +1758,22 @@ bool CooperativeScheduler::PlanGeneralWakeOrSpawnLocked(
     return false;
   }
 
+  // Spinner-aware wake suppression: `SyncSlowPathHintsLocked()` already
+  // published `slow_eligible_count` / `slow_tier_runnable_count` (`seq_cst`)
+  // before `PlanGeneralWakeOrSpawnLocked()`, so loading `spinning_mask` with
+  // `seq_cst` completes the Dekker handshake with entering/leaving spinners.
+  const size_t spinners = static_cast<size_t>(std::popcount(
+      handoff_hot_.spinning_mask.load(std::memory_order_seq_cst)));
+  if (sleeping_general_workers_ > 0u) {
+    if (eligible > spinners) {
+      *notify_general = true;
+    } else {
+      ++wakeup_suppressions_;
+    }
+  }
+
   const uint32_t avail = AvailableGeneralLocked();
   if (avail < eligible) {
-    if (sleeping_general_workers_ > 0u) {
-      *notify_general = true;
-    }
     if (allow_spawn && general_threads_ < max_threads_) {
       *spawn_ticket = ReserveWorkerSlotLocked(
           /*is_control=*/false, /*is_core=*/false,
@@ -1530,9 +1785,6 @@ bool CooperativeScheduler::PlanGeneralWakeOrSpawnLocked(
     return avail == 0u;
   }
 
-  if (sleeping_general_workers_ > 0u) {
-    *notify_general = true;
-  }
   return false;
 }
 
@@ -1773,6 +2025,9 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
   std::unique_lock<std::mutex> lk(mu_);
   uint32_t local_reconfig_epoch =
       cold_config_.reconfigure_epoch.load(std::memory_order_relaxed);
+  // Start `true` so initial `lazy_start = false` core threads and reconfig/
+  // spurious wakeups park immediately at 0% CPU without an idle spin storm.
+  bool spun_this_idle_cycle = true;
 
   auto pred = [this, &local_reconfig_epoch]() {
     if (stopping_) {
@@ -1786,111 +2041,188 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
   };
 
   for (;;) {
-    bool woke_ready = true;
-    const bool stay_permanent = is_core && (live_core_threads_ <= compute_cores_);
-    if (!pred()) {
-      ++sleeping_general_workers_;
-      if (stay_permanent) {
-        general_cv_.wait(lk, pred);
-      } else {
-        woke_ready = general_cv_.wait_for(lk, idle_shrink_timeout_, pred);
-      }
-      --sleeping_general_workers_;
-    }
-
-    // Refresh `local_reconfig_epoch` immediately on wakeup without treating a
-    // `ReconfigureLimits()` notification as an idle retirement timeout; excess
-    // core workers re-evaluate `stay_permanent` on the next loop iteration.
-    const uint32_t cur_epoch =
-        cold_config_.reconfigure_epoch.load(std::memory_order_relaxed);
-    if (cur_epoch != local_reconfig_epoch) {
-      local_reconfig_epoch = cur_epoch;
-      continue;
-    }
-
-    if (!woke_ready && !stopping_ &&
-        (!is_core || live_core_threads_ > compute_cores_)) {
-      --general_threads_;
-      if (is_core) {
-        --live_core_threads_;
-      }
-      ReleaseHandoffSlotLocked(handoff_slot_idx);
-      ++idle_retirements_;
-      exited_worker_ids_.push_back(worker_id);
-      slow_hints_.exited_workers_pending.store(1u, std::memory_order_seq_cst);
-      return;
-    }
-
-    if (stopping_ && TotalQueuedLocked() == 0) {
-      --general_threads_;
-      if (is_core && live_core_threads_ > 0u) {
-        --live_core_threads_;
-      }
-      ReleaseHandoffSlotLocked(handoff_slot_idx);
-      return;
-    }
-
     std::function<void()> task;
-    WorkloadTier tier = WorkloadTier::L0_OLTP;
-    if (!TryPopGeneralTaskLocked(&task, &tier)) {
-      continue;
-    }
+    bool stay_permanent = false;
 
-    IncrementTierCounterLocked(tier);
-    g_tls_state.current_tier = tier;
-    g_tls_state.holding_token = true;
-    SyncSlowPathHintsLocked();
+    // Stage 1: Acquire a task under `mu_` (or via single-shot idle direct-
+    // handoff spin when transitioning idle after executing work), leaving `lk`
+    // unlocked on break.
+    for (;;) {
+      bool woke_ready = true;
+      stay_permanent = is_core && (live_core_threads_ <= compute_cores_);
+      if (!pred()) {
+        if (stay_permanent && handoff_slot_idx < kMaxHandoffSlots &&
+            !spun_this_idle_cycle &&
+            cold_config_.spin_before_park_us.load(std::memory_order_relaxed) >
+                0u) {
+          spun_this_idle_cycle = true;
+          lk.unlock();
+          if (SpinForHandoff(handoff_slot_idx, local_reconfig_epoch, &task) ==
+              HandoffResult::GOT_TASK) {
+            break;
+          }
+          lk.lock();
+          continue;
+        }
 
-    const bool wake_resume_on_l0_drain =
-        (yielded_general_threads_ + yielded_control_threads_) > 0u &&
-        l0_control_queue_.empty() && l0_oltp_queue_.empty() &&
-        handoff_hot_.active_compute.load(std::memory_order_acquire) <
-            compute_cores_;
-
-    lk.unlock();
-
-    if (wake_resume_on_l0_drain) {
-      resume_cv_.notify_all();
-    }
-
-    // Move `task` into an inner block inside `try` so both execution and
-    // destruction of user captures occur outside `mu_` and uncaught exceptions
-    // never leak compute/tier tokens.
-    try {
-      std::function<void()> local_task = std::move(task);
-      if (local_task) {
-        local_task();
+        ++sleeping_general_workers_;
+        if (stay_permanent) {
+          general_cv_.wait(lk, pred);
+        } else {
+          woke_ready = general_cv_.wait_for(lk, idle_shrink_timeout_, pred);
+        }
+        --sleeping_general_workers_;
       }
-    } catch (...) {
-    }
 
-    lk.lock();
-    const WorkloadTier finish_tier = g_tls_state.current_tier;
-    g_tls_state.holding_token = false;
-    g_tls_state.current_tier = WorkloadTier::L0_OLTP;
+      // Refresh `local_reconfig_epoch` immediately on wakeup without treating a
+      // `ReconfigureLimits()` notification as an idle retirement timeout;
+      // excess core workers re-evaluate `stay_permanent` on the next iteration.
+      const uint32_t cur_epoch =
+          cold_config_.reconfigure_epoch.load(std::memory_order_relaxed);
+      if (cur_epoch != local_reconfig_epoch) {
+        local_reconfig_epoch = cur_epoch;
+        continue;
+      }
 
-    const uint32_t prev_running =
-        handoff_hot_.general_running.fetch_sub(1, std::memory_order_release);
-    assert(prev_running > 0u);
-    (void)prev_running;
-    const uint32_t prev_active =
-        handoff_hot_.active_compute.fetch_sub(1, std::memory_order_seq_cst);
-    assert(prev_active > 0u);
-    (void)prev_active;
-    DecrementTierCounterLocked(finish_tier);
-    SyncSlowPathHintsLocked();
+      if (!woke_ready && !stopping_ &&
+          (!is_core || live_core_threads_ > compute_cores_)) {
+        --general_threads_;
+        if (is_core) {
+          --live_core_threads_;
+        }
+        ReleaseHandoffSlotLocked(handoff_slot_idx);
+        ++idle_retirements_;
+        exited_worker_ids_.push_back(worker_id);
+        slow_hints_.exited_workers_pending.store(1u,
+                                                 std::memory_order_seq_cst);
+        return;
+      }
 
-    const bool notify_resume = ShouldWakeYieldedLocked();
-    const bool need_reap = !stopping_ && !exited_worker_ids_.empty();
-    if (notify_resume || need_reap) {
+      if (stopping_ && TotalQueuedLocked() == 0) {
+        --general_threads_;
+        if (is_core && live_core_threads_ > 0u) {
+          --live_core_threads_;
+        }
+        ReleaseHandoffSlotLocked(handoff_slot_idx);
+        return;
+      }
+
+      WorkloadTier tier = WorkloadTier::L0_OLTP;
+      if (!TryPopGeneralTaskLocked(&task, &tier)) {
+        continue;
+      }
+
+      IncrementTierCounterLocked(tier);
+      g_tls_state.current_tier = tier;
+      g_tls_state.holding_token = true;
+      SyncSlowPathHintsLocked();
+
+      const bool wake_resume_on_l0_drain =
+          (yielded_general_threads_ + yielded_control_threads_) > 0u &&
+          l0_control_queue_.empty() && l0_oltp_queue_.empty() &&
+          handoff_hot_.active_compute.load(std::memory_order_acquire) <
+              compute_cores_;
+
       lk.unlock();
-      if (notify_resume) {
+
+      if (wake_resume_on_l0_drain) {
         resume_cv_.notify_all();
       }
-      if (need_reap) {
-        ReapExitedThreads();
+      break;
+    }
+
+    // Stage 2: Execute `task` outside `mu_` and chain directly into Fast-Finish
+    // + `SpinForHandoff` when steady-state `L0_OLTP` requires no slow-path
+    // coordination.
+    auto release_general_tokens = [this]() noexcept {
+      g_tls_state.holding_token = false;
+      g_tls_state.current_tier = WorkloadTier::L0_OLTP;
+
+      const uint32_t prev_running =
+          handoff_hot_.general_running.fetch_sub(1, std::memory_order_release);
+      assert(prev_running > 0u);
+      (void)prev_running;
+      const uint32_t prev_active =
+          handoff_hot_.active_compute.fetch_sub(1, std::memory_order_seq_cst);
+      assert(prev_active > 0u);
+      (void)prev_active;
+    };
+
+    for (;;) {
+      spun_this_idle_cycle = false;
+
+      // Move `task` into an inner block inside `try` so both execution and
+      // destruction of user captures occur outside `mu_` and uncaught
+      // exceptions never leak compute/tier tokens.
+      try {
+        std::function<void()> local_task = std::move(task);
+        if (local_task) {
+          local_task();
+        }
+      } catch (...) {
       }
+
+      const WorkloadTier finish_tier = g_tls_state.current_tier;
+      const bool can_fast_finish =
+          (handoff_slot_idx < kMaxHandoffSlots) && stay_permanent &&
+          (finish_tier == WorkloadTier::L0_OLTP) &&
+          (cold_config_.spin_before_park_us.load(std::memory_order_relaxed) >
+           0u) &&
+          !slow_hints_.stopping.load(std::memory_order_acquire) &&
+          (cold_config_.reconfigure_epoch.load(std::memory_order_acquire) ==
+           local_reconfig_epoch) &&
+          (slow_hints_.slow_tier_runnable_count.load(
+               std::memory_order_acquire) == 0u) &&
+          (slow_hints_.yielded_total.load(std::memory_order_acquire) == 0u) &&
+          (slow_hints_.exited_workers_pending.load(
+               std::memory_order_acquire) == 0u);
+
+      bool need_slow_token_release = true;
+      if (can_fast_finish) {
+        release_general_tokens();
+
+        // Total-order Dekker re-checks after `seq_cst` token release: if
+        // yielded workers, slow-path runnable work (note: capped `L1`/`L2`
+        // backlogs keep `slow_tier_runnable_count == 0`), stopping, or pending
+        // thread reaps appeared concurrently, fall back to `mu_` slow path.
+        const bool dekker_slow_path =
+            (slow_hints_.yielded_total.load(std::memory_order_seq_cst) > 0u) ||
+            (slow_hints_.slow_tier_runnable_count.load(
+                 std::memory_order_seq_cst) > 0u) ||
+            slow_hints_.stopping.load(std::memory_order_seq_cst) ||
+            (slow_hints_.exited_workers_pending.load(
+                 std::memory_order_seq_cst) > 0u);
+        if (!dekker_slow_path) {
+          spun_this_idle_cycle = true;
+          task = nullptr;
+          if (SpinForHandoff(handoff_slot_idx, local_reconfig_epoch, &task) ==
+              HandoffResult::GOT_TASK) {
+            continue;
+          }
+        }
+        need_slow_token_release = false;
+      }
+
       lk.lock();
+      if (need_slow_token_release) {
+        release_general_tokens();
+        DecrementTierCounterLocked(finish_tier);
+      }
+      SyncSlowPathHintsLocked();
+
+      const bool notify_resume = ShouldWakeYieldedLocked();
+      const bool need_reap = !stopping_ && !exited_worker_ids_.empty();
+      if (notify_resume || need_reap) {
+        lk.unlock();
+        if (notify_resume) {
+          resume_cv_.notify_all();
+        }
+        if (need_reap) {
+          ReapExitedThreads();
+        }
+        lk.lock();
+      }
+      break;
     }
   }
 }

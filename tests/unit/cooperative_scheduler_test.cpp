@@ -1900,4 +1900,850 @@ TEST(CooperativeSchedulerTest, YieldWithCancelFlagDoesNotLeakComputeToken) {
   sched.Stop();
 }
 
+// -----------------------------------------------------------------------------
+// 16. Lock-Free L0_OLTP Direct Handoff, Spin-Park & Wake Suppression
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest, DirectHandoffL0OltpAndCorePacking) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 8;
+  cfg.max_threads = 16;
+  cfg.olap_max_cores = 4;
+  cfg.interactive_max_cores = 6;
+  cfg.spin_before_park_us = 200;
+  cfg.lazy_start = false;
+
+  constexpr uint32_t kProducers = 4;
+  constexpr uint32_t kTasksPerProducer = 2000;
+  constexpr uint32_t kTotalTasks = kProducers * kTasksPerProducer;
+
+  std::vector<std::atomic<uint32_t>> task_runs(kTotalTasks);
+  for (auto& c : task_runs) {
+    c.store(0u, std::memory_order_relaxed);
+  }
+  std::atomic<uint64_t> total_executed{0};
+
+  CooperativeScheduler sched(cfg);
+
+  std::vector<std::thread> producers;
+  struct ThreadsJoinGuard {
+    std::vector<std::thread>& threads;
+    ~ThreadsJoinGuard() {
+      for (std::thread& t : threads) {
+        if (t.joinable()) {
+          t.join();
+        }
+      }
+    }
+  } join_guard{producers};
+
+  producers.reserve(kProducers);
+  for (uint32_t p = 0; p < kProducers; ++p) {
+    producers.emplace_back([&, p]() {
+      for (uint32_t i = 0; i < kTasksPerProducer; ++i) {
+        std::atomic<bool> done{false};
+        const uint32_t idx = p * kTasksPerProducer + i;
+        const auto status = sched.TrySubmit(
+            WorkloadTier::L0_OLTP,
+            [&task_runs, &total_executed, &done, idx]() {
+              task_runs[idx].fetch_add(1, std::memory_order_relaxed);
+              total_executed.fetch_add(1, std::memory_order_relaxed);
+              done.store(true, std::memory_order_release);
+            });
+        EXPECT_EQ(status, CooperativeScheduler::SubmitStatus::ACCEPTED);
+        if (status != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+          return;
+        }
+        while (!done.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+      }
+    });
+  }
+
+  for (std::thread& t : producers) {
+    t.join();
+  }
+
+  EXPECT_EQ(total_executed.load(std::memory_order_acquire), kTotalTasks);
+  for (uint32_t i = 0; i < kTotalTasks; ++i) {
+    EXPECT_EQ(task_runs[i].load(std::memory_order_relaxed), 1u);
+  }
+
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return sched.GetStats().active_compute_threads == 0u; }));
+  const auto stats = sched.GetStats();
+  EXPECT_GT(stats.direct_handoffs, 0u);
+  EXPECT_EQ(stats.active_compute_threads, 0u);
+
+  sched.Stop();
+}
+
+TEST(CooperativeSchedulerTest, SpinBeforeParkZeroDisablesDirectHandoff) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 4;
+  cfg.max_threads = 8;
+  cfg.spin_before_park_us = 0;
+  cfg.lazy_start = false;
+
+  constexpr uint32_t kTasks = 500;
+  std::atomic<uint32_t> executed{0};
+
+  CooperativeScheduler sched(cfg);
+
+  for (uint32_t i = 0; i < kTasks; ++i) {
+    std::atomic<bool> done{false};
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                executed.fetch_add(1,
+                                                   std::memory_order_relaxed);
+                                done.store(true, std::memory_order_release);
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    while (!done.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  }
+
+  EXPECT_EQ(executed.load(std::memory_order_acquire), kTasks);
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return sched.GetStats().active_compute_threads == 0u; }));
+  EXPECT_EQ(sched.GetStats().direct_handoffs, 0u);
+
+  sched.Stop();
+}
+
+TEST(CooperativeSchedulerTest,
+     LazyStartFalseAndReconfigureDoNotSpinIdleCores) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 4;
+  cfg.max_threads = 8;
+  cfg.spin_before_park_us = 1000;
+  cfg.lazy_start = false;
+
+  TestLatch first_done(1);
+  TestLatch post_reconfig_done(1);
+  CooperativeScheduler sched(cfg);
+
+  // Idle cores start parked (`spun_this_idle_cycle == true`) and do not spin.
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  ASSERT_EQ(
+      sched.TrySubmit(WorkloadTier::L0_OLTP, [&]() { first_done.CountDown(); }),
+      CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(first_done.WaitFor(std::chrono::seconds(2)));
+  EXPECT_EQ(sched.GetStats().direct_handoffs, 0u);
+
+  // Rapid follow-up sequential tasks hit the now-spinning core worker.
+  for (int i = 0; i < 32; ++i) {
+    std::atomic<bool> done{false};
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                done.store(true, std::memory_order_release);
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    while (!done.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  }
+  EXPECT_GE(sched.GetStats().direct_handoffs, 1u);
+
+  // Let spin windows expire so all 4 cores return to parked sleep.
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  const uint64_t before_reconfig = sched.GetStats().direct_handoffs;
+
+  // `ReconfigureLimits()` wakes parked cores via `reconfigure_epoch`, which
+  // must re-park immediately without spinning.
+  sched.ReconfigureLimits(cfg);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                            [&]() { post_reconfig_done.CountDown(); }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(post_reconfig_done.WaitFor(std::chrono::seconds(2)));
+  EXPECT_EQ(sched.GetStats().direct_handoffs, before_reconfig);
+
+  sched.Stop();
+}
+
+TEST(CooperativeSchedulerTest, HtapOlapBacklogPreservesL0OltpDirectHandoff) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 4;
+  cfg.max_threads = 16;
+  cfg.olap_max_cores = 1;
+  cfg.interactive_max_cores = 3;
+  cfg.spin_before_park_us = 200;
+  cfg.lazy_start = false;
+
+  TestLatch l2_started(1);
+  TestGate l2_gate;
+  TestLatch l2_done(9);
+  std::atomic<uint32_t> oltp_executed{0};
+
+  CooperativeScheduler sched(cfg);
+  struct GateOpenGuard {
+    TestGate& gate;
+    ~GateOpenGuard() { gate.Open(); }
+  } release_guard{l2_gate};
+
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                            [&]() {
+                              l2_started.CountDown();
+                              l2_gate.Wait();
+                              l2_done.CountDown();
+                            },
+                            /*fair_key=*/1),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(l2_started.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(
+      WaitUntil([&]() { return sched.GetStats().active_l2_threads == 1u; }));
+
+  for (uint32_t i = 0; i < 8; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                              [&]() { l2_done.CountDown(); },
+                              /*fair_key=*/10u + i),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  EXPECT_EQ(sched.GetStats().l2_queued, 8u);
+
+  for (uint32_t i = 0; i < 200; ++i) {
+    std::atomic<bool> done{false};
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                oltp_executed.fetch_add(
+                                    1, std::memory_order_relaxed);
+                                done.store(true, std::memory_order_release);
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    while (!done.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  }
+
+  const auto mid_stats = sched.GetStats();
+  EXPECT_EQ(oltp_executed.load(std::memory_order_acquire), 200u);
+  EXPECT_GT(mid_stats.direct_handoffs, 0u);
+  EXPECT_EQ(mid_stats.l2_queued, 8u);
+
+  l2_gate.Open();
+  ASSERT_TRUE(l2_done.WaitFor(std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto s = sched.GetStats();
+    return s.active_compute_threads == 0u && s.l2_queued == 0u;
+  }));
+
+  sched.Stop();
+}
+
+TEST(CooperativeSchedulerTest,
+     DirectHandoffL0TxnControlPriorityAndQueueBackpressure) {
+  // Part 1: `max_queued_tasks` backpressure applies even while a core worker
+  // is actively spinning for direct handoffs.
+  {
+    CooperativeSchedulerConfig cfg;
+    cfg.compute_cores = 2;
+    cfg.max_threads = 8;
+    cfg.olap_max_cores = 1;
+    cfg.interactive_max_cores = 1;
+    cfg.max_queued_tasks = 4;
+    cfg.spin_before_park_us = 1000;
+    cfg.lazy_start = false;
+
+    TestLatch l2_started(1);
+    TestGate l2_gate;
+    TestLatch l2_done(5);
+    TestLatch bypass_done(1);
+
+    CooperativeScheduler sched(cfg);
+    struct GateOpenGuard {
+      TestGate& gate;
+      ~GateOpenGuard() { gate.Open(); }
+    } release_guard{l2_gate};
+
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                              [&]() {
+                                l2_started.CountDown();
+                                l2_gate.Wait();
+                                l2_done.CountDown();
+                              },
+                              /*fair_key=*/1),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(l2_started.WaitFor(std::chrono::seconds(2)));
+    ASSERT_TRUE(
+        WaitUntil([&]() { return sched.GetStats().active_l2_threads == 1u; }));
+
+    for (uint32_t i = 0; i < 4; ++i) {
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                                [&]() { l2_done.CountDown(); },
+                                /*fair_key=*/10u + i),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+    EXPECT_EQ(sched.GetStats().l2_queued, 4u);
+
+    // Warm the remaining core worker with a bypass L0_OLTP task so it is
+    // spinning in `SpinForHandoff` when the non-bypass submit arrives.
+    {
+      std::atomic<bool> warm_done{false};
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                [&]() {
+                                  warm_done.store(true,
+                                                  std::memory_order_release);
+                                },
+                                /*fair_key=*/0, /*bypass_queue_cap=*/true),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+      while (!warm_done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+
+    EXPECT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP, []() {}),
+              CooperativeScheduler::SubmitStatus::QUEUE_FULL);
+    EXPECT_GE(sched.GetStats().rejected_submissions, 1u);
+
+    EXPECT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() { bypass_done.CountDown(); },
+                              /*fair_key=*/0, /*bypass_queue_cap=*/true),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(bypass_done.WaitFor(std::chrono::seconds(2)));
+
+    l2_gate.Open();
+    ASSERT_TRUE(l2_done.WaitFor(std::chrono::seconds(5)));
+    sched.Stop();
+  }
+
+  // Part 2: `L0_TXN_CONTROL` strictly preempts queued `L0_OLTP` and never
+  // starves or deadlocks under mixed saturation load.
+  {
+    CooperativeSchedulerConfig seq_cfg;
+    seq_cfg.compute_cores = 2;
+    seq_cfg.max_threads = 4;
+    seq_cfg.olap_max_cores = 1;
+    seq_cfg.interactive_max_cores = 2;
+    seq_cfg.l0_control_reserved_threads = 1;
+    seq_cfg.spin_before_park_us = 200;
+    seq_cfg.lazy_start = false;
+
+    TestLatch general_blockers_started(2);
+    TestLatch ctrl_blocker_started(1);
+    TestGate release_general_blockers;
+    TestGate release_ctrl_blocker;
+    TestLatch both_queued_done(2);
+    std::mutex order_mu;
+    std::vector<WorkloadTier> order;
+
+    CooperativeScheduler seq_sched(seq_cfg);
+    struct GateOpenGuard {
+      TestGate& g1;
+      TestGate& g2;
+      ~GateOpenGuard() {
+        g1.Open();
+        g2.Open();
+      }
+    } release_guard{release_general_blockers, release_ctrl_blocker};
+
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                    [&]() {
+                                      general_blockers_started.CountDown();
+                                      release_general_blockers.Wait();
+                                    }),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+    ASSERT_TRUE(general_blockers_started.WaitFor(std::chrono::seconds(2)));
+
+    // Control task spills to the isolated control-reserved lane (`control_running_ == 1`).
+    ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                                  [&]() {
+                                    ctrl_blocker_started.CountDown();
+                                    release_ctrl_blocker.Wait();
+                                  }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(ctrl_blocker_started.WaitFor(std::chrono::seconds(2)));
+
+    // Both general cores (`2/2`) and the control lane (`1/1`) are busy.
+    // Enqueue `L0_OLTP` first and `L0_TXN_CONTROL` second; releasing general
+    // blockers leaves exactly 1 compute token (`compute_cores(2) - ctrl(1) = 1`),
+    // forcing `L0_TXN_CONTROL` to execute strictly before `L0_OLTP`.
+    ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                  [&]() {
+                                    {
+                                      std::lock_guard<std::mutex> lk(order_mu);
+                                      order.push_back(WorkloadTier::L0_OLTP);
+                                    }
+                                    both_queued_done.CountDown();
+                                  }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                                  [&]() {
+                                    {
+                                      std::lock_guard<std::mutex> lk(order_mu);
+                                      order.push_back(
+                                          WorkloadTier::L0_TXN_CONTROL);
+                                    }
+                                    both_queued_done.CountDown();
+                                  }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+    release_general_blockers.Open();
+    ASSERT_TRUE(both_queued_done.WaitFor(std::chrono::seconds(2)));
+    release_ctrl_blocker.Open();
+
+    ASSERT_EQ(order.size(), 2u);
+    EXPECT_EQ(order[0], WorkloadTier::L0_TXN_CONTROL);
+    EXPECT_EQ(order[1], WorkloadTier::L0_OLTP);
+    seq_sched.Stop();
+  }
+
+  {
+    CooperativeSchedulerConfig stress_cfg;
+    stress_cfg.compute_cores = 4;
+    stress_cfg.max_threads = 16;
+    stress_cfg.l0_control_reserved_threads = 2;
+    stress_cfg.max_queued_tasks = 4096;
+    stress_cfg.spin_before_park_us = 200;
+    stress_cfg.lazy_start = false;
+
+    constexpr uint32_t kOltpProducers = 3;
+    constexpr uint32_t kOltpPerProducer = 500;
+    constexpr uint32_t kControlTasks = 300;
+    TestLatch oltp_done(kOltpProducers * kOltpPerProducer);
+    TestLatch ctrl_done(kControlTasks);
+
+    CooperativeScheduler sched(stress_cfg);
+    std::vector<std::thread> threads;
+    struct ThreadsJoinGuard {
+      std::vector<std::thread>& list;
+      ~ThreadsJoinGuard() {
+        for (std::thread& t : list) {
+          if (t.joinable()) {
+            t.join();
+          }
+        }
+      }
+    } join_guard{threads};
+
+    for (uint32_t p = 0; p < kOltpProducers; ++p) {
+      threads.emplace_back([&, p]() {
+        for (uint32_t i = 0; i < kOltpPerProducer; ++i) {
+          std::atomic<bool> single_done{false};
+          const bool sync_round = ((p + i) % 3u) == 0u;
+          std::atomic<bool>* done_ptr = sync_round ? &single_done : nullptr;
+          for (;;) {
+            const auto st = sched.TrySubmit(
+                WorkloadTier::L0_OLTP, [&oltp_done, done_ptr]() {
+                  if (done_ptr != nullptr) {
+                    done_ptr->store(true, std::memory_order_release);
+                  }
+                  oltp_done.CountDown();
+                });
+            if (st == CooperativeScheduler::SubmitStatus::ACCEPTED) {
+              break;
+            }
+            EXPECT_EQ(st, CooperativeScheduler::SubmitStatus::QUEUE_FULL);
+            std::this_thread::yield();
+          }
+          if (sync_round) {
+            while (!single_done.load(std::memory_order_acquire)) {
+              std::this_thread::yield();
+            }
+          }
+        }
+      });
+    }
+
+    threads.emplace_back([&]() {
+      for (uint32_t i = 0; i < kControlTasks; ++i) {
+        ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                                  [&ctrl_done]() { ctrl_done.CountDown(); }),
+                  CooperativeScheduler::SubmitStatus::ACCEPTED);
+        if ((i % 25u) == 0u) {
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    for (std::thread& t : threads) {
+      t.join();
+    }
+
+    ASSERT_TRUE(ctrl_done.WaitFor(std::chrono::seconds(10)));
+    ASSERT_TRUE(oltp_done.WaitFor(std::chrono::seconds(10)));
+    ASSERT_TRUE(WaitUntil(
+        [&]() { return sched.GetStats().active_compute_threads == 0u; }));
+
+    sched.Stop();
+  }
+}
+
+TEST(CooperativeSchedulerTest,
+     SpinnerAwareWakeSuppressionAndDekkerNoLostWakeups) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 6;
+  cfg.max_threads = 24;
+  cfg.olap_max_cores = 2;
+  cfg.interactive_max_cores = 4;
+  cfg.l0_control_reserved_threads = 3;
+  cfg.max_queued_tasks = 8192;
+  cfg.spin_before_park_us = 150;
+  cfg.lazy_start = false;
+
+  constexpr uint32_t kOltpProducers = 2;
+  constexpr uint32_t kOltpPerProducer = 1500;
+  constexpr uint32_t kControlTasks = 400;
+  constexpr uint32_t kL1Tasks = 400;
+  constexpr uint32_t kL2Tasks = 250;
+  constexpr uint32_t kTotalTasks = kOltpProducers * kOltpPerProducer +
+                                   kControlTasks + kL1Tasks + kL2Tasks;
+
+  TestLatch all_done(kTotalTasks);
+  CooperativeScheduler sched(cfg);
+
+  // Sub-phase 1: With parked cores (`sleeping_general_workers_ > 0`) and an
+  // active spinner (`spinners >= 1`), submitting 1 L1_INTERACTIVE slow-path
+  // task exercises spinner-aware wake suppression.
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  for (int round = 0; round < 16; ++round) {
+    std::atomic<bool> warm_done{false};
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                warm_done.store(true,
+                                                std::memory_order_release);
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    while (!warm_done.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+
+    TestLatch l1_probe(1);
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L1_INTERACTIVE,
+                              [&]() { l1_probe.CountDown(); },
+                              /*fair_key=*/static_cast<uint64_t>(round + 1)),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(l1_probe.WaitFor(std::chrono::seconds(2)));
+    if (sched.GetStats().wakeup_suppressions > 0u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  }
+
+  // Sub-phase 2: Concurrent stress mixing all 4 tiers, RunParallel(3),
+  // ScopedBlockingWait, and YieldIfHigherPriorityWaiting.
+  std::vector<std::thread> producers;
+  struct ThreadsJoinGuard {
+    std::vector<std::thread>& list;
+    ~ThreadsJoinGuard() {
+      for (std::thread& t : list) {
+        if (t.joinable()) {
+          t.join();
+        }
+      }
+    }
+  } join_guard{producers};
+
+  for (uint32_t p = 0; p < kOltpProducers; ++p) {
+    producers.emplace_back([&, p]() {
+      for (uint32_t i = 0; i < kOltpPerProducer; ++i) {
+        std::atomic<bool> single_done{false};
+        const bool wait_inline = ((p + i) % 2u) == 0u;
+        std::atomic<bool>* done_ptr = wait_inline ? &single_done : nullptr;
+        ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                  [&all_done, done_ptr]() {
+                                    if (done_ptr != nullptr) {
+                                      done_ptr->store(
+                                          true, std::memory_order_release);
+                                    }
+                                    all_done.CountDown();
+                                  }),
+                  CooperativeScheduler::SubmitStatus::ACCEPTED);
+        if (wait_inline) {
+          while (!single_done.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+          }
+        }
+      }
+    });
+  }
+
+  producers.emplace_back([&]() {
+    for (uint32_t i = 0; i < kControlTasks; ++i) {
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                                [&all_done, i]() {
+                                  if ((i % 10u) == 0u) {
+                                    ScopedBlockingWait wait;
+                                    std::this_thread::sleep_for(
+                                        std::chrono::microseconds(50));
+                                  }
+                                  all_done.CountDown();
+                                }),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+  });
+
+  producers.emplace_back([&]() {
+    for (uint32_t i = 0; i < kL1Tasks; ++i) {
+      const uint64_t fkey = (i % 4u) + 1u;
+      ASSERT_EQ(sched.TrySubmit(
+                    WorkloadTier::L1_INTERACTIVE,
+                    [&sched, &all_done, i]() {
+                      if ((i % 8u) == 0u) {
+                        ScopedBlockingWait wait;
+                        std::this_thread::sleep_for(
+                            std::chrono::microseconds(50));
+                      }
+                      if (sched.ShouldYieldFast(WorkloadTier::L1_INTERACTIVE)) {
+                        sched.YieldIfHigherPriorityWaiting(
+                            WorkloadTier::L1_INTERACTIVE);
+                      }
+                      all_done.CountDown();
+                    },
+                    fkey),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+  });
+
+  producers.emplace_back([&]() {
+    for (uint32_t i = 0; i < kL2Tasks; ++i) {
+      const uint64_t fkey = (i % 3u) + 100u;
+      ASSERT_EQ(sched.TrySubmit(
+                    WorkloadTier::L2_OLAP,
+                    [&sched, &all_done, i]() {
+                      if (sched.ShouldYieldFast(WorkloadTier::L2_OLAP)) {
+                        sched.YieldIfHigherPriorityWaiting(
+                            WorkloadTier::L2_OLAP);
+                      }
+                      if ((i % 5u) == 0u) {
+                        std::atomic<uint32_t> ran{0};
+                        Status st = sched.RunParallel(
+                            3, WorkloadTier::L2_OLAP,
+                            []() { return Status::Ok(); },
+                            [&ran](uint32_t /*wid*/) {
+                              ran.fetch_add(1, std::memory_order_relaxed);
+                              return Status::Ok();
+                            });
+                        EXPECT_TRUE(st.ok());
+                        EXPECT_EQ(ran.load(std::memory_order_relaxed), 3u);
+                      }
+                      all_done.CountDown();
+                    },
+                    fkey),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+  });
+
+  for (std::thread& t : producers) {
+    t.join();
+  }
+
+  ASSERT_TRUE(all_done.WaitFor(std::chrono::seconds(20)));
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto s = sched.GetStats();
+    return s.active_compute_threads == 0u && s.l0_control_queued == 0u &&
+           s.l0_oltp_queued == 0u && s.l1_queued == 0u && s.l2_queued == 0u;
+  }));
+
+  const auto final_stats = sched.GetStats();
+  EXPECT_GT(final_stats.direct_handoffs, 0u);
+  EXPECT_GT(final_stats.wakeup_suppressions, 0u);
+
+  sched.Stop();
+}
+
+TEST(CooperativeSchedulerTest, DirectHandoffStopDrainsAllAcceptedTasks) {
+  constexpr int kRounds = 20;
+  constexpr uint32_t kProducers = 4;
+  uint64_t total_direct_handoffs = 0;
+  uint64_t total_accepted = 0;
+
+  for (int round = 0; round < kRounds; ++round) {
+    CooperativeSchedulerConfig cfg;
+    cfg.compute_cores = 4;
+    cfg.max_threads = 12;
+    cfg.max_queued_tasks = 4096;
+    cfg.spin_before_park_us = 200;
+    cfg.lazy_start = false;
+
+    std::atomic<uint64_t> accepted_count{0};
+    std::atomic<uint64_t> executed_count{0};
+    std::atomic<bool> stop_producers{false};
+
+    CooperativeScheduler sched(cfg);
+    std::vector<std::thread> producers;
+    struct ThreadsJoinGuard {
+      std::atomic<bool>& stop_flag;
+      std::vector<std::thread>& list;
+      ~ThreadsJoinGuard() {
+        stop_flag.store(true, std::memory_order_release);
+        for (std::thread& t : list) {
+          if (t.joinable()) {
+            t.join();
+          }
+        }
+      }
+    } join_guard{stop_producers, producers};
+
+    producers.reserve(kProducers);
+    for (uint32_t p = 0; p < kProducers; ++p) {
+      producers.emplace_back([&]() {
+        while (!stop_producers.load(std::memory_order_acquire)) {
+          const auto st =
+              sched.TrySubmit(WorkloadTier::L0_OLTP, [&executed_count]() {
+                executed_count.fetch_add(1, std::memory_order_relaxed);
+              });
+          if (st == CooperativeScheduler::SubmitStatus::ACCEPTED) {
+            accepted_count.fetch_add(1, std::memory_order_relaxed);
+          } else if (st == CooperativeScheduler::SubmitStatus::STOPPING) {
+            break;
+          } else {
+            std::this_thread::yield();
+          }
+        }
+      });
+    }
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      return accepted_count.load(std::memory_order_acquire) >= 150u;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    sched.Stop();
+    stop_producers.store(true, std::memory_order_release);
+    for (std::thread& t : producers) {
+      t.join();
+    }
+
+    EXPECT_EQ(executed_count.load(std::memory_order_acquire),
+              accepted_count.load(std::memory_order_acquire))
+        << "round=" << round;
+    total_accepted += accepted_count.load(std::memory_order_acquire);
+    total_direct_handoffs += sched.GetStats().direct_handoffs;
+  }
+
+  EXPECT_GT(total_accepted, 0u);
+  EXPECT_GT(total_direct_handoffs, 0u);
+}
+
+TEST(CooperativeSchedulerTest, DirectHandoffReconfigureShrinkRetiresExcessCore) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 6;
+  cfg.max_threads = 16;
+  cfg.olap_max_cores = 6;
+  cfg.interactive_max_cores = 6;
+  cfg.idle_shrink_timeout_ms = 30;
+  cfg.spin_before_park_us = 200;
+  cfg.lazy_start = false;
+
+  TestLatch warm6_started(6);
+  TestGate warm6_release;
+  TestLatch warm6_done(6);
+  TestLatch warm4_started(4);
+  TestGate warm4_release;
+  TestLatch warm4_done(4);
+
+  CooperativeScheduler sched(cfg);
+  struct GateOpenGuard {
+    TestGate& g6;
+    TestGate& g4;
+    ~GateOpenGuard() {
+      g6.Open();
+      g4.Open();
+    }
+  } release_guard{warm6_release, warm4_release};
+
+  // Warm all 6 cores simultaneously so every core finishes L0_OLTP and enters
+  // `SpinForHandoff`.
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                warm6_started.CountDown();
+                                warm6_release.Wait();
+                                warm6_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  ASSERT_TRUE(warm6_started.WaitFor(std::chrono::seconds(2)));
+  warm6_release.Open();
+  ASSERT_TRUE(warm6_done.WaitFor(std::chrono::seconds(2)));
+
+  // Immediately shrink `compute_cores` to 2 while spinners are active.
+  CooperativeSchedulerConfig shrink_cfg = cfg;
+  shrink_cfg.compute_cores = 2;
+  shrink_cfg.olap_max_cores = 2;
+  shrink_cfg.interactive_max_cores = 2;
+  sched.ReconfigureLimits(shrink_cfg);
+
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return sched.GetStats().live_os_threads == 2u; },
+      std::chrono::milliseconds(500)));
+  EXPECT_EQ(sched.GetStats().live_os_threads, 2u);
+  EXPECT_EQ(sched.GetStats().idle_retirements, 4u);
+
+  const uint64_t handoffs_before_regrow = sched.GetStats().direct_handoffs;
+
+  // Re-grow to 4 cores: 2 new cores must acquire recycled handoff slots.
+  CooperativeSchedulerConfig regrow_cfg = cfg;
+  regrow_cfg.compute_cores = 4;
+  regrow_cfg.olap_max_cores = 4;
+  regrow_cfg.interactive_max_cores = 4;
+  sched.ReconfigureLimits(regrow_cfg);
+  EXPECT_EQ(sched.GetStats().live_os_threads, 4u);
+
+  // Warm all 4 cores so the 2 newly spawned cores enter spin cycles too.
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                warm4_started.CountDown();
+                                warm4_release.Wait();
+                                warm4_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  ASSERT_TRUE(warm4_started.WaitFor(std::chrono::seconds(2)));
+  warm4_release.Open();
+  ASSERT_TRUE(warm4_done.WaitFor(std::chrono::seconds(2)));
+
+  // Run 4 concurrent sequential L0_OLTP producers across the 4 cores.
+  constexpr uint32_t kProducers = 4;
+  constexpr uint32_t kPerProducer = 200;
+  std::atomic<uint32_t> executed{0};
+  std::vector<std::thread> producers;
+  struct ThreadsJoinGuard {
+    std::vector<std::thread>& list;
+    ~ThreadsJoinGuard() {
+      for (std::thread& t : list) {
+        if (t.joinable()) {
+          t.join();
+        }
+      }
+    }
+  } join_guard{producers};
+
+  for (uint32_t p = 0; p < kProducers; ++p) {
+    producers.emplace_back([&]() {
+      for (uint32_t i = 0; i < kPerProducer; ++i) {
+        std::atomic<bool> done{false};
+        EXPECT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                  [&]() {
+                                    executed.fetch_add(
+                                        1, std::memory_order_relaxed);
+                                    done.store(true, std::memory_order_release);
+                                  }),
+                  CooperativeScheduler::SubmitStatus::ACCEPTED);
+        while (!done.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+      }
+    });
+  }
+  for (std::thread& t : producers) {
+    t.join();
+  }
+
+  EXPECT_EQ(executed.load(std::memory_order_acquire),
+            kProducers * kPerProducer);
+  EXPECT_GT(sched.GetStats().direct_handoffs, handoffs_before_regrow);
+  EXPECT_EQ(sched.GetStats().live_os_threads, 4u);
+
+  sched.Stop();
+}
+
 }  // namespace

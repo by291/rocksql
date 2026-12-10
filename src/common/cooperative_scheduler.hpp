@@ -346,6 +346,11 @@ class CooperativeScheduler {
     CANCELLED = 3,  // Producer claimed bit but aborted (token full / stopping)
   };
 
+  enum class HandoffResult : uint8_t {
+    GOT_TASK = 0,
+    FALLBACK_TO_SLOW_PATH = 1,
+  };
+
   // 4. Per-core-worker isolated direct handoff slot (64 * 128B = 8 KiB).
   struct alignas(kSlotAlignment) CoreWorkerSlot {
     std::atomic<uint8_t> state{static_cast<uint8_t>(HandoffSlotState::IDLE)};
@@ -375,6 +380,11 @@ class CooperativeScheduler {
   void HandleExitBlocking() noexcept;
 
   [[nodiscard]] bool TryAcquireComputeToken(uint32_t limit) noexcept;
+  [[nodiscard]] bool TryDirectHandoffL0Oltp(
+      std::function<void()>* task) noexcept;
+  [[nodiscard]] HandoffResult SpinForHandoff(
+      uint32_t slot_idx, uint32_t local_reconfig_epoch,
+      std::function<void()>* out_task) noexcept;
   void SyncColdConfigLocked() noexcept;
   void SyncSlowPathHintsLocked() noexcept;
   void IncrementTierCounterLocked(WorkloadTier tier) noexcept;
