@@ -33,6 +33,7 @@
 #include "common/type.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/expression_executor.hpp"
+#include "function/function_registry.hpp"
 #include "runtime/vector.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
@@ -1201,6 +1202,295 @@ TEST(ColumnBindingTest, LogicalIrStrictlyLeavesPhysicalSlotsUnset) {
     ASSERT_TRUE(phys_res.ok()) << sql << ": " << phys_res.status().message();
     AssertPhysicalPlanSlotsResolved(*phys_res.value());
   }
+}
+
+TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_cb_test_proj_pruning";
+  std::filesystem::remove_all(tmp);
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.gc_interval_ms = 0;
+  auto db = Database::Open(cfg).value();
+  auto s = db->CreateSession();
+
+  // 1. TPC-H Q17-shaped correlated subquery on a 16-column `lineitem` table:
+  //    inner `l2` scan must project only `[l_partkey, l_quantity]` (2 cols),
+  //    and every `lineitem` scan must project `<= 3` columns.
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE part ("
+                 "  p_partkey     BIGINT PRIMARY KEY,"
+                 "  p_name        TEXT NOT NULL,"
+                 "  p_mfgr        TEXT NOT NULL,"
+                 "  p_brand       TEXT NOT NULL,"
+                 "  p_type        TEXT NOT NULL,"
+                 "  p_size        INT NOT NULL,"
+                 "  p_container   TEXT NOT NULL,"
+                 "  p_retailprice NUMERIC(12, 2) NOT NULL,"
+                 "  p_comment     TEXT NOT NULL"
+                 ")")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE lineitem ("
+                 "  l_orderkey      BIGINT NOT NULL,"
+                 "  l_partkey       BIGINT NOT NULL,"
+                 "  l_suppkey       BIGINT NOT NULL,"
+                 "  l_linenumber    INT NOT NULL,"
+                 "  l_quantity      NUMERIC(10, 2) NOT NULL,"
+                 "  l_extendedprice NUMERIC(12, 2) NOT NULL,"
+                 "  l_discount      NUMERIC(4, 2) NOT NULL,"
+                 "  l_tax           NUMERIC(4, 2) NOT NULL,"
+                 "  l_returnflag    TEXT NOT NULL,"
+                 "  l_linestatus    TEXT NOT NULL,"
+                 "  l_shipdate      DATE NOT NULL,"
+                 "  l_commitdate    DATE NOT NULL,"
+                 "  l_receiptdate   DATE NOT NULL,"
+                 "  l_shipinstruct  TEXT NOT NULL,"
+                 "  l_shipmode      TEXT NOT NULL,"
+                 "  l_comment       TEXT NOT NULL,"
+                 "  PRIMARY KEY (l_orderkey, l_linenumber)"
+                 ")")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO part VALUES "
+                 "(1, 'Part_1', 'Manufacturer#1', 'Brand#23', 'STANDARD', 10, "
+                 "'MED BOX', 100.00, 'c')")
+          .ok());
+  ASSERT_TRUE(
+      s->Execute("INSERT INTO lineitem VALUES "
+                 "(1, 1, 1, 1, 1.00, 70.00, 0.00, 0.00, 'N', 'O', "
+                 " DATE '1995-01-01', DATE '1995-01-01', DATE '1995-01-01', "
+                 " 'NONE', 'AIR', 'c1'), "
+                 "(2, 1, 1, 1, 99.00, 700.00, 0.00, 0.00, 'N', 'O', "
+                 " DATE '1995-01-01', DATE '1995-01-01', DATE '1995-01-01', "
+                 " 'NONE', 'AIR', 'c2')")
+          .ok());
+
+  constexpr std::string_view kQ17Sql =
+      "SELECT SUM(l.l_extendedprice) / 7.0 "
+      "FROM lineitem l "
+      "JOIN part p ON p.p_partkey = l.l_partkey "
+      "WHERE p.p_brand = 'Brand#23' "
+      "  AND p.p_container = 'MED BOX' "
+      "  AND l.l_quantity < ("
+      "    SELECT 0.2 * AVG(l2.l_quantity) "
+      "    FROM lineitem l2 "
+      "    WHERE l2.l_partkey = p.p_partkey"
+      "  )";
+
+  auto q17_stmts = Parser::Parse(kQ17Sql).value();
+  auto q17_bound = Binder::Bind(*q17_stmts[0], db->catalog()->View()).value();
+  auto q17_logical = Planner::CreateLogicalPlan(*q17_bound).value();
+  auto q17_opt = Planner::OptimizeLogicalPlan(std::move(q17_logical),
+                                              db->catalog()->View());
+  AssertLogicalPlanBindingsInvariant(*q17_opt);
+
+  auto q17_phys = Planner::CreatePhysicalPlan(*q17_opt, db->catalog()->View());
+  ASSERT_TRUE(q17_phys.ok()) << q17_phys.status().message();
+
+  std::vector<std::vector<uint32_t>> lineitem_scans;
+  std::function<void(const PhysicalPlanNode*)> collect_lineitem_scans =
+      [&](const PhysicalPlanNode* node) {
+        if (node == nullptr) {
+          return;
+        }
+        if (node->kind == PhysicalPlanKind::SEQ_SCAN) {
+          const auto& sc = static_cast<const PhysicalSeqScanNode&>(*node);
+          if (sc.table != nullptr && sc.table->table_name == "lineitem") {
+            lineitem_scans.push_back(sc.projected_col_indices);
+          }
+        }
+        for (const auto& ch : node->children) {
+          collect_lineitem_scans(ch.get());
+        }
+      };
+  collect_lineitem_scans(q17_phys.value().get());
+
+  ASSERT_GE(lineitem_scans.size(), 2u);
+  bool found_inner_two_col_scan = false;
+  for (const auto& cols : lineitem_scans) {
+    EXPECT_LE(cols.size(), 3u);
+    if (cols == std::vector<uint32_t>{1u, 4u}) {
+      found_inner_two_col_scan = true;
+    }
+  }
+  EXPECT_TRUE(found_inner_two_col_scan);
+
+  auto q17_exec = s->Execute(kQ17Sql);
+  ASSERT_TRUE(q17_exec.ok()) << q17_exec.status().message();
+  ASSERT_EQ(q17_exec.value().size(), 1u);
+  ASSERT_EQ(q17_exec.value()[0].rows.size(), 1u);
+
+  // 2. Intermediate `LogicalProjection` with safe-to-prune and unsafe unused
+  //    expressions below a 1-column root `LogicalProjection`.
+  ASSERT_TRUE(
+      s->Execute("CREATE TABLE prune_t (c0 INT PRIMARY KEY, c1 INT, c2 INT, c3 INT)")
+          .ok());
+  auto prune_tbl = db->catalog()->GetTable("public", "prune_t").value();
+  const LogicalType int4{TypeId::INT4};
+  const LogicalType bool_t{TypeId::BOOLEAN};
+  const LogicalType float8{TypeId::FLOAT8};
+
+  const uint64_t get_tbl = AllocateTableIndex();
+  auto get = std::make_unique<LogicalGet>(
+      prune_tbl, std::vector<uint32_t>{0u, 1u, 2u, 3u},
+      std::vector<ColumnSchema>{
+          {"c0", int4},
+          {"c1", int4},
+          {"c2", int4},
+          {"c3", int4},
+      },
+      get_tbl);
+  LogicalGet* get_ptr = get.get();
+
+  const ScalarFunction* random_fn =
+      FunctionRegistry::Instance().LookupScalar("random");
+  ASSERT_NE(random_fn, nullptr);
+
+  std::vector<std::unique_ptr<BoundExpr>> mid_exprs;
+  // [0] needed COLUMN_REF (c0)
+  mid_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+      ColumnBinding{get_tbl, 0}, int4, "c0"));
+  // [1] unused COLUMN_REF (c1) -> pruned
+  mid_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+      ColumnBinding{get_tbl, 1}, int4, "c1"));
+  // [2] unused CONSTANT (true) -> pruned
+  mid_exprs.push_back(std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
+  // [3] unused PARAM ($1) -> pruned
+  mid_exprs.push_back(std::make_unique<BoundParamExpr>(1u, int4));
+  // [4] unused pure NULL_TEST (c2 IS NULL) -> pruned
+  mid_exprs.push_back(std::make_unique<BoundNullTestExpr>(
+      NullTestOp::IS_NULL,
+      std::make_unique<BoundColumnRefExpr>(ColumnBinding{get_tbl, 2}, int4,
+                                           "c2")));
+  // [5] unused pure comparison/boolean (c2 = 1 AND true) -> pruned
+  mid_exprs.push_back(std::make_unique<BoundBoolExpr>(
+      BoolOp::AND,
+      std::make_unique<BoundBinaryExpr>(
+          BinaryOp::EQ, bool_t,
+          std::make_unique<BoundColumnRefExpr>(ColumnBinding{get_tbl, 2}, int4,
+                                               "c2"),
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))),
+      std::make_unique<BoundConstantExpr>(Value::MakeBool(true))));
+  // [6] unused VOLATILE (random()) -> KEPT
+  mid_exprs.push_back(std::make_unique<BoundScalarFuncExpr>(
+      random_fn, float8, std::vector<std::unique_ptr<BoundExpr>>{}));
+  // [7] unused kExprPropMayFaultCore (1 / 0) -> KEPT
+  mid_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+      BinaryOp::DIV, int4,
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))));
+  // [8] unused kExprPropMayFaultCore (c3 + 1) -> KEPT (also keeps c3 live)
+  mid_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+      BinaryOp::ADD, int4,
+      std::make_unique<BoundColumnRefExpr>(ColumnBinding{get_tbl, 3}, int4,
+                                           "c3"),
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))));
+
+  std::vector<ColumnSchema> mid_schema{
+      {"c0", int4},     {"c1", int4},     {"k_true", bool_t},
+      {"p1", int4},     {"is_null", bool_t}, {"cmp_and", bool_t},
+      {"rnd", float8},  {"div0", int4},   {"add1", int4},
+  };
+  const uint64_t mid_tbl = AllocateTableIndex();
+  auto mid_proj = std::make_unique<LogicalProjection>(
+      std::move(mid_exprs), std::move(mid_schema), std::move(get), mid_tbl);
+  LogicalProjection* mid_proj_ptr = mid_proj.get();
+
+  std::vector<std::unique_ptr<BoundExpr>> root_exprs;
+  root_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+      ColumnBinding{mid_tbl, 0}, int4, "c0"));
+  std::vector<ColumnSchema> root_schema{{"c0", int4}};
+  auto root_proj = std::make_unique<LogicalProjection>(
+      std::move(root_exprs), std::move(root_schema), std::move(mid_proj));
+
+  AssertLogicalPlanBindingsInvariant(*root_proj);
+  PruneColumnsInPlan(root_proj.get(), db->catalog()->View());
+  AssertLogicalPlanBindingsInvariant(*root_proj);
+
+  ASSERT_EQ(mid_proj_ptr->expressions.size(), 4u);
+  ASSERT_EQ(mid_proj_ptr->schema.size(), 4u);
+  ASSERT_EQ(mid_proj_ptr->bindings.size(), 4u);
+  EXPECT_EQ(mid_proj_ptr->bindings[0], (ColumnBinding{mid_tbl, 0}));
+  EXPECT_EQ(mid_proj_ptr->bindings[1], (ColumnBinding{mid_tbl, 6}));
+  EXPECT_EQ(mid_proj_ptr->bindings[2], (ColumnBinding{mid_tbl, 7}));
+  EXPECT_EQ(mid_proj_ptr->bindings[3], (ColumnBinding{mid_tbl, 8}));
+  EXPECT_EQ(mid_proj_ptr->expressions[0]->kind, BoundExprKind::COLUMN_REF);
+  EXPECT_EQ(mid_proj_ptr->expressions[1]->kind, BoundExprKind::SCALAR_FUNC);
+  EXPECT_EQ(mid_proj_ptr->expressions[2]->kind, BoundExprKind::BINARY);
+  EXPECT_EQ(
+      static_cast<const BoundBinaryExpr&>(*mid_proj_ptr->expressions[2]).op,
+      BinaryOp::DIV);
+  EXPECT_EQ(mid_proj_ptr->expressions[3]->kind, BoundExprKind::BINARY);
+  EXPECT_EQ(
+      static_cast<const BoundBinaryExpr&>(*mid_proj_ptr->expressions[3]).op,
+      BinaryOp::ADD);
+  EXPECT_EQ(get_ptr->projected_col_indices, (std::vector<uint32_t>{0u, 3u}));
+
+  // 3. Zero-column compaction: intermediate `LogicalProjection` whose columns
+  //    are all unused and safe-to-prune compacts cleanly to 0 columns below
+  //    `COUNT(*)` without crashing physical lowering.
+  const uint64_t get2_tbl = AllocateTableIndex();
+  auto get2 = std::make_unique<LogicalGet>(
+      prune_tbl, std::vector<uint32_t>{0u, 1u},
+      std::vector<ColumnSchema>{{"c0", int4}, {"c1", int4}}, get2_tbl);
+  LogicalGet* get2_ptr = get2.get();
+
+  std::vector<std::unique_ptr<BoundExpr>> zero_exprs;
+  zero_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+      ColumnBinding{get2_tbl, 0}, int4, "c0"));
+  zero_exprs.push_back(
+      std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
+  zero_exprs.push_back(std::make_unique<BoundNullTestExpr>(
+      NullTestOp::IS_NULL,
+      std::make_unique<BoundColumnRefExpr>(ColumnBinding{get2_tbl, 1}, int4,
+                                           "c1")));
+  auto zero_proj = std::make_unique<LogicalProjection>(
+      std::move(zero_exprs),
+      std::vector<ColumnSchema>{
+          {"c0", int4}, {"k_true", bool_t}, {"is_null", bool_t}},
+      std::move(get2));
+  LogicalProjection* zero_proj_ptr = zero_proj.get();
+
+  const AggregateFunction* count_fn =
+      FunctionRegistry::Instance().LookupAggregate("count");
+  ASSERT_NE(count_fn, nullptr);
+  const LogicalType int8{TypeId::INT8};
+
+  std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+  aggs.push_back(std::make_unique<BoundAggExpr>(
+      count_fn, int8, std::vector<std::unique_ptr<BoundExpr>>{},
+      /*star=*/true));
+  const uint64_t agg_tbl = AllocateTableIndex();
+  auto agg_node = std::make_unique<LogicalAggregate>(
+      std::vector<std::unique_ptr<BoundExpr>>{}, std::move(aggs),
+      std::vector<ColumnSchema>{{"count", int8}}, std::move(zero_proj),
+      agg_tbl);
+
+  std::vector<std::unique_ptr<BoundExpr>> count_root_exprs;
+  count_root_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+      ColumnBinding{agg_tbl, 0}, int8, "count"));
+  auto count_root_proj = std::make_unique<LogicalProjection>(
+      std::move(count_root_exprs), std::vector<ColumnSchema>{{"count", int8}},
+      std::move(agg_node));
+
+  AssertLogicalPlanBindingsInvariant(*count_root_proj);
+  PruneColumnsInPlan(count_root_proj.get(), db->catalog()->View());
+  AssertLogicalPlanBindingsInvariant(*count_root_proj);
+
+  EXPECT_TRUE(zero_proj_ptr->expressions.empty());
+  EXPECT_TRUE(zero_proj_ptr->schema.empty());
+  EXPECT_TRUE(zero_proj_ptr->bindings.empty());
+  EXPECT_TRUE(get2_ptr->projected_col_indices.empty());
+
+  auto phys_zero =
+      Planner::CreatePhysicalPlan(*count_root_proj, db->catalog()->View());
+  ASSERT_TRUE(phys_zero.ok()) << phys_zero.status().message();
+
+  s.reset();
+  db.reset();
+  std::filesystem::remove_all(tmp);
 }
 
 }  // namespace

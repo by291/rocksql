@@ -42,7 +42,27 @@ namespace {
 using CteNeededColsMap =
     ankerl::unordered_dense::map<uint64_t, ankerl::unordered_dense::set<size_t>>;
 
+using optimizer_detail::ComputeExprProperties;
+using optimizer_detail::HasAnyExprProp;
+using optimizer_detail::kExprPropAggregate;
+using optimizer_detail::kExprPropMayFaultCore;
+using optimizer_detail::kExprPropSubquery;
+using optimizer_detail::kExprPropVolatile;
+using optimizer_detail::kExprPropWindow;
 using optimizer_detail::SubtreeHasSubqueryExpr;
+
+// Returns true iff an unused projection expression has no volatility,
+// runtime-fault risk, nested subquery, or unlowered aggregate/window state,
+// so dropping it cannot alter SQL semantics or mask runtime errors (e.g. 1 / 0).
+[[nodiscard]] bool IsSafeToPruneUnusedExpr(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  constexpr uint32_t kUnsafePruneProps =
+      kExprPropVolatile | kExprPropSubquery | kExprPropWindow |
+      kExprPropAggregate | kExprPropMayFaultCore;
+  return !HasAnyExprProp(ComputeExprProperties(expr), kUnsafePruneProps);
+}
 
 // Shrinks every `LogicalCteScan(cte_id)` in `node` to `kept_indices` and
 // refreshes pass-through ancestor `(schema, bindings)` bottom-up.
@@ -402,40 +422,32 @@ struct ColumnPruner {
         return;
       }
 
-      // Drop unused pure pass-through `BoundColumnRefExpr` columns on
-      // intermediate projections (e.g. decorrelation strip-projections) when
-      // `!preserve_all`, keeping root `SELECT` and DML schemas untouched.
+      // Drop unused side-effect-free and fault-free expressions on
+      // intermediate projections (e.g. decorrelation wrappers, pass-through
+      // columns, constants, and pure predicates) when `!preserve_all`, keeping
+      // root `SELECT` and DML schemas untouched and preserving any unused
+      // expression that may fault, mutate state, or carry subplans.
       if (!preserve_all && proj.expressions.size() == proj.bindings.size() &&
           proj.schema.size() == proj.bindings.size()) {
-        bool all_pure_col_refs = !proj.expressions.empty();
-        bool has_unneeded = false;
-        for (size_t i = 0; i < proj.expressions.size(); ++i) {
-          if (proj.expressions[i] == nullptr ||
-              proj.expressions[i]->kind != BoundExprKind::COLUMN_REF) {
-            all_pure_col_refs = false;
-            break;
-          }
-          if (!needed_bindings.contains(proj.bindings[i])) {
-            has_unneeded = true;
+        size_t write_idx = 0;
+        const size_t n = proj.expressions.size();
+        for (size_t i = 0; i < n; ++i) {
+          const bool keep =
+              needed_bindings.contains(proj.bindings[i]) ||
+              !IsSafeToPruneUnusedExpr(proj.expressions[i].get());
+          if (keep) {
+            if (write_idx != i) {
+              proj.expressions[write_idx] = std::move(proj.expressions[i]);
+              proj.schema[write_idx] = std::move(proj.schema[i]);
+              proj.bindings[write_idx] = proj.bindings[i];
+            }
+            ++write_idx;
           }
         }
-        if (all_pure_col_refs && has_unneeded) {
-          std::vector<std::unique_ptr<BoundExpr>> new_exprs;
-          std::vector<ColumnSchema> new_schema;
-          std::vector<ColumnBinding> new_bindings;
-          new_exprs.reserve(needed_bindings.size());
-          new_schema.reserve(needed_bindings.size());
-          new_bindings.reserve(needed_bindings.size());
-          for (size_t i = 0; i < proj.expressions.size(); ++i) {
-            if (needed_bindings.contains(proj.bindings[i])) {
-              new_exprs.push_back(std::move(proj.expressions[i]));
-              new_schema.push_back(std::move(proj.schema[i]));
-              new_bindings.push_back(proj.bindings[i]);
-            }
-          }
-          proj.expressions = std::move(new_exprs);
-          proj.schema = std::move(new_schema);
-          proj.bindings = std::move(new_bindings);
+        if (write_idx < n) {
+          proj.expressions.resize(write_idx);
+          proj.schema.resize(write_idx);
+          proj.bindings.resize(write_idx);
         }
       }
 
