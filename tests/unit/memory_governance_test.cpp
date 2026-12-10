@@ -1966,9 +1966,10 @@ TEST(MemoryBlindSpotsUnit,
   ASSERT_TRUE(layout.SerializeChunkRow(chunk, 1, &rec1).ok());
 
   // First varlen > 12 B row allocates both initial data block and heap block.
+  // `block_bytes()` is shrunk to `bit_floor(kDataBlockBytes / row_width) *
+  // row_width` for power-of-2 shift/mask `RowPtr` addressing.
   const uint64_t est0 = tdc.EstimateSerializedRowAdditionalBytes(rec0);
-  EXPECT_EQ(est0, TupleDataCollection::kDataBlockBytes +
-                      TupleDataCollection::kHeapBlockBytes);
+  EXPECT_EQ(est0, tdc.block_bytes() + tdc.heap_block_bytes());
   const uint64_t before0 = tdc.ResidentBytes();
   ASSERT_TRUE(tdc.AppendSerializedRow(rec0).ok());
   EXPECT_EQ(tdc.ResidentBytes() - before0, est0);

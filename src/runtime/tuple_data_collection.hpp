@@ -38,8 +38,12 @@
 //      exact same `RowLayout::CompareRows` and `WriteCompactRowToChunk` paths.
 // =============================================================================
 
+#include <bit>
+#include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <span>
@@ -47,10 +51,12 @@
 #include <string_view>
 #include <vector>
 
+#include "common/hash_utils.hpp"
 #include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "runtime/data_chunk.hpp"
+#include "runtime/type_traits.hpp"
 
 namespace rocksql {
 
@@ -242,6 +248,74 @@ class RowLayout {
 
   // --- Canonical PG Hashing & Distinctness Equality --------------------------
 
+  // Domain-separation constants shared across all `RowLayout` hash paths and
+  // `HashSingleFixedValue<T>`.
+  static constexpr uint64_t kHashInitConstant = 0x517cc1b727220a95ULL;
+  static constexpr uint64_t kNullMixTag = 0x9e3779b97f4a7c15ULL;
+  static constexpr uint64_t kNonNullMixTag = 0x2545f4914f6cdd1dULL;
+
+  // Mixes one non-NULL fixed-width scalar value into rolling hash `*h` using
+  // PostgreSQL canonical normalization (`-0.0 == +0.0`, canonical quiet NaN,
+  // zero-extended 32-bit `INT4`/`DATE`, canonical 128-bit `INTERVAL` total
+  // microseconds, and XXH3-folded 16-byte `UUID`). Single source of truth for
+  // all `RowLayout` hash methods and `RuntimeFilterState::FilterChunk`.
+  template <TypeId T>
+  static void MixNonNullFixedValue(
+      uint64_t* h, typename TypeTraits<T>::VectorStorageType val) noexcept {
+    static_assert(TypeTraits<T>::kIsFixedWidth,
+                  "MixNonNullFixedValue requires a fixed-width TypeId");
+    if constexpr (T == TypeId::BOOLEAN) {
+      HashCombine64(h, val != 0 ? 1ULL : 0ULL);
+    } else if constexpr (T == TypeId::INT4 || T == TypeId::DATE) {
+      // Zero-extend 32-bit signed values via `uint32_t` (never sign-extend!) to
+      // keep vector-side and compact-row-side hashes bit-for-bit identical.
+      HashCombine64(h, static_cast<uint64_t>(static_cast<uint32_t>(val)));
+    } else if constexpr (T == TypeId::INT8 || T == TypeId::TIMESTAMP ||
+                         T == TypeId::TIMESTAMPTZ) {
+      HashCombine64(h, static_cast<uint64_t>(val));
+    } else if constexpr (T == TypeId::FLOAT8) {
+      uint64_t bits = 0;
+      if (std::isnan(val)) {
+        // Canonical quiet NaN bit pattern so all NaN representations hash
+        // identically.
+        bits = 0x7ff8000000000000ULL;
+      } else if (val == 0.0) {
+        // Normalize -0.0 and +0.0 to identical canonical zero bits.
+        bits = 0ULL;
+      } else {
+        std::memcpy(&bits, &val, sizeof(bits));
+      }
+      HashCombine64(h, bits);
+    } else if constexpr (T == TypeId::NUMERIC) {
+      const UInt128 u = static_cast<UInt128>(val);
+      HashCombine64(h, static_cast<uint64_t>(u));
+      HashCombine64(h, static_cast<uint64_t>(u >> 64));
+    } else if constexpr (T == TypeId::INTERVAL) {
+      // Hash PostgreSQL's canonical 128-bit total-microsecond representation so
+      // `INTERVAL '1 mon'` and `INTERVAL '30 days'` always hash identically.
+      const UInt128 u = static_cast<UInt128>(IntervalTotalUsecs(val));
+      HashCombine64(h, static_cast<uint64_t>(u));
+      HashCombine64(h, static_cast<uint64_t>(u >> 64));
+    } else if constexpr (T == TypeId::UUID) {
+      HashCombine64(h, HashRawBytes64(val.bytes.data(), val.bytes.size(), *h));
+    }
+  }
+
+  // Computes the canonical 64-bit PG hash of a single non-NULL fixed-width
+  // value with `seed`, guaranteed bit-for-bit identical to
+  // `HashCompactRowRange` / `HashVectorTuple` on a 1-column schema.
+  template <TypeId T>
+  [[nodiscard]] static uint64_t HashSingleFixedValue(
+      typename TypeTraits<T>::VectorStorageType val,
+      uint64_t seed = 0) noexcept {
+    static_assert(TypeTraits<T>::kIsFixedWidth,
+                  "HashSingleFixedValue requires a fixed-width TypeId");
+    uint64_t h = HashInit64(seed);
+    HashCombine64(&h, kNonNullMixTag);
+    MixNonNullFixedValue<T>(&h, val);
+    return HashFinalize64(h, seed);
+  }
+
   // Computes a 64-bit SplitMix64-avalanched canonical PG hash over all columns
   // of `chunk` at logical row `row_idx` (or a sub-range `[start_col,
   // start_col + col_count)`). `jsonb_scratch` is an optional reusable buffer
@@ -280,6 +354,15 @@ class RowLayout {
                             std::string* jsonb_scratch = nullptr,
                             UnifiedVectorFormat* fmt_scratch = nullptr) const;
 
+  // Counterpart of `HashVectorTupleBatch` reusing caller-unpacked
+  // `UnifiedVectorFormat` views `fmts` (`fmts.size() == vecs.size()`) so
+  // operators like `HashAggSink` unpack each key column once across hashing,
+  // key comparison, and row insertion.
+  void HashVectorTupleBatchUnified(
+      std::span<const Vector> vecs, std::span<const UnifiedVectorFormat> fmts,
+      size_t count, uint64_t seed, uint64_t* out_hashes,
+      std::string* jsonb_scratch = nullptr) const;
+
   [[nodiscard]] uint64_t HashCompactRow(
       const uint8_t* row, uint64_t seed = 0,
       std::string* jsonb_scratch = nullptr) const;
@@ -299,6 +382,14 @@ class RowLayout {
   [[nodiscard]] bool EqualCompactRowRangeToVectors(
       const uint8_t* compact_row, size_t start_col,
       std::span<const Vector> vecs, size_t vec_row) const;
+
+  // Counterpart of `EqualCompactRowRangeToVectors` reusing caller-unpacked
+  // `UnifiedVectorFormat` views `fmts` (`fmts.size() == vecs.size()`), avoiding
+  // per-row `Vector::IsNull` and `std::get_if` dispatch inside probe loops.
+  [[nodiscard]] bool EqualCompactRowRangeToUnified(
+      const uint8_t* compact_row, size_t start_col,
+      std::span<const Vector> vecs, std::span<const UnifiedVectorFormat> fmts,
+      size_t vec_row) const;
   [[nodiscard]] bool EqualCompactRows(const uint8_t* lhs,
                                       const uint8_t* rhs) const;
   [[nodiscard]] bool EqualCompactRowRanges(const uint8_t* lhs,
@@ -387,6 +478,12 @@ class TupleDataCollection {
   [[nodiscard]] uint64_t AppendRowFromVectors(std::span<const Vector> cols,
                                               size_t row_idx);
 
+  // Appends a single row assembled from `cols` and their caller-unpacked
+  // `UnifiedVectorFormat` views `fmts` at logical row `row_idx`.
+  [[nodiscard]] uint64_t AppendRowFromUnified(
+      std::span<const Vector> cols, std::span<const UnifiedVectorFormat> fmts,
+      size_t row_idx);
+
   // Appends all rows `[0 .. chunk.size())` of `chunk`.
   void AppendChunk(const DataChunk& chunk);
 
@@ -410,9 +507,15 @@ class TupleDataCollection {
   [[nodiscard]] uint64_t EstimateSerializedRowAdditionalBytes(
       std::string_view bytes) const noexcept;
 
-  // Returns an O(1) pointer to compact row `row_id`.
-  // Precondition: `row_id < RowCount()`.
-  [[nodiscard]] const uint8_t* RowPtr(uint64_t row_id) const noexcept;
+  // Returns an O(1) pointer to compact row `row_id` via power-of-2 shift/mask
+  // block addressing. Precondition: `row_id < RowCount()`.
+  [[nodiscard]] const uint8_t* RowPtr(uint64_t row_id) const noexcept {
+    assert(row_id < row_count_);
+    const size_t block_idx = static_cast<size_t>(row_id >> rows_per_block_shift_);
+    const size_t offset_in_block =
+        static_cast<size_t>(row_id & rows_per_block_mask_) * row_width_;
+    return data_blocks_[block_idx].get() + offset_in_block;
+  }
 
   // Gathers columns `[col_offset .. col_offset + col_count)` for every `row_id`
   // in `row_ids` directly into `out` (resets `out` and sets cardinality).
@@ -464,6 +567,23 @@ class TupleDataCollection {
   [[nodiscard]] uint64_t ResidentBytes() const noexcept {
     return tracked_bytes_;
   }
+  [[nodiscard]] size_t block_bytes() const noexcept { return block_bytes_; }
+  [[nodiscard]] size_t heap_block_bytes() const noexcept {
+    return heap_block_bytes_;
+  }
+  [[nodiscard]] size_t rows_per_block() const noexcept {
+    return rows_per_block_;
+  }
+
+  // Returns the exact byte size of the next `DataBlock` if appending one more
+  // row will allocate a fresh block, or `0` when the next row fits in the
+  // current active block.
+  [[nodiscard]] uint64_t NextDataBlockGrowthBytes() const noexcept {
+    return ((row_count_ & rows_per_block_mask_) == 0u &&
+            (row_count_ >> rows_per_block_shift_) >= data_blocks_.size())
+               ? static_cast<uint64_t>(block_bytes_)
+               : 0u;
+  }
   [[nodiscard]] const RowLayout& layout() const noexcept { return layout_; }
 
  private:
@@ -481,6 +601,8 @@ class TupleDataCollection {
   [[nodiscard]] Status WriteVectorCellImpl(bool enforce_cap, uint8_t* row_ptr,
                                              size_t col, const Vector& vec,
                                              size_t row_idx);
+  [[nodiscard]] Status AppendChunkImpl(bool enforce_cap,
+                                       const DataChunk& chunk);
   [[nodiscard]] Status TryTrackAdditionalBytes(uint64_t bytes) noexcept;
   void TrackAdditionalBytes(uint64_t bytes) noexcept;
 
@@ -489,6 +611,9 @@ class TupleDataCollection {
   size_t block_bytes_ = kDataBlockBytes;
   size_t heap_block_bytes_ = kHeapBlockBytes;
   size_t rows_per_block_ = 1;
+  uint32_t rows_per_block_shift_ = 0;
+  uint64_t rows_per_block_mask_ = 0;
+  size_t row_width_ = 8;
   uint64_t row_count_ = 0;
   std::vector<std::unique_ptr<uint8_t[]>> data_blocks_;
   std::vector<HeapBlock> heap_blocks_;

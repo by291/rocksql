@@ -5,10 +5,12 @@
 #include "runtime/tuple_data_collection.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <utility>
 
 #include "common/composite_codec.hpp"
@@ -56,73 +58,42 @@ inline void AppendU32Le(uint32_t value, std::string* out) {
 }
 
 // -----------------------------------------------------------------------------
-// Canonical SIMD XXH3_64bits Hashing Helpers
+// Canonical 64-Bit SplitMix64 + SIMD XXH3 Hashing Helpers
 // -----------------------------------------------------------------------------
 //
-// All five `RowLayout` hash paths (`HashChunkRowRange`, `HashVectorTuple`,
-// `HashVectorTupleBatch`, `HashCompactRowRange`, `HashCompactRowCols`) and
-// `MixCompositeValue` funnel through these exact helpers so vector-side and
-// compact-row-side 64-bit hashes remain bit-for-bit identical while providing
-// full 64-bit avalanche for SwissTable salt (`hash >> 57`), spill partitioning
+// All `RowLayout` hash paths (`HashSingleFixedValue`, `HashChunkRowRange`,
+// `HashVectorTuple`, `HashVectorTupleBatch`, `HashVectorTupleBatchUnified`,
+// `HashCompactRowRange`, `HashCompactRowCols`) and `MixCompositeValue` funnel
+// through these exact helpers so vector-side, compact-row-side, and runtime-
+// filter 64-bit hashes remain bit-for-bit identical while providing full 64-bit
+// avalanche for SwissTable salt (`hash >> 57`), spill partitioning
 // (`(hash >> 32) % P`), and `BlockedBloomFilter`.
 
-constexpr uint64_t kHashInitConstant = 0x517cc1b727220a95ULL;
-constexpr uint64_t kNullMixTag = 0x9e3779b97f4a7c15ULL;
-constexpr uint64_t kNonNullMixTag = 0x2545f4914f6cdd1dULL;
+constexpr uint64_t kHashInitConstant = RowLayout::kHashInitConstant;
+constexpr uint64_t kNullMixTag = RowLayout::kNullMixTag;
+constexpr uint64_t kNonNullMixTag = RowLayout::kNonNullMixTag;
 
 [[nodiscard]] inline uint64_t HashInit(uint64_t seed) noexcept {
-  return HashRawBytes64(&kHashInitConstant, sizeof(kHashInitConstant), seed);
+  return HashInit64(seed);
 }
 
 [[nodiscard]] inline uint64_t HashFinalize(uint64_t h, uint64_t seed) noexcept {
-  return HashRawBytes64(&h, sizeof(h), seed);
+  return HashFinalize64(h, seed);
 }
 
-inline void MixU64(uint64_t* h, uint64_t v) noexcept {
-  *h = HashRawBytes64(&v, sizeof(v), *h);
-}
+inline void MixU64(uint64_t* h, uint64_t v) noexcept { HashCombine64(h, v); }
 
 inline void MixNull(uint64_t* h, size_t col_idx) noexcept {
   MixU64(h, kNullMixTag ^ (static_cast<uint64_t>(col_idx) * kHashInitConstant));
 }
 
-inline void MixFloat8(uint64_t* h, double val) noexcept {
-  uint64_t bits = 0;
-  if (std::isnan(val)) {
-    // Canonical quiet NaN bit pattern so all NaN representations hash identically.
-    bits = 0x7ff8000000000000ULL;
-  } else if (val == 0.0) {
-    // Normalize -0.0 and +0.0 to identical canonical zero bits.
-    bits = 0ULL;
-  } else {
-    std::memcpy(&bits, &val, sizeof(bits));
-  }
-  MixU64(h, bits);
-}
-
-inline void MixInt128(uint64_t* h, Int128 val) noexcept {
-  const UInt128 u = static_cast<UInt128>(val);
-  const uint64_t words[2] = {static_cast<uint64_t>(u),
-                             static_cast<uint64_t>(u >> 64)};
-  *h = HashRawBytes64(words, sizeof(words), *h);
-}
-
-inline void MixInterval(uint64_t* h, const PgInterval& iv) noexcept {
-  // Hash PostgreSQL's canonical 128-bit total-microsecond representation so
-  // `INTERVAL '1 mon'` and `INTERVAL '30 days'` always produce identical hashes.
-  MixInt128(h, IntervalTotalUsecs(iv));
-}
-
-inline void MixUuid(uint64_t* h, const PgUuid& uuid) noexcept {
-  *h = HashRawBytes64(uuid.bytes.data(), uuid.bytes.size(), *h);
-}
-
 inline void MixBytes(uint64_t* h, std::string_view sv) noexcept {
   // Mix exact length first so adjacent column boundaries ("a","bc") vs
-  // ("ab","c") can never collide, then hash payload in one SIMD XXH3 pass.
+  // ("ab","c") can never collide, then fold the SIMD XXH3 byte hash into the
+  // rolling 64-bit state.
   MixU64(h, static_cast<uint64_t>(sv.size()));
   if (!sv.empty()) {
-    *h = HashRawBytes64(sv.data(), sv.size(), *h);
+    HashCombine64(h, HashRawBytes64(sv.data(), sv.size(), *h));
   }
 }
 
@@ -144,24 +115,7 @@ inline void MixJsonb(uint64_t* h, std::string_view binary_jsonb,
 template <TypeId T>
 inline void MixNonNullFixed(
     uint64_t* h, typename TypeTraits<T>::VectorStorageType val) noexcept {
-  if constexpr (T == TypeId::BOOLEAN) {
-    MixU64(h, val != 0 ? 1ULL : 0ULL);
-  } else if constexpr (T == TypeId::INT4 || T == TypeId::DATE) {
-    // Zero-extend 32-bit signed values via `uint32_t` (never sign-extend!) to
-    // keep vector-side and compact-row-side hashes bit-for-bit identical.
-    MixU64(h, static_cast<uint64_t>(static_cast<uint32_t>(val)));
-  } else if constexpr (T == TypeId::INT8 || T == TypeId::TIMESTAMP ||
-                       T == TypeId::TIMESTAMPTZ) {
-    MixU64(h, static_cast<uint64_t>(val));
-  } else if constexpr (T == TypeId::FLOAT8) {
-    MixFloat8(h, val);
-  } else if constexpr (T == TypeId::NUMERIC) {
-    MixInt128(h, val);
-  } else if constexpr (T == TypeId::INTERVAL) {
-    MixInterval(h, val);
-  } else if constexpr (T == TypeId::UUID) {
-    MixUuid(h, val);
-  }
+  RowLayout::MixNonNullFixedValue<T>(h, val);
 }
 
 template <TypeId T>
@@ -313,6 +267,124 @@ void MixCompactCell(uint64_t* h, const RowLayout& layout, const uint8_t* row,
     }
   }
   return (a.size() < b.size()) ? -1 : ((a.size() > b.size()) ? 1 : 0);
+}
+
+// Fused single-pass fast path for single-column fixed-width `FLAT && all_valid`
+// keys: precomputes `pre_mix` (`HashInit64(seed)` + `kNonNullMixTag`) once and
+// executes ONE sequential pass over `data[0..count-1]` and `out_hashes[0..count-1]`
+// with zero `sel[r]` indirection (cutting memory passes over `out_hashes` from
+// 3 to 1 while staying bit-for-bit identical to `HashSingleFixedValue<T>`).
+[[nodiscard]] bool TryHashSingleFixedFlatBatch(
+    TypeId tid, const UnifiedVectorFormat& fmt, size_t count, uint64_t seed,
+    uint64_t* out_hashes) noexcept {
+  if (tid == TypeId::SQL_NULL || tid == TypeId::INVALID ||
+      fmt.type.id == TypeId::SQL_NULL || fmt.type.id == TypeId::INVALID ||
+      fmt.validity == nullptr || fmt.data == nullptr ||
+      fmt.vector_type != VectorType::FLAT || !fmt.all_valid) {
+    return false;
+  }
+
+  uint64_t pre_mix = HashInit(seed);
+  MixU64(&pre_mix, kNonNullMixTag);
+
+  return VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) noexcept {
+    using StorageT = typename TypeTraits<T>::VectorStorageType;
+    const auto* data = fmt.GetData<StorageT>();
+    for (size_t r = 0; r < count; ++r) {
+      uint64_t h = pre_mix;
+      MixNonNullFixed<T>(&h, data[r]);
+      out_hashes[r] = HashFinalize(h, seed);
+    }
+  });
+}
+
+// Mixes a single column `col` (already unpacked into `fmt`) into the rolling
+// hash array `out_hashes[0..count-1]`. Branches on `FLAT` layout so contiguous
+// columns read `data[r]` directly without `sel[r]` indirection.
+void HashColumnIntoBatch(size_t col, TypeId tid, const Vector& vec,
+                         const UnifiedVectorFormat& fmt, size_t count,
+                         uint64_t* out_hashes, std::string* jsonb_scratch) {
+  if (tid == TypeId::SQL_NULL || tid == TypeId::INVALID ||
+      fmt.type.id == TypeId::SQL_NULL || fmt.type.id == TypeId::INVALID ||
+      fmt.validity == nullptr ||
+      (fmt.vector_type == VectorType::CONSTANT && !fmt.all_valid)) {
+    const uint64_t null_tag =
+        kNullMixTag ^ (static_cast<uint64_t>(col) * kHashInitConstant);
+    for (size_t r = 0; r < count; ++r) {
+      MixU64(&out_hashes[r], null_tag);
+    }
+    return;
+  }
+
+  const uint32_t* sel = fmt.sel;
+  const bool all_valid = fmt.all_valid;
+  const bool is_flat = (fmt.vector_type == VectorType::FLAT);
+
+  auto hash_typed_column = [&]<typename ElemT, typename MixFn>(MixFn mix_fn) {
+    const auto* data = fmt.GetData<ElemT>();
+    if (all_valid) {
+      if (is_flat) {
+        for (size_t r = 0; r < count; ++r) {
+          MixU64(&out_hashes[r], kNonNullMixTag);
+          mix_fn(&out_hashes[r], data[r]);
+        }
+      } else {
+        for (size_t r = 0; r < count; ++r) {
+          MixU64(&out_hashes[r], kNonNullMixTag);
+          mix_fn(&out_hashes[r], data[sel[r]]);
+        }
+      }
+    } else if (is_flat) {
+      for (size_t r = 0; r < count; ++r) {
+        if (!fmt.IsValid(r)) {
+          MixNull(&out_hashes[r], col);
+          continue;
+        }
+        MixU64(&out_hashes[r], kNonNullMixTag);
+        mix_fn(&out_hashes[r], data[r]);
+      }
+    } else {
+      for (size_t r = 0; r < count; ++r) {
+        const uint32_t phys = sel[r];
+        if (!fmt.IsValid(phys)) {
+          MixNull(&out_hashes[r], col);
+          continue;
+        }
+        MixU64(&out_hashes[r], kNonNullMixTag);
+        mix_fn(&out_hashes[r], data[phys]);
+      }
+    }
+  };
+
+  VisitType(tid, [&]<TypeId T>(TypeTag<T>) {
+    using Traits = TypeTraits<T>;
+    if constexpr (Traits::kIsFixedWidth) {
+      using StorageT = typename Traits::VectorStorageType;
+      hash_typed_column.template operator()<StorageT>(
+          [](uint64_t* h, const StorageT& v) noexcept {
+            MixNonNullFixed<T>(h, v);
+          });
+    } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA) {
+      hash_typed_column.template operator()<std::string_view>(
+          [](uint64_t* h, std::string_view sv) noexcept { MixBytes(h, sv); });
+    } else if constexpr (T == TypeId::JSONB) {
+      hash_typed_column.template operator()<std::string_view>(
+          [jsonb_scratch](uint64_t* h, std::string_view sv) {
+            MixJsonb(h, sv, jsonb_scratch);
+          });
+    } else if constexpr (Traits::kIsComposite) {
+      // Composite `GetValue` expects the *logical* row index `r` (not `phys`)
+      // so `DICTIONARY`-sliced `ARRAY`/`STRUCT` vectors apply `sel_` once.
+      for (size_t r = 0; r < count; ++r) {
+        if (!fmt.IsValid(sel[r])) {
+          MixNull(&out_hashes[r], col);
+          continue;
+        }
+        MixU64(&out_hashes[r], kNonNullMixTag);
+        MixCompositeValue(&out_hashes[r], vec.GetValue(r), jsonb_scratch);
+      }
+    }
+  });
 }
 
 // Writes a single raw fixed-width or varlen value from `src` into a `Vector`
@@ -1161,15 +1233,43 @@ void RowLayout::HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
 
   assert(out_hashes != nullptr);
 
+  UnifiedVectorFormat local_fmt;
+  UnifiedVectorFormat* fmt = (fmt_scratch != nullptr) ? fmt_scratch : &local_fmt;
+
+  // Single-column fast path: unpack column 0 before initializing `out_hashes`
+  // so `FLAT && all_valid` fixed-width keys complete in ONE pass.
+  if (vecs.size() == 1) {
+    const Vector& vec = vecs[0];
+    const TypeId tid = types_[0].id;
+    if (tid == TypeId::SQL_NULL || vec.type().id == TypeId::SQL_NULL ||
+        (vec.vector_type() == VectorType::CONSTANT && vec.IsNull(0))) {
+      uint64_t h = HashInit(seed);
+      MixNull(&h, 0);
+      h = HashFinalize(h, seed);
+      std::fill_n(out_hashes, count, h);
+      return;
+    }
+
+    vec.ToUnifiedFormat(count, fmt);
+    if (TryHashSingleFixedFlatBatch(tid, *fmt, count, seed, out_hashes)) {
+      return;
+    }
+
+    const uint64_t init_hash = HashInit(seed);
+    std::fill_n(out_hashes, count, init_hash);
+    HashColumnIntoBatch(0, tid, vec, *fmt, count, out_hashes, jsonb_scratch);
+    for (size_t r = 0; r < count; ++r) {
+      out_hashes[r] = HashFinalize(out_hashes[r], seed);
+    }
+    return;
+  }
+
   // Step 1: Seed every row's rolling hash state identically to
   // `HashVectorTuple` / `HashCompactRowRange`.
   const uint64_t init_hash = HashInit(seed);
   for (size_t r = 0; r < count; ++r) {
     out_hashes[r] = init_hash;
   }
-
-  UnifiedVectorFormat local_fmt;
-  UnifiedVectorFormat* fmt = (fmt_scratch != nullptr) ? fmt_scratch : &local_fmt;
 
   // Step 2: Column-major hash mixing. Hoisting `ToUnifiedFormat` and `TypeId`
   // dispatch outside the row loop eliminates per-row `std::variant` visits and
@@ -1192,65 +1292,43 @@ void RowLayout::HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
     }
 
     vec.ToUnifiedFormat(count, fmt);
-    const uint32_t* sel = fmt->sel;
-    const bool all_valid = fmt->all_valid;
-
-    // Helper for fixed-width and string-view columns: handles both the
-    // branchless `all_valid` fast path and the nullable path, always mixing
-    // `kNonNullMixTag` strictly before the column payload to preserve bit-exact
-    // parity with `HashVectorTuple` and `HashCompactRowRange`.
-    auto hash_typed_column = [&]<typename ElemT, typename MixFn>(MixFn mix_fn) {
-      const auto* data = fmt->GetData<ElemT>();
-      if (all_valid) {
-        for (size_t r = 0; r < count; ++r) {
-          MixU64(&out_hashes[r], kNonNullMixTag);
-          mix_fn(&out_hashes[r], data[sel[r]]);
-        }
-      } else {
-        for (size_t r = 0; r < count; ++r) {
-          const uint32_t phys = sel[r];
-          if (!fmt->IsValid(phys)) {
-            MixNull(&out_hashes[r], col);
-            continue;
-          }
-          MixU64(&out_hashes[r], kNonNullMixTag);
-          mix_fn(&out_hashes[r], data[phys]);
-        }
-      }
-    };
-
-    VisitType(tid, [&]<TypeId T>(TypeTag<T>) {
-      using Traits = TypeTraits<T>;
-      if constexpr (Traits::kIsFixedWidth) {
-        using StorageT = typename Traits::VectorStorageType;
-        hash_typed_column.template operator()<StorageT>(
-            [](uint64_t* h, const StorageT& v) noexcept {
-              MixNonNullFixed<T>(h, v);
-            });
-      } else if constexpr (T == TypeId::TEXT || T == TypeId::BYTEA) {
-        hash_typed_column.template operator()<std::string_view>(
-            [](uint64_t* h, std::string_view sv) noexcept { MixBytes(h, sv); });
-      } else if constexpr (T == TypeId::JSONB) {
-        hash_typed_column.template operator()<std::string_view>(
-            [jsonb_scratch](uint64_t* h, std::string_view sv) {
-              MixJsonb(h, sv, jsonb_scratch);
-            });
-      } else if constexpr (Traits::kIsComposite) {
-        // Composite `GetValue` expects the *logical* row index `r` (not `phys`)
-        // so `DICTIONARY`-sliced `ARRAY`/`STRUCT` vectors apply `sel_` once.
-        for (size_t r = 0; r < count; ++r) {
-          if (!fmt->IsValid(sel[r])) {
-            MixNull(&out_hashes[r], col);
-            continue;
-          }
-          MixU64(&out_hashes[r], kNonNullMixTag);
-          MixCompositeValue(&out_hashes[r], vec.GetValue(r), jsonb_scratch);
-        }
-      }
-    });
+    HashColumnIntoBatch(col, tid, vec, *fmt, count, out_hashes, jsonb_scratch);
   }
 
-  // Step 3: Final XXH3 avalanche pass matching `HashVectorTuple`.
+  // Step 3: Final avalanche pass matching `HashVectorTuple`.
+  for (size_t r = 0; r < count; ++r) {
+    out_hashes[r] = HashFinalize(out_hashes[r], seed);
+  }
+}
+
+void RowLayout::HashVectorTupleBatchUnified(
+    std::span<const Vector> vecs, std::span<const UnifiedVectorFormat> fmts,
+    size_t count, uint64_t seed, uint64_t* out_hashes,
+    std::string* jsonb_scratch) const {
+  assert(vecs.size() <= types_.size());
+  assert(fmts.size() == vecs.size());
+  if (count == 0) {
+    return;
+  }
+
+  assert(out_hashes != nullptr);
+
+  if (vecs.size() == 1 &&
+      TryHashSingleFixedFlatBatch(types_[0].id, fmts[0], count, seed,
+                                  out_hashes)) {
+    return;
+  }
+
+  const uint64_t init_hash = HashInit(seed);
+  for (size_t r = 0; r < count; ++r) {
+    out_hashes[r] = init_hash;
+  }
+
+  for (size_t col = 0; col < vecs.size(); ++col) {
+    HashColumnIntoBatch(col, types_[col].id, vecs[col], fmts[col], count,
+                        out_hashes, jsonb_scratch);
+  }
+
   for (size_t r = 0; r < count; ++r) {
     out_hashes[r] = HashFinalize(out_hashes[r], seed);
   }
@@ -1368,6 +1446,79 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
       const Value a =
           DecodeCompactComposite(types_[c], CompactStringSlot::ReadView(slot));
       const Value b = vec.GetValue(vec_row);
+      if (CompareNonNullPgValues(a, b) != 0) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+bool RowLayout::EqualCompactRowRangeToUnified(
+    const uint8_t* compact_row, size_t start_col, std::span<const Vector> vecs,
+    std::span<const UnifiedVectorFormat> fmts, size_t vec_row) const {
+  assert(start_col + vecs.size() <= types_.size());
+  assert(fmts.size() == vecs.size());
+
+  for (size_t i = 0; i < vecs.size(); ++i) {
+    const size_t c = start_col + i;
+    const TypeId tid = types_[c].id;
+    const UnifiedVectorFormat& fmt = fmts[i];
+    const uint32_t phys = fmt.get_index(vec_row);
+
+    const bool lhs_null = (tid == TypeId::SQL_NULL) || IsNull(compact_row, c);
+    const bool rhs_null = (tid == TypeId::SQL_NULL) || !fmt.IsValid(phys);
+
+    if (lhs_null || rhs_null) {
+      if (lhs_null != rhs_null) {
+        return false;
+      }
+      continue;
+    }
+
+    const uint8_t* slot = compact_row + col_offsets_[c];
+    bool eq = true;
+    if (VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
+          using StorageT = typename TypeTraits<T>::VectorStorageType;
+          eq = EqualNonNullFixed<T>(ReadPod<StorageT>(slot),
+                                    fmt.GetData<StorageT>()[phys]);
+        })) {
+      if (!eq) {
+        return false;
+      }
+      continue;
+    }
+
+    if (tid == TypeId::TEXT || tid == TypeId::BYTEA) {
+      const std::string_view rhs_sv = fmt.GetData<std::string_view>()[phys];
+      const uint32_t lhs_len = CompactStringSlot::ReadLength(slot);
+      if (lhs_len != rhs_sv.size()) {
+        return false;
+      }
+      if (lhs_len == 0) {
+        continue;
+      }
+      if (lhs_len > CompactStringSlot::kInlineMaxBytes &&
+          std::memcmp(slot + 4, rhs_sv.data(), 4) != 0) {
+        return false;
+      }
+      const std::string_view lhs_sv = CompactStringSlot::ReadView(slot);
+      if (std::memcmp(lhs_sv.data(), rhs_sv.data(), lhs_len) != 0) {
+        return false;
+      }
+    } else if (tid == TypeId::JSONB) {
+      if (jsonb::CompareBinary(CompactStringSlot::ReadView(slot),
+                               fmt.GetData<std::string_view>()[phys]) != 0) {
+        return false;
+      }
+    } else if (types_[c].IsComposite()) {
+      const Value a =
+          DecodeCompactComposite(types_[c], CompactStringSlot::ReadView(slot));
+      // `Vector::GetValue` expects the *logical* row index `vec_row` (not
+      // `phys`) so `DICTIONARY`-sliced `ARRAY`/`STRUCT` vectors apply `sel_`
+      // exactly once.
+      const Value b = vecs[i].GetValue(vec_row);
       if (CompareNonNullPgValues(a, b) != 0) {
         return false;
       }
@@ -1812,10 +1963,20 @@ TupleDataCollection::TupleDataCollection(RowLayout layout,
     target_heap = adaptive;
   }
 
-  block_bytes_ = std::max(target_data, layout_.row_width());
+  // Round `rows_per_block_` down to a power of two so `RowPtr(row_id)` and
+  // slot allocation use shift + mask instead of 64-bit integer division, and
+  // shrink `block_bytes_` to `rows_per_block_ * row_width_` so trailing block
+  // RAM past the last addressable row is never allocated or billed.
+  row_width_ = layout_.row_width();
+  const size_t raw_block_bytes = std::max(target_data, row_width_);
+  const size_t raw_rows = raw_block_bytes / row_width_;
+  assert(raw_rows >= 1);
+  rows_per_block_ = std::bit_floor(raw_rows);
+  rows_per_block_shift_ =
+      static_cast<uint32_t>(std::countr_zero(rows_per_block_));
+  rows_per_block_mask_ = static_cast<uint64_t>(rows_per_block_ - 1u);
+  block_bytes_ = rows_per_block_ * row_width_;
   heap_block_bytes_ = target_heap;
-  rows_per_block_ = block_bytes_ / layout_.row_width();
-  assert(rows_per_block_ >= 1);
 }
 
 TupleDataCollection::~TupleDataCollection() noexcept { Reset(); }
@@ -1826,6 +1987,9 @@ TupleDataCollection::TupleDataCollection(TupleDataCollection&& other) noexcept
       block_bytes_(other.block_bytes_),
       heap_block_bytes_(other.heap_block_bytes_),
       rows_per_block_(other.rows_per_block_),
+      rows_per_block_shift_(other.rows_per_block_shift_),
+      rows_per_block_mask_(other.rows_per_block_mask_),
+      row_width_(other.row_width_),
       row_count_(std::exchange(other.row_count_, 0)),
       data_blocks_(std::move(other.data_blocks_)),
       heap_blocks_(std::move(other.heap_blocks_)),
@@ -1844,6 +2008,9 @@ TupleDataCollection& TupleDataCollection::operator=(
   block_bytes_ = other.block_bytes_;
   heap_block_bytes_ = other.heap_block_bytes_;
   rows_per_block_ = other.rows_per_block_;
+  rows_per_block_shift_ = other.rows_per_block_shift_;
+  rows_per_block_mask_ = other.rows_per_block_mask_;
+  row_width_ = other.row_width_;
   row_count_ = std::exchange(other.row_count_, 0);
   data_blocks_ = std::move(other.data_blocks_);
   heap_blocks_ = std::move(other.heap_blocks_);
@@ -1880,9 +2047,10 @@ void TupleDataCollection::TrackAdditionalBytes(uint64_t bytes) noexcept {
 
 Status TupleDataCollection::AllocateRowSlotImpl(bool enforce_cap,
                                                 uint8_t** out_slot) {
-  const size_t block_idx = static_cast<size_t>(row_count_ / rows_per_block_);
+  const size_t block_idx =
+      static_cast<size_t>(row_count_ >> rows_per_block_shift_);
   const size_t offset_in_block =
-      static_cast<size_t>(row_count_ % rows_per_block_) * layout_.row_width();
+      static_cast<size_t>(row_count_ & rows_per_block_mask_) * row_width_;
 
   if (block_idx >= data_blocks_.size()) {
     if (enforce_cap) {
@@ -1908,7 +2076,7 @@ Status TupleDataCollection::AllocateRowSlotImpl(bool enforce_cap,
   }
 
   uint8_t* slot = data_blocks_[block_idx].get() + offset_in_block;
-  std::memset(slot, 0, layout_.row_width());
+  std::memset(slot, 0, row_width_);
   *out_slot = slot;
   return Status::Ok();
 }
@@ -2092,19 +2260,379 @@ uint64_t TupleDataCollection::AppendRowFromVectors(std::span<const Vector> cols,
   return row_id;
 }
 
-void TupleDataCollection::AppendChunk(const DataChunk& chunk) {
-  for (size_t r = 0; r < chunk.size(); ++r) {
-    (void)AppendRow(chunk, r);
+uint64_t TupleDataCollection::AppendRowFromUnified(
+    std::span<const Vector> cols, std::span<const UnifiedVectorFormat> fmts,
+    size_t row_idx) {
+  assert(cols.size() == layout_.column_count());
+  assert(fmts.size() == cols.size());
+
+  uint8_t* slot = nullptr;
+  (void)AllocateRowSlotImpl(/*enforce_cap=*/false, &slot);
+  const uint64_t row_id = row_count_++;
+
+  for (size_t c = 0; c < cols.size(); ++c) {
+    const TypeId tid = layout_.types()[c].id;
+    const UnifiedVectorFormat& fmt = fmts[c];
+    const uint32_t phys = fmt.get_index(row_idx);
+
+    if (tid == TypeId::SQL_NULL || !fmt.IsValid(phys)) {
+      RowLayout::SetNull(slot, c);
+      continue;
+    }
+
+    uint8_t* col_ptr = slot + layout_.column_offset(c);
+    if (VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
+          using StorageT = typename TypeTraits<T>::VectorStorageType;
+          StorageT v = fmt.GetData<StorageT>()[phys];
+          if constexpr (T == TypeId::BOOLEAN) {
+            v = (v != 0) ? uint8_t{1} : uint8_t{0};
+          }
+          WritePod<StorageT>(col_ptr, v);
+        })) {
+      continue;
+    }
+
+    if (layout_.types()[c].UsesCompactSlot()) {
+      std::string composite_buf;
+      std::string_view sv;
+      if (layout_.types()[c].IsComposite()) {
+        // `Vector::GetValue` expects the *logical* row index `row_idx` so
+        // `DICTIONARY`-sliced `ARRAY`/`STRUCT` vectors apply `sel_` once.
+        EncodeCompositeCell(cols[c].GetValue(row_idx), &composite_buf);
+        sv = composite_buf;
+      } else {
+        sv = fmt.GetData<std::string_view>()[phys];
+      }
+
+      if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
+        CompactStringSlot::WriteInline(col_ptr, sv);
+      } else {
+        const char* heap_ptr = nullptr;
+        (void)CopyVarLenToArenaImpl(/*enforce_cap=*/false, sv, &heap_ptr);
+        CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
+      }
+      continue;
+    }
+
+    RowLayout::SetNull(slot, c);
   }
+
+  return row_id;
+}
+
+Status TupleDataCollection::AppendChunkImpl(bool enforce_cap,
+                                            const DataChunk& chunk) {
+  if (chunk.column_count() != layout_.column_count()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TupleDataCollection::TryAppendChunk column count mismatch");
+  }
+
+  const size_t n = chunk.size();
+  if (n == 0) {
+    return Status::Ok();
+  }
+
+  // Snapshot all mutable collection state BEFORE allocating any data/heap
+  // blocks so a mid-chunk `OUT_OF_MEMORY` in `TryAppendChunk` rolls back
+  // atomically with zero leaked blocks, reservations, or partial rows.
+  const size_t prev_data_blocks = data_blocks_.size();
+  const size_t prev_heap_blocks = heap_blocks_.size();
+  const size_t prev_large_heap_blocks = large_heap_blocks_.size();
+  const size_t prev_heap_used =
+      heap_blocks_.empty() ? 0u : heap_blocks_.back().used;
+  const uint64_t prev_tracked_bytes = tracked_bytes_;
+  const uint64_t prev_row_count = row_count_;
+
+  auto rollback = [&]() noexcept {
+    if (data_blocks_.size() > prev_data_blocks) {
+      data_blocks_.resize(prev_data_blocks);
+    }
+    if (heap_blocks_.size() > prev_heap_blocks) {
+      heap_blocks_.resize(prev_heap_blocks);
+    }
+    if (!heap_blocks_.empty()) {
+      heap_blocks_.back().used = prev_heap_used;
+    }
+    if (large_heap_blocks_.size() > prev_large_heap_blocks) {
+      large_heap_blocks_.resize(prev_large_heap_blocks);
+    }
+    if (tracked_bytes_ > prev_tracked_bytes) {
+      const uint64_t delta = tracked_bytes_ - prev_tracked_bytes;
+      if (tracker_ != nullptr) {
+        tracker_->Release(delta);
+      }
+      tracked_bytes_ = prev_tracked_bytes;
+    }
+    row_count_ = prev_row_count;
+  };
+
+  // Phase 1: Ensure enough `DataBlock`s exist to hold `[prev_row_count ..
+  // prev_row_count + n)` (supporting arbitrary multi-block spans including
+  // wide rows where `rows_per_block_ < n`).
+  const uint64_t last_row_id = prev_row_count + static_cast<uint64_t>(n - 1u);
+  const size_t required_blocks =
+      static_cast<size_t>(last_row_id >> rows_per_block_shift_) + 1u;
+  const size_t new_blocks = (required_blocks > data_blocks_.size())
+                                ? (required_blocks - data_blocks_.size())
+                                : 0u;
+
+  if (new_blocks > 0) {
+    const uint64_t per_block = static_cast<uint64_t>(block_bytes_);
+    if (enforce_cap) {
+      if (static_cast<uint64_t>(new_blocks) >
+          std::numeric_limits<uint64_t>::max() / per_block) {
+        return Status::Error(SqlState::OUT_OF_MEMORY,
+                             "TupleDataCollection data block size overflow");
+      }
+      const uint64_t total_new_bytes =
+          static_cast<uint64_t>(new_blocks) * per_block;
+      if (Status st = TryTrackAdditionalBytes(total_new_bytes); !st.ok()) {
+        return st;
+      }
+      data_blocks_.reserve(required_blocks);
+      for (size_t b = 0; b < new_blocks; ++b) {
+        std::unique_ptr<uint8_t[]> block(
+            new (std::nothrow) uint8_t[block_bytes_]);
+        if (!block) {
+          rollback();
+          return Status::Error(
+              SqlState::OUT_OF_MEMORY,
+              "TupleDataCollection data block allocation failed");
+        }
+        data_blocks_.push_back(std::move(block));
+      }
+    } else {
+      data_blocks_.reserve(required_blocks);
+      for (size_t b = 0; b < new_blocks; ++b) {
+        data_blocks_.push_back(std::make_unique<uint8_t[]>(block_bytes_));
+      }
+      TrackAdditionalBytes(static_cast<uint64_t>(new_blocks) * per_block);
+    }
+  }
+
+  // Helper visiting contiguous single-block segments `[seg_start .. seg_end)`
+  // across the target rows so inner column loops perform pure strided stores
+  // (`row_ptr += row_width_`) without per-row block-pointer lookups.
+  auto for_each_segment = [&](auto&& fn) -> Status {
+    size_t seg_start = 0;
+    while (seg_start < n) {
+      const uint64_t first_id =
+          prev_row_count + static_cast<uint64_t>(seg_start);
+      const size_t block_idx =
+          static_cast<size_t>(first_id >> rows_per_block_shift_);
+      const size_t row_in_block =
+          static_cast<size_t>(first_id & rows_per_block_mask_);
+      const size_t seg_len =
+          std::min(n - seg_start, rows_per_block_ - row_in_block);
+      uint8_t* seg_base =
+          data_blocks_[block_idx].get() + row_in_block * row_width_;
+      if (Status st = fn(seg_start, seg_len, seg_base); !st.ok()) {
+        return st;
+      }
+      seg_start += seg_len;
+    }
+    return Status::Ok();
+  };
+
+  // Phase 2: Bulk zero-initialize target row slots across each contiguous block
+  // segment so null bitmaps start cleared and padding bytes stay deterministic.
+  (void)for_each_segment(
+      [&](size_t /*seg_start*/, size_t seg_len, uint8_t* seg_base) -> Status {
+        std::memset(seg_base, 0, seg_len * row_width_);
+        return Status::Ok();
+      });
+
+  // Phase 3: Column-major batch writes. Hoist `ToUnifiedFormat` and `TypeId`
+  // dispatch once per column across all `n` rows.
+  UnifiedVectorFormat fmt;
+  std::string composite_buf;
+
+  for (size_t c = 0; c < layout_.column_count(); ++c) {
+    const TypeId tid = layout_.types()[c].id;
+    const Vector& vec = chunk.data(c);
+    const size_t null_byte = c >> 3;
+    const uint8_t null_mask = static_cast<uint8_t>(1U << (c & 7U));
+    const size_t col_off = layout_.column_offset(c);
+
+    auto mark_column_all_null = [&]() {
+      (void)for_each_segment([&](size_t /*seg_start*/, size_t seg_len,
+                                 uint8_t* seg_base) -> Status {
+        uint8_t* row_ptr = seg_base;
+        for (size_t i = 0; i < seg_len; ++i) {
+          row_ptr[null_byte] |= null_mask;
+          row_ptr += row_width_;
+        }
+        return Status::Ok();
+      });
+    };
+
+    if (tid == TypeId::SQL_NULL || tid == TypeId::INVALID ||
+        vec.type().id == TypeId::SQL_NULL ||
+        (vec.vector_type() == VectorType::CONSTANT && vec.IsNull(0))) {
+      mark_column_all_null();
+      continue;
+    }
+
+    vec.ToUnifiedFormat(n, &fmt);
+    if (fmt.type.id == TypeId::SQL_NULL || fmt.type.id == TypeId::INVALID ||
+        fmt.validity == nullptr) {
+      mark_column_all_null();
+      continue;
+    }
+
+    const uint32_t* sel = fmt.sel;
+    const bool all_valid = fmt.all_valid;
+    const bool is_flat = (fmt.vector_type == VectorType::FLAT);
+
+    if (VisitFixedType(tid, [&]<TypeId T>(TypeTag<T>) {
+          using StorageT = typename TypeTraits<T>::VectorStorageType;
+          const auto* data = fmt.GetData<StorageT>();
+          auto write_val = [&](uint8_t* row_ptr, StorageT v) noexcept {
+            if constexpr (T == TypeId::BOOLEAN) {
+              v = (v != 0) ? uint8_t{1} : uint8_t{0};
+            }
+            WritePod<StorageT>(row_ptr + col_off, v);
+          };
+
+          (void)for_each_segment([&](size_t seg_start, size_t seg_len,
+                                     uint8_t* seg_base) -> Status {
+            uint8_t* row_ptr = seg_base;
+            if (all_valid) {
+              if (is_flat) {
+                for (size_t i = 0; i < seg_len; ++i) {
+                  write_val(row_ptr, data[seg_start + i]);
+                  row_ptr += row_width_;
+                }
+              } else {
+                for (size_t i = 0; i < seg_len; ++i) {
+                  write_val(row_ptr, data[sel[seg_start + i]]);
+                  row_ptr += row_width_;
+                }
+              }
+            } else if (is_flat) {
+              for (size_t i = 0; i < seg_len; ++i) {
+                const size_t r = seg_start + i;
+                if (!fmt.IsValid(r)) {
+                  row_ptr[null_byte] |= null_mask;
+                } else {
+                  write_val(row_ptr, data[r]);
+                }
+                row_ptr += row_width_;
+              }
+            } else {
+              for (size_t i = 0; i < seg_len; ++i) {
+                const uint32_t phys = sel[seg_start + i];
+                if (!fmt.IsValid(phys)) {
+                  row_ptr[null_byte] |= null_mask;
+                } else {
+                  write_val(row_ptr, data[phys]);
+                }
+                row_ptr += row_width_;
+              }
+            }
+            return Status::Ok();
+          });
+        })) {
+      continue;
+    }
+
+    if (layout_.types()[c].IsVarLenBytes()) {
+      const auto* data = fmt.GetData<std::string_view>();
+      Status st = for_each_segment([&](size_t seg_start, size_t seg_len,
+                                       uint8_t* seg_base) -> Status {
+        uint8_t* row_ptr = seg_base;
+        for (size_t i = 0; i < seg_len; ++i) {
+          const size_t r = seg_start + i;
+          const uint32_t phys = is_flat ? static_cast<uint32_t>(r) : sel[r];
+          if (!all_valid && !fmt.IsValid(phys)) {
+            row_ptr[null_byte] |= null_mask;
+            row_ptr += row_width_;
+            continue;
+          }
+          const std::string_view sv = data[phys];
+          uint8_t* col_ptr = row_ptr + col_off;
+          if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
+            CompactStringSlot::WriteInline(col_ptr, sv);
+          } else {
+            const char* heap_ptr = nullptr;
+            if (Status copy_st =
+                    CopyVarLenToArenaImpl(enforce_cap, sv, &heap_ptr);
+                !copy_st.ok()) {
+              return copy_st;
+            }
+            CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
+          }
+          row_ptr += row_width_;
+        }
+        return Status::Ok();
+      });
+      if (!st.ok()) {
+        if (enforce_cap) {
+          rollback();
+        }
+        return st;
+      }
+      continue;
+    }
+
+    if (layout_.types()[c].IsComposite()) {
+      Status st = for_each_segment([&](size_t seg_start, size_t seg_len,
+                                       uint8_t* seg_base) -> Status {
+        uint8_t* row_ptr = seg_base;
+        for (size_t i = 0; i < seg_len; ++i) {
+          const size_t r = seg_start + i;
+          const uint32_t phys = is_flat ? static_cast<uint32_t>(r) : sel[r];
+          if (!all_valid && !fmt.IsValid(phys)) {
+            row_ptr[null_byte] |= null_mask;
+            row_ptr += row_width_;
+            continue;
+          }
+          composite_buf.clear();
+          // Pass *logical* row index `r` to `GetValue` so `DICTIONARY`-sliced
+          // `ARRAY`/`STRUCT` vectors apply `sel_` once.
+          EncodeCompositeCell(vec.GetValue(r), &composite_buf);
+          const std::string_view sv(composite_buf);
+          uint8_t* col_ptr = row_ptr + col_off;
+          if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
+            CompactStringSlot::WriteInline(col_ptr, sv);
+          } else {
+            const char* heap_ptr = nullptr;
+            if (Status copy_st =
+                    CopyVarLenToArenaImpl(enforce_cap, sv, &heap_ptr);
+                !copy_st.ok()) {
+              return copy_st;
+            }
+            CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
+          }
+          row_ptr += row_width_;
+        }
+        return Status::Ok();
+      });
+      if (!st.ok()) {
+        if (enforce_cap) {
+          rollback();
+        }
+        return st;
+      }
+      continue;
+    }
+
+    mark_column_all_null();
+  }
+
+  // Phase 4: All columns succeeded; publish the newly appended rows atomically.
+  row_count_ = prev_row_count + static_cast<uint64_t>(n);
+  return Status::Ok();
+}
+
+void TupleDataCollection::AppendChunk(const DataChunk& chunk) {
+  assert(chunk.column_count() == layout_.column_count());
+  (void)AppendChunkImpl(/*enforce_cap=*/false, chunk);
 }
 
 Status TupleDataCollection::TryAppendChunk(const DataChunk& chunk) {
-  for (size_t r = 0; r < chunk.size(); ++r) {
-    if (Status st = TryAppendRow(chunk, r); !st.ok()) {
-      return st;
-    }
-  }
-  return Status::Ok();
+  return AppendChunkImpl(/*enforce_cap=*/true, chunk);
 }
 
 uint64_t TupleDataCollection::AppendCompactRow(const uint8_t* src_row) {
@@ -2135,7 +2663,8 @@ uint64_t TupleDataCollection::AppendCompactRow(const uint8_t* src_row) {
 uint64_t TupleDataCollection::EstimateSerializedRowAdditionalBytes(
     std::string_view bytes) const noexcept {
   uint64_t additional = 0u;
-  const size_t block_idx = static_cast<size_t>(row_count_ / rows_per_block_);
+  const size_t block_idx =
+      static_cast<size_t>(row_count_ >> rows_per_block_shift_);
   if (block_idx >= data_blocks_.size()) {
     additional += static_cast<uint64_t>(block_bytes_);
   }
@@ -2278,14 +2807,6 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
   }
 
   return row_id;
-}
-
-const uint8_t* TupleDataCollection::RowPtr(uint64_t row_id) const noexcept {
-  assert(row_id < row_count_);
-  const size_t block_idx = static_cast<size_t>(row_id / rows_per_block_);
-  const size_t offset_in_block =
-      static_cast<size_t>(row_id % rows_per_block_) * layout_.row_width();
-  return data_blocks_[block_idx].get() + offset_in_block;
 }
 
 void TupleDataCollection::GatherToChunk(std::span<const uint64_t> row_ids,

@@ -39,6 +39,34 @@ namespace rocksql {
   return HashRawBytes64(bytes.data(), bytes.size(), seed);
 }
 
+// SplitMix64 bijective finalizer providing full 64-bit avalanche (~3 cycles
+// inlined) for fixed-width scalar mixing, SwissTable H2 salts (`h >> 57`),
+// spill partition routing, and `BlockedBloomFilter` probes.
+[[nodiscard]] constexpr uint64_t Avalanche64(uint64_t x) noexcept {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+
+// Seeds a rolling 64-bit scalar hash accumulator with SplitMix64 avalanche.
+[[nodiscard]] constexpr uint64_t HashInit64(uint64_t seed) noexcept {
+  return Avalanche64(seed ^ 0x517cc1b727220a95ULL);
+}
+
+// Folds one 64-bit word `v` into rolling hash state `*h` with full avalanche.
+constexpr void HashCombine64(uint64_t* h, uint64_t v) noexcept {
+  *h = Avalanche64((*h * 0x9e3779b97f4a7c15ULL) ^ (v + 0x517cc1b727220a95ULL));
+}
+
+// Finalizes a rolling 64-bit hash state with `seed` domain separation.
+[[nodiscard]] constexpr uint64_t HashFinalize64(uint64_t h,
+                                                uint64_t seed) noexcept {
+  return Avalanche64(h ^ (seed * 0x9e3779b97f4a7c15ULL));
+}
+
 // Zero-allocation transparent string hash functor backed by `XXH3_64bits`.
 // Works identically with `std::unordered_map` / `std::unordered_set` (with
 // `std::equal_to<>`) and `ankerl::unordered_dense::map` / `set`.

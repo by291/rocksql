@@ -377,7 +377,13 @@ class Vector {
 
   // --- Generic Scalar Accessors ----------------------------------------------
 
-  [[nodiscard]] bool IsNull(size_t idx) const noexcept;
+  [[nodiscard]] bool IsNull(size_t idx) const noexcept {
+    if (type_.id == TypeId::SQL_NULL || type_.id == TypeId::INVALID ||
+        buffer_ == nullptr) {
+      return true;
+    }
+    return !buffer_->validity.RowIsValid(PhysicalIndex(idx));
+  }
   [[nodiscard]] Value GetValue(size_t idx) const;
   void SetValue(size_t idx, const Value& v);
 

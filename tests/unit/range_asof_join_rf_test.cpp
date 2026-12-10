@@ -1161,14 +1161,17 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
     ASSERT_TRUE(sess->Execute("ANALYZE rj_types_a").ok());
     ASSERT_TRUE(sess->Execute("ANALYZE rj_types_b").ok());
 
+    // Reference `length(b.pad)` so projection pushdown retains the 220-byte
+    // `pad` payload on the build side, ensuring spill pressure under `64KB`
+    // `work_mem` even with shrunk power-of-2 `TupleDataCollection` blocks.
     const std::vector<std::string> queries = {
-        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid), 0) "
+        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid + length(b.pad)), 0) "
         "FROM rj_types_a a JOIN rj_types_b b "
         "  ON a.flag = b.flag AND a.ts BETWEEN b.lo AND b.hi",
-        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid), 0) "
+        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid + length(b.pad)), 0) "
         "FROM rj_types_a a JOIN rj_types_b b "
         "  ON a.jb = b.jb AND a.ts BETWEEN b.lo AND b.hi",
-        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid), 0) "
+        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid + length(b.pad)), 0) "
         "FROM rj_types_a a JOIN rj_types_b b "
         "  ON a.arr = b.arr AND a.ts BETWEEN b.lo AND b.hi",
     };

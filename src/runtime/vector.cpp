@@ -514,14 +514,6 @@ void Vector::Flatten(size_t count) {
   sel_.clear();
 }
 
-bool Vector::IsNull(size_t idx) const noexcept {
-  if (type_.id == TypeId::SQL_NULL || type_.id == TypeId::INVALID ||
-      buffer_ == nullptr) {
-    return true;
-  }
-  return !buffer_->validity.RowIsValid(PhysicalIndex(idx));
-}
-
 Value Vector::GetValue(size_t idx) const {
   if (IsNull(idx)) {
     return Value::Null(type_);

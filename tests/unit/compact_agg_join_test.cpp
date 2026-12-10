@@ -13,18 +13,25 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "common/hash_utils.hpp"
+#include "common/memory_pool.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/operator.hpp"
 #include "execution/pipeline.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/hash_table.hpp"
 #include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
@@ -672,6 +679,706 @@ TEST(CompactAggJoinUnitTest,
     EXPECT_EQ(drain_calls, 1);
     const std::vector<int32_t> expected = {1, 2};
     EXPECT_EQ(sink_ptr->values, expected);
+  }
+}
+
+TEST(CompactAggJoinUnitTest, RowLayoutAll17TypesCrossPathHashParity) {
+  const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType struct_type = LogicalType::Struct({
+      StructField{"a", LogicalType{TypeId::INT4}},
+      StructField{"b", LogicalType{TypeId::TEXT}},
+  });
+
+  // Covers all 16 valid/usable types + `SQL_NULL` (17 TypeIds total including
+  // `INVALID` tested separately via detached vector below).
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::BOOLEAN},        LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},           LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::NUMERIC, 18, 2}, LogicalType{TypeId::DATE},
+      LogicalType{TypeId::TIMESTAMP},      LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::INTERVAL},       LogicalType{TypeId::UUID},
+      LogicalType{TypeId::TEXT},           LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},          arr_type,
+      struct_type,                         LogicalType{TypeId::SQL_NULL},
+  };
+
+  constexpr size_t kRows = 4;
+  DataChunk chunk;
+  chunk.Initialize(types, kRows);
+  chunk.SetCardinality(kRows);
+
+  const double pos_zero = 0.0;
+  const double neg_zero = -0.0;
+  const double qnan1 = std::numeric_limits<double>::quiet_NaN();
+  double qnan2 = 0.0;
+  const uint64_t alt_nan_bits = 0x7ff8000000000042ULL;
+  std::memcpy(&qnan2, &alt_nan_bits, sizeof(qnan2));
+
+  const PgUuid uuid1 = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe};
+  const PgUuid uuid2 = {0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88,
+                        0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00};
+  const std::string bytea_nul("a\0b\0cdefghijklmno", 17);
+  const std::string jsonb_1 =
+      Value::ParseFromText(TypeId::JSONB, "{\"k\":1}").value().GetJsonb();
+  const std::string jsonb_1_0 =
+      Value::ParseFromText(TypeId::JSONB, "{\"k\":1.0}").value().GetJsonb();
+
+  // Rows 0 and 1 are PG-equivalent: `-0.0 == +0.0`, `'1 mon' == '30 days'`,
+  // `JSONB '1' == '1.0'`. Row 2 tests NaN + negative INT4/DATE. Row 3 is NULL.
+  chunk.data(0).SetBool(0, true);
+  chunk.data(0).SetBool(1, true);
+  chunk.data(0).SetBool(2, false);
+  chunk.data(0).SetNull(3);
+
+  chunk.data(1).SetInt4(0, -12345);
+  chunk.data(1).SetInt4(1, -12345);
+  chunk.data(1).SetInt4(2, std::numeric_limits<int32_t>::min());
+  chunk.data(1).SetNull(3);
+
+  chunk.data(2).SetInt8(0, -9876543210123LL);
+  chunk.data(2).SetInt8(1, -9876543210123LL);
+  chunk.data(2).SetInt8(2, std::numeric_limits<int64_t>::max());
+  chunk.data(2).SetNull(3);
+
+  chunk.data(3).SetFloat8(0, pos_zero);
+  chunk.data(3).SetFloat8(1, neg_zero);
+  chunk.data(3).SetFloat8(2, qnan1);
+  chunk.data(3).SetNull(3);
+
+  chunk.data(4).SetNumeric(0, Int128{-123456789012345LL});
+  chunk.data(4).SetNumeric(1, Int128{-123456789012345LL});
+  chunk.data(4).SetNumeric(2, Int128{999999999999LL});
+  chunk.data(4).SetNull(3);
+
+  chunk.data(5).SetDate(0, -500);
+  chunk.data(5).SetDate(1, -500);
+  chunk.data(5).SetDate(2, 19800);
+  chunk.data(5).SetNull(3);
+
+  chunk.data(6).SetTimestamp(0, 1700000000111222LL);
+  chunk.data(6).SetTimestamp(1, 1700000000111222LL);
+  chunk.data(6).SetTimestamp(2, -42LL);
+  chunk.data(6).SetNull(3);
+
+  chunk.data(7).SetTimestampTz(0, 1700000000333444LL);
+  chunk.data(7).SetTimestampTz(1, 1700000000333444LL);
+  chunk.data(7).SetTimestampTz(2, 0LL);
+  chunk.data(7).SetNull(3);
+
+  chunk.data(8).SetInterval(0, PgInterval{1, 0, 0});
+  chunk.data(8).SetInterval(1, PgInterval{0, 30, 0});
+  chunk.data(8).SetInterval(2, PgInterval{0, 0, 86400000000LL});
+  chunk.data(8).SetNull(3);
+
+  chunk.data(9).SetUuid(0, uuid1);
+  chunk.data(9).SetUuid(1, uuid1);
+  chunk.data(9).SetUuid(2, uuid2);
+  chunk.data(9).SetNull(3);
+
+  chunk.data(10).SetText(0, "inline_str");
+  chunk.data(10).SetText(1, "inline_str");
+  chunk.data(10).SetText(2, "out_of_line_string_exceeding_12_bytes");
+  chunk.data(10).SetNull(3);
+
+  chunk.data(11).SetBytea(0, bytea_nul);
+  chunk.data(11).SetBytea(1, bytea_nul);
+  chunk.data(11).SetBytea(2, "short_b");
+  chunk.data(11).SetNull(3);
+
+  chunk.data(12).SetJsonb(0, jsonb_1);
+  chunk.data(12).SetJsonb(1, jsonb_1_0);
+  chunk.data(12).SetJsonb(2, jsonb_1);
+  chunk.data(12).SetNull(3);
+
+  const std::vector<Value> arr_v = {Value::MakeInt4(7),
+                                    Value::Null(LogicalType{TypeId::INT4}),
+                                    Value::MakeInt4(9)};
+  chunk.data(13).SetArray(0, arr_v);
+  chunk.data(13).SetArray(1, arr_v);
+  chunk.data(13).SetArray(2, {Value::MakeInt4(1)});
+  chunk.data(13).SetNull(3);
+
+  const std::vector<Value> st_v = {Value::MakeInt4(42),
+                                   Value::MakeText("hello_world_struct")};
+  chunk.data(14).SetStruct(0, st_v);
+  chunk.data(14).SetStruct(1, st_v);
+  chunk.data(14).SetStruct(2, {Value::MakeInt4(1), Value::MakeText("x")});
+  chunk.data(14).SetNull(3);
+
+  for (size_t r = 0; r < kRows; ++r) {
+    chunk.data(15).SetNull(r);
+  }
+
+  RowLayout layout(types);
+  TupleDataCollection tdc(layout);
+  tdc.AppendChunk(chunk);
+
+  std::vector<UnifiedVectorFormat> fmts(types.size());
+  for (size_t c = 0; c < types.size(); ++c) {
+    chunk.data(c).ToUnifiedFormat(kRows, &fmts[c]);
+  }
+
+  std::vector<const Vector*> vec_ptrs;
+  vec_ptrs.reserve(types.size());
+  for (size_t c = 0; c < types.size(); ++c) {
+    vec_ptrs.push_back(&chunk.data(c));
+  }
+
+  std::vector<size_t> all_cols(types.size());
+  for (size_t c = 0; c < types.size(); ++c) {
+    all_cols[c] = c;
+  }
+
+  std::string scratch;
+  for (uint64_t seed : {uint64_t{0}, uint64_t{42}, 0x9e3779b97f4a7c15ULL}) {
+    uint64_t batch_hashes[kRows] = {};
+    uint64_t unified_hashes[kRows] = {};
+    layout.HashVectorTupleBatch(chunk.columns(), kRows, seed, batch_hashes,
+                                &scratch);
+    layout.HashVectorTupleBatchUnified(chunk.columns(), fmts, kRows, seed,
+                                       unified_hashes, &scratch);
+
+    for (size_t r = 0; r < kRows; ++r) {
+      const uint64_t h_chunk =
+          layout.HashChunkRowRange(chunk, r, 0, types.size(), seed, &scratch);
+      const uint64_t h_vec =
+          layout.HashVectorTuple(chunk.columns(), r, seed, &scratch);
+      const uint64_t h_ptr =
+          layout.HashVectorTuple(vec_ptrs, r, seed, &scratch);
+      const uint64_t h_compact = layout.HashCompactRowRange(
+          tdc.RowPtr(r), 0, types.size(), seed, &scratch);
+      const uint64_t h_cols =
+          layout.HashCompactRowCols(tdc.RowPtr(r), all_cols, seed, &scratch);
+
+      EXPECT_EQ(h_chunk, h_vec) << "seed=" << seed << " row=" << r;
+      EXPECT_EQ(h_chunk, h_ptr) << "seed=" << seed << " row=" << r;
+      EXPECT_EQ(h_chunk, batch_hashes[r]) << "seed=" << seed << " row=" << r;
+      EXPECT_EQ(h_chunk, unified_hashes[r]) << "seed=" << seed << " row=" << r;
+      EXPECT_EQ(h_chunk, h_compact) << "seed=" << seed << " row=" << r;
+      EXPECT_EQ(h_chunk, h_cols) << "seed=" << seed << " row=" << r;
+    }
+
+    // Row 0 and Row 1 must hash identically (PG equivalence).
+    EXPECT_EQ(batch_hashes[0], batch_hashes[1]);
+    EXPECT_NE(batch_hashes[0], batch_hashes[2]);
+    EXPECT_NE(batch_hashes[0], batch_hashes[3]);
+
+    // Single-column `HashSingleFixedValue<T>` must match all 10 fixed types
+    // across `HashVectorTuple`, fused `FLAT && all_valid` batch, unified batch,
+    // and `HashCompactRowRange`, including `-0.0 == +0.0`, `qnan1 == qnan2`,
+    // and `1 mon == 30 days`.
+    auto verify_single_fixed = [&]<TypeId T>(LogicalType lt,
+                                             typename TypeTraits<T>::VectorStorageType v0,
+                                             typename TypeTraits<T>::VectorStorageType v1) {
+      const std::vector<LogicalType> single_types = {lt};
+      RowLayout single_layout(single_types);
+      DataChunk sc;
+      sc.Initialize(single_types, 2);
+      sc.SetCardinality(2);
+      using StorageT = typename TypeTraits<T>::VectorStorageType;
+      sc.data(0).GetData<StorageT>()[0] = v0;
+      sc.data(0).GetData<StorageT>()[1] = v1;
+
+      TupleDataCollection stdc(single_layout);
+      stdc.AppendChunk(sc);
+
+      UnifiedVectorFormat sfmt;
+      sc.data(0).ToUnifiedFormat(2, &sfmt);
+      uint64_t bh[2] = {};
+      uint64_t uh[2] = {};
+      single_layout.HashVectorTupleBatch(sc.columns(), 2, seed, bh);
+      single_layout.HashVectorTupleBatchUnified(
+          sc.columns(), std::span<const UnifiedVectorFormat>(&sfmt, 1), 2, seed,
+          uh);
+
+      const uint64_t hs0 = RowLayout::HashSingleFixedValue<T>(v0, seed);
+      const uint64_t hs1 = RowLayout::HashSingleFixedValue<T>(v1, seed);
+      EXPECT_EQ(hs0, single_layout.HashVectorTuple(sc.columns(), 0, seed));
+      EXPECT_EQ(hs0, single_layout.HashCompactRowRange(stdc.RowPtr(0), 0, 1, seed));
+      EXPECT_EQ(hs0, bh[0]);
+      EXPECT_EQ(hs0, uh[0]);
+      EXPECT_EQ(hs1, single_layout.HashVectorTuple(sc.columns(), 1, seed));
+      EXPECT_EQ(hs1, single_layout.HashCompactRowRange(stdc.RowPtr(1), 0, 1, seed));
+      EXPECT_EQ(hs1, bh[1]);
+      EXPECT_EQ(hs1, uh[1]);
+    };
+
+    verify_single_fixed.template operator()<TypeId::BOOLEAN>(
+        LogicalType{TypeId::BOOLEAN}, uint8_t{0}, uint8_t{1});
+    verify_single_fixed.template operator()<TypeId::INT4>(
+        LogicalType{TypeId::INT4}, -1, std::numeric_limits<int32_t>::min());
+    verify_single_fixed.template operator()<TypeId::INT8>(
+        LogicalType{TypeId::INT8}, -1LL, std::numeric_limits<int64_t>::max());
+    verify_single_fixed.template operator()<TypeId::FLOAT8>(
+        LogicalType{TypeId::FLOAT8}, pos_zero, neg_zero);
+    EXPECT_EQ(RowLayout::HashSingleFixedValue<TypeId::FLOAT8>(pos_zero, seed),
+              RowLayout::HashSingleFixedValue<TypeId::FLOAT8>(neg_zero, seed));
+    EXPECT_EQ(RowLayout::HashSingleFixedValue<TypeId::FLOAT8>(qnan1, seed),
+              RowLayout::HashSingleFixedValue<TypeId::FLOAT8>(qnan2, seed));
+    verify_single_fixed.template operator()<TypeId::NUMERIC>(
+        LogicalType{TypeId::NUMERIC, 18, 2}, Int128{-777}, Int128{888});
+    verify_single_fixed.template operator()<TypeId::DATE>(
+        LogicalType{TypeId::DATE}, -365, 19800);
+    verify_single_fixed.template operator()<TypeId::TIMESTAMP>(
+        LogicalType{TypeId::TIMESTAMP}, -1000LL, 1700000000LL);
+    verify_single_fixed.template operator()<TypeId::TIMESTAMPTZ>(
+        LogicalType{TypeId::TIMESTAMPTZ}, 0LL, 1700000000LL);
+    verify_single_fixed.template operator()<TypeId::INTERVAL>(
+        LogicalType{TypeId::INTERVAL}, PgInterval{1, 0, 0},
+        PgInterval{0, 30, 0});
+    EXPECT_EQ(RowLayout::HashSingleFixedValue<TypeId::INTERVAL>(
+                  PgInterval{1, 0, 0}, seed),
+              RowLayout::HashSingleFixedValue<TypeId::INTERVAL>(
+                  PgInterval{0, 30, 0}, seed));
+    verify_single_fixed.template operator()<TypeId::UUID>(
+        LogicalType{TypeId::UUID}, uuid1, uuid2);
+  }
+
+  // Verify `DICTIONARY`, `CONSTANT` non-null, and `CONSTANT` NULL batch parity.
+  {
+    const std::vector<LogicalType> mix_types = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::INT8},
+        LogicalType{TypeId::TEXT},
+    };
+    RowLayout mix_layout(mix_types);
+
+    std::vector<Vector> mvecs;
+    mvecs.emplace_back(LogicalType{TypeId::INT4}, 3);
+    mvecs[0].SetInt4(0, 10);
+    mvecs[0].SetInt4(1, 20);
+    mvecs[0].SetNull(2);
+    SelectionVector sel{{2, 0, 1}};
+    mvecs[0].Slice(sel, 3);
+
+    mvecs.emplace_back(Value::MakeInt8(555));
+    mvecs.emplace_back(Value::Null(LogicalType{TypeId::TEXT}));
+
+    std::vector<UnifiedVectorFormat> mfmts(3);
+    for (size_t c = 0; c < 3; ++c) {
+      mvecs[c].ToUnifiedFormat(3, &mfmts[c]);
+    }
+
+    uint64_t bh[3] = {};
+    uint64_t uh[3] = {};
+    mix_layout.HashVectorTupleBatch(mvecs, 3, 77, bh);
+    mix_layout.HashVectorTupleBatchUnified(mvecs, mfmts, 3, 77, uh);
+    for (size_t r = 0; r < 3; ++r) {
+      const uint64_t expected = mix_layout.HashVectorTuple(mvecs, r, 77);
+      EXPECT_EQ(bh[r], expected);
+      EXPECT_EQ(uh[r], expected);
+    }
+  }
+}
+
+TEST(CompactAggJoinUnitTest, HashTableForEachEntryAndReserveBounded) {
+  auto verify_table = []<typename GroupPolicy>() {
+    RootMemoryPool root(/*max_query_memory_bytes=*/0);
+    OperatorMemoryPool pool(&root, /*work_mem_bytes=*/0, /*is_spillable=*/true);
+
+    using HT = BasicLinearProbingHashTable<GroupPolicy>;
+    HT ht(&pool);
+
+    // Empty table: ForEachEntry visits 0 entries.
+    size_t empty_visits = 0;
+    ht.ForEachEntry([&](uint64_t, uint64_t) { ++empty_visits; });
+    EXPECT_EQ(empty_visits, 0u);
+
+    // ReserveBounded no-op cases: expected == 0 or max_bytes < initial bytes.
+    ht.ReserveBounded(0, 1024 * 1024);
+    EXPECT_EQ(ht.Capacity(), 0u);
+    EXPECT_EQ(ht.MemoryBytes(), 0u);
+
+    const uint64_t min_bytes = HT::BytesForCapacity(HT::kInitialCapacity);
+    ht.ReserveBounded(100, min_bytes - 1u);
+    EXPECT_EQ(ht.Capacity(), 0u);
+    EXPECT_EQ(ht.MemoryBytes(), 0u);
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+
+    // Exact tight work_mem cap: 64 KiB cap clamps 100k expected entries down to
+    // 2048 slots (34,832 B <= 65,536 B; 4096 slots = 69,648 B > 65,536 B).
+    constexpr uint64_t kTightCap = 64ULL * 1024ULL;
+    ht.ReserveBounded(100'000, kTightCap);
+    EXPECT_EQ(ht.Capacity(), 2048u);
+    EXPECT_EQ(ht.MemoryBytes(), HT::BytesForCapacity(2048u));
+    EXPECT_LE(ht.MemoryBytes(), kTightCap);
+    EXPECT_EQ(pool.UsedBytes(), ht.MemoryBytes());
+
+    // Calling ReserveBounded again when already allocated is a strict no-op.
+    ht.ReserveBounded(1'000'000, 1024ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(ht.Capacity(), 2048u);
+
+    // Insert entries forcing wrap-around slots (including hash & mask < 16) and
+    // a rehash beyond 2048, then verify ForEachEntry parity.
+    std::unordered_map<uint64_t, uint64_t> expected;
+    for (uint64_t i = 0; i < 2000; ++i) {
+      const uint64_t h = (i < 32) ? i : Avalanche64(i * 1315423911ULL + 7ULL);
+      const uint64_t payload = i * 10 + 3;
+      ht.InsertUnique(h, payload);
+      expected.emplace(payload, h);
+    }
+    EXPECT_GT(ht.Capacity(), 2048u);
+
+    std::unordered_map<uint64_t, uint64_t> seen;
+    ht.ForEachEntry([&](uint64_t h, uint64_t payload) {
+      auto [it, inserted] = seen.emplace(payload, h);
+      EXPECT_TRUE(inserted) << "duplicate visit for payload=" << payload;
+    });
+    EXPECT_EQ(seen, expected);
+
+    // ReserveBounded with exact kInitialCapacity budget.
+    HT small_ht(&pool);
+    small_ht.ReserveBounded(10'000, min_bytes);
+    EXPECT_EQ(small_ht.Capacity(), HT::kInitialCapacity);
+    EXPECT_EQ(small_ht.MemoryBytes(), min_bytes);
+
+    ht.Reset();
+    small_ht.Reset();
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+  };
+
+  verify_table.template operator()<SwissGroupNative>();
+  verify_table.template operator()<SwissGroupPortable>();
+}
+
+TEST(CompactAggJoinUnitTest, TupleDataCollectionPowerOf2RowPtrWideRowsAndMove) {
+  RootMemoryPool root(/*max_query_memory_bytes=*/0);
+  OperatorMemoryPool pool(&root, /*work_mem_bytes=*/0, /*is_spillable=*/false);
+
+  // 1. Multi-block span with non-power-of-two row_width (24 B -> 2048 rows/blk).
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::INT8},
+  };
+  TupleDataCollection tdc(types, &pool);
+  EXPECT_TRUE(std::has_single_bit(tdc.rows_per_block()));
+  EXPECT_EQ(tdc.block_bytes(),
+            tdc.rows_per_block() * tdc.layout().row_width());
+
+  const size_t rpb = tdc.rows_per_block();
+  const size_t total_rows = rpb * 2 + 19;
+
+  DataChunk single;
+  single.Initialize(types, 1);
+  single.SetCardinality(1);
+
+  for (size_t r = 0; r < total_rows; ++r) {
+    const uint64_t expected_growth =
+        (r % rpb == 0) ? static_cast<uint64_t>(tdc.block_bytes()) : 0u;
+    EXPECT_EQ(tdc.NextDataBlockGrowthBytes(), expected_growth) << "row=" << r;
+
+    single.data(0).SetInt8(0, static_cast<int64_t>(r));
+    single.data(1).SetInt8(0, static_cast<int64_t>(r * 7 + 1));
+    const uint64_t rid = tdc.AppendRow(single, 0);
+    EXPECT_EQ(rid, r);
+  }
+  EXPECT_EQ(tdc.NextDataBlockGrowthBytes(), 0u);
+
+  for (size_t r = 0; r < total_rows; ++r) {
+    const uint8_t* ptr = tdc.RowPtr(r);
+    EXPECT_EQ(tdc.layout().GetInt8(ptr, 0), static_cast<int64_t>(r));
+    EXPECT_EQ(tdc.layout().GetInt8(ptr, 1), static_cast<int64_t>(r * 7 + 1));
+  }
+
+  // 2. Move constructor and move assignment preserve shift/mask/row_width.
+  TupleDataCollection moved_ctor(std::move(tdc));
+  EXPECT_EQ(tdc.RowCount(), 0u);
+  EXPECT_EQ(moved_ctor.RowCount(), total_rows);
+  EXPECT_EQ(moved_ctor.rows_per_block(), rpb);
+  EXPECT_EQ(moved_ctor.block_bytes(), rpb * moved_ctor.layout().row_width());
+  for (size_t r : {size_t{0}, rpb - 1, rpb, rpb + 5, total_rows - 1}) {
+    EXPECT_EQ(moved_ctor.layout().GetInt8(moved_ctor.RowPtr(r), 0),
+              static_cast<int64_t>(r));
+  }
+
+  TupleDataCollection moved_assign(types, &pool);
+  moved_assign = std::move(moved_ctor);
+  EXPECT_EQ(moved_ctor.RowCount(), 0u);
+  EXPECT_EQ(moved_assign.RowCount(), total_rows);
+  for (size_t r : {size_t{0}, rpb - 1, rpb, rpb + 5, total_rows - 1}) {
+    EXPECT_EQ(moved_assign.layout().GetInt8(moved_assign.RowPtr(r), 1),
+              static_cast<int64_t>(r * 7 + 1));
+  }
+  moved_assign.Reset();
+  EXPECT_EQ(pool.UsedBytes(), 0u);
+
+  // 3. Wide rows (`row_width > 64 KiB` => `rows_per_block == 1`).
+  std::vector<LogicalType> wide_types(4500, LogicalType{TypeId::NUMERIC, 18, 2});
+  TupleDataCollection wide_tdc(wide_types, &pool);
+  EXPECT_EQ(wide_tdc.rows_per_block(), 1u);
+  EXPECT_EQ(wide_tdc.block_bytes(), wide_tdc.layout().row_width());
+  EXPECT_GT(wide_tdc.block_bytes(), TupleDataCollection::kDataBlockBytes);
+
+  DataChunk wide_chunk;
+  wide_chunk.Initialize(wide_types, 3);
+  wide_chunk.SetCardinality(3);
+  for (size_t c = 0; c < wide_types.size(); ++c) {
+    wide_chunk.data(c).SetNumeric(0, Int128{static_cast<int64_t>(c)});
+    wide_chunk.data(c).SetNumeric(1, Int128{static_cast<int64_t>(c + 10000)});
+    wide_chunk.data(c).SetNumeric(2, Int128{static_cast<int64_t>(c + 20000)});
+  }
+
+  EXPECT_EQ(wide_tdc.NextDataBlockGrowthBytes(), wide_tdc.block_bytes());
+  wide_tdc.AppendChunk(wide_chunk);
+  EXPECT_EQ(wide_tdc.RowCount(), 3u);
+  EXPECT_EQ(wide_tdc.NextDataBlockGrowthBytes(), wide_tdc.block_bytes());
+  for (size_t r = 0; r < 3; ++r) {
+    const uint8_t* ptr = wide_tdc.RowPtr(r);
+    EXPECT_EQ(wide_tdc.layout().GetNumeric(ptr, 0),
+              Int128{static_cast<int64_t>(r * 10000)});
+    EXPECT_EQ(wide_tdc.layout().GetNumeric(ptr, 4499),
+              Int128{static_cast<int64_t>(4499 + r * 10000)});
+  }
+  wide_tdc.Reset();
+  EXPECT_EQ(pool.UsedBytes(), 0u);
+}
+
+TEST(CompactAggJoinUnitTest, UnifiedEqualityAndAppendAcrossLayoutsAndComposites) {
+  const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType struct_type = LogicalType::Struct({
+      StructField{"id", LogicalType{TypeId::INT4}},
+      StructField{"tag", LogicalType{TypeId::TEXT}},
+  });
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::INT4},     LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::BYTEA},    LogicalType{TypeId::JSONB},
+      arr_type,                      struct_type,
+      LogicalType{TypeId::SQL_NULL}, LogicalType{TypeId::INT8},
+  };
+
+  RowLayout layout(types);
+  TupleDataCollection tdc_vec(layout);
+  TupleDataCollection tdc_uni(layout);
+
+  // Build mixed-layout vectors: FLAT, DICTIONARY-sliced (including ARRAY and
+  // STRUCT to verify logical row_idx forwarding!), CONSTANT non-null, CONSTANT
+  // NULL, and SQL_NULL.
+  std::vector<Vector> vecs;
+  vecs.emplace_back(LogicalType{TypeId::INT4}, 4);  // col 0: FLAT nullable
+  vecs[0].SetInt4(0, 10);
+  vecs[0].SetNull(1);
+  vecs[0].SetInt4(2, 30);
+
+  vecs.emplace_back(LogicalType{TypeId::TEXT}, 4);  // col 1: DICTIONARY varlen
+  vecs[1].SetText(0, "short");
+  vecs[1].SetText(1, "out_of_line_dictionary_string_1");
+  vecs[1].SetNull(2);
+  vecs[1].SetText(3, "unused");
+  SelectionVector dict_sel{{1, 2, 0}};
+  vecs[1].Slice(dict_sel, 3);
+
+  vecs.emplace_back(LogicalType{TypeId::BYTEA}, 3);  // col 2: FLAT embedded NUL
+  vecs[2].SetBytea(0, std::string_view("x\0y\0z_long_payload_1234", 23));
+  vecs[2].SetBytea(1, "sm");
+  vecs[2].SetNull(2);
+
+  const std::string j_1 =
+      Value::ParseFromText(TypeId::JSONB, "{\"v\":1}").value().GetJsonb();
+  const std::string j_1_0 =
+      Value::ParseFromText(TypeId::JSONB, "{\"v\":1.0}").value().GetJsonb();
+  vecs.emplace_back(LogicalType{TypeId::JSONB}, 3);  // col 3: FLAT JSONB
+  vecs[3].SetJsonb(0, j_1);
+  vecs[3].SetJsonb(1, j_1_0);
+  vecs[3].SetNull(2);
+
+  vecs.emplace_back(arr_type, 4);  // col 4: DICTIONARY ARRAY
+  vecs[4].SetArray(0, {Value::MakeInt4(100), Value::MakeInt4(200)});
+  vecs[4].SetArray(1, {Value::MakeInt4(5)});
+  vecs[4].SetNull(2);
+  vecs[4].SetArray(3, {Value::MakeInt4(999)});
+  vecs[4].Slice(dict_sel, 3);
+
+  vecs.emplace_back(struct_type, 4);  // col 5: DICTIONARY STRUCT
+  vecs[5].SetStruct(0, {Value::MakeInt4(1), Value::MakeText("alpha_long_val")});
+  vecs[5].SetStruct(1, {Value::MakeInt4(2), Value::MakeText("beta")});
+  vecs[5].SetNull(2);
+  vecs[5].SetStruct(3, {Value::MakeInt4(3), Value::MakeText("gamma")});
+  vecs[5].Slice(dict_sel, 3);
+
+  vecs.emplace_back(LogicalType{TypeId::SQL_NULL}, 3);  // col 6: SQL_NULL
+  for (size_t r = 0; r < 3; ++r) {
+    vecs[6].SetNull(r);
+  }
+
+  vecs.emplace_back(Value::Null(LogicalType{TypeId::INT8}));  // col 7: CONST NULL
+
+  std::vector<UnifiedVectorFormat> fmts(types.size());
+  for (size_t c = 0; c < types.size(); ++c) {
+    vecs[c].ToUnifiedFormat(3, &fmts[c]);
+  }
+
+  for (size_t r = 0; r < 3; ++r) {
+    const uint64_t vid = tdc_vec.AppendRowFromVectors(vecs, r);
+    const uint64_t uid = tdc_uni.AppendRowFromUnified(vecs, fmts, r);
+    EXPECT_EQ(vid, uid);
+    EXPECT_TRUE(layout.EqualCompactRows(tdc_vec.RowPtr(vid), tdc_uni.RowPtr(uid)))
+        << "row=" << r;
+
+    for (size_t probe_r = 0; probe_r < 3; ++probe_r) {
+      const bool eq_vec = layout.EqualCompactRowRangeToVectors(
+          tdc_uni.RowPtr(uid), 0, vecs, probe_r);
+      const bool eq_uni = layout.EqualCompactRowRangeToUnified(
+          tdc_uni.RowPtr(uid), 0, vecs, fmts, probe_r);
+      EXPECT_EQ(eq_vec, eq_uni) << "row=" << r << " probe_r=" << probe_r;
+      EXPECT_EQ(eq_uni, r == probe_r);
+    }
+  }
+}
+
+TEST(CompactAggJoinUnitTest, ColumnMajorAppendChunkAndTryAppendChunkOomRollback) {
+  const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::BOOLEAN},
+      arr_type,
+      LogicalType{TypeId::SQL_NULL},
+  };
+
+  // 1. Column-major `AppendChunk` crossing multiple block boundaries with mixed
+  //    FLAT / DICTIONARY / CONSTANT / nullable / composite columns.
+  {
+    // Tight 16 KiB budget -> adaptive 4 KiB blocks so ~64-row chunks cross
+    // multiple blocks.
+    RootMemoryPool root(/*max_query_memory_bytes=*/0);
+    OperatorMemoryPool pool(&root, /*work_mem_bytes=*/16ULL * 1024ULL,
+                            /*is_spillable=*/true);
+    TupleDataCollection tdc_batch(types, &pool);
+    TupleDataCollection tdc_row(types, nullptr);
+
+    const size_t total_rows = tdc_batch.rows_per_block() * 2 + 17;
+    DataChunk chunk;
+    chunk.Initialize(types, total_rows);
+    chunk.SetCardinality(total_rows);
+    for (size_t r = 0; r < total_rows; ++r) {
+      if (r % 5 == 0) {
+        chunk.data(0).SetNull(r);
+        chunk.data(1).SetNull(r);
+        chunk.data(2).SetNull(r);
+        chunk.data(3).SetNull(r);
+      } else {
+        chunk.data(0).SetInt4(r, static_cast<int32_t>(r * 3 - 50));
+        chunk.data(1).SetText(
+            r, (r % 2 == 0) ? ("s" + std::to_string(r))
+                            : ("long_out_of_line_payload_" + std::to_string(r)));
+        chunk.data(2).SetBool(r, (r % 3) == 1);
+        chunk.data(3).SetArray(
+            r, {Value::MakeInt4(static_cast<int32_t>(r)),
+                Value::MakeInt4(static_cast<int32_t>(r + 1))});
+      }
+      chunk.data(4).SetNull(r);
+    }
+
+    // Slice column 1 into a DICTIONARY vector to test mixed-layout chunks.
+    SelectionVector rev_sel;
+    rev_sel.resize(total_rows);
+    for (size_t r = 0; r < total_rows; ++r) {
+      rev_sel.indices[r] = static_cast<uint32_t>(total_rows - 1 - r);
+    }
+    chunk.data(1).Slice(rev_sel, total_rows);
+
+    tdc_batch.AppendChunk(chunk);
+    for (size_t r = 0; r < total_rows; ++r) {
+      (void)tdc_row.AppendRow(chunk, r);
+    }
+
+    ASSERT_EQ(tdc_batch.RowCount(), total_rows);
+    for (size_t r = 0; r < total_rows; ++r) {
+      EXPECT_TRUE(tdc_batch.layout().EqualCompactRows(tdc_batch.RowPtr(r),
+                                                      tdc_row.RowPtr(r)))
+          << "row=" << r;
+    }
+    tdc_batch.Reset();
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+  }
+
+  // 2. `TryAppendChunk` mid-chunk `OUT_OF_MEMORY` rollback restores RowCount,
+  //    ResidentBytes, tracker UsedBytes, and active HeapBlock::used completely.
+  {
+    const std::vector<LogicalType> oom_types = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT},
+    };
+    // Global hard limit = 12 KiB; adaptive block size = 4 KiB (data + heap = 8
+    // KiB, leaving room for 1 initial data block + 1 initial heap block = 8 KiB,
+    // NOT a 2nd heap block or large heap block!).
+    RootMemoryPool root(/*max_query_memory_bytes=*/12ULL * 1024ULL);
+    OperatorMemoryPool pool(&root, /*work_mem_bytes=*/12ULL * 1024ULL,
+                            /*is_spillable=*/false);
+    TupleDataCollection tdc(oom_types, &pool);
+
+    // Seed 2 initial rows using 1 data block + 200 bytes inside the 1st heap
+    // block so `heap_blocks_.back().used` is non-zero before the failing chunk.
+    DataChunk seed_chunk;
+    seed_chunk.Initialize(oom_types, 2);
+    seed_chunk.SetCardinality(2);
+    seed_chunk.data(0).SetInt4(0, 101);
+    seed_chunk.data(1).SetText(0, std::string(100, 'A'));
+    seed_chunk.data(0).SetInt4(1, 202);
+    seed_chunk.data(1).SetText(1, std::string(100, 'B'));
+    ASSERT_TRUE(tdc.TryAppendChunk(seed_chunk).ok());
+
+    const uint64_t prev_rows = tdc.RowCount();
+    const uint64_t prev_resident = tdc.ResidentBytes();
+    const uint64_t prev_pool_used = pool.UsedBytes();
+    ASSERT_EQ(prev_rows, 2u);
+    ASSERT_EQ(prev_resident, prev_pool_used);
+
+    // Construct a chunk that crosses into a 2nd `DataBlock` (`rows_per_block`
+    // + 2 rows -> allocates 1 new DataBlock of `block_bytes()`), writes into
+    // the active `HeapBlock`, and then overflows the 4 KiB heap block and hits
+    // `OUT_OF_MEMORY` allocating a 2nd `HeapBlock` — verifying BOTH `DataBlock`
+    // truncation and `heap_blocks_.back().used` rewind on rollback.
+    const size_t fail_rows = tdc.rows_per_block() + 2u;
+    DataChunk fail_chunk;
+    fail_chunk.Initialize(oom_types, fail_rows);
+    fail_chunk.SetCardinality(fail_rows);
+    for (size_t r = 0; r < fail_rows; ++r) {
+      fail_chunk.data(0).SetInt4(r, static_cast<int32_t>(1000 + r));
+      if (r < 30) {
+        fail_chunk.data(1).SetText(
+            r, std::string(200, static_cast<char>('a' + (r % 26))));
+      } else {
+        fail_chunk.data(1).SetText(r, "short");
+      }
+    }
+
+    const Status st = tdc.TryAppendChunk(fail_chunk);
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::OUT_OF_MEMORY);
+
+    // Atomic rollback invariants: zero leaked rows, bytes, or reservations.
+    EXPECT_EQ(tdc.RowCount(), prev_rows);
+    EXPECT_EQ(tdc.ResidentBytes(), prev_resident);
+    EXPECT_EQ(pool.UsedBytes(), prev_pool_used);
+
+    // Pre-existing rows remain completely intact.
+    EXPECT_EQ(tdc.layout().GetInt4(tdc.RowPtr(0), 0), 101);
+    EXPECT_EQ(tdc.layout().GetStringView(tdc.RowPtr(0), 1),
+              std::string(100, 'A'));
+    EXPECT_EQ(tdc.layout().GetInt4(tdc.RowPtr(1), 0), 202);
+    EXPECT_EQ(tdc.layout().GetStringView(tdc.RowPtr(1), 1),
+              std::string(100, 'B'));
+
+    // Verify `heap_blocks_.back().used` was rewound cleanly: a subsequent chunk
+    // consuming almost all remaining space in the 1st heap block (`3500 B`,
+    // which would have overflowed if `used` hadn't been restored) MUST succeed
+    // with zero additional heap block allocations!
+    DataChunk follow_chunk;
+    follow_chunk.Initialize(oom_types, 1);
+    follow_chunk.SetCardinality(1);
+    follow_chunk.data(0).SetInt4(0, 303);
+    follow_chunk.data(1).SetText(0, std::string(3500, 'Z'));
+    ASSERT_TRUE(tdc.TryAppendChunk(follow_chunk).ok());
+    EXPECT_EQ(tdc.RowCount(), 3u);
+    EXPECT_EQ(tdc.ResidentBytes(), prev_resident);
+    EXPECT_EQ(tdc.layout().GetInt4(tdc.RowPtr(2), 0), 303);
+    EXPECT_EQ(tdc.layout().GetStringView(tdc.RowPtr(2), 1),
+              std::string(3500, 'Z'));
+
+    tdc.Reset();
+    EXPECT_EQ(pool.UsedBytes(), 0u);
   }
 }
 

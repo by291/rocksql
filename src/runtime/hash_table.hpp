@@ -270,6 +270,16 @@ class BasicLinearProbingHashTable {
  public:
   static constexpr size_t kGroupWidth = GroupPolicy::kWidth;
   static constexpr size_t kInitialCapacity = 64;
+  static constexpr uint8_t kEmptySalt = 0;
+
+  // Exact byte footprint `(cap + kGroupWidth) * sizeof(uint8_t) + cap *
+  // sizeof(Slot)` for a power-of-two table capacity `cap`.
+  [[nodiscard]] static constexpr uint64_t BytesForCapacity(
+      size_t cap) noexcept {
+    return static_cast<uint64_t>(cap + kGroupWidth) *
+               static_cast<uint64_t>(sizeof(uint8_t)) +
+           static_cast<uint64_t>(cap) * static_cast<uint64_t>(sizeof(Slot));
+  }
 
   static_assert(kGroupWidth == 16, "SwissTable control group must be 16 bytes");
   static_assert((kInitialCapacity & (kInitialCapacity - 1)) == 0 &&
@@ -543,6 +553,17 @@ class BasicLinearProbingHashTable {
     }
   }
 
+  // Visits every occupied `(hash, payload)` entry in `[0 .. capacity_)`
+  // (strictly skipping empty slots and the mirrored control tail).
+  template <typename Fn>
+  void ForEachEntry(Fn&& fn) const {
+    for (size_t i = 0; i < capacity_; ++i) {
+      if (salts_[i] != kEmptySalt) {
+        fn(slots_[i].hash, slots_[i].payload);
+      }
+    }
+  }
+
   // Pre-sizes the bucket table to hold at least `expected_entries` without
   // intermediate rehashes.
   void Reserve(size_t expected_entries) {
@@ -561,6 +582,36 @@ class BasicLinearProbingHashTable {
     if (target_cap > capacity_) {
       Rehash(target_cap);
     }
+  }
+
+  // Pre-sizes an empty table (`capacity_ == 0`) to hold up to
+  // `expected_entries` at 0.70 max load factor while strictly bounding the
+  // allocation to `BytesForCapacity(target_cap) <= max_bytes`.
+  //
+  // No-op if the table is already allocated (`capacity_ != 0`),
+  // `expected_entries == 0`, or even `kInitialCapacity` exceeds `max_bytes`.
+  void ReserveBounded(size_t expected_entries, uint64_t max_bytes) {
+    if (capacity_ != 0 || expected_entries == 0 ||
+        max_bytes < BytesForCapacity(kInitialCapacity)) {
+      return;
+    }
+
+    constexpr size_t kMaxSafeCap = static_cast<size_t>(
+        (std::numeric_limits<uint64_t>::max() - kGroupWidth) /
+        (sizeof(uint8_t) + sizeof(Slot)));
+
+    size_t target_cap = kInitialCapacity;
+    while (target_cap <= (kMaxSafeCap >> 1) &&
+           expected_entries >
+               (target_cap / 10) * 7 + ((target_cap % 10) * 7) / 10) {
+      const size_t next_cap = target_cap * 2;
+      if (BytesForCapacity(next_cap) > max_bytes) {
+        break;
+      }
+      target_cap = next_cap;
+    }
+
+    Rehash(target_cap);
   }
 
   // Releases all bucket storage and returns tracked bytes to
@@ -590,12 +641,6 @@ class BasicLinearProbingHashTable {
     return static_cast<uint8_t>((hash >> 57) | 0x80U);
   }
 
-  static constexpr uint64_t BytesForCapacity(size_t cap) noexcept {
-    return static_cast<uint64_t>(cap + kGroupWidth) *
-               static_cast<uint64_t>(sizeof(uint8_t)) +
-           static_cast<uint64_t>(cap) * static_cast<uint64_t>(sizeof(Slot));
-  }
-
   // Writes `salt` into `salts[idx]` and mirrors slots `[0 .. kGroupWidth)` into
   // `[cap .. cap + kGroupWidth)` so wrap-around 16-byte loads always see
   // consistent control bytes.
@@ -622,7 +667,7 @@ class BasicLinearProbingHashTable {
 
     // Iterate strictly over `[0 .. capacity_)` (never into the mirrored tail).
     for (size_t i = 0; i < capacity_; ++i) {
-      if (salts_[i] == 0) {
+      if (salts_[i] == kEmptySalt) {
         continue;
       }
 
