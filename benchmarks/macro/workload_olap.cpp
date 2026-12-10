@@ -896,9 +896,10 @@ void RunDualStorageQuery(Database* db, Session* sess, const MacroOptions& opts,
       if (!ex_text.empty()) {
         ParseExplainTelemetry(ex_text, &res.counters, &res.explain_top_ops);
         const auto pk_it = res.counters.find("peak_mem_bytes");
-        if (pk_it == res.counters.end() || pk_it->second == 0.0) {
-          res.counters["peak_mem_bytes"] = static_cast<double>(pool_peak_bytes);
-        }
+        const double explain_peak_bytes =
+            (pk_it != res.counters.end()) ? pk_it->second : 0.0;
+        res.counters["peak_mem_bytes"] =
+            std::max(static_cast<double>(pool_peak_bytes), explain_peak_bytes);
       }
     }
 
