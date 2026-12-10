@@ -1,7 +1,7 @@
 # RockSQL CooperativeScheduler Lock-Free Direct Handoff & Adaptive Spin-Park Design (Iteration D)
 
 **Date:** 2026-12-10
-**Status:** Draft (Builder-Checked — Pending User Approval)
+**Status:** Implemented (2026-12-10)
 **Scope:** `src/common/cooperative_scheduler.{hpp,cpp}`, `tests/unit/cooperative_scheduler_test.cpp`, `docs/htap-governance-and-scheduling.md`
 
 ---
