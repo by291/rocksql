@@ -914,10 +914,32 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   )
   target_compile_options(rocksql_bench_txn_engine PRIVATE -Wall -Wextra -Wpedantic)
 
+  # ---------------------------------------------------------------------------
+  # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_macro
+    benchmarks/macro/macro_harness.cpp
+    benchmarks/macro/workload_oltp.cpp
+    benchmarks/macro/main.cpp
+  )
+  target_include_directories(rocksql_bench_macro PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/macro
+  )
+  target_compile_definitions(rocksql_bench_macro PRIVATE
+    ROCKSQL_BENCH_SQL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/macro/sql"
+  )
+  target_link_libraries(rocksql_bench_macro
+    PRIVATE
+      rocksql_server
+      CLI11::CLI11
+  )
+  target_compile_options(rocksql_bench_macro PRIVATE -Wall -Wextra -Wpedantic)
+
   add_custom_target(rocksql_benchmarks DEPENDS
     rocksql-server
     rocksql_bench_storage_runtime
     rocksql_bench_columnar_exec
     rocksql_bench_txn_engine
+    rocksql_bench_macro
   )
 endif()
