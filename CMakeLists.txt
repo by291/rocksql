@@ -901,9 +901,23 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   )
   target_compile_options(rocksql_bench_columnar_exec PRIVATE -Wall -Wextra -Wpedantic)
 
+  # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Transaction, LockManager, PointExecutor & PlanCache
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_txn_engine
+    benchmarks/micro/bench_txn_engine.cpp
+  )
+  target_link_libraries(rocksql_bench_txn_engine
+    PRIVATE
+      rocksql_server
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_txn_engine PRIVATE -Wall -Wextra -Wpedantic)
+
   add_custom_target(rocksql_benchmarks DEPENDS
     rocksql-server
     rocksql_bench_storage_runtime
     rocksql_bench_columnar_exec
+    rocksql_bench_txn_engine
   )
 endif()
