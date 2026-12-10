@@ -42,33 +42,48 @@ namespace rocksql {
 class Database;
 class Session;
 
-// Lightweight reference-counted barrier tracking in-flight wire tasks posted
-// onto a borrowed `CooperativeScheduler`. Allows `PgServer::Stop()` to wait
-// until every worker lambda has exited `asio::post(io_exec, ...)` and released
-// all handles to `io_ctx_` without stopping `Database`'s shared scheduler.
+// Lightweight lock-free reference-counted barrier tracking in-flight wire tasks
+// posted onto a borrowed `CooperativeScheduler`. Allows `PgServer::Stop()` to
+// wait until every worker lambda has exited `asio::post(io_exec, ...)` and
+// released all handles to `io_ctx_` without stopping `Database`'s shared
+// scheduler.
+//
+// Concurrency invariant:
+//   - `Enter()` / `Leave()` are lock-free on the query hot path: `Leave()`
+//     acquires `mu_` ONLY when `inflight_` transitions `1 -> 0` while
+//     `WaitDrained()` is actively waiting (`waiting_ == true`).
+//   - `seq_cst` ordering on `Leave()`'s `fetch_sub` / `waiting_.load` paired
+//     with `WaitDrained()`'s `waiting_.store(true)` / `inflight_.load` closes
+//     the StoreLoad Dekker window so `WaitDrained()` can never miss the final
+//     `1 -> 0` wakeup on x86-64 or ARM64 (`RCpc`).
 class InflightWireTaskTracker {
  public:
   void Enter() noexcept {
-    std::lock_guard<std::mutex> lk(mu_);
-    ++inflight_;
+    inflight_.fetch_add(1, std::memory_order_relaxed);
   }
 
   void Leave() noexcept {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (inflight_ > 0 && --inflight_ == 0) {
+    if (inflight_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+        waiting_.load(std::memory_order_seq_cst)) {
+      std::lock_guard<std::mutex> lk(mu_);
       cv_.notify_all();
     }
   }
 
   void WaitDrained() noexcept {
     std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait(lk, [this]() { return inflight_ == 0; });
+    waiting_.store(true, std::memory_order_seq_cst);
+    cv_.wait(lk, [this]() {
+      return inflight_.load(std::memory_order_seq_cst) == 0;
+    });
+    waiting_.store(false, std::memory_order_relaxed);
   }
 
  private:
+  std::atomic<uint64_t> inflight_{0};
+  std::atomic<bool> waiting_{false};
   std::mutex mu_;
   std::condition_variable cv_;
-  uint64_t inflight_ = 0;
 };
 
 class PgConnection {
@@ -141,6 +156,10 @@ class PgConnection {
   // caller terminates the connection loop.
   [[nodiscard]] asio::awaitable<bool> TerminateIfFatal(const Status& st);
 
+  // Emits `FATAL 57P01` after offloading `AbortForTerminationAsync()`, sets
+  // `disconnect_reason_ = "terminated"`.
+  [[nodiscard]] asio::awaitable<void> EmitTerminationFatalAndAbort();
+
   // Offloads `session_->AbortForTermination()` onto `scheduler_` at
   // `L0_TXN_CONTROL` (with synchronous fallback only if `Stop()` has already
   // begun) so `io_thread_` never blocks on lock/spill teardown.
@@ -150,10 +169,13 @@ class PgConnection {
   // `L0_TXN_CONTROL` so `io_thread_` never blocks on transaction abort.
   [[nodiscard]] asio::awaitable<void> OnIdleInTransactionTimeoutAsync();
 
-  // Returns false iff the connection loop should terminate (EOF, `'X'`, or
-  // fatal socket write error).
-  [[nodiscard]] asio::awaitable<bool> DispatchMessage(
-      const FrontendMessage& msg);
+  // Validates `msg_res` (handling `PROTOCOL_VIOLATION` / fatal I/O errors and
+  // termination checks) and dispatches valid frontend messages. Returns false
+  // iff the connection loop should terminate (EOF, `'X'`, termination, or fatal
+  // socket error).
+  [[nodiscard]] asio::awaitable<bool> DispatchMessageResult(
+      const Result<FrontendMessage>& msg_res,
+      const std::atomic<bool>& stop_requested);
 
   // Per-message coroutine handlers invoked via `std::visit`:
   [[nodiscard]] asio::awaitable<bool> Handle(const EofMsg& msg);

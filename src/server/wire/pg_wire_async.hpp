@@ -48,7 +48,9 @@ using AsyncStream = asio::generic::stream_protocol::socket;
 
 // Lock-free relaxed-atomic counters tracking real socket read/write syscalls,
 // `CooperativeScheduler` submissions, and fused Extended Query pipeline hops.
-struct WireIoCounters {
+// Aligned to 128 bytes (covering both 64-byte x86 and 128-byte Apple Silicon
+// coherence lines) to prevent false sharing across reactors and workers.
+struct alignas(128) WireIoCounters {
   std::atomic<uint64_t> read_syscalls{0};
   std::atomic<uint64_t> write_syscalls{0};
   std::atomic<uint64_t> scheduler_hops{0};

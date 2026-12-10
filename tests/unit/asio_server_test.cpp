@@ -26,11 +26,13 @@
 #include <asio/executor_work_guard.hpp>
 #include <asio/generic/stream_protocol.hpp>
 #include <asio/io_context.hpp>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -2341,6 +2343,179 @@ TEST(AsioServerTest,
   }
 
   srv.join();
+}
+
+TEST(AsioServerTest, PgServerLazyIdleTimerShrinkAndSlide) {
+  ScopedTempDir tmp("lazy_idle_timer_shrink_and_slide");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.idle_in_transaction_timeout_ms = 300000;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/16);
+
+  // 1. Shrink re-arm: start with default 300s timeout (`BEGIN; SELECT 1;`),
+  //    then shrink `idle_in_transaction_session_timeout` to 80ms (`desired <
+  //    armed_deadline`), and verify `FATAL 25P03` arrives within < 1s.
+  {
+    SocketPairGuard sp;
+    std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 9101); });
+
+    SendStartupV3(sp.fds[0], "shrink_user");
+    char txn_status = '\0';
+    DrainUntilReadyForQuery(sp.fds[0], &txn_status);
+    ASSERT_EQ(txn_status, 'I');
+
+    SendSimpleQuery(sp.fds[0], "BEGIN; SELECT 1;");
+    DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+    ASSERT_EQ(txn_status, 'T');
+
+    SendSimpleQuery(sp.fds[0],
+                    "SET idle_in_transaction_session_timeout = '80ms'; "
+                    "SELECT 2;");
+    DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+    ASSERT_EQ(txn_status, 'T');
+
+    const auto shrunk_at = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+    pollfd pfd{};
+    pfd.fd = sp.fds[0];
+    pfd.events = POLLIN;
+    const auto deadline = shrunk_at + std::chrono::seconds(1);
+    int poll_rc = 0;
+    while (true) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        break;
+      }
+      const int rem_ms = static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+              .count());
+      poll_rc = ::poll(&pfd, 1, std::max(1, rem_ms));
+      if (poll_rc < 0 && errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    ASSERT_GT(poll_rc, 0)
+        << "expected FATAL 25P03 within 1s after shrinking timeout";
+    EXPECT_LT(std::chrono::steady_clock::now() - shrunk_at,
+              std::chrono::seconds(1));
+
+    WirePacket fatal_pkt;
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &fatal_pkt));
+    EXPECT_EQ(fatal_pkt.type, 'E');
+    auto fields = DecodeErrorFields(fatal_pkt.body);
+    EXPECT_EQ(fields['S'], "FATAL");
+    EXPECT_EQ(fields['V'], "FATAL");
+    EXPECT_EQ(fields['C'], "25P03");
+
+    WirePacket trailing;
+    EXPECT_FALSE(TryReadBackendPacket(sp.fds[0], &trailing));
+    srv.join();
+  }
+
+  // 2. Sliding deadline: set 150ms timeout, open transaction, then issue 5
+  //    queries spaced 60ms apart (300ms total > 150ms initial deadline). All 5
+  //    queries and COMMIT must succeed without premature timeout.
+  {
+    SocketPairGuard sp;
+    std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 9102); });
+
+    SendStartupV3(sp.fds[0], "slide_user");
+    char txn_status = '\0';
+    DrainUntilReadyForQuery(sp.fds[0], &txn_status);
+    ASSERT_EQ(txn_status, 'I');
+
+    SendSimpleQuery(sp.fds[0],
+                    "SET idle_in_transaction_session_timeout = '150ms'; "
+                    "BEGIN;");
+    DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+    ASSERT_EQ(txn_status, 'T');
+
+    for (int i = 0; i < 5; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      SendSimpleQuery(sp.fds[0], "SELECT 1;");
+      DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+      ASSERT_EQ(txn_status, 'T') << "failed on sliding iteration " << i;
+    }
+
+    SendSimpleQuery(sp.fds[0], "COMMIT;");
+    DrainQueryCheckingNoError(sp.fds[0], &txn_status);
+    ASSERT_EQ(txn_status, 'I');
+
+    SendTerminate(sp.fds[0]);
+    srv.join();
+  }
+}
+
+TEST(AsioServerTest, InflightWireTaskTrackerConcurrentStress) {
+  InflightWireTaskTracker tracker;
+
+  // 1. Direct concurrent WaitDrained() vs Leave() wakeup rounds.
+  for (int round = 0; round < 200; ++round) {
+    tracker.Enter();
+    std::atomic<bool> waiter_entered{false};
+    std::thread waiter([&]() {
+      waiter_entered.store(true, std::memory_order_release);
+      tracker.WaitDrained();
+    });
+    while (!waiter_entered.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    if ((round & 1) == 0) {
+      std::this_thread::yield();
+    }
+    tracker.Leave();
+    waiter.join();
+  }
+
+  // 2. 8 producer threads x 50,000 Enter/Leave pairs with concurrent waiter
+  //    and post-join WaitDrained().
+  constexpr int kThreads = 8;
+  constexpr int kPairsPerThread = 50000;
+  std::atomic<bool> producers_done{false};
+  std::atomic<uint64_t> waiter_drains{0};
+
+  std::vector<std::thread> producers;
+  producers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    producers.emplace_back([&]() {
+      for (int i = 0; i < kPairsPerThread; ++i) {
+        tracker.Enter();
+        if ((i & 63) == 0) {
+          std::this_thread::yield();
+        }
+        tracker.Leave();
+      }
+    });
+  }
+
+  std::thread waiter([&]() {
+    while (!producers_done.load(std::memory_order_acquire)) {
+      tracker.WaitDrained();
+      waiter_drains.fetch_add(1, std::memory_order_relaxed);
+      std::this_thread::yield();
+    }
+    tracker.WaitDrained();
+    waiter_drains.fetch_add(1, std::memory_order_relaxed);
+  });
+
+  for (auto& t : producers) {
+    t.join();
+  }
+  producers_done.store(true, std::memory_order_release);
+  waiter.join();
+
+  EXPECT_GE(waiter_drains.load(std::memory_order_relaxed), 1u);
 }
 
 }  // namespace
