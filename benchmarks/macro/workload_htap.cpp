@@ -625,6 +625,7 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
   auto measure_start = std::chrono::steady_clock::now();
   auto epoch_start = measure_start;
   uint64_t prev_olap = olap_completed.load(std::memory_order_acquire);
+  const uint64_t start_olap = prev_olap;
   uint64_t prev_ops = 0;
 
   {
@@ -684,6 +685,7 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
   }
 
   const auto measure_end = std::chrono::steady_clock::now();
+  const uint64_t end_olap = olap_completed.load(std::memory_order_acquire);
   out.total_measure_sec =
       std::chrono::duration<double>(measure_end - measure_start).count();
 
@@ -711,7 +713,8 @@ OltpPhaseOutput RunHtapPhase(Database* db, const MacroOptions& opts,
     out.total_oltp_ops += ws.measured_ops.load(std::memory_order_relaxed);
     out.total_oltp_errors += ws.errors.load(std::memory_order_relaxed);
   }
-  out.total_olap_queries = olap_completed.load(std::memory_order_relaxed);
+  out.total_olap_queries =
+      (end_olap >= start_olap) ? (end_olap - start_olap) : 0u;
   out.total_olap_errors = olap_errors.load(std::memory_order_relaxed);
 
   std::vector<int64_t> all_samples_us;
