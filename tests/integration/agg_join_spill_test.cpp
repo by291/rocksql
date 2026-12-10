@@ -582,7 +582,7 @@ TEST_F(AggJoinSpillTest,
                       "INSERT INTO small_r "
                       "SELECT g, g % 40, CASE WHEN g % 17 = 0 THEN NULL "
                       "                       ELSE 'K_' || (g % 20)::text END, "
-                      "       g % 10, repeat('R', 800) "
+                      "       g % 10, repeat('R', 790) || '_' || (100000000 + g)::text "
                       "FROM generate_series(1, 200) g")
                   .ok());
   ASSERT_TRUE(sess->Execute("ANALYZE big_l").ok());

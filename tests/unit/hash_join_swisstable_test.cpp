@@ -19,6 +19,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <random>
@@ -26,12 +27,14 @@
 #include <tuple>
 #include <vector>
 
+#include "common/cooperative_scheduler.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/operators/join_operators.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/hash_table.hpp"
-#include "common/memory_pool.hpp"
-#include "execution/operators/join_operators.hpp"
 #include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
@@ -783,6 +786,7 @@ TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPi
     state->build_outer = build_outer;
     state->probe_outer = probe_outer;
     state->output_build_first = output_build_first;
+    state->has_residual_condition = (residual != nullptr);
     state->null_safe_keys = std::move(null_safe_keys);
     state->mark_uncorrelated_equi = mark_uncorr;
     state->mark_null_aware = mark_null_aware;
@@ -1262,6 +1266,383 @@ TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPi
     EXPECT_EQ(rows[0][2], Value::MakeBool(true));
     EXPECT_TRUE(rows[1][1].IsNull());
     EXPECT_EQ(rows[1][2], Value::MakeBool(true));
+  }
+}
+
+// Verifies build-side key deduplication for right-build `SEMI` and `ANTI` joins
+// across serial `Consume()`, null-safe `IS NOT DISTINCT FROM`, residual-condition
+// opt-out (`has_residual_condition`), parallel worker merge (`CombineWorkerSinks`
+// & `CombineAndFinalizeParallel`), and spilled Grace-Hash `LOAD_NEXT_BUILD_SLICE`.
+TEST(HashJoinSwissTableTest,
+     SemiAntiBuildKeyDeduplicationSerialParallelAndSpill) {
+  auto make_col = [](uint32_t idx,
+                     LogicalType t) -> std::unique_ptr<PhysicalExpr> {
+    return std::make_unique<PhysicalColumnRefExpr>(idx, t);
+  };
+
+  auto probe_all = [&](const std::shared_ptr<HashJoinState>& state,
+                       const DataChunk& probe_chunk,
+                       std::unique_ptr<PhysicalExpr> residual,
+                       ExecContext* ctx) {
+    std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+    pkeys.push_back(make_col(0, state->probe_types[0]));
+    HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(residual), ctx);
+
+    DataChunk out;
+    out.Initialize(state->output_types, kStandardVectorSize);
+    std::vector<int32_t> out_keys;
+
+    while (true) {
+      auto pres = probe_op.Execute(probe_chunk, &out);
+      EXPECT_TRUE(pres.ok()) << pres.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        out_keys.push_back(out.data(0).IsNull(r) ? -999
+                                                 : out.data(0).GetInt4(r));
+      }
+      out.Reset();
+      if (!pres.ok() || pres.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+        break;
+      }
+    }
+    while (true) {
+      auto dres = probe_op.Drain(&out);
+      EXPECT_TRUE(dres.ok()) << dres.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        out_keys.push_back(out.data(0).IsNull(r) ? -999
+                                                 : out.data(0).GetInt4(r));
+      }
+      out.Reset();
+      if (!dres.ok() || dres.value() == OperatorResult::FINISHED) {
+        break;
+      }
+    }
+    probe_op.Close();
+    std::sort(out_keys.begin(), out_keys.end());
+    return out_keys;
+  };
+
+  const std::vector<LogicalType> row_types = {LogicalType{TypeId::INT4},
+                                              LogicalType{TypeId::TEXT}};
+
+  // Prepare probe chunk with keys `NULL, 1, 2, ..., 15`.
+  DataChunk probe_chunk;
+  probe_chunk.Initialize(row_types, 16);
+  probe_chunk.data(0).SetNull(0);
+  probe_chunk.data(1).SetText(0, "p_null");
+  for (int32_t i = 1; i <= 15; ++i) {
+    probe_chunk.data(0).SetInt4(static_cast<size_t>(i), i);
+    probe_chunk.data(1).SetText(static_cast<size_t>(i), "p");
+  }
+  probe_chunk.SetCardinality(16);
+
+  // Helper building `total` rows over keys `[1..distinct_keys]` (with NULL on
+  // every `null_stride`th row when `null_stride > 0`).
+  auto make_dup_build_chunk = [&](int32_t total, int32_t distinct_keys,
+                                  int32_t null_stride, size_t payload_len) {
+    DataChunk chunk;
+    chunk.Initialize(row_types, static_cast<size_t>(total));
+    const std::string pad(payload_len, 'X');
+    for (int32_t r = 0; r < total; ++r) {
+      const size_t ur = static_cast<size_t>(r);
+      if (null_stride > 0 && (r % null_stride) == 0) {
+        chunk.data(0).SetNull(ur);
+      } else {
+        chunk.data(0).SetInt4(ur, (r % distinct_keys) + 1);
+      }
+      chunk.data(1).SetText(ur, pad + "_" + std::to_string(r));
+    }
+    chunk.SetCardinality(static_cast<size_t>(total));
+    return chunk;
+  };
+
+  // 1. Serial `SEMI` & `ANTI`: 2,000 build rows over 10 distinct keys + NULLs
+  //    deduplicates to 10 resident build rows while preserving
+  //    `total_build_rows == 2000`.
+  for (JoinType jt : {JoinType::SEMI, JoinType::ANTI}) {
+    RootMemoryPool mgr(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mgr;
+    ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+
+    auto state = std::make_shared<HashJoinState>(&ctx);
+    state->join_type = jt;
+    state->output_build_first = false;
+    state->build_types = row_types;
+    state->probe_types = row_types;
+    state->output_types = row_types;
+    state->null_safe_keys = {false};
+    ASSERT_TRUE(state->CanDeduplicateBuildKeys());
+
+    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+    bkeys.push_back(make_col(0, row_types[0]));
+    HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+    DataChunk build = make_dup_build_chunk(2000, 10, /*null_stride=*/25, 16);
+    ASSERT_TRUE(sink.Consume(build).ok());
+    ASSERT_TRUE(sink.Finalize().ok());
+
+    EXPECT_EQ(state->total_build_rows, 2000U);
+    EXPECT_TRUE(state->build_has_null_key);
+    EXPECT_EQ(state->build_tuples->RowCount(), 10U);
+    EXPECT_EQ(state->key_buckets.size(), 10U);
+    for (uint64_t nxt : state->next_in_chain) {
+      EXPECT_EQ(nxt, HashJoinState::kNoNext);
+    }
+
+    auto out_keys = probe_all(state, probe_chunk, nullptr, &ctx);
+    if (jt == JoinType::SEMI) {
+      EXPECT_EQ(out_keys, (std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+    } else {
+      EXPECT_EQ(out_keys, (std::vector<int32_t>{-999, 11, 12, 13, 14, 15}));
+    }
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+  }
+
+  // 2. Null-safe `IS NOT DISTINCT FROM` deduplicates repeat NULL build keys to
+  //    a single NULL key entry (`10 + 1 = 11` resident rows) and matches NULL
+  //    probes cleanly.
+  {
+    RootMemoryPool mgr(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mgr;
+    ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+
+    auto state = std::make_shared<HashJoinState>(&ctx);
+    state->join_type = JoinType::SEMI;
+    state->output_build_first = false;
+    state->build_types = row_types;
+    state->probe_types = row_types;
+    state->output_types = row_types;
+    state->null_safe_keys = {true};
+    ASSERT_TRUE(state->CanDeduplicateBuildKeys());
+
+    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+    bkeys.push_back(make_col(0, row_types[0]));
+    HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+    DataChunk build = make_dup_build_chunk(1000, 10, /*null_stride=*/25, 16);
+    ASSERT_TRUE(sink.Consume(build).ok());
+    ASSERT_TRUE(sink.Finalize().ok());
+
+    EXPECT_EQ(state->build_tuples->RowCount(), 11U);
+    EXPECT_EQ(state->key_buckets.size(), 11U);
+    auto out_keys = probe_all(state, probe_chunk, nullptr, &ctx);
+    EXPECT_EQ(out_keys,
+              (std::vector<int32_t>{-999, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+  }
+
+  // 3. Residual condition guard (`has_residual_condition = true`): build keys
+  //    MUST NOT be deduplicated because later build duplicates may satisfy the
+  //    residual predicate even if earlier ones fail it. Also `output_build_first`
+  //    disables deduplication.
+  {
+    RootMemoryPool mgr(0);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mgr;
+    ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+
+    auto state = std::make_shared<HashJoinState>(&ctx);
+    state->join_type = JoinType::SEMI;
+    state->output_build_first = true;
+    EXPECT_FALSE(state->CanDeduplicateBuildKeys());
+
+    state->output_build_first = false;
+    state->has_residual_condition = true;
+    EXPECT_FALSE(state->CanDeduplicateBuildKeys());
+    state->build_types = row_types;
+    state->probe_types = row_types;
+    state->output_types = row_types;
+    state->null_safe_keys = {false};
+
+    // Only the last build row for key=1 (`payload == pad + "_10"`) matches!
+    DataChunk build = make_dup_build_chunk(20, 10, /*null_stride=*/0, 4);
+    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+    bkeys.push_back(make_col(0, row_types[0]));
+    HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+    ASSERT_TRUE(sink.Consume(build).ok());
+    ASSERT_TRUE(sink.Finalize().ok());
+    EXPECT_EQ(state->build_tuples->RowCount(), 20U);
+
+    // Combined cand_chunk schema for `!output_build_first` `SEMI`:
+    // `[probe(0,1), build(2,3)]`, so `col[3]` is build TEXT payload.
+    auto residual = std::make_unique<PhysicalBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        make_col(3, LogicalType{TypeId::TEXT}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeText("XXXX_10")));
+    auto out_keys = probe_all(state, probe_chunk, std::move(residual), &ctx);
+    EXPECT_EQ(out_keys, (std::vector<int32_t>{1}));
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+  }
+
+  // 4. Parallel worker build (`CombineAndFinalizeParallel` & serial fallback
+  //    `CombineWorkerSinks`): cross-worker duplicates deduplicate cleanly.
+  {
+    RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
+    CooperativeScheduler pool(CooperativeSchedulerConfig{
+        .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
+
+    // 4a. Small distinct set across 4 workers -> G1 serial `CombineWorkerSinks`
+    //     deduplicates down to exact 10 keys.
+    {
+      ExecContext ctx;
+      ctx.services.memory_pool = &mgr;
+      ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+      ctx.services.scheduler = &pool;
+      ctx.config.max_parallel_workers = 4;
+
+      auto state = std::make_shared<HashJoinState>(&ctx);
+      state->join_type = JoinType::ANTI;
+      state->output_build_first = false;
+      state->build_types = row_types;
+      state->probe_types = row_types;
+      state->output_types = row_types;
+      state->null_safe_keys = {false};
+
+      std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+      bkeys.push_back(make_col(0, row_types[0]));
+      HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+
+      std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+      DataChunk w_chunk = make_dup_build_chunk(500, 10, /*null_stride=*/0, 16);
+      for (size_t w = 0; w < 4; ++w) {
+        workers[w] = sink.CreateWorkerSink();
+        ASSERT_TRUE(workers[w]->Consume(w_chunk).ok());
+      }
+      auto handled = sink.CombineAndFinalizeParallel(&workers, 4);
+      ASSERT_TRUE(handled.ok());
+      EXPECT_FALSE(handled.value());
+      ASSERT_TRUE(sink.CombineWorkerSinks(&workers).ok());
+      workers.clear();
+      ASSERT_TRUE(sink.Finalize().ok());
+      EXPECT_EQ(state->total_build_rows, 2000U);
+      EXPECT_EQ(state->build_tuples->RowCount(), 10U);
+      EXPECT_EQ(probe_all(state, probe_chunk, nullptr, &ctx),
+                (std::vector<int32_t>{-999, 11, 12, 13, 14, 15}));
+    }
+
+    // 4b. Large parallel radix finalize (4 workers x 2000 resident keys across
+    //     1500 shared keys + RF): Phase 2 deduplicates cross-worker duplicates
+    //     down to exact 1500 rows across `in_mem_partitions` without spilling.
+    {
+      const auto spill_dir = std::filesystem::temp_directory_path() /
+                             "rocksql_ut_hj_dedup_parallel";
+      std::error_code ec;
+      std::filesystem::remove_all(spill_dir, ec);
+      std::filesystem::create_directories(spill_dir, ec);
+
+      auto rf_reg = std::make_shared<RuntimeFilterRegistry>();
+      ExecContext ctx;
+      ctx.services.memory_pool = &mgr;
+      ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+      ctx.config.spill_dir = spill_dir.string();
+      ctx.services.scheduler = &pool;
+      ctx.config.max_parallel_workers = 4;
+      ctx.config.enable_runtime_filter = true;
+      ctx.state.runtime_filters = rf_reg;
+
+      auto state = std::make_shared<HashJoinState>(&ctx);
+      state->join_type = JoinType::SEMI;
+      state->output_build_first = false;
+      state->build_types = row_types;
+      state->probe_types = row_types;
+      state->output_types = row_types;
+      state->null_safe_keys = {false};
+      state->rf_builds.push_back(RuntimeFilterBuildSpec{/*filter_id=*/7,
+                                                        /*build_key_idx=*/0});
+
+      std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+      bkeys.push_back(make_col(0, row_types[0]));
+      HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+
+      std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+      DataChunk w_chunk =
+          make_dup_build_chunk(3000, 1500, /*null_stride=*/0, 16);
+      for (size_t w = 0; w < 4; ++w) {
+        workers[w] = sink.CreateWorkerSink();
+        ASSERT_TRUE(workers[w]->Consume(w_chunk).ok());
+      }
+      auto handled = sink.CombineAndFinalizeParallel(&workers, 4);
+      ASSERT_TRUE(handled.ok()) << handled.status().message();
+      EXPECT_TRUE(handled.value());
+      EXPECT_TRUE(state->use_partitioned_build);
+      EXPECT_FALSE(state->spilled);
+
+      uint64_t total_resident = 0;
+      for (const auto& part : state->in_mem_partitions) {
+        ASSERT_NE(part, nullptr);
+        total_resident += part->build_tuples->RowCount();
+        for (uint64_t nxt : part->next_in_chain) {
+          EXPECT_EQ(nxt, HashJoinState::kNoNext);
+        }
+      }
+      EXPECT_EQ(total_resident, 1500U);
+      EXPECT_EQ(state->total_build_rows, 12000U);
+
+      auto rf = rf_reg->Find(7);
+      ASSERT_NE(rf, nullptr);
+      EXPECT_TRUE(rf->published);
+      EXPECT_EQ(rf->total_build_rows, 12000U);
+
+      EXPECT_EQ(probe_all(state, probe_chunk, nullptr, &ctx),
+                (std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+                                      14, 15}));
+      workers.clear();
+      std::filesystem::remove_all(spill_dir, ec);
+    }
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+  }
+
+  // 5. Spilled Grace-Hash `LOAD_NEXT_BUILD_SLICE`: force build spill on wide
+  //    rows, then feed heavy duplicate batches while spilled and verify exact
+  //    `SEMI` output and zero leaks.
+  {
+    const auto spill_dir =
+        std::filesystem::temp_directory_path() / "rocksql_ut_hj_dedup_spill";
+    std::error_code ec;
+    std::filesystem::remove_all(spill_dir, ec);
+    std::filesystem::create_directories(spill_dir, ec);
+
+    SpillEngine spill_engine(spill_dir.string());
+    RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
+    ExecContext ctx;
+    ctx.services.memory_pool = &mgr;
+    ctx.services.spill_engine = &spill_engine;
+    ctx.config.spill_dir = spill_dir.string();
+    ctx.config.work_mem_bytes = 64ULL * 1024ULL;
+
+    auto state = std::make_shared<HashJoinState>(&ctx);
+    state->join_type = JoinType::SEMI;
+    state->output_build_first = false;
+    state->build_types = row_types;
+    state->probe_types = row_types;
+    state->output_types = row_types;
+    state->null_safe_keys = {false};
+
+    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+    bkeys.push_back(make_col(0, row_types[0]));
+    HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+
+    // Chunk 1: 400 distinct wide rows (~110 KB > 64 KB `work_mem`) forces spill.
+    DataChunk wide_distinct =
+        make_dup_build_chunk(400, 400, /*null_stride=*/0, 260);
+    // Offset keys by +100 by using [1..400]; keys 1..15 will match `probe_chunk`.
+    ASSERT_TRUE(sink.Consume(wide_distinct).ok());
+    ASSERT_TRUE(state->spilled);
+
+    // Chunks 2..5: 4,000 duplicate rows over `[1..15]` consumed AFTER spill.
+    DataChunk dup_after_spill =
+        make_dup_build_chunk(1000, 15, /*null_stride=*/50, 260);
+    for (int round = 0; round < 4; ++round) {
+      ASSERT_TRUE(sink.Consume(dup_after_spill).ok());
+    }
+    ASSERT_TRUE(sink.Finalize().ok());
+    EXPECT_TRUE(state->spilled);
+
+    auto out_keys = probe_all(state, probe_chunk, nullptr, &ctx);
+    EXPECT_EQ(out_keys, (std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+                                              12, 13, 14, 15}));
+    state.reset();
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+    std::filesystem::remove_all(spill_dir, ec);
   }
 }
 

@@ -74,6 +74,7 @@ Result<LoweredChain> FinishStandardHashJoin(const PhysicalHashJoinNode& hj,
   state->probe_outer =
       (hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL);
   state->output_build_first = hj.output_build_first;
+  state->has_residual_condition = (hj.residual_condition != nullptr);
   state->null_safe_keys = hj.null_safe_keys;
   state->mark_test_expr =
       hj.mark_test_expr ? hj.mark_test_expr->Clone() : nullptr;

@@ -1460,6 +1460,7 @@ HashJoinProbeOp::HashJoinProbeOp(
         state_->exec_ctx = exec_ctx_;
       }
       if (residual_condition != nullptr) {
+        state_->has_residual_condition = true;
         state_->residual_condition = std::move(residual_condition);
       }
       state_->InitResidualChunk();

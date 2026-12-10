@@ -226,6 +226,50 @@ inline void FeedVectorRowToIncrementalRf(
 // Hash Table FIFO Chain & Worker Metadata Helpers
 // =============================================================================
 
+// Inserts `row_id` (already appended to `tuples` and `next_in_chain`) into `ht`
+// and `key_buckets` as a brand-new unique bucket without re-probing `ht`.
+inline void InsertUniqueBuildKeyBucket(
+    LinearProbingHashTable& ht,
+    std::vector<HashJoinState::KeyBucket>& key_buckets, uint64_t row_id,
+    uint64_t hash) {
+  const uint64_t new_bucket_idx = static_cast<uint64_t>(key_buckets.size());
+  key_buckets.push_back(HashJoinState::KeyBucket{row_id, row_id});
+  (void)ht.InsertUnique(hash, new_bucket_idx);
+}
+
+// Returns true iff `(ht, key_buckets, tuples)` already contains a build row
+// whose `[0, key_vecs.size())` columns equal `key_vecs[row_idx]`.
+//
+// Uses `build_layout` (`EqualCompactRowRangeToVectors`) so null-bitmap byte
+// widths match `tuples` regardless of payload column counts.
+[[nodiscard]] inline bool ContainsBuildKeyInVectors(
+    const LinearProbingHashTable& ht, const TupleDataCollection& tuples,
+    const RowLayout& build_layout,
+    const std::vector<HashJoinState::KeyBucket>& key_buckets, uint64_t hash,
+    std::span<const Vector> key_vecs, size_t row_idx) {
+  return ht.Find(hash, [&](uint64_t b_idx) {
+           const uint64_t head_id =
+               key_buckets[static_cast<size_t>(b_idx)].head;
+           return build_layout.EqualCompactRowRangeToVectors(
+               tuples.RowPtr(head_id), 0, key_vecs, row_idx);
+         }) != nullptr;
+}
+
+// Returns true iff `(ht, key_buckets, tuples)` already contains a build row
+// whose `[0, num_keys)` columns equal compact `row_ptr`.
+[[nodiscard]] inline bool ContainsBuildKeyCompact(
+    const LinearProbingHashTable& ht, const TupleDataCollection& tuples,
+    const RowLayout& build_layout,
+    const std::vector<HashJoinState::KeyBucket>& key_buckets, size_t num_keys,
+    uint64_t hash, const uint8_t* row_ptr) {
+  return ht.Find(hash, [&](uint64_t b_idx) {
+           const uint64_t head_id =
+               key_buckets[static_cast<size_t>(b_idx)].head;
+           return build_layout.EqualCompactRowRanges(
+               tuples.RowPtr(head_id), row_ptr, 0, num_keys);
+         }) != nullptr;
+}
+
 // Links `row_id` (already appended to `tuples` and `next_in_chain`) into `ht`
 // and `key_buckets` in FIFO order for duplicate keys.
 //
@@ -251,9 +295,7 @@ inline void LinkBuildRowInChain(
     next_in_chain[static_cast<size_t>(bucket.tail)] = row_id;
     bucket.tail = row_id;
   } else {
-    const uint64_t new_bucket_idx = static_cast<uint64_t>(key_buckets.size());
-    key_buckets.push_back(HashJoinState::KeyBucket{row_id, row_id});
-    (void)ht.InsertUnique(hash, new_bucket_idx);
+    InsertUniqueBuildKeyBucket(ht, key_buckets, row_id, hash);
   }
 }
 
@@ -279,6 +321,8 @@ inline void CloneJoinWorkerMetadata(const HashJoinState& src,
   dst->build_outer = src.build_outer;
   dst->probe_outer = src.probe_outer;
   dst->output_build_first = src.output_build_first;
+  dst->has_residual_condition =
+      src.has_residual_condition || (src.residual_condition != nullptr);
   dst->null_safe_keys = src.null_safe_keys;
   dst->mark_null_aware = src.mark_null_aware;
   dst->mark_uncorrelated_equi = src.mark_uncorrelated_equi;

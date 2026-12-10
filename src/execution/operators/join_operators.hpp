@@ -385,6 +385,19 @@ struct HashJoinState {
     return PreservesUnmatchedProbe() || join_type == JoinType::SEMI;
   }
 
+  // Returns true iff this build table feeds a right-build `SEMI`/`ANTI` join
+  // whose predicate is pure key-equality (no residual or mark expression).
+  // Duplicate build keys carry identical existence semantics and zero output
+  // columns, so omitting repeat keys reduces build memory and prevents spill
+  // while `total_build_rows` continues tracking total input rows. Strictly
+  // gated on `!output_build_first` so flipped outer builds keep multiplicity.
+  [[nodiscard]] bool CanDeduplicateBuildKeys() const noexcept {
+    return !output_build_first &&
+           (join_type == JoinType::SEMI || join_type == JoinType::ANTI) &&
+           residual_condition == nullptr && !has_residual_condition &&
+           mark_test_expr == nullptr;
+  }
+
   void AllocateSkewProbeState(uint64_t probe_rows, Status* out_status) noexcept;
   void ReleaseSkewProbeBitmap() noexcept;
   void ReleaseSkewSliceState() noexcept;
@@ -425,6 +438,10 @@ struct HashJoinState {
   bool layouts_initialized = false;
 
   std::unique_ptr<PhysicalExpr> residual_condition;
+  // Set eagerly at pipeline-build / adaptive-switch time BEFORE
+  // `HashJoinBuildSink::Consume()` executes so `CanDeduplicateBuildKeys()`
+  // knows whether `HashJoinProbeOp` will later attach `residual_condition`.
+  bool has_residual_condition = false;
 
   std::vector<bool> null_safe_keys;
   std::unique_ptr<PhysicalExpr> mark_test_expr;

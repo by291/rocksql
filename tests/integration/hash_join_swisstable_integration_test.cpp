@@ -464,5 +464,109 @@ TEST(HashJoinSwissTableIntegrationTest,
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
+TEST(HashJoinSwissTableIntegrationTest,
+     DuplicateHeavySemiAntiBuildDeduplicationAndSpillAvoidance) {
+  ScopedDbDir dir("rocksql_semi_anti_dedup");
+  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  // Larger outer probe table (4,000 rows) vs duplicate-heavy inner build
+  // table (3,000 rows across only 50 distinct keys + NULLs, ~260B payload ->
+  // ~820 KiB raw build, which exceeds `256kB` work_mem if duplicates are
+  // stored in `TupleDataCollection`).
+  ExecOk(sess,
+         "CREATE TABLE dedup_outer ("
+         "  id INT PRIMARY KEY,"
+         "  k INT,"
+         "  v INT NOT NULL"
+         ")");
+  ExecOk(sess,
+         "INSERT INTO dedup_outer "
+         "SELECT g, CASE WHEN g % 100 = 0 THEN NULL ELSE (g % 120) + 1 END, "
+         "       g % 7 "
+         "FROM generate_series(1, 4000) AS g");
+
+  ExecOk(sess,
+         "CREATE TABLE dedup_inner ("
+         "  id INT PRIMARY KEY,"
+         "  k INT,"
+         "  v INT NOT NULL,"
+         "  pad TEXT"
+         ")");
+  ExecOk(sess,
+         "INSERT INTO dedup_inner "
+         "SELECT g, "
+         "  CASE WHEN g % 60 = 0 THEN NULL ELSE (g % 50) + 1 END, "
+         "  g % 7, "
+         "  repeat('D', 260) || '_' || (g % 3)::TEXT "
+         "FROM generate_series(1, 3000) AS g");
+
+  ExecOk(sess, "ANALYZE dedup_outer");
+  ExecOk(sess, "ANALYZE dedup_inner");
+
+  const std::string semi_sql =
+      "SELECT COUNT(*), COALESCE(SUM(o.id), 0) "
+      "FROM dedup_outer o "
+      "WHERE EXISTS (SELECT 1 FROM dedup_inner i WHERE i.k = o.k)";
+
+  const std::string anti_sql =
+      "SELECT COUNT(*), COALESCE(SUM(o.id), 0) "
+      "FROM dedup_outer o "
+      "WHERE NOT EXISTS (SELECT 1 FROM dedup_inner i WHERE i.k = o.k)";
+
+  const std::string semi_res_sql =
+      "SELECT COUNT(*), COALESCE(SUM(o.id), 0) "
+      "FROM dedup_outer o "
+      "WHERE EXISTS (SELECT 1 FROM dedup_inner i "
+      "              WHERE i.k = o.k AND i.v < o.v AND length(i.pad) > 0)";
+
+  // Non-HashJoin reference baseline (`MergeJoin` / `NestedLoop`).
+  ExecOk(sess, "SET enable_hashjoin = false");
+  auto ref_semi = ExecQuery(sess, semi_sql);
+  auto ref_anti = ExecQuery(sess, anti_sql);
+  auto ref_semi_res = ExecQuery(sess, semi_res_sql);
+
+  // In-memory HashJoin baseline under generous `work_mem = '64MB'`.
+  ExecOk(sess, "SET enable_hashjoin = true");
+  ExecOk(sess, "SET work_mem = '64MB'");
+  auto mem_semi_res = ExecQuery(sess, semi_res_sql);
+
+  // HashJoin under tight `work_mem = '256kB'`: pure SEMI/ANTI deduplicate down
+  // to 50 distinct build keys and execute strictly in-memory (`spill=` absent),
+  // while residual SEMI disables dedup (`spill=` present) and matches `64MB`.
+  ExecOk(sess, "SET work_mem = '256kB'");
+  auto hj_semi = ExecQuery(sess, semi_sql);
+  auto hj_anti = ExecQuery(sess, anti_sql);
+  auto hj_semi_res = ExecQuery(sess, semi_res_sql);
+
+  EXPECT_EQ(RowsToText(hj_semi.rows), RowsToText(ref_semi.rows));
+  EXPECT_EQ(RowsToText(hj_anti.rows), RowsToText(ref_anti.rows));
+  EXPECT_EQ(RowsToText(hj_semi_res.rows), RowsToText(ref_semi_res.rows));
+  EXPECT_EQ(RowsToText(hj_semi_res.rows), RowsToText(mem_semi_res.rows));
+
+  auto check_hj_spill = [&](const std::string& sql, const char* label,
+                            bool expect_spill) {
+    auto exp = ExecQuery(sess, "EXPLAIN ANALYZE " + sql);
+    std::string plan;
+    for (const auto& row : exp.rows) {
+      if (!row.empty() && !row[0].IsNull()) {
+        plan += row[0].ToPgText() + "\n";
+      }
+    }
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << label << "\n" << plan;
+    if (expect_spill) {
+      EXPECT_NE(plan.find("spill="), std::string::npos) << label << "\n" << plan;
+    } else {
+      EXPECT_EQ(plan.find("spill="), std::string::npos) << label << "\n" << plan;
+    }
+  };
+  check_hj_spill(semi_sql, "SEMI", /*expect_spill=*/false);
+  check_hj_spill(anti_sql, "ANTI", /*expect_spill=*/false);
+  check_hj_spill(semi_res_sql, "SEMI_RESIDUAL", /*expect_spill=*/true);
+
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -34,12 +34,15 @@ namespace rocksql {
 
 using hash_join_detail::CloneJoinWorkerMetadata;
 using hash_join_detail::CompactBuildRowHasDisqualifiedNullKey;
+using hash_join_detail::ContainsBuildKeyCompact;
+using hash_join_detail::ContainsBuildKeyInVectors;
 using hash_join_detail::CopyJoinSpillFileRecords;
 using hash_join_detail::EvaluateKeyExpressions;
 using hash_join_detail::FeedCompactRowToIncrementalRf;
 using hash_join_detail::FeedVectorRowToIncrementalRf;
 using hash_join_detail::HashSeedForDepth;
 using hash_join_detail::InitKeyExecutorAndBuffers;
+using hash_join_detail::InsertUniqueBuildKeyBucket;
 using hash_join_detail::kCancelCheckStride;
 using hash_join_detail::KeyAndCombinedRefGuard;
 using hash_join_detail::LinkBuildRowInChain;
@@ -483,6 +486,8 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     }
   };
 
+  const bool dedup_build_keys = state_->CanDeduplicateBuildKeys();
+
   for (size_t r = 0; r < row_count; ++r) {
     ++state_->total_build_rows;
     const bool has_null =
@@ -556,6 +561,13 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
       continue;
     }
 
+    if (dedup_build_keys &&
+        ContainsBuildKeyInVectors(state_->build_ht, *state_->build_tuples,
+                                  state_->build_layout, state_->key_buckets, h,
+                                  key_vecs_, r)) {
+      continue;
+    }
+
     // Check `ShouldSpill` BEFORE doubling `build_ht`.
     if (!state_->spill_dir.empty() && state_->build_tuples->RowCount() > 0 &&
         state_->tracker.ShouldSpill(state_->build_ht.NextGrowthBytes() + 32)) {
@@ -596,8 +608,13 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     const uint64_t row_id =
         state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
     state_->next_in_chain.push_back(HashJoinState::kNoNext);
-    LinkBuildRowInHt(state_.get(), row_id, h,
-                     state_->build_tuples->RowPtr(row_id));
+    if (dedup_build_keys) {
+      InsertUniqueBuildKeyBucket(state_->build_ht, state_->key_buckets, row_id,
+                                 h);
+    } else {
+      LinkBuildRowInHt(state_.get(), row_id, h,
+                       state_->build_tuples->RowPtr(row_id));
+    }
     state_->SyncAuxTrackedBytes();
 
     // Post-append check for wide varlen build rows (row `r` is already inside
@@ -944,6 +961,7 @@ Status HashJoinState::CombineBuildStates(
 
   // In-memory fast merge path (falling back seamlessly to spill mid-merge if
   // combined resident bytes cross `work_mem`).
+  const bool dedup_build_keys = CanDeduplicateBuildKeys();
   for (auto& local : *local_states) {
     if (local == nullptr) {
       continue;
@@ -1008,6 +1026,21 @@ Status HashJoinState::CombineBuildStates(
           continue;
         }
 
+        if (has_null && !build_outer) {
+          continue;
+        }
+
+        uint64_t h = 0;
+        if (!has_null) {
+          h = build_layout.HashCompactRowRange(src_ptr, 0, k, seed0,
+                                               &jsonb_scratch);
+          if (dedup_build_keys &&
+              ContainsBuildKeyCompact(build_ht, *build_tuples, build_layout,
+                                      key_buckets, k, h, src_ptr)) {
+            continue;
+          }
+        }
+
         if (!spill_dir.empty() && build_tuples->RowCount() > 0 &&
             tracker.ShouldSpill(build_ht.NextGrowthBytes() + 32)) {
           if (Status st = ensure_global_spill_ready(); !st.ok()) {
@@ -1022,10 +1055,11 @@ Status HashJoinState::CombineBuildStates(
         const uint64_t new_id = build_tuples->AppendCompactRow(src_ptr);
         next_in_chain.push_back(kNoNext);
         if (!has_null) {
-          const uint8_t* dst_ptr = build_tuples->RowPtr(new_id);
-          const uint64_t h = build_layout.HashCompactRowRange(
-              dst_ptr, 0, k, seed0, &jsonb_scratch);
-          LinkBuildRowInHt(this, new_id, h, dst_ptr);
+          if (dedup_build_keys) {
+            InsertUniqueBuildKeyBucket(build_ht, key_buckets, new_id, h);
+          } else {
+            LinkBuildRowInHt(this, new_id, h, build_tuples->RowPtr(new_id));
+          }
         }
         SyncAuxTrackedBytes();
       }
@@ -1078,7 +1112,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   std::vector<std::shared_ptr<HashJoinState>> locals;
   locals.reserve(worker_sinks.size());
   bool any_spilled = state_->spilled;
-  uint64_t combined_rows = state_->total_build_rows;
+  uint64_t combined_resident_rows =
+      (state_->build_tuples != nullptr) ? state_->build_tuples->RowCount() : 0;
   uint64_t combined_resident_bytes =
       (state_->build_tuples != nullptr) ? state_->build_tuples->ResidentBytes()
                                         : 0;
@@ -1090,8 +1125,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     if (b->state_->spilled) {
       any_spilled = true;
     }
-    combined_rows += b->state_->total_build_rows;
     if (b->state_->build_tuples != nullptr) {
+      combined_resident_rows += b->state_->build_tuples->RowCount();
       combined_resident_bytes += b->state_->build_tuples->ResidentBytes();
     }
     locals.push_back(b->state_);
@@ -1101,7 +1136,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     return false;
   }
 
-  if (!any_spilled && combined_rows < kMinParallelFinalizeRows) {
+  if (!any_spilled && combined_resident_rows < kMinParallelFinalizeRows) {
     return false;
   }
 
@@ -1159,8 +1194,9 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
 
   // Estimate combined in-memory hash + tuple working set against the
   // whole-stage arbitrated budget (not `stage_budget / W`, since
-  // `combined_resident_bytes` already sums all `W` workers).
-  const uint64_t est_ht_bytes = combined_rows * 40ULL;
+  // `combined_resident_bytes` already sums all `W` workers). Using resident
+  // rows accounts for already-skipped NULL/duplicate keys accurately.
+  const uint64_t est_ht_bytes = combined_resident_rows * 40ULL;
   const uint64_t wm = state_->tracker.StageWorkMemBytes();
   const bool must_spill =
       any_spilled ||
@@ -1462,6 +1498,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
              HashJoinState::kNumPartitions>
       part_rfs;
 
+  const bool dedup_build_keys = state_->CanDeduplicateBuildKeys();
   const uint32_t build_w = static_cast<uint32_t>(
       std::min<size_t>(pool_workers, HashJoinState::kNumPartitions));
   std::atomic<size_t> next_part{0};
@@ -1477,15 +1514,19 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
           }
 
           size_t part_row_total = 0;
+          size_t max_input_part_rows = 0;
           for (size_t i = 0; i < num_inputs; ++i) {
-            part_row_total += part_refs[i][p].size();
+            const size_t n = part_refs[i][p].size();
+            part_row_total += n;
+            max_input_part_rows = std::max(max_input_part_rows, n);
           }
           if (part_row_total == 0) {
             continue;
           }
 
           HashJoinState::BuildPartition& part = *state_->in_mem_partitions[p];
-          part.next_in_chain.reserve(part_row_total);
+          part.next_in_chain.reserve(dedup_build_keys ? max_input_part_rows
+                                                      : part_row_total);
 
           auto& local_rfs = part_rfs[p];
           if (want_rf) {
@@ -1510,15 +1551,27 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
 
               const BuildRowRef& ref = refs[ri];
               const uint8_t* src_ptr = src->build_tuples->RowPtr(ref.row_id);
+              if (dedup_build_keys &&
+                  ContainsBuildKeyCompact(part.build_ht, *part.build_tuples,
+                                          build_layout, part.key_buckets, k,
+                                          ref.hash, src_ptr)) {
+                continue;
+              }
+
               const uint64_t new_id =
                   part.build_tuples->AppendCompactRow(src_ptr);
               part.next_in_chain.push_back(HashJoinState::kNoNext);
 
               const uint8_t* dst_ptr = part.build_tuples->RowPtr(new_id);
-              LinkBuildRowInChain(part.build_ht, *part.build_tuples,
-                                  build_layout, k, part.key_buckets,
-                                  part.next_in_chain, new_id, dst_ptr,
-                                  ref.hash);
+              if (dedup_build_keys) {
+                InsertUniqueBuildKeyBucket(part.build_ht, part.key_buckets,
+                                           new_id, ref.hash);
+              } else {
+                LinkBuildRowInChain(part.build_ht, *part.build_tuples,
+                                    build_layout, k, part.key_buckets,
+                                    part.next_in_chain, new_id, dst_ptr,
+                                    ref.hash);
+              }
 
               if (!local_rfs.empty()) {
                 std::string comp_key_scratch;

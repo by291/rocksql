@@ -260,6 +260,7 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
   hj_state_->build_outer = false;
   hj_state_->probe_outer = (join_type_ == JoinType::LEFT);
   hj_state_->output_build_first = false;
+  hj_state_->has_residual_condition = (residual_condition_ != nullptr);
   hj_state_->null_safe_keys.assign(num_keys, false);
   hj_state_->build_types = inner_scan_types;
   hj_state_->probe_types = outer_types_;

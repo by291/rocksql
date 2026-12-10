@@ -35,7 +35,9 @@
 namespace rocksql {
 
 using hash_join_detail::CloneJoinWorkerMetadata;
+using hash_join_detail::ContainsBuildKeyCompact;
 using hash_join_detail::HashSeedForDepth;
+using hash_join_detail::InsertUniqueBuildKeyBucket;
 using hash_join_detail::kCancelCheckStride;
 using hash_join_detail::LinkBuildRowInHt;
 using hash_join_detail::PartitionOfHash;
@@ -237,6 +239,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         //   - Otherwise freeze this bounded build slice in RAM and stream
         //     `active_probe_file` against it (BNL build-slice mode) so even
         //     100% single-key skew stays strictly within `work_mem` & cap.
+        const bool dedup_build_keys = CanDeduplicateBuildKeys();
+        RowLayout::RowBuffer dedup_row_buf;
         bool split_triggered = false;
         size_t loaded_rows = 0;
 
@@ -250,6 +254,25 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           ++loaded_rows;
 
           const std::string_view payload = active_build_reader.Payload();
+          uint64_t row_hash = 0;
+          bool have_row_hash = false;
+          if (dedup_build_keys) {
+            if (Status st = build_layout.DeserializeRowToBuffer(
+                    payload, &dedup_row_buf);
+                !st.ok()) {
+              Cleanup();
+              return st;
+            }
+            row_hash = build_layout.HashCompactRowRange(
+                dedup_row_buf.Data(), 0, k, active_pair_seed, &jsonb_scratch);
+            have_row_hash = true;
+            if (ContainsBuildKeyCompact(build_ht, *build_tuples, build_layout,
+                                        key_buckets, k, row_hash,
+                                        dedup_row_buf.Data())) {
+              active_build_reader.Next();
+              continue;
+            }
+          }
           const uint64_t tdc_add =
               build_tuples->EstimateSerializedRowAdditionalBytes(payload);
           const uint64_t ht_add = build_ht.NextGrowthBytes();
@@ -478,9 +501,16 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           next_in_chain.push_back(kNoNext);
 
           const uint8_t* row_ptr = build_tuples->RowPtr(row_id);
-          const uint64_t h = build_layout.HashCompactRowRange(
-              row_ptr, 0, k, active_pair_seed, &jsonb_scratch);
-          LinkBuildRowInHt(this, row_id, h, row_ptr);
+          const uint64_t h =
+              have_row_hash
+                  ? row_hash
+                  : build_layout.HashCompactRowRange(
+                        row_ptr, 0, k, active_pair_seed, &jsonb_scratch);
+          if (dedup_build_keys) {
+            InsertUniqueBuildKeyBucket(build_ht, key_buckets, row_id, h);
+          } else {
+            LinkBuildRowInHt(this, row_id, h, row_ptr);
+          }
           SyncAuxTrackedBytes();
 
           active_build_reader.Next();
