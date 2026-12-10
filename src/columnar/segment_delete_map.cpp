@@ -490,9 +490,12 @@ void SegmentDeleteMap::FilterVisibleMiniBlockRows(
     return;
   }
 
-  out_sel->indices.reserve(row_count);
-
   if (deleted_count_.load(std::memory_order_acquire) == 0) {
+    if (commit_ts == nullptr) {
+      *out_count = row_count;
+      return;
+    }
+    out_sel->indices.reserve(row_count);
     for (uint32_t r = 0; r < row_count; ++r) {
       if (commit_ts[r] <= read_ts) {
         out_sel->indices.push_back(r);
@@ -502,9 +505,10 @@ void SegmentDeleteMap::FilterVisibleMiniBlockRows(
     return;
   }
 
+  out_sel->indices.reserve(row_count);
   std::shared_lock<std::shared_mutex> lock(mu_);
   for (uint32_t r = 0; r < row_count; ++r) {
-    if (commit_ts[r] > read_ts) {
+    if (commit_ts != nullptr && commit_ts[r] > read_ts) {
       continue;
     }
     const uint32_t global_row_id = static_cast<uint32_t>(base_row_id + r);

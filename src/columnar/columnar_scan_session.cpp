@@ -12,7 +12,9 @@
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "columnar/pax_codec.hpp"
+#include "common/scope_exit.hpp"
 #include "common/session_activity.hpp"
+#include "runtime/type_traits.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 
@@ -48,6 +50,110 @@ uint32_t CompactIdentitySelection(uint32_t count, SelectionVector* sel,
     }
   }
   return static_cast<uint32_t>(sel->indices.size());
+}
+
+// Composes `local_sel[0 .. local_count - 1]` onto `*target` in place,
+// preserving the empty-vector identity representation.
+void ComposeSelectionInPlace(SelectionVector* target,
+                             const SelectionVector& local_sel,
+                             uint32_t local_count) {
+  if (local_sel.empty()) {
+    if (!target->empty()) {
+      assert(target->indices.size() >= local_count);
+      target->indices.resize(local_count);
+    }
+    return;
+  }
+
+  assert(local_sel.indices.size() >= local_count);
+  if (target->empty()) {
+    target->indices.resize(local_count);
+    for (uint32_t k = 0; k < local_count; ++k) {
+      target->indices[k] = local_sel.indices[k];
+    }
+    return;
+  }
+
+  for (uint32_t k = 0; k < local_count; ++k) {
+    const uint32_t idx = local_sel.indices[k];
+    assert(idx >= k && idx < target->indices.size());
+    target->indices[k] = target->indices[idx];
+  }
+  target->indices.resize(local_count);
+}
+
+// Compacts `count` rows indexed by `map` from a `FLAT` Stage-1 `src` vector
+// into a freshly reset `FLAT` Stage-2 `dst` vector without sharing `StringHeap`
+// or child buffers across Mini-Blocks.
+void GatherFlatVector(const Vector& src, const SelectionVector& map,
+                      uint32_t count, Vector* dst) {
+  assert(src.vector_type() == VectorType::FLAT);
+  assert(dst != nullptr);
+  assert(dst->vector_type() == VectorType::FLAT);
+  assert(dst->type() == src.type());
+  assert(!dst->HasSharedBuffer());
+  assert(!map.empty());
+  assert(map.indices.size() >= count);
+
+  if (count == 0) {
+    return;
+  }
+
+  const LogicalType& type = src.type();
+  const ValidityMask& src_val = src.validity();
+  const bool all_valid = src_val.AllValid();
+  const uint32_t* map_idx = map.indices.data();
+
+  if (VisitFixedType(type.id, [&]<TypeId T>(TypeTag<T>) {
+        using StorageT = typename TypeTraits<T>::VectorStorageType;
+        const auto* src_data = src.GetData<StorageT>();
+        auto* dst_data = dst->GetData<StorageT>();
+        if (all_valid) {
+          for (uint32_t k = 0; k < count; ++k) {
+            dst_data[k] = src_data[map_idx[k]];
+          }
+        } else {
+          ValidityMask& dst_val = dst->validity();
+          for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t src_i = map_idx[k];
+            if (src_val.RowIsValid(src_i)) {
+              dst_data[k] = src_data[src_i];
+            } else {
+              dst_val.SetInvalid(k);
+            }
+          }
+        }
+      })) {
+    return;
+  }
+
+  if (type.IsVarLenBytes()) {
+    const auto* src_data = src.GetData<std::string_view>();
+    auto* dst_data = dst->GetData<std::string_view>();
+    StringHeap& dst_heap = dst->GetStringHeapMutable();
+    if (all_valid) {
+      for (uint32_t k = 0; k < count; ++k) {
+        dst_data[k] = dst_heap.AddString(src_data[map_idx[k]]);
+      }
+    } else {
+      ValidityMask& dst_val = dst->validity();
+      for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t src_i = map_idx[k];
+        if (src_val.RowIsValid(src_i)) {
+          dst_data[k] = dst_heap.AddString(src_data[src_i]);
+        } else {
+          dst_val.SetInvalid(k);
+        }
+      }
+    }
+    return;
+  }
+
+  // Composite (`ARRAY`, `STRUCT`) and `SQL_NULL` / `INVALID` types:
+  // `CopySlotFrom` deep-copies nested children and string heaps cleanly.
+  for (uint32_t k = 0; k < count; ++k) {
+    dst->CopySlotFrom(k, src, map_idx[k]);
+  }
 }
 
 }  // namespace
@@ -272,6 +378,7 @@ Status ColumnarScanSession::OpenWorker(size_t worker_id, size_t num_workers) {
     w->delta_needed_chunk.Initialize(delta_needed_types_, max_batch_rows_);
   }
   w->stage1_vecs.reserve(stage1_groups_.size());
+  w->stage1_out_maps.resize(stage1_groups_.size());
   w->stage1_single_col_rf_chunks.resize(stage1_groups_.size());
   for (size_t g = 0; g < stage1_groups_.size(); ++g) {
     const Stage1ColGroup& grp = stage1_groups_[g];
@@ -470,6 +577,7 @@ void ColumnarScanSession::Close() noexcept {
   ryow_live_rows_.clear();
   morsels_.clear();
   stage1_groups_.clear();
+  out_slot_to_stage1_group_.clear();
   composite_rf_indices_.clear();
   delta_needed_col_indices_.clear();
   delta_needed_types_.clear();
@@ -574,6 +682,17 @@ void ColumnarScanSession::BuildColumnPlans() {
     composite_rf_indices_.push_back(i);
   }
 
+  // Precompute `out_slot -> Stage-1 group` index once per scan session so
+  // Stage 2 reuses Stage-1 decoded filter vectors directly without re-reading
+  // or re-decoding from PAX.
+  out_slot_to_stage1_group_.assign(projected_col_indices_.size(), -1);
+  for (size_t g = 0; g < stage1_groups_.size(); ++g) {
+    const uint32_t slot = stage1_groups_[g].output_slot;
+    if (slot != kNoSlot && slot < out_slot_to_stage1_group_.size()) {
+      out_slot_to_stage1_group_[slot] = static_cast<int32_t>(g);
+    }
+  }
+
   // Build union of columns needed for `DeltaStore` / `RYOW` decoding (all
   // projected columns + any non-projected filter columns).
   delta_needed_col_indices_.clear();
@@ -612,6 +731,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
 
   const bool need_pk_suppression =
       !delta_snapshot_.override_pks.empty() || !ryow_overlay_.empty();
+  const bool all_inserts_visible = (reader.Footer().max_commit_ts <= read_ts_);
 
   while (w->next_mb_idx < w->mb_count) {
     if (Status st = CheckCancelled(); !st.ok()) {
@@ -631,28 +751,47 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     // -------------------------------------------------------------------------
     // Step 1: Build Initial MVCC + DeleteMap Live Selection
     // -------------------------------------------------------------------------
-    if (Status st = reader.DecodeMiniBlockCommitTs(
-            rg_idx, mb_idx, &w->commit_ts_buf, &w->telemetry.pax_bytes_read,
-            &w->decode_scratch);
-        !st.ok()) {
-      return st;
-    }
-
     uint32_t mb_sel_count = 0;
     const uint64_t mb_base_row_id = rg.base_row_id + mb_start_in_rg;
-    if (seg->delete_map != nullptr) {
+    const bool has_deletes =
+        (seg->delete_map != nullptr && !seg->delete_map->Empty());
+
+    if (all_inserts_visible && !has_deletes) {
+      // Every physical row in this segment is committed `<= read_ts_` and no
+      // deletes exist: skip `_commit_ts` I/O and filtering in O(1).
+      w->mb_sel.indices.clear();
+      mb_sel_count = mb_rows;
+    } else if (all_inserts_visible && has_deletes) {
+      // All inserts are visible (`max_commit_ts <= read_ts_`), so skip
+      // `_commit_ts` I/O and check only timestamped deletes.
       seg->delete_map->FilterVisibleMiniBlockRows(
-          mb_base_row_id, mb_rows, w->commit_ts_buf.data(), read_ts_,
-          &w->mb_sel, &mb_sel_count);
+          mb_base_row_id, mb_rows, /*commit_ts=*/nullptr, read_ts_, &w->mb_sel,
+          &mb_sel_count);
       // Preserve empty `w->mb_sel` (identity) when every row survives so
       // Stage-1 PAX decoding hits the zero-mapping `is_identity` fast path.
       if (mb_sel_count == mb_rows) {
         w->mb_sel.indices.clear();
       }
     } else {
-      mb_sel_count = CompactIdentitySelection(
-          mb_rows, &w->mb_sel,
-          [&](uint32_t r) { return w->commit_ts_buf[r] <= read_ts_; });
+      if (Status st = reader.DecodeMiniBlockCommitTs(
+              rg_idx, mb_idx, &w->commit_ts_buf, &w->telemetry.pax_bytes_read,
+              &w->decode_scratch);
+          !st.ok()) {
+        return st;
+      }
+
+      if (has_deletes) {
+        seg->delete_map->FilterVisibleMiniBlockRows(
+            mb_base_row_id, mb_rows, w->commit_ts_buf.data(), read_ts_,
+            &w->mb_sel, &mb_sel_count);
+        if (mb_sel_count == mb_rows) {
+          w->mb_sel.indices.clear();
+        }
+      } else {
+        mb_sel_count = CompactIdentitySelection(
+            mb_rows, &w->mb_sel,
+            [&](uint32_t r) { return w->commit_ts_buf[r] <= read_ts_; });
+      }
     }
 
     if (mb_sel_count == 0) {
@@ -721,6 +860,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       const Stage1ColGroup& grp = stage1_groups_[g];
       const ColumnDef& col = table_->columns[grp.col_idx];
       Vector& filter_vec = w->stage1_vecs[g];
+      w->stage1_out_maps[g].indices.clear();
 
       if (Status st = reader.DecodeMiniBlockColumn(
               rg_idx, mb_idx, grp.col_id, col.type, &filter_vec, &w->mb_sel,
@@ -732,7 +872,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
 
       // Compact-vector selection contract: evaluate on fresh local `[0,
       // mb_sel_count)` indices, then remap surviving local positions back onto
-      // `w->mb_sel`.
+      // `w->mb_sel` and any projected prior Stage-1 group's `stage1_out_maps`.
       SelectionVector local_sel;
       uint32_t local_count = mb_sel_count;
 
@@ -748,18 +888,24 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
 
       if (local_count > 0 && !grp.rf_indices.empty()) {
         DataChunk* rf_eval_chunk = nullptr;
+        Vector* rf_slot_vec = nullptr;
         if (grp.output_slot != kNoSlot) {
-          w->rf_chunk.data(grp.output_slot) = filter_vec;
-          w->rf_chunk.SetCardinality(mb_sel_count);
+          rf_slot_vec = &w->rf_chunk.data(grp.output_slot);
           rf_eval_chunk = &w->rf_chunk;
         } else if (grp.use_single_col_rf_chunk) {
-          DataChunk& single_chunk = w->stage1_single_col_rf_chunks[g];
-          single_chunk.data(0) = filter_vec;
-          single_chunk.SetCardinality(mb_sel_count);
-          rf_eval_chunk = &single_chunk;
+          rf_slot_vec = &w->stage1_single_col_rf_chunks[g].data(0);
+          rf_eval_chunk = &w->stage1_single_col_rf_chunks[g];
         }
 
         if (rf_eval_chunk != nullptr) {
+          // Swap `filter_vec` into and out of `rf_eval_chunk` so `filter_vec`
+          // keeps `use_count() == 1` across Mini-Blocks for in-place reuse.
+          std::swap(*rf_slot_vec, filter_vec);
+          rf_eval_chunk->SetCardinality(mb_sel_count);
+          ScopeExit restore_rf_slot([&]() noexcept {
+            std::swap(*rf_slot_vec, filter_vec);
+          });
+
           for (uint32_t rf_idx : grp.rf_indices) {
             const PushedRuntimeFilter& rf = pushed_rfs_[rf_idx];
             if (rf.always_false) {
@@ -785,14 +931,18 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
         break;
       }
 
-      if (!local_sel.empty()) {
-        if (w->mb_sel.empty()) {
-          w->mb_sel.indices.swap(local_sel.indices);
-        } else {
-          for (uint32_t k = 0; k < local_count; ++k) {
-            w->mb_sel.indices[k] = w->mb_sel.indices[local_sel.get_index(k)];
+      if (local_count < mb_sel_count) {
+        for (size_t p = 0; p <= g; ++p) {
+          if (stage1_groups_[p].output_slot != kNoSlot) {
+            ComposeSelectionInPlace(&w->stage1_out_maps[p], local_sel,
+                                    local_count);
           }
+        }
+        if (w->mb_sel.empty() && !local_sel.empty()) {
+          w->mb_sel.indices.swap(local_sel.indices);
           w->mb_sel.indices.resize(local_count);
+        } else {
+          ComposeSelectionInPlace(&w->mb_sel, local_sel, local_count);
         }
         mb_sel_count = local_count;
       }
@@ -810,16 +960,36 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     }
 
     // -------------------------------------------------------------------------
-    // Step 4: Stage 2 — Late Materialize Remaining Projected Columns
+    // Step 4: Stage 2 — Late Materialize & Hand Off Projected Columns
     // -------------------------------------------------------------------------
-    w->mb_chunk.Reset();
+    w->mb_chunk.SetCardinality(0);
     for (size_t out_slot = 0; out_slot < projected_col_indices_.size();
          ++out_slot) {
+      const int32_t stage1_group = out_slot_to_stage1_group_[out_slot];
+      Vector& out_vec = w->mb_chunk.data(out_slot);
+      if (stage1_group >= 0) {
+        const size_t g = static_cast<size_t>(stage1_group);
+        const SelectionVector& out_map = w->stage1_out_maps[g];
+        if (out_map.empty()) {
+          // 100% pass-through from Stage 1: swap `stage1_vecs[g]` directly
+          // into `mb_chunk` with zero copies; the next Mini-Block's
+          // `DecodeMiniBlockColumn` safely resets or detaches the swapped slot.
+          std::swap(out_vec, w->stage1_vecs[g]);
+        } else {
+          out_vec.Reset(kMiniBlockRows);
+          GatherFlatVector(w->stage1_vecs[g], out_map, mb_sel_count, &out_vec);
+        }
+        continue;
+      }
+
+      if (out_vec.HasSharedBuffer()) {
+        out_vec.Reset(kMiniBlockRows);
+      }
       const uint32_t col_idx = projected_col_indices_[out_slot];
       const ColumnDef& col = table_->columns[col_idx];
       if (Status st = reader.DecodeMiniBlockColumn(
-              rg_idx, mb_idx, col.col_id, col.type, &w->mb_chunk.data(out_slot),
-              &w->mb_sel, mb_sel_count, col.missing_default_value,
+              rg_idx, mb_idx, col.col_id, col.type, &out_vec, &w->mb_sel,
+              mb_sel_count, col.missing_default_value,
               &w->telemetry.pax_bytes_read, &w->decode_scratch);
           !st.ok()) {
         return st;

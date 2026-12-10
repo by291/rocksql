@@ -109,6 +109,12 @@ class SegmentDeleteMap {
   // Acquires a single shared lock over a Mini-Block `[base_row_id, base_row_id
   // + row_count)` and appends every MVCC-visible Mini-Block row offset `r in
   // [0, row_count)` to `out_sel->indices`, setting `*out_count`.
+  //
+  // When `commit_ts == nullptr`, all rows in the Mini-Block are already proven
+  // `commit_ts <= read_ts` (e.g., `reader.Footer().max_commit_ts <= read_ts`),
+  // skipping per-row creation timestamp comparisons. When `deleted_count_ == 0`
+  // and `commit_ts == nullptr`, returns identity (`out_sel->indices.clear()`
+  // and `*out_count = row_count`).
   void FilterVisibleMiniBlockRows(uint64_t base_row_id, uint32_t row_count,
                                   const uint64_t* commit_ts, uint64_t read_ts,
                                   SelectionVector* out_sel,

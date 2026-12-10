@@ -147,6 +147,7 @@ class ColumnarScanSession final : public TableScanSession {
     SelectionVector slice_sel;
     Vector pk_vec{LogicalType{TypeId::BYTEA}, kMiniBlockRows};
     std::vector<Vector> stage1_vecs;
+    std::vector<SelectionVector> stage1_out_maps;
     std::vector<DataChunk> stage1_single_col_rf_chunks;
     DataChunk rf_chunk;
     DataChunk delta_needed_chunk;
@@ -188,6 +189,7 @@ class ColumnarScanSession final : public TableScanSession {
 
   // Stage-1 Mini-Block Late Materialization plan.
   std::vector<Stage1ColGroup> stage1_groups_;
+  std::vector<int32_t> out_slot_to_stage1_group_;
   std::vector<uint32_t> composite_rf_indices_;
 
   // Union of columns needed to decode & filter `DeltaStore` / `RYOW` raw rows.

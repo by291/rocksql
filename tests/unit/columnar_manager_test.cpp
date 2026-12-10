@@ -1972,5 +1972,672 @@ TEST(ColumnarManagerTest,
   EXPECT_EQ(db->columnar_manager()->GetReplica(table->table_id), nullptr);
 }
 
+// =============================================================================
+// 13. ColumnarScanSession: O(1) `_commit_ts` Skip, `rf_chunk` Swap, and
+//     Multi-Group Stage-1 -> Stage-2 Projected Filter Column Handoff
+// =============================================================================
+
+TEST(ColumnarManagerTest,
+     ScanSessionSkipsCommitTsAndRespectsHistoricalSnapshotsAndDeletes) {
+  TempDirGuard tmp("col_skip_commit_ts");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto table = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "commit_ts_skip_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+          MakeCol(1, "v", LogicalType{TypeId::INT8}, /*nullable=*/false),
+      },
+      {"id"}, /*rg_rows=*/65536, ColumnarCompression::ZSTD);
+
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
+
+  // Batch 1: insert rows 0..199 at `ts_10`.
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_WRITE);
+    for (int32_t i = 0; i < 200; ++i) {
+      const std::string key = KeyCodec::EncodeTableLogicalKey(
+          table->effective_storage_id(),
+          std::vector<Value>{Value::MakeInt4(i)});
+      const std::string val = RowCodec::EncodeLiveRow(
+          table->schema_version,
+          std::vector<Value>{Value::MakeInt4(i), Value::MakeInt8(i * 10LL)});
+      ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  }
+  const uint64_t ts_10 = db->txn_manager()->CurrentTimestamp();
+
+  // Pin a historical snapshot at `ts_15 = ts_10` before batch 2 commits.
+  auto hist_txn_15 = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                              AccessMode::READ_ONLY);
+  ASSERT_EQ(hist_txn_15->read_ts(), ts_10);
+
+  // Batch 2: insert rows 200..399 at `ts_20 > ts_10`.
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_WRITE);
+    for (int32_t i = 200; i < 400; ++i) {
+      const std::string key = KeyCodec::EncodeTableLogicalKey(
+          table->effective_storage_id(),
+          std::vector<Value>{Value::MakeInt4(i)});
+      const std::string val = RowCodec::EncodeLiveRow(
+          table->schema_version,
+          std::vector<Value>{Value::MakeInt4(i), Value::MakeInt8(i * 10LL)});
+      ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  }
+  const uint64_t ts_20 = db->txn_manager()->CurrentTimestamp();
+  ASSERT_GT(ts_20, ts_10);
+
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  auto rep = db->columnar_manager()->GetReplica(table->table_id);
+  ASSERT_NE(rep, nullptr);
+  auto snap = rep->PinSnapshot();
+  ASSERT_EQ(snap->segments.size(), 1u);
+  const auto& reader = *snap->segments[0]->reader;
+  ASSERT_EQ(reader.Footer().max_commit_ts, ts_20);
+  const ColumnChunkMeta* commit_ts_meta =
+      reader.FindColumn(0, kSystemCommitTsColId);
+  ASSERT_NE(commit_ts_meta, nullptr);
+  ASSERT_EQ(commit_ts_meta->mini_blocks.size(), 1u);
+  const uint64_t commit_ts_bytes = commit_ts_meta->mini_blocks[0].compressed_size;
+  ASSERT_GT(commit_ts_bytes, 0u);
+
+  // Direct `SegmentDeleteMap::FilterVisibleMiniBlockRows` null-`commit_ts`
+  // checks (empty map vs non-empty map).
+  {
+    SegmentDeleteMap local_del_map;
+    SelectionVector sel;
+    uint32_t out_count = 0;
+    sel.indices = {99u};
+    local_del_map.FilterVisibleMiniBlockRows(
+        /*base_row_id=*/0, /*row_count=*/10, /*commit_ts=*/nullptr,
+        /*read_ts=*/100, &sel, &out_count);
+    EXPECT_TRUE(sel.empty());
+    EXPECT_EQ(out_count, 10u);
+
+    local_del_map.MarkRowDeleted(2, 50);
+    local_del_map.MarkRowDeleted(7, 150);
+    local_del_map.FilterVisibleMiniBlockRows(
+        /*base_row_id=*/0, /*row_count=*/10, /*commit_ts=*/nullptr,
+        /*read_ts=*/100, &sel, &out_count);
+    EXPECT_EQ(out_count, 9u);
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{0, 1, 3, 4, 5, 6, 7, 8, 9}));
+  }
+
+  // Pin `txn_25` (`read_ts >= max_commit_ts`, before deletes).
+  auto txn_25 = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                         AccessMode::READ_ONLY);
+  ASSERT_GE(txn_25->read_ts(), ts_20);
+
+  // Scan at historical snapshot `read_ts = ts_10 < max_commit_ts`: must decode
+  // `_commit_ts` and return only batch 1 (200 rows).
+  uint64_t bytes_at_15 = 0;
+  {
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = hist_txn_15.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    ASSERT_FALSE(sess.NeedsRowStoreFallback());
+    auto rows = DrainColumnarSession(&sess);
+    ASSERT_EQ(rows.size(), 200u);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a[0].GetInt4() < b[0].GetInt4();
+    });
+    for (int32_t i = 0; i < 200; ++i) {
+      EXPECT_EQ(rows[i][0].GetInt4(), i);
+      EXPECT_EQ(rows[i][1].GetInt8(), i * 10LL);
+    }
+    bytes_at_15 = sess.Telemetry().pax_bytes_read;
+  }
+
+  // Scan at `read_ts >= max_commit_ts` (no deletes): returns all 400 rows and
+  // skips `_commit_ts` I/O completely!
+  uint64_t bytes_at_25 = 0;
+  {
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = txn_25.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    ASSERT_FALSE(sess.NeedsRowStoreFallback());
+    auto rows = DrainColumnarSession(&sess);
+    ASSERT_EQ(rows.size(), 400u);
+    bytes_at_25 = sess.Telemetry().pax_bytes_read;
+    EXPECT_LT(bytes_at_25, bytes_at_15);
+    EXPECT_EQ(bytes_at_15 - bytes_at_25, commit_ts_bytes);
+  }
+
+  // Soft-delete all even rows (`id % 2 == 0`) at `ts_30 > txn_25->read_ts()`.
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_WRITE);
+    for (int32_t i = 0; i < 400; i += 2) {
+      const std::string key = KeyCodec::EncodeTableLogicalKey(
+          table->effective_storage_id(),
+          std::vector<Value>{Value::MakeInt4(i)});
+      ASSERT_TRUE(txn->BufferDelete(key).ok());
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  }
+  const uint64_t ts_30 = db->txn_manager()->CurrentTimestamp();
+  ASSERT_GT(ts_30, txn_25->read_ts());
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  // Scan at `read_ts = txn_25->read_ts()` after deletes exist in `delete_map`:
+  // all 400 rows still visible AND `_commit_ts` I/O still skipped!
+  {
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = txn_25.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    ASSERT_FALSE(sess.NeedsRowStoreFallback());
+    auto rows = DrainColumnarSession(&sess);
+    EXPECT_EQ(rows.size(), 400u);
+    EXPECT_EQ(sess.Telemetry().pax_bytes_read, bytes_at_25);
+  }
+
+  // Scan at `read_ts = txn_35->read_ts() >= ts_30`: deleted even rows hidden
+  // via `commit_ts == nullptr` path AND `_commit_ts` I/O still skipped!
+  {
+    auto txn_35 = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                           AccessMode::READ_ONLY);
+    ASSERT_GE(txn_35->read_ts(), ts_30);
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1};
+    req.txn = txn_35.get();
+    ASSERT_TRUE(sess.Open(req).ok());
+    ASSERT_FALSE(sess.NeedsRowStoreFallback());
+    auto rows = DrainColumnarSession(&sess);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a[0].GetInt4() < b[0].GetInt4();
+    });
+    ASSERT_EQ(rows.size(), 200u);
+    for (int32_t idx = 0; idx < 200; ++idx) {
+      const int32_t expected_id = idx * 2 + 1;
+      EXPECT_EQ(rows[idx][0].GetInt4(), expected_id);
+      EXPECT_EQ(rows[idx][1].GetInt8(), expected_id * 10LL);
+    }
+    EXPECT_LT(sess.Telemetry().pax_bytes_read, bytes_at_15);
+    EXPECT_EQ(sess.Telemetry().pax_bytes_read, bytes_at_25);
+    db->txn_manager()->Abort(txn_35.get());
+  }
+
+  snap.reset();
+  db->txn_manager()->Abort(hist_txn_15.get());
+  db->txn_manager()->Abort(txn_25.get());
+}
+
+TEST(ColumnarManagerTest, ScanSessionMultiPredicateStage1ToStage2Handoff) {
+  TempDirGuard tmp("col_stage1_stage2_handoff");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto table = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "handoff_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT8}, /*nullable=*/false),
+          MakeCol(1, "k1", LogicalType{TypeId::INT4}, /*nullable=*/true),
+          MakeCol(2, "k2", LogicalType{TypeId::TEXT}, /*nullable=*/true),
+          MakeCol(3, "payload", LogicalType{TypeId::TEXT}, /*nullable=*/true),
+      },
+      {"id"}, /*rg_rows=*/65536, ColumnarCompression::ZSTD);
+
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
+
+  // Insert 5,000 rows spanning 2 Mini-Blocks (4096 + 904), including NULLs in
+  // `k1` and `k2` and heap-allocated TEXT payloads.
+  constexpr int64_t kNumRows = 5000;
+  auto make_k2 = [](int64_t i) -> Value {
+    if (i % 41 == 0) {
+      return Value::Null(TypeId::TEXT);
+    }
+    return Value::MakeText("k2_" + std::to_string(i % 10) + "_" +
+                           std::string(24, static_cast<char>('a' + (i % 26))));
+  };
+  auto make_payload = [](int64_t i) -> Value {
+    return Value::MakeText("pay_" + std::to_string(i) + "_" +
+                           std::string(40, static_cast<char>('A' + (i % 26))));
+  };
+
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_WRITE);
+    for (int64_t i = 0; i < kNumRows; ++i) {
+      const std::string key = KeyCodec::EncodeTableLogicalKey(
+          table->effective_storage_id(),
+          std::vector<Value>{Value::MakeInt8(i)});
+      const Value k1_val = (i % 37 == 0)
+                               ? Value::Null(TypeId::INT4)
+                               : Value::MakeInt4(static_cast<int32_t>(i % 20));
+      const std::string val = RowCodec::EncodeLiveRow(
+          table->schema_version,
+          std::vector<Value>{Value::MakeInt8(i), k1_val, make_k2(i),
+                             make_payload(i)});
+      ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  }
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  auto rep = db->columnar_manager()->GetReplica(table->table_id);
+  ASSERT_NE(rep, nullptr);
+  auto snap = rep->PinSnapshot();
+  ASSERT_EQ(snap->segments.size(), 1u);
+  const auto& reader = *snap->segments[0]->reader;
+  ASSERT_EQ(reader.RowGroupCount(), 1u);
+  ASSERT_EQ(reader.RowGroup(0).MiniBlockCount(), 2u);
+
+  auto sum_col_bytes = [&](uint32_t col_id) -> uint64_t {
+    const ColumnChunkMeta* meta = reader.FindColumn(0, col_id);
+    EXPECT_NE(meta, nullptr);
+    uint64_t total = 0;
+    for (const MiniBlockMeta& mb : meta->mini_blocks) {
+      total += mb.compressed_size;
+    }
+    return total;
+  };
+  const uint64_t id_bytes = sum_col_bytes(0);
+  const uint64_t k1_bytes = sum_col_bytes(1);
+  const uint64_t k2_bytes = sum_col_bytes(2);
+  const uint64_t payload_bytes = sum_col_bytes(3);
+  const uint64_t single_read_bytes =
+      id_bytes + k1_bytes + k2_bytes + payload_bytes;
+  const uint64_t double_filter_read_bytes =
+      single_read_bytes + k1_bytes + k2_bytes;
+
+  // 13a. Two narrowing projected Stage-1 groups (`k1` pred + RF, and `k2` pred)
+  //      with chunks retained across Mini-Block boundaries to catch any stale
+  //      `string_view`s or buffer aliasing.
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1, 2, 3};
+    req.txn = txn.get();
+    req.max_batch_rows = 512;
+    req.pushed_predicates = {
+        MakePred(1, 1, LogicalType{TypeId::INT4}, ScanPredOp::GE,
+                 Value::MakeInt4(5)),
+        MakePred(1, 1, LogicalType{TypeId::INT4}, ScanPredOp::LE,
+                 Value::MakeInt4(15)),
+        MakePred(2, 2, LogicalType{TypeId::TEXT}, ScanPredOp::GE,
+                 Value::MakeText("k2_2_")),
+        MakePred(2, 2, LogicalType{TypeId::TEXT}, ScanPredOp::LT,
+                 Value::MakeText("k2_8_")),
+    };
+
+    PushedRuntimeFilter rf;
+    rf.col_idx = 1;
+    rf.col_id = 1;
+    rf.eval_fn = [](const DataChunk& chunk, SelectionVector* sel,
+                    uint32_t* count) {
+      UnifiedVectorFormat uf;
+      chunk.data(1).ToUnifiedFormat(chunk.size(), &uf);
+      const auto* data = uf.GetData<int32_t>();
+      SelectionVector next_sel;
+      next_sel.indices.reserve(*count);
+      for (uint32_t i = 0; i < *count; ++i) {
+        const uint32_t row = sel->empty() ? i : sel->get_index(i);
+        const uint32_t phys = uf.get_index(row);
+        if (uf.IsValid(phys) && (data[phys] % 2 == 0)) {
+          next_sel.indices.push_back(row);
+        }
+      }
+      *count = static_cast<uint32_t>(next_sel.indices.size());
+      sel->indices = std::move(next_sel.indices);
+    };
+    req.pushed_rfs = {std::move(rf)};
+
+    ASSERT_TRUE(sess.Open(req).ok());
+    ASSERT_FALSE(sess.NeedsRowStoreFallback());
+    ASSERT_TRUE(sess.OpenWorker(0, 1).ok());
+
+    std::vector<DataChunk> retained_chunks;
+    for (;;) {
+      DataChunk chunk;
+      ASSERT_TRUE(sess.NextChunk(0, &chunk).ok());
+      if (chunk.size() == 0) {
+        break;
+      }
+      retained_chunks.push_back(std::move(chunk));
+    }
+    sess.CloseWorker(0);
+
+    // Verify all retained chunks AFTER scanning all Mini-Blocks!
+    std::vector<int64_t> actual_ids;
+    for (const DataChunk& chunk : retained_chunks) {
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        const int64_t id = chunk.data(0).GetValue(r).GetInt8();
+        const int32_t k1 = chunk.data(1).GetValue(r).GetInt4();
+        const std::string k2 = chunk.data(2).GetValue(r).GetText();
+        const std::string payload = chunk.data(3).GetValue(r).GetText();
+        EXPECT_EQ(k1, static_cast<int32_t>(id % 20));
+        EXPECT_EQ(k2, make_k2(id).GetText());
+        EXPECT_EQ(payload, make_payload(id).GetText());
+        actual_ids.push_back(id);
+      }
+    }
+
+    std::vector<int64_t> expected_ids;
+    for (int64_t i = 0; i < kNumRows; ++i) {
+      if (i % 37 == 0 || i % 41 == 0) {
+        continue;
+      }
+      const int64_t k1 = i % 20;
+      const int64_t k2_digit = i % 10;
+      if (k1 >= 5 && k1 <= 15 && (k1 % 2 == 0) && k2_digit >= 2 &&
+          k2_digit <= 7) {
+        expected_ids.push_back(i);
+      }
+    }
+    std::sort(actual_ids.begin(), actual_ids.end());
+    EXPECT_EQ(actual_ids, expected_ids);
+
+    const TableScanTelemetry t = sess.Telemetry();
+    EXPECT_EQ(t.pax_bytes_read, single_read_bytes);
+    EXPECT_LT(t.pax_bytes_read, double_filter_read_bytes);
+    db->txn_manager()->Abort(txn.get());
+  }
+
+  // 13b. Group 0 (`k1`) narrows while Group 1 (`k2`) passes 100% of remaining
+  //      rows (testing mixed gather + zero-copy `std::swap` handoff +
+  //      pass-through RF `FilterChunk`-style selection vector)!
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1, 2, 3};
+    req.txn = txn.get();
+    req.pushed_predicates = {
+        MakePred(1, 1, LogicalType{TypeId::INT4}, ScanPredOp::EQ,
+                 Value::MakeInt4(7)),
+        MakePred(2, 2, LogicalType{TypeId::TEXT}, ScanPredOp::GE,
+                 Value::MakeText("k2_0_")),
+    };
+
+    // Pass-through RF on `k2` that populates `sel` with all indices (matching
+    // `RuntimeFilterState::FilterChunk` behavior on 100% pass-through).
+    PushedRuntimeFilter pass_all_rf;
+    pass_all_rf.col_idx = 2;
+    pass_all_rf.col_id = 2;
+    pass_all_rf.eval_fn = [](const DataChunk& chunk, SelectionVector* sel,
+                             uint32_t* count) {
+      SelectionVector next_sel;
+      next_sel.indices.reserve(*count);
+      for (uint32_t i = 0; i < *count; ++i) {
+        const uint32_t row = sel->empty() ? i : sel->get_index(i);
+        if (!chunk.data(2).IsNull(row)) {
+          next_sel.indices.push_back(row);
+        }
+      }
+      *count = static_cast<uint32_t>(next_sel.indices.size());
+      sel->indices = std::move(next_sel.indices);
+    };
+    req.pushed_rfs = {std::move(pass_all_rf)};
+
+    ASSERT_TRUE(sess.Open(req).ok());
+    ASSERT_FALSE(sess.NeedsRowStoreFallback());
+    const auto rows = DrainColumnarSession(&sess);
+
+    size_t expected_count = 0;
+    for (int64_t i = 0; i < kNumRows; ++i) {
+      if (i % 37 != 0 && i % 41 != 0 && (i % 20) == 7) {
+        ++expected_count;
+      }
+    }
+    EXPECT_EQ(rows.size(), expected_count);
+    for (const auto& r : rows) {
+      const int64_t id = r[0].GetInt8();
+      EXPECT_EQ(r[1].GetInt4(), 7);
+      EXPECT_EQ(r[2].GetText(), make_k2(id).GetText());
+      EXPECT_EQ(r[3].GetText(), make_payload(id).GetText());
+    }
+    EXPECT_EQ(sess.Telemetry().pax_bytes_read, single_read_bytes);
+    db->txn_manager()->Abort(txn.get());
+  }
+
+  snap.reset();
+}
+
+TEST(ColumnarManagerTest,
+     ScanSessionStage1ToStage2GatherHandlesCompositeTypesAndBinaryVarlen) {
+  TempDirGuard tmp("col_stage1_stage2_composite");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  const LogicalType arr_i4 = LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType struct_t = LogicalType::Struct(
+      {StructField{"a", LogicalType{TypeId::INT4}},
+       StructField{"b", LogicalType{TypeId::TEXT}}},
+      "pair_t", 0);
+
+  auto table = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "comp_handoff_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+          MakeCol(1, "k_bytea", LogicalType{TypeId::BYTEA}, /*nullable=*/true),
+          MakeCol(2, "k_jsonb", LogicalType{TypeId::JSONB}, /*nullable=*/true),
+          MakeCol(3, "k_arr", arr_i4, /*nullable=*/true),
+          MakeCol(4, "k_struct", struct_t, /*nullable=*/true),
+      },
+      {"id"}, /*rg_rows=*/65536, ColumnarCompression::ZSTD);
+
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
+
+  constexpr int32_t kNumRows = 4500;
+  auto make_bytea = [](int32_t i) -> Value {
+    if (i % 19 == 0) {
+      return Value::Null(TypeId::BYTEA);
+    }
+    std::string bin("b\0", 2);
+    bin.append(std::to_string(i));
+    return Value::MakeBytea(std::move(bin));
+  };
+  auto make_jsonb = [](int32_t i) -> Value {
+    if (i % 23 == 0) {
+      return Value::Null(TypeId::JSONB);
+    }
+    auto res = Value::ParseFromText(
+        TypeId::JSONB, "{\"n\":" + std::to_string(i) + "}");
+    EXPECT_TRUE(res.ok());
+    return std::move(res).value();
+  };
+  auto make_arr = [&](int32_t i) -> Value {
+    if (i % 17 == 0) {
+      return Value::Null(arr_i4);
+    }
+    return Value::MakeArray(
+        arr_i4, {Value::MakeInt4(i), Value::Null(TypeId::INT4),
+                 Value::MakeInt4(i * 2)});
+  };
+  auto make_struct = [&](int32_t i) -> Value {
+    if (i % 13 == 0) {
+      return Value::Null(struct_t);
+    }
+    return Value::MakeStruct(
+        struct_t,
+        {Value::MakeInt4(i), (i % 3 == 0) ? Value::Null(TypeId::TEXT)
+                                          : Value::MakeText("st_" + std::to_string(i))});
+  };
+
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_WRITE);
+    for (int32_t i = 0; i < kNumRows; ++i) {
+      const std::string key = KeyCodec::EncodeTableLogicalKey(
+          table->effective_storage_id(),
+          std::vector<Value>{Value::MakeInt4(i)});
+      const std::string val = RowCodec::EncodeLiveRow(
+          table->schema_version,
+          std::vector<Value>{Value::MakeInt4(i), make_bytea(i), make_jsonb(i),
+                             make_arr(i), make_struct(i)});
+      ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  }
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  auto rep = db->columnar_manager()->GetReplica(table->table_id);
+  ASSERT_NE(rep, nullptr);
+  auto snap = rep->PinSnapshot();
+  ASSERT_EQ(snap->segments.size(), 1u);
+  const auto& reader = *snap->segments[0]->reader;
+  uint64_t single_read_bytes = 0;
+  for (uint32_t c = 0; c < 5; ++c) {
+    const ColumnChunkMeta* meta = reader.FindColumn(0, c);
+    ASSERT_NE(meta, nullptr);
+    for (const MiniBlockMeta& mb : meta->mini_blocks) {
+      single_read_bytes += mb.compressed_size;
+    }
+  }
+
+  // Run Stage-1 RFs on `k_bytea` (`row % 2 == 0`), `k_jsonb`, `k_arr`, `k_struct`
+  // (pass-through keeping NULLs intact!) followed by `id >= 100`, so Stage-1 ->
+  // Stage-2 gather compacts BOTH valid values AND NULLs across Mini-Block 0
+  // while Mini-Block 1 (`id >= 4096`) exercises 100%-pass-through `std::swap`!
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = table;
+    req.projected_col_indices = {0, 1, 2, 3, 4};
+    req.txn = txn.get();
+
+    auto make_pass_rf = [](uint32_t col_idx, bool even_rows_only) {
+      PushedRuntimeFilter rf;
+      rf.col_idx = col_idx;
+      rf.col_id = col_idx;
+      rf.eval_fn = [even_rows_only](const DataChunk& /*chunk*/,
+                                    SelectionVector* sel, uint32_t* count) {
+        if (!even_rows_only) {
+          return;
+        }
+        SelectionVector next_sel;
+        next_sel.indices.reserve(*count);
+        for (uint32_t i = 0; i < *count; ++i) {
+          const uint32_t row = sel->empty() ? i : sel->get_index(i);
+          if (row % 2 == 0) {
+            next_sel.indices.push_back(row);
+          }
+        }
+        *count = static_cast<uint32_t>(next_sel.indices.size());
+        sel->indices = std::move(next_sel.indices);
+      };
+      return rf;
+    };
+
+    req.pushed_rfs = {
+        make_pass_rf(1, /*even_rows_only=*/true),
+        make_pass_rf(2, /*even_rows_only=*/false),
+        make_pass_rf(3, /*even_rows_only=*/false),
+        make_pass_rf(4, /*even_rows_only=*/false),
+    };
+    req.pushed_predicates = {
+        MakePred(0, 0, LogicalType{TypeId::INT4}, ScanPredOp::GE,
+                 Value::MakeInt4(100)),
+    };
+    ASSERT_TRUE(sess.Open(req).ok());
+    ASSERT_FALSE(sess.NeedsRowStoreFallback());
+
+    ASSERT_TRUE(sess.OpenWorker(0, 1).ok());
+    std::vector<DataChunk> retained_chunks;
+    for (;;) {
+      DataChunk chunk;
+      ASSERT_TRUE(sess.NextChunk(0, &chunk).ok());
+      if (chunk.size() == 0) {
+        break;
+      }
+      retained_chunks.push_back(std::move(chunk));
+    }
+    sess.CloseWorker(0);
+
+    std::vector<int32_t> actual_ids;
+    size_t saw_null_bytea = 0;
+    size_t saw_null_jsonb = 0;
+    size_t saw_null_arr = 0;
+    size_t saw_null_struct = 0;
+    for (const DataChunk& chunk : retained_chunks) {
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        const int32_t id = chunk.data(0).GetValue(r).GetInt4();
+        const Value v_bytea = chunk.data(1).GetValue(r);
+        const Value v_jsonb = chunk.data(2).GetValue(r);
+        const Value v_arr = chunk.data(3).GetValue(r);
+        const Value v_struct = chunk.data(4).GetValue(r);
+        if (v_bytea.IsNull()) ++saw_null_bytea;
+        if (v_jsonb.IsNull()) ++saw_null_jsonb;
+        if (v_arr.IsNull()) ++saw_null_arr;
+        if (v_struct.IsNull()) ++saw_null_struct;
+        EXPECT_EQ(v_bytea, make_bytea(id));
+        EXPECT_EQ(v_jsonb, make_jsonb(id));
+        EXPECT_EQ(v_arr, make_arr(id));
+        EXPECT_EQ(v_struct, make_struct(id));
+        actual_ids.push_back(id);
+      }
+    }
+
+    EXPECT_GT(saw_null_bytea, 0u);
+    EXPECT_GT(saw_null_jsonb, 0u);
+    EXPECT_GT(saw_null_arr, 0u);
+    EXPECT_GT(saw_null_struct, 0u);
+
+    std::vector<int32_t> expected_ids;
+    for (int32_t i = 100; i < kNumRows; ++i) {
+      if ((i % 2) == 0) {
+        expected_ids.push_back(i);
+      }
+    }
+    std::sort(actual_ids.begin(), actual_ids.end());
+    EXPECT_EQ(actual_ids, expected_ids);
+    EXPECT_EQ(sess.Telemetry().pax_bytes_read, single_read_bytes);
+    db->txn_manager()->Abort(txn.get());
+  }
+
+  snap.reset();
+}
+
 }  // namespace
 }  // namespace rocksql
