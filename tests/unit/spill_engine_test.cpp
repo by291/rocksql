@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <random>
@@ -776,6 +777,647 @@ TEST(SpillEngineTest, SortedSpillFileAndUndoLogRoundTrip) {
   file.Reset();
   EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
   EXPECT_EQ(engine.GetStats().active_sorted_files, 0u);
+}
+
+// =============================================================================
+// Single-FD SpillBackingFile, SpillPartitionHandle, & PartitionedSpillWriter
+// =============================================================================
+
+TEST(SpillEngineTest, SpillBackingFileLazyOpenSharedWritersAndQuotaRollback) {
+  TempDirGuard dir("se_backing_lazy_quota");
+
+  // 1. Lazy open: empty writers sharing a backing file open 0 OS files.
+  {
+    SpillEngine engine(dir.string());
+    auto shared_file =
+        std::make_shared<SpillBackingFile>(dir.string(), "shared_empty", &engine);
+    PartitionedSpillWriter w1;
+    PartitionedSpillWriter w2;
+    w1.Init(16, dir.string(), "unused1", SpillCompressionCodec::LZ4, &engine,
+            nullptr, shared_file);
+    w2.Init(16, dir.string(), "unused2", SpillCompressionCodec::LZ4, &engine,
+            nullptr, shared_file);
+    ASSERT_TRUE(w1.FlushAll().ok());
+    ASSERT_TRUE(w2.FlushAll().ok());
+
+    EXPECT_FALSE(shared_file->is_open());
+    EXPECT_TRUE(shared_file->file_path().empty());
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+    EXPECT_EQ(CountSpillFiles(dir.path()), 0u);
+  }
+
+  // 2. Two 16-partition writers sharing ONE SpillBackingFile open strictly 1 OS
+  //    file, and readers keep the backing file alive after writers & handles
+  //    drop.
+  {
+    SpillEngine engine(dir.string());
+    std::string backing_path;
+    SpillPartitionHandle::Reader live_reader;
+
+    {
+      auto shared_file = std::make_shared<SpillBackingFile>(
+          dir.string(), "shared_two", &engine);
+      PartitionedSpillWriter raw_writer;
+      PartitionedSpillWriter partial_writer;
+      raw_writer.Init(16, dir.string(), "raw", SpillCompressionCodec::LZ4,
+                      &engine, nullptr, shared_file);
+      partial_writer.Init(16, dir.string(), "partial",
+                          SpillCompressionCodec::LZ4, &engine, nullptr,
+                          shared_file);
+
+      for (size_t p = 0; p < 16; ++p) {
+        ASSERT_TRUE(
+            raw_writer.AppendRecord(p, "raw_p" + std::to_string(p)).ok());
+        ASSERT_TRUE(
+            partial_writer.AppendRecord(p, "part_p" + std::to_string(p)).ok());
+      }
+      ASSERT_TRUE(raw_writer.FlushAll().ok());
+      ASSERT_TRUE(partial_writer.FlushAll().ok());
+
+      EXPECT_TRUE(shared_file->is_open());
+      backing_path = shared_file->file_path();
+      EXPECT_EQ(CountSpillFiles(dir.path()), 1u);
+      EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
+      EXPECT_EQ(engine.GetStats().live_disk_bytes,
+                shared_file->total_disk_bytes());
+      EXPECT_EQ(shared_file->total_disk_bytes(),
+                raw_writer.TotalDiskBytes() + partial_writer.TotalDiskBytes());
+
+      SpillPartitionHandle h = raw_writer.TakePartition(5);
+      live_reader = h.NewReader();
+      ASSERT_TRUE(live_reader.Valid());
+      EXPECT_EQ(live_reader.Payload(), "raw_p5");
+
+      // Drop writers, shared_file, and handle while `live_reader` still holds
+      // its segment refcount.
+      raw_writer.Reset();
+      partial_writer.Reset();
+      h.Reset();
+      shared_file.reset();
+    }
+
+    // Backing file must remain open and readable until `live_reader` drops.
+    EXPECT_TRUE(fs::exists(backing_path));
+    EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
+    live_reader.Next();
+    EXPECT_FALSE(live_reader.Valid());
+    EXPECT_TRUE(live_reader.status().ok());
+
+    live_reader.Reset();
+    EXPECT_FALSE(fs::exists(backing_path));
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+    EXPECT_EQ(CountSpillFiles(dir.path()), 0u);
+  }
+
+  // 3. Disk quota `53100 DISK_FULL` before first open AND after partial writes
+  //    leaves `active_stream_files == 0` and `live_disk_bytes == 0` on drop.
+  {
+    SpillEngine tiny_engine(SpillEngineConfig{
+        .spill_dir = dir.string(),
+        .max_disk_bytes = 256,
+        .max_write_bytes_per_sec = 0,
+    });
+
+    // Reject before first open -> 0 files opened, `opened_` stays false.
+    {
+      PartitionedSpillWriter writer;
+      writer.Init(4, dir.string(), "quota_never_open",
+                  SpillCompressionCodec::NONE, &tiny_engine, nullptr);
+      ASSERT_TRUE(writer.AppendRecord(0, std::string(512, 'Q')).ok());
+      const Status st = writer.FlushPartition(0);
+      ASSERT_FALSE(st.ok());
+      EXPECT_EQ(st.sql_state(), SqlState::DISK_FULL);
+      EXPECT_FALSE(writer.BackingFile()->is_open());
+      EXPECT_EQ(tiny_engine.GetStats().active_stream_files, 0u);
+      EXPECT_EQ(tiny_engine.GetStats().live_disk_bytes, 0u);
+    }
+    EXPECT_EQ(tiny_engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(tiny_engine.GetStats().live_disk_bytes, 0u);
+
+    // Reject after a successful first flush -> file opened once, rolled back
+    // cleanly on second flush, then closed symmetrically on writer reset.
+    {
+      PartitionedSpillWriter writer;
+      writer.Init(4, dir.string(), "quota_partial",
+                  SpillCompressionCodec::NONE, &tiny_engine, nullptr);
+      ASSERT_TRUE(writer.AppendRecord(0, std::string(100, 'A')).ok());
+      ASSERT_TRUE(writer.FlushPartition(0).ok());
+      const uint64_t live_after_first = tiny_engine.GetStats().live_disk_bytes;
+      EXPECT_GT(live_after_first, 100u);
+      EXPECT_EQ(tiny_engine.GetStats().active_stream_files, 1u);
+
+      ASSERT_TRUE(writer.AppendRecord(1, std::string(512, 'B')).ok());
+      const Status st = writer.FlushPartition(1);
+      ASSERT_FALSE(st.ok());
+      EXPECT_EQ(st.sql_state(), SqlState::DISK_FULL);
+      EXPECT_EQ(tiny_engine.GetStats().live_disk_bytes, live_after_first);
+      EXPECT_EQ(writer.TotalDiskBytes(1), 0u);
+    }
+    EXPECT_EQ(tiny_engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(tiny_engine.GetStats().live_disk_bytes, 0u);
+    EXPECT_EQ(CountSpillFiles(dir.path()), 0u);
+  }
+}
+
+TEST(SpillEngineTest,
+     PartitionedSpillWriterCodecsOversizedEmptyRecordsAndRelease) {
+  TempDirGuard dir("se_part_codecs");
+  SpillEngine engine(dir.string());
+  RootMemoryPool root(0, 0);
+
+  for (SpillCompressionCodec codec :
+       {SpillCompressionCodec::NONE, SpillCompressionCodec::LZ4,
+        SpillCompressionCodec::ZSTD}) {
+    OperatorMemoryPool pool(&root, 0, /*is_spillable=*/false,
+                            MemoryClass::STANDARD);
+    PartitionedSpillWriter writer;
+    constexpr size_t kParts = 8;
+    writer.Init(kParts, dir.string(),
+                "codec_" + std::string(SpillCompressionCodecName(codec)), codec,
+                &engine, &pool);
+
+    std::vector<std::vector<std::string>> expected(kParts);
+    for (size_t p = 0; p < kParts; ++p) {
+      // Leave partition 3 completely empty to verify 0-extent handling.
+      if (p == 3) {
+        continue;
+      }
+
+      // 0-byte payload, small records, repetitive compressible records,
+      // incompressible random bytes, and an oversized record (> 16 KiB).
+      expected[p].push_back("");
+      expected[p].push_back("small_" + std::to_string(p));
+      for (int i = 0; i < 60; ++i) {
+        expected[p].push_back(
+            "rep_p" + std::to_string(p) + "_" + std::to_string(i) + "_" +
+            std::string(400, static_cast<char>('a' + ((p + i) % 8))));
+      }
+      const std::vector<uint8_t> rand_bytes =
+          MakeRandomPayload(4096, static_cast<uint32_t>(100 + p));
+      expected[p].emplace_back(reinterpret_cast<const char*>(rand_bytes.data()),
+                               rand_bytes.size());
+      expected[p].push_back(std::string(48 * kKiB, static_cast<char>('A' + p)));
+      expected[p].push_back("");
+
+      for (const std::string& rec : expected[p]) {
+        ASSERT_TRUE(writer.AppendRecord(p, rec).ok());
+      }
+    }
+
+    EXPECT_TRUE(writer.HasAnyRecords());
+    ASSERT_TRUE(writer.FlushAll().ok());
+
+    // After flushing oversized records, `comp_buf` must be trimmed back to
+    // `<= kFrameHeaderBytes + part_buf_bytes` per active slot.
+    const uint64_t max_per_slot =
+        2u * (SpillStream::kFrameHeaderBytes +
+              PartitionedSpillWriter::kDefaultPartitionBufferBytes);
+    EXPECT_LE(pool.UsedBytes(), kParts * max_per_slot);
+
+    // Strictly 1 OS file opened across all 8 partitions.
+    EXPECT_EQ(CountSpillFiles(dir.path()), 1u);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
+
+    // ReleaseWriteBuffers drains all tracked write & compression scratch to 0.
+    writer.ReleaseWriteBuffers();
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+
+    for (size_t p = 0; p < kParts; ++p) {
+      EXPECT_EQ(writer.RecordCount(p), expected[p].size());
+      SpillPartitionHandle handle = writer.TakePartition(p);
+      EXPECT_EQ(handle.RecordCount(), expected[p].size());
+      EXPECT_EQ(handle.Empty(), expected[p].empty());
+
+      auto reader = handle.NewReader(&pool);
+      ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+      size_t idx = 0;
+      while (reader.Valid()) {
+        ASSERT_LT(idx, expected[p].size());
+        EXPECT_EQ(reader.Payload(), expected[p][idx]);
+        ++idx;
+        reader.Next();
+      }
+      ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+      EXPECT_EQ(idx, expected[p].size());
+      reader.Reset();
+      EXPECT_EQ(pool.UsedBytes(), 0u);
+    }
+
+    writer.Reset();
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+    EXPECT_EQ(CountSpillFiles(dir.path()), 0u);
+  }
+}
+
+TEST(SpillEngineTest,
+     SpillPartitionHandleAppendCoalesceMoveReaderAndCorruptValidation) {
+  TempDirGuard dir("se_handle_ops");
+  SpillEngine engine(dir.string());
+  RootMemoryPool root(0, 0);
+  OperatorMemoryPool pool(&root, 0, /*is_spillable=*/false,
+                          MemoryClass::STANDARD);
+
+  // 1. O(1) multi-segment Append, adjacent-file coalescing, self-append, empty
+  //    append, and Reader move safety across both RAW and LZ4 extents.
+  {
+    auto file_a = std::make_shared<SpillBackingFile>(dir.string(), "fa", &engine);
+    PartitionedSpillWriter wa1;
+    PartitionedSpillWriter wa2;
+    PartitionedSpillWriter wb;
+    wa1.Init(2, dir.string(), "u1", SpillCompressionCodec::NONE, &engine, &pool,
+             file_a);
+    wa2.Init(2, dir.string(), "u2", SpillCompressionCodec::LZ4, &engine, &pool,
+             file_a);
+    wb.Init(2, dir.string(), "fb", SpillCompressionCodec::ZSTD, &engine, &pool);
+
+    std::vector<std::string> expected;
+    for (int i = 0; i < 10; ++i) {
+      std::string rec = "a1_raw_" + std::to_string(i);
+      expected.push_back(rec);
+      ASSERT_TRUE(wa1.AppendRecord(0, rec).ok());
+    }
+    for (int i = 0; i < 10; ++i) {
+      std::string rec =
+          "a2_lz4_" + std::to_string(i) + "_" + std::string(300, 'L');
+      expected.push_back(rec);
+      ASSERT_TRUE(wa2.AppendRecord(0, rec).ok());
+    }
+    for (int i = 0; i < 10; ++i) {
+      std::string rec =
+          "b_zstd_" + std::to_string(i) + "_" + std::string(300, 'Z');
+      expected.push_back(rec);
+      ASSERT_TRUE(wb.AppendRecord(0, rec).ok());
+    }
+
+    ASSERT_TRUE(wa1.FlushAll().ok());
+    ASSERT_TRUE(wa2.FlushAll().ok());
+    ASSERT_TRUE(wb.FlushAll().ok());
+
+    SpillPartitionHandle h = wa1.TakePartition(0);
+    EXPECT_EQ(h.SegmentCount(), 1u);
+
+    // Adjacent segment sharing exact same `file_a` must coalesce (still 1 seg).
+    SpillPartitionHandle h_same_file = wa2.TakePartition(0);
+    h.Append(std::move(h_same_file));
+    EXPECT_TRUE(h_same_file.Empty());
+    EXPECT_EQ(h_same_file.SegmentCount(), 0u);
+    EXPECT_EQ(h.SegmentCount(), 1u);
+
+    // Distinct backing file appends a second segment.
+    SpillPartitionHandle h_other_file = wb.TakePartition(0);
+    h.Append(std::move(h_other_file));
+    EXPECT_TRUE(h_other_file.Empty());
+    EXPECT_EQ(h.SegmentCount(), 2u);
+
+    // Self-append and empty-handle append are safe no-ops.
+    const size_t before_count = h.RecordCount();
+    const uint64_t before_disk = h.TotalDiskBytes();
+    SpillPartitionHandle& self_ref = h;
+    h.Append(std::move(self_ref));
+    EXPECT_EQ(h.RecordCount(), before_count);
+    EXPECT_EQ(h.TotalDiskBytes(), before_disk);
+
+    SpillPartitionHandle empty_handle;
+    h.Append(std::move(empty_handle));
+    EXPECT_EQ(h.RecordCount(), before_count);
+
+    // Drop all writers before reading to prove handle owns both backing files.
+    wa1.Reset();
+    wa2.Reset();
+    wb.Reset();
+    file_a.reset();
+    EXPECT_EQ(engine.GetStats().active_stream_files, 2u);
+
+    // Verify Reader move ctor & move assignment mid-scan on RAW (using_raw_buf_
+    // == true) and compressed (using_raw_buf_ == false) extents.
+    auto r1 = h.NewReader(&pool);
+    ASSERT_TRUE(r1.Valid());
+    std::vector<std::string> got;
+    for (int i = 0; i < 3; ++i) {
+      got.emplace_back(r1.Payload());
+      r1.Next();
+    }
+    SpillPartitionHandle::Reader r2(std::move(r1));
+    EXPECT_FALSE(r1.Valid());
+    ASSERT_TRUE(r2.Valid());
+
+    // Advance into the LZ4 extent, then move-assign into r3.
+    for (int i = 0; i < 10; ++i) {
+      got.emplace_back(r2.Payload());
+      r2.Next();
+    }
+    SpillPartitionHandle::Reader r3;
+    r3 = std::move(r2);
+    EXPECT_FALSE(r2.Valid());
+    while (r3.Valid()) {
+      got.emplace_back(r3.Payload());
+      r3.Next();
+    }
+    ASSERT_TRUE(r3.status().ok()) << r3.status().message();
+    EXPECT_EQ(got, expected);
+  }
+
+  EXPECT_EQ(pool.UsedBytes(), 0u);
+  EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+
+  // 2. Corrupt extent metadata and corrupt on-disk frame header validation.
+  {
+    PartitionedSpillWriter writer;
+    writer.Init(1, dir.string(), "corrupt_part", SpillCompressionCodec::LZ4,
+                &engine, nullptr);
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_TRUE(writer.AppendRecord(0, std::string(128, 'C')).ok());
+    }
+    ASSERT_TRUE(writer.FlushAll().ok());
+
+    auto backing = writer.BackingFile();
+    ASSERT_TRUE(backing->is_open());
+    const std::string backing_path = backing->file_path();
+    SpillPartitionHandle valid_handle = writer.TakePartition(0);
+    ASSERT_EQ(valid_handle.SegmentCount(), 1u);
+    const SpillBlockExtent good_ext = valid_handle.segments()[0].extents[0];
+
+    auto expect_bad_extent = [&](SpillBlockExtent bad_ext) {
+      SpillPartitionHandle bad_h(backing, {bad_ext}, 1, bad_ext.disk_bytes,
+                                 bad_ext.raw_bytes);
+      auto r = bad_h.NewReader();
+      EXPECT_FALSE(r.Valid());
+      EXPECT_FALSE(r.status().ok());
+      EXPECT_EQ(r.status().sql_state(), SqlState::INTERNAL_ERROR);
+    };
+
+    // (a) disk_bytes < 9
+    expect_bad_extent(SpillBlockExtent{0, 5, good_ext.raw_bytes});
+    // (b) raw_bytes == 0
+    expect_bad_extent(SpillBlockExtent{0, good_ext.disk_bytes, 0});
+    // (c) raw_bytes > kMaxFrameRawBytes (must fail before allocation!)
+    expect_bad_extent(SpillBlockExtent{
+        0, 0x7FFFFFFFu, static_cast<uint32_t>(SpillStream::kMaxFrameRawBytes + 1)});
+    // (d) disk_bytes > 9 + raw_bytes
+    expect_bad_extent(SpillBlockExtent{
+        0,
+        static_cast<uint32_t>(SpillStream::kFrameHeaderBytes +
+                              good_ext.raw_bytes + 1),
+        good_ext.raw_bytes});
+    // (e) header raw_len != extent raw_bytes
+    expect_bad_extent(
+        SpillBlockExtent{0, good_ext.disk_bytes, good_ext.raw_bytes + 4});
+
+    // (f) Patch on-disk flag byte to invalid 0x7F.
+    {
+      std::fstream f(backing_path,
+                     std::ios::in | std::ios::out | std::ios::binary);
+      ASSERT_TRUE(f.is_open());
+      f.seekp(0);
+      const char bad_flag = 0x7F;
+      f.write(&bad_flag, 1);
+      f.flush();
+    }
+    auto r_corrupt = valid_handle.NewReader();
+    EXPECT_FALSE(r_corrupt.Valid());
+    EXPECT_FALSE(r_corrupt.status().ok());
+    EXPECT_EQ(r_corrupt.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+  EXPECT_EQ(CountSpillFiles(dir.path()), 0u);
+}
+
+TEST(SpillEngineTest,
+     PartitionedSpillWriterIdempotentDeltaRecordingAndIterativeReader) {
+  TempDirGuard dir("se_delta_iterative");
+  SpillEngine engine(dir.string());
+  RootMemoryPool root(0, 0);
+  OperatorMemoryPool scratch_pool(&root, 0, /*is_spillable=*/false,
+                                  MemoryClass::STANDARD);
+  OperatorMemoryPool tracker(&root, 0, /*is_spillable=*/true,
+                             MemoryClass::STANDARD);
+
+  PartitionedSpillWriter writer;
+  writer.Init(4, dir.string(), "iter_seen", SpillCompressionCodec::LZ4, &engine,
+              &scratch_pool);
+
+  // Wave 1: append to partitions 0 and 2 (unflushed bytes must NOT appear in
+  // flushed-only TotalDiskBytes/TotalUncompressedBytes until flushed).
+  ASSERT_TRUE(writer.AppendRecord(0, "w1_p0_a").ok());
+  ASSERT_TRUE(writer.AppendRecord(0, "w1_p0_b").ok());
+  ASSERT_TRUE(writer.AppendRecord(2, "w1_p2_a").ok());
+  EXPECT_EQ(writer.TotalDiskBytes(0), 0u);
+  EXPECT_EQ(writer.TotalUncompressedBytes(0), 0u);
+
+  // FlushPartitionAndRecord(0): records Wave 1 bytes with runs = 1.
+  ASSERT_TRUE(writer.FlushPartitionAndRecord(0, &tracker).ok());
+  const uint64_t p0_disk_w1 = writer.TotalDiskBytes(0);
+  const uint64_t p0_raw_w1 = writer.TotalUncompressedBytes(0);
+  EXPECT_GT(p0_disk_w1, 0u);
+  EXPECT_GT(p0_raw_w1, 0u);
+  EXPECT_EQ(tracker.SpillCount(), 1u);
+  EXPECT_EQ(tracker.SpilledBytesDisk(), p0_disk_w1);
+  EXPECT_EQ(tracker.SpilledBytesRaw(), p0_raw_w1);
+
+  // Redundant FlushPartitionAndRecord(0) is a strict no-op (0 extra bytes/runs).
+  ASSERT_TRUE(writer.FlushPartitionAndRecord(0, &tracker).ok());
+  EXPECT_EQ(tracker.SpillCount(), 1u);
+  EXPECT_EQ(tracker.SpilledBytesDisk(), p0_disk_w1);
+  EXPECT_EQ(tracker.SpilledBytesRaw(), p0_raw_w1);
+
+  // ReleaseWriteBuffers drains flushed slot 0 while preserving unflushed slot 2.
+  writer.ReleaseWriteBuffers();
+  EXPECT_GT(scratch_pool.UsedBytes(), 0u);
+
+  // Non-consuming NewPartitionReader(0) reads Wave 1 without clearing slot 0.
+  {
+    auto reader = writer.NewPartitionReader(0);
+    ASSERT_TRUE(reader.status().ok());
+    std::vector<std::string> got;
+    while (reader.Valid()) {
+      got.emplace_back(reader.Payload());
+      reader.Next();
+    }
+    ASSERT_TRUE(reader.status().ok());
+    EXPECT_EQ(got, (std::vector<std::string>{"w1_p0_a", "w1_p0_b"}));
+  }
+
+  // Wave 2: append more records to partition 0, then FlushAllAndRecord().
+  // Slot 0 increments bytes with `runs = 0`; slot 2 records its first flush
+  // with `runs = 1` -> total runs == 2.
+  ASSERT_TRUE(writer.AppendRecord(0, "w2_p0_c").ok());
+  ASSERT_TRUE(writer.FlushAllAndRecord(&tracker).ok());
+  EXPECT_EQ(tracker.SpillCount(), 2u);
+  EXPECT_EQ(tracker.SpilledBytesDisk(),
+            writer.TotalDiskBytes(0) + writer.TotalDiskBytes(2));
+  EXPECT_EQ(tracker.SpilledBytesRaw(),
+            writer.TotalUncompressedBytes(0) +
+                writer.TotalUncompressedBytes(2));
+
+  // Second NewPartitionReader(0) sees Wave 1 + Wave 2 seamlessly.
+  {
+    auto reader = writer.NewPartitionReader(0);
+    ASSERT_TRUE(reader.status().ok());
+    std::vector<std::string> got;
+    while (reader.Valid()) {
+      got.emplace_back(reader.Payload());
+      reader.Next();
+    }
+    ASSERT_TRUE(reader.status().ok());
+    EXPECT_EQ(got, (std::vector<std::string>{"w1_p0_a", "w1_p0_b", "w2_p0_c"}));
+  }
+
+  // Verify RebindMemPool transfers live scratch capacity cleanly.
+  EXPECT_GT(scratch_pool.UsedBytes(), 0u);
+  const uint64_t live_before_rebind = scratch_pool.UsedBytes();
+  OperatorMemoryPool other_pool(&root, 0, /*is_spillable=*/false,
+                                MemoryClass::STANDARD);
+  writer.RebindMemPool(&other_pool);
+  EXPECT_EQ(scratch_pool.UsedBytes(), 0u);
+  EXPECT_EQ(other_pool.UsedBytes(), live_before_rebind);
+
+  writer.ReleaseWriteBuffers();
+  EXPECT_EQ(other_pool.UsedBytes(), 0u);
+
+  writer.Reset();
+  EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+}
+
+TEST(SpillEngineTest, ConcurrentMultiThreadPartitionedSpillWriterSharedFile) {
+  TempDirGuard dir("se_conc_part_writer");
+  SpillEngine engine(dir.string());
+  RootMemoryPool root(0, 0);
+  OperatorMemoryPool pool(&root, 0, /*is_spillable=*/false,
+                          MemoryClass::STANDARD);
+
+  constexpr size_t kNumThreads = 8;
+  constexpr size_t kPartsPerWriter = 16;
+  constexpr int kRecordsPerPart = 180;
+
+  auto shared_file =
+      std::make_shared<SpillBackingFile>(dir.string(), "conc_shared", &engine);
+
+  PartitionedSpillWriter writer_a;
+  PartitionedSpillWriter writer_b;
+  writer_a.Init(kPartsPerWriter, dir.string(), "wa", SpillCompressionCodec::LZ4,
+                &engine, &pool, shared_file);
+  writer_b.Init(kPartsPerWriter, dir.string(), "wb",
+                SpillCompressionCodec::ZSTD, &engine, &pool, shared_file);
+
+  std::vector<std::vector<std::string>> expected_a(kPartsPerWriter);
+  std::vector<std::vector<std::string>> expected_b(kPartsPerWriter);
+  for (size_t p = 0; p < kPartsPerWriter; ++p) {
+    expected_a[p].reserve(kRecordsPerPart);
+    expected_b[p].reserve(kRecordsPerPart);
+    for (int i = 0; i < kRecordsPerPart; ++i) {
+      expected_a[p].push_back(
+          "wa_p" + std::to_string(p) + "_r" + std::to_string(i) + "_" +
+          std::string(240, static_cast<char>('a' + ((p + i) % 16))));
+      expected_b[p].push_back(
+          "wb_p" + std::to_string(p) + "_r" + std::to_string(i) + "_" +
+          std::string(240, static_cast<char>('A' + ((p + i) % 16))));
+    }
+  }
+
+  // 8 threads concurrently write disjoint partition pairs across BOTH writers
+  // sharing 1 `SpillBackingFile`, exercising lock-free per-slot compression +
+  // thread-safe `AppendPreframedBlock` under TSan.
+  std::barrier start_barrier(static_cast<std::ptrdiff_t>(kNumThreads));
+  std::atomic<bool> write_failed{false};
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+
+  for (size_t t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      start_barrier.arrive_and_wait();
+      for (size_t offset = 0; offset < 2; ++offset) {
+        const size_t p = t * 2 + offset;
+        for (int i = 0; i < kRecordsPerPart; ++i) {
+          if (!writer_a.AppendRecord(p, expected_a[p][i]).ok() ||
+              !writer_b.AppendRecord(p, expected_b[p][i]).ok()) {
+            write_failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        if (!writer_a.FlushPartition(p).ok() ||
+            !writer_b.FlushPartition(p).ok()) {
+          write_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    });
+  }
+  for (std::thread& th : threads) {
+    th.join();
+  }
+  ASSERT_FALSE(write_failed.load());
+
+  // Strictly 1 backing spill file opened across all 8 threads & 32 partitions.
+  EXPECT_EQ(CountSpillFiles(dir.path()), 1u);
+  EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
+
+  writer_a.ReleaseWriteBuffers();
+  writer_b.ReleaseWriteBuffers();
+  EXPECT_EQ(pool.UsedBytes(), 0u);
+
+  // Extract handles and read all 32 partitions concurrently from 8 reader
+  // threads (exercising lock-free positional `pread()`).
+  std::vector<SpillPartitionHandle> handles_a(kPartsPerWriter);
+  std::vector<SpillPartitionHandle> handles_b(kPartsPerWriter);
+  for (size_t p = 0; p < kPartsPerWriter; ++p) {
+    handles_a[p] = writer_a.TakePartition(p);
+    handles_b[p] = writer_b.TakePartition(p);
+  }
+  writer_a.Reset();
+  writer_b.Reset();
+  shared_file.reset();
+
+  std::barrier read_barrier(static_cast<std::ptrdiff_t>(kNumThreads));
+  std::atomic<bool> read_failed{false};
+  std::vector<std::thread> readers;
+  readers.reserve(kNumThreads);
+
+  for (size_t t = 0; t < kNumThreads; ++t) {
+    readers.emplace_back([&, t]() {
+      read_barrier.arrive_and_wait();
+      for (size_t offset = 0; offset < 2; ++offset) {
+        const size_t p = t * 2 + offset;
+        auto check_handle = [&](const SpillPartitionHandle& h,
+                                const std::vector<std::string>& exp) -> bool {
+          auto r = h.NewReader(&pool);
+          size_t idx = 0;
+          while (r.Valid()) {
+            if (idx >= exp.size() || r.Payload() != exp[idx]) {
+              return false;
+            }
+            ++idx;
+            r.Next();
+          }
+          return r.status().ok() && idx == exp.size();
+        };
+        if (!check_handle(handles_a[p], expected_a[p]) ||
+            !check_handle(handles_b[p], expected_b[p])) {
+          read_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    });
+  }
+  for (std::thread& th : readers) {
+    th.join();
+  }
+  EXPECT_FALSE(read_failed.load());
+
+  handles_a.clear();
+  handles_b.clear();
+
+  EXPECT_EQ(pool.UsedBytes(), 0u);
+  EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+  EXPECT_EQ(CountSpillFiles(dir.path()), 0u);
 }
 
 }  // namespace

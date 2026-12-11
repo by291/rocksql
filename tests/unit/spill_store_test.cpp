@@ -1143,5 +1143,135 @@ TEST(SpillStoreTest, SpillStreamRejectsPayloadAboveMaxFrameMinus4) {
   EXPECT_TRUE(seq.file_path().empty());
 }
 
+TEST(SpillStoreTest, OpenUniqueSpillFileAutoCreatesDirAndNormalizesSlashes) {
+  ScopedTempDir tmp("open_unique_fastpath");
+
+  // 1. Nested non-existent directory triggers ENOENT fallback creation once.
+  const fs::path nested_dir = tmp.path() / "nested" / "sub" / "spill_dir";
+  ASSERT_FALSE(fs::exists(nested_dir));
+
+  int fd1 = -1;
+  std::string path1;
+  ASSERT_TRUE(
+      io_detail::OpenUniqueSpillFile(nested_dir.string(), "nest", &fd1, &path1)
+          .ok());
+  ASSERT_GE(fd1, 0);
+  EXPECT_TRUE(fs::is_directory(nested_dir));
+  EXPECT_TRUE(fs::exists(path1));
+  EXPECT_EQ(path1.find("//"), std::string::npos);
+  io_detail::CloseAndUnlink(&fd1, &path1);
+
+  // 2. Trailing slashes on an existing directory normalize cleanly without `//`.
+  int fd2 = -1;
+  std::string path2;
+  ASSERT_TRUE(io_detail::OpenUniqueSpillFile(nested_dir.string() + "///",
+                                             "slash", &fd2, &path2)
+                  .ok());
+  ASSERT_GE(fd2, 0);
+  EXPECT_TRUE(fs::exists(path2));
+  EXPECT_EQ(path2.find("//"), std::string::npos);
+  io_detail::CloseAndUnlink(&fd2, &path2);
+}
+
+TEST(SpillStoreTest, SpillStreamOversizedCompBufShrinksAndReleasesCleanly) {
+  ScopedTempDir tmp("seq_comp_shrink");
+  SpillEngine engine(tmp.path().string());
+  RootMemoryPool root(0, 0);
+  OperatorMemoryPool pool(&root, 0, /*is_spillable=*/false,
+                          MemoryClass::STANDARD);
+
+  SpillStream seq(tmp.path().string(), "shrink_test",
+                  SpillCompressionCodec::LZ4, &engine, &pool);
+
+  // Flush a small normal record first to establish steady-state write_buf +
+  // comp_buf capacity (~2 * 64 KiB).
+  ASSERT_TRUE(seq.AppendRecord(std::string(4096, 'A')).ok());
+  ASSERT_TRUE(seq.Flush().ok());
+  const uint64_t steady_bytes = pool.UsedBytes();
+  const uint64_t max_normal_scratch =
+      2u * (SpillStream::kFrameHeaderBytes + SpillStream::kIoBufferBytes);
+  EXPECT_GT(steady_bytes, 0u);
+  EXPECT_LE(steady_bytes, max_normal_scratch);
+
+  // Append a 512 KiB oversized record (both compressible and incompressible).
+  // During compression `comp_buf_` expands temporarily, then ShrinkToFit trims
+  // it right back to `kFrameHeaderBytes + kIoBufferBytes` after the pwrite.
+  const std::string big_comp(512 * 1024, 'R');
+  const std::string big_rand = MakeIncompressiblePayload(512 * 1024, 999u);
+  ASSERT_TRUE(seq.AppendRecord(big_comp).ok());
+  EXPECT_LE(pool.UsedBytes(), max_normal_scratch);
+
+  ASSERT_TRUE(seq.AppendRecord(big_rand).ok());
+  EXPECT_LE(pool.UsedBytes(), max_normal_scratch);
+
+  // Verify peak captured the transient oversized buffers while live usage
+  // immediately dropped back to steady-state bounds.
+  EXPECT_GT(pool.PeakBytes(), 512u * 1024u);
+
+  // Verify ReleaseWriteBuffer() drops BOTH write_buf_ and comp_buf_ to 0 when
+  // no unflushed bytes remain.
+  ASSERT_TRUE(seq.Flush().ok());
+  seq.ReleaseWriteBuffer();
+  EXPECT_EQ(pool.UsedBytes(), 0u);
+
+  // Read back all 3 records cleanly (single-pwrite preframed layout parity).
+  {
+    auto reader = seq.NewReader();
+    ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+    ASSERT_TRUE(reader.Valid());
+    EXPECT_EQ(reader.Payload(), std::string(4096, 'A'));
+    reader.Next();
+    ASSERT_TRUE(reader.Valid());
+    EXPECT_EQ(reader.Payload(), big_comp);
+    reader.Next();
+    ASSERT_TRUE(reader.Valid());
+    EXPECT_EQ(reader.Payload(), big_rand);
+    reader.Next();
+    EXPECT_FALSE(reader.Valid());
+    EXPECT_TRUE(reader.status().ok());
+  }
+
+  // Verify RebindMemPool transfers live scratch capacity without leak.
+  ASSERT_TRUE(seq.AppendRecord("after_rebind_src").ok());
+  ASSERT_TRUE(seq.Flush().ok());
+  EXPECT_GT(pool.UsedBytes(), 0u);
+  const uint64_t before_rebind = pool.UsedBytes();
+  OperatorMemoryPool dst_pool(&root, 0, /*is_spillable=*/false,
+                              MemoryClass::STANDARD);
+  seq.RebindMemPool(&dst_pool);
+  EXPECT_EQ(pool.UsedBytes(), 0u);
+  EXPECT_EQ(dst_pool.UsedBytes(), before_rebind);
+
+  seq.Reset();
+  EXPECT_EQ(dst_pool.UsedBytes(), 0u);
+  EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+}
+
+TEST(SpillStoreTest, SpillStreamFailedFlushPreservesBufferedPayload) {
+  ScopedTempDir tmp("seq_flush_preserve");
+  SpillEngine engine(SpillEngineConfig{
+      .spill_dir = tmp.path().string(),
+      .max_disk_bytes = 512,
+      .max_write_bytes_per_sec = 0,
+  });
+
+  SpillStream seq(tmp.path().string(), "preserve", SpillCompressionCodec::NONE,
+                  &engine, nullptr);
+  ASSERT_TRUE(seq.AppendRecord(std::string(1024, 'P')).ok());
+
+  const Status st = seq.Flush();
+  ASSERT_FALSE(st.ok());
+  EXPECT_EQ(st.sql_state(), SqlState::DISK_FULL);
+
+  // ReleaseWriteBuffer must NOT discard unflushed bytes after failed Flush.
+  seq.ReleaseWriteBuffer();
+  EXPECT_EQ(seq.TotalDiskBytes(), 0u);
+
+  seq.Reset();
+  EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  EXPECT_EQ(engine.GetStats().live_disk_bytes, 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

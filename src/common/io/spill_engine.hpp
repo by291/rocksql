@@ -29,10 +29,27 @@
 //            [raw_len:    uint32 LE]
 //            [stored_len: uint32 LE]
 //            [payload:    stored_len bytes]
+//        - Pre-reserves the leading 9-byte frame header inside `write_buf_` and
+//          persistent `comp_buf_` so both raw and compressed blocks flush in a
+//          single `pwrite()` syscall, trimming oversized `comp_buf_` capacity
+//          immediately after writing.
 //        - Backs its 64 KiB write, compression, and read scratch buffers with
 //          `TrackedByteBuffer` (`force = true`) so spilling at exact memory
 //          saturation never self-OOMs while staying fully accounted in
 //          `OperatorMemoryPool`.
+//
+//   4. Single-FD Partitioned Spill Primitives:
+//        - `SpillBlockExtent`: immutable `{offset, disk_bytes, raw_bytes}`
+//          descriptor for one framed block inside a backing file.
+//        - `SpillBackingFile`: ref-counted (`std::shared_ptr`) single lazy OS
+//          spill file shared across partitions/writers with thread-safe
+//          single-`pwrite()` append and lock-free positional `pread()`.
+//        - `SpillPartitionHandle`: lightweight move-only multi-segment handle
+//          supporting O(1) zero-copy `Append(SpillPartitionHandle&&)` and
+//          single-`pread()` extent scanning via `Reader`.
+//        - `PartitionedSpillWriter`: multiplexes `P` logical partitions onto
+//          a shared `SpillBackingFile` using bounded per-partition staging and
+//          compression buffers tracked in `OperatorMemoryPool`.
 // =============================================================================
 
 #include <ankerl/unordered_dense.h>
@@ -437,8 +454,9 @@ class SpillStream {
   [[nodiscard]] Status AppendRecord(std::string_view payload);
   [[nodiscard]] Status Flush();
 
-  // Releases `write_buf_` if no buffered bytes remain (`write_buf_len_ == 0`),
-  // dropping idle write scratch on streams transitioning to read-only.
+  // Releases `write_buf_` and `comp_buf_` if no buffered bytes remain
+  // (`write_buf_len_ == 0`), dropping idle write scratch on streams
+  // transitioning to read-only.
   void ReleaseWriteBuffer() noexcept;
 
   [[nodiscard]] size_t RecordCount() const noexcept { return record_count_; }
@@ -486,8 +504,8 @@ class SpillStream {
 
  private:
   [[nodiscard]] Status FlushBufferedBlock();
-  [[nodiscard]] Status WriteFramedBlock(const uint8_t* raw_data,
-                                        size_t raw_len);
+  [[nodiscard]] Status WritePreframedBlock(uint8_t* raw_with_9b_prefix,
+                                           size_t raw_len);
 
   std::string spill_dir_;
   std::string file_prefix_;
@@ -500,7 +518,297 @@ class SpillStream {
   uint64_t logical_uncompressed_bytes_ = 0;
   size_t record_count_ = 0;
   TrackedByteBuffer write_buf_;
+  TrackedByteBuffer comp_buf_;
   size_t write_buf_len_ = 0;
+};
+
+// =============================================================================
+// Single-FD Partitioned Spill Primitives
+// =============================================================================
+
+// Immutable byte range of a single framed spill block inside a
+// `SpillBackingFile`. `disk_bytes` includes the 9-byte frame header plus the
+// stored payload; `raw_bytes` is the exact uncompressed payload byte length.
+struct SpillBlockExtent {
+  uint64_t offset = 0;
+  uint32_t disk_bytes = 0;
+  uint32_t raw_bytes = 0;
+};
+
+// Ref-counted single OS spill file shared across logical partitions and/or
+// multiple `PartitionedSpillWriter`s (e.g., raw + partial partitions in
+// `HashAgg` or build + null-key partitions in `HashJoin`).
+//
+// Concurrency & Lifetime Invariants:
+//   - Lazily opens a single `.spill` file on the first `AppendPreframedBlock()`
+//     call (0 OS fds opened if no data is ever flushed).
+//   - Compression and 9-byte frame encoding happen lock-free in callers BEFORE
+//     calling `AppendPreframedBlock()`; `write_mu_` serializes only the lazy
+//     open and positional `pwrite()`.
+//   - `Reader`s hold a `std::shared_ptr<SpillBackingFile>` and issue lock-free
+//     positional `pread()` calls via `fd()` (`std::memory_order_acquire`),
+//     never contending with writers or sibling readers.
+//   - Destructor (triggered when the last writer AND last handle/reader drop)
+//     closes and unlinks the `.spill` file, symmetrically invokes
+//     `SpillEngine::OnStreamFileClosed()` strictly when `opened_` is true, and
+//     releases all reserved `total_disk_bytes_` from `SpillEngine`.
+class SpillBackingFile {
+ public:
+  SpillBackingFile(std::string spill_dir, std::string file_prefix,
+                   SpillEngine* engine = nullptr);
+  ~SpillBackingFile() noexcept;
+
+  SpillBackingFile(const SpillBackingFile&) = delete;
+  SpillBackingFile& operator=(const SpillBackingFile&) = delete;
+  SpillBackingFile(SpillBackingFile&&) = delete;
+  SpillBackingFile& operator=(SpillBackingFile&&) = delete;
+
+  // Appends one already-framed block (`[9-byte header][stored_payload]`) in a
+  // single positional `pwrite()`, enforcing `SpillEngine` disk quota (`53100
+  // DISK_FULL`) and write throttling, and outputs its `SpillBlockExtent`.
+  [[nodiscard]] Status AppendPreframedBlock(const uint8_t* framed_data,
+                                            uint32_t frame_disk_bytes,
+                                            uint32_t raw_bytes,
+                                            OperatorMemoryPool* mem_pool,
+                                            SpillBlockExtent* out_extent);
+
+  // Thread-safe OS file descriptor accessor (`-1` if never opened).
+  [[nodiscard]] int fd() const noexcept {
+    return fd_.load(std::memory_order_acquire);
+  }
+
+  // Returns the backing `.spill` file path (empty until opened).
+  [[nodiscard]] std::string file_path() const;
+
+  [[nodiscard]] bool is_open() const noexcept {
+    return fd_.load(std::memory_order_acquire) >= 0;
+  }
+
+  [[nodiscard]] uint64_t total_disk_bytes() const noexcept {
+    return total_disk_bytes_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] SpillEngine* engine() const noexcept { return engine_; }
+
+ private:
+  std::string spill_dir_;
+  std::string file_prefix_;
+  SpillEngine* engine_ = nullptr;
+
+  mutable std::mutex write_mu_;
+  std::string file_path_;
+  std::atomic<int> fd_{-1};
+  bool opened_ = false;
+  uint64_t next_offset_ = 0;
+  std::atomic<uint64_t> total_disk_bytes_{0};
+};
+
+class PartitionedSpillWriter;
+
+// Lightweight, move-only handle representing one logical spill partition
+// across zero or more `SpillBackingFile` segments. Supports O(1) zero-copy
+// multi-worker merge via `Append(SpillPartitionHandle&&)` and lock-free
+// positional-`pread()` scanning via `NewReader()`.
+class SpillPartitionHandle {
+ public:
+  struct Segment {
+    std::shared_ptr<SpillBackingFile> file;
+    std::vector<SpillBlockExtent> extents;
+  };
+
+  // Forward-only positional-`pread()` reader over a snapshot of `Segment`s.
+  // Retains `std::shared_ptr<SpillBackingFile>` ownership for every segment so
+  // underlying spill files remain alive even after the originating handle or
+  // writer is destroyed.
+  class Reader {
+   public:
+    explicit Reader(OperatorMemoryPool* mem_pool = nullptr) noexcept
+        : compressed_buf_(mem_pool), frame_buf_(mem_pool) {}
+    ~Reader() noexcept = default;
+
+    Reader(const Reader&) = delete;
+    Reader& operator=(const Reader&) = delete;
+    Reader(Reader&& other) noexcept;
+    Reader& operator=(Reader&& other) noexcept;
+
+    [[nodiscard]] bool Valid() const noexcept {
+      return valid_ && status_.ok();
+    }
+
+    void Next();
+
+    [[nodiscard]] std::string_view Payload() const noexcept {
+      return cur_payload_;
+    }
+
+    [[nodiscard]] const Status& status() const noexcept { return status_; }
+
+    void Reset() noexcept;
+
+   private:
+    friend class SpillPartitionHandle;
+    friend class PartitionedSpillWriter;
+
+    void Start(std::vector<Segment> segments);
+    void Advance();
+    [[nodiscard]] bool LoadNextExtent();
+
+    std::vector<Segment> segments_;
+    size_t seg_idx_ = 0;
+    size_t ext_idx_ = 0;
+    TrackedByteBuffer compressed_buf_;
+    TrackedByteBuffer frame_buf_;
+    bool using_raw_buf_ = false;
+    size_t frame_pos_ = 0;
+    size_t frame_len_ = 0;
+    std::string cur_payload_;
+    Status status_;
+    bool valid_ = false;
+  };
+
+  SpillPartitionHandle() = default;
+  SpillPartitionHandle(std::shared_ptr<SpillBackingFile> file,
+                       std::vector<SpillBlockExtent> extents,
+                       size_t record_count, uint64_t total_disk_bytes,
+                       uint64_t total_uncompressed_bytes) noexcept;
+  ~SpillPartitionHandle() noexcept = default;
+
+  SpillPartitionHandle(const SpillPartitionHandle&) = delete;
+  SpillPartitionHandle& operator=(const SpillPartitionHandle&) = delete;
+  SpillPartitionHandle(SpillPartitionHandle&& other) noexcept;
+  SpillPartitionHandle& operator=(SpillPartitionHandle&& other) noexcept;
+
+  // Appends all segments from `other` without copying disk data, coalescing
+  // adjacent segments that share the exact same `SpillBackingFile`.
+  void Append(SpillPartitionHandle&& other) noexcept;
+
+  [[nodiscard]] Reader NewReader(
+      OperatorMemoryPool* mem_pool = nullptr) const;
+
+  [[nodiscard]] bool Empty() const noexcept { return record_count_ == 0u; }
+  [[nodiscard]] size_t RecordCount() const noexcept { return record_count_; }
+  [[nodiscard]] uint64_t TotalDiskBytes() const noexcept {
+    return total_disk_bytes_;
+  }
+  [[nodiscard]] uint64_t TotalUncompressedBytes() const noexcept {
+    return total_uncompressed_bytes_;
+  }
+  [[nodiscard]] size_t SegmentCount() const noexcept {
+    return segments_.size();
+  }
+  [[nodiscard]] const std::vector<Segment>& segments() const noexcept {
+    return segments_;
+  }
+
+  void Reset() noexcept;
+
+ private:
+  std::vector<Segment> segments_;
+  size_t record_count_ = 0;
+  uint64_t total_disk_bytes_ = 0;
+  uint64_t total_uncompressed_bytes_ = 0;
+};
+
+// Multiplexes `P` logical Grace-Hash spill partitions onto a single shared
+// `SpillBackingFile` using bounded per-partition staging and compression
+// buffers tracked in `OperatorMemoryPool`.
+//
+// Concurrency Contract:
+//   - Concurrent `AppendRecord(p1, ...)` and `AppendRecord(p2, ...)` calls on
+//     distinct `part_idx` values (`p1 != p2`) are thread-safe when callers hold
+//     per-partition locks: each slot owns disjoint buffers/metadata and flushes
+//     through thread-safe `SpillBackingFile::AppendPreframedBlock()`.
+class PartitionedSpillWriter {
+ public:
+  static constexpr size_t kDefaultPartitionBufferBytes = 16 * 1024;
+
+  PartitionedSpillWriter() = default;
+  ~PartitionedSpillWriter() noexcept { Reset(); }
+
+  PartitionedSpillWriter(const PartitionedSpillWriter&) = delete;
+  PartitionedSpillWriter& operator=(const PartitionedSpillWriter&) = delete;
+  PartitionedSpillWriter(PartitionedSpillWriter&& other) noexcept;
+  PartitionedSpillWriter& operator=(PartitionedSpillWriter&& other) noexcept;
+
+  // Initializes `num_partitions` logical partition slots backed either by
+  // `shared_file` (when non-null) or a fresh lazy `SpillBackingFile`. Any
+  // previous state is reset first.
+  void Init(size_t num_partitions, std::string spill_dir,
+            std::string file_prefix,
+            SpillCompressionCodec codec = SpillCompressionCodec::LZ4,
+            SpillEngine* engine = nullptr,
+            OperatorMemoryPool* mem_pool = nullptr,
+            std::shared_ptr<SpillBackingFile> shared_file = nullptr,
+            size_t part_buf_bytes = kDefaultPartitionBufferBytes);
+
+  [[nodiscard]] Status AppendRecord(size_t part_idx, std::string_view payload);
+  [[nodiscard]] Status FlushPartition(size_t part_idx);
+  [[nodiscard]] Status FlushAll();
+
+  // Flushes `part_idx` and idempotently records only the newly flushed byte
+  // delta on `tracker` (`runs = 1` on the first recorded delta for `part_idx`,
+  // `0` on subsequent deltas). Safe across multi-phase lifecycles and partial
+  // `53100 DISK_FULL` failures.
+  [[nodiscard]] Status FlushPartitionAndRecord(size_t part_idx,
+                                               OperatorMemoryPool* tracker);
+  [[nodiscard]] Status FlushAllAndRecord(OperatorMemoryPool* tracker);
+
+  // Releases `write_buf` and `comp_buf` strictly on slots with
+  // `write_buf_len == 0` so unflushed bytes are never discarded.
+  void ReleaseWriteBuffers() noexcept;
+
+  // Transfers all flushed extents of `part_idx` into a `SpillPartitionHandle`
+  // and clears the slot (requires `write_buf_len == 0`).
+  [[nodiscard]] SpillPartitionHandle TakePartition(size_t part_idx) noexcept;
+
+  // Snapshots `{file_, parts_[part_idx].extents}` into a `Reader` WITHOUT
+  // consuming slot `part_idx` (supporting iterative append-flush-read loops
+  // such as `RecursiveUnionSource`).
+  [[nodiscard]] SpillPartitionHandle::Reader NewPartitionReader(
+      size_t part_idx, OperatorMemoryPool* mem_pool = nullptr) const;
+
+  [[nodiscard]] size_t NumPartitions() const noexcept { return parts_.size(); }
+  [[nodiscard]] size_t RecordCount(size_t part_idx) const noexcept;
+  [[nodiscard]] uint64_t TotalDiskBytes(size_t part_idx) const noexcept;
+  [[nodiscard]] uint64_t TotalUncompressedBytes(size_t part_idx) const noexcept;
+  [[nodiscard]] uint64_t TotalDiskBytes() const noexcept;
+  [[nodiscard]] uint64_t TotalUncompressedBytes() const noexcept;
+  [[nodiscard]] bool HasAnyRecords() const noexcept;
+  [[nodiscard]] const std::shared_ptr<SpillBackingFile>& BackingFile()
+      const noexcept {
+    return file_;
+  }
+  [[nodiscard]] SpillCompressionCodec codec() const noexcept { return codec_; }
+
+  void RebindMemPool(OperatorMemoryPool* new_pool) noexcept;
+  void Reset() noexcept;
+
+ private:
+  struct PartitionSlot {
+    explicit PartitionSlot(OperatorMemoryPool* pool = nullptr) noexcept
+        : write_buf(pool), comp_buf(pool) {}
+
+    TrackedByteBuffer write_buf;
+    TrackedByteBuffer comp_buf;
+    size_t write_buf_len = 0;
+    std::vector<SpillBlockExtent> extents;
+    size_t record_count = 0;
+    uint64_t total_disk_bytes = 0;
+    uint64_t total_uncompressed_bytes = 0;
+    uint64_t recorded_disk_bytes = 0;
+    uint64_t recorded_uncompressed_bytes = 0;
+  };
+
+  [[nodiscard]] Status FlushPreframedSlot(PartitionSlot& slot,
+                                          uint8_t* raw_with_9b_prefix,
+                                          size_t raw_len);
+
+  std::shared_ptr<SpillBackingFile> file_;
+  SpillCompressionCodec codec_ = SpillCompressionCodec::LZ4;
+  SpillEngine* engine_ = nullptr;
+  OperatorMemoryPool* mem_pool_ = nullptr;
+  size_t part_buf_bytes_ = kDefaultPartitionBufferBytes;
+  std::vector<PartitionSlot> parts_;
 };
 
 }  // namespace rocksql

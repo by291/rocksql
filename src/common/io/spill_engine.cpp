@@ -102,6 +102,92 @@ Status CompressBlockBestEffort(const uint8_t* raw_data, size_t raw_len,
   return Status::Ok();
 }
 
+// Encodes a 9-byte framed spill block in place using a caller buffer that
+// reserves `kFrameHeaderBytes` (9) leading bytes before `raw_len` payload
+// bytes (`raw_with_9b_prefix + 9 .. + 9 + raw_len`).
+//
+// When compression produces strictly fewer than `raw_len` bytes, writes the
+// 9-byte header at `comp_buf->data()` and returns `*out_framed_ptr =
+// comp_buf->data()`. Otherwise writes the raw header at `raw_with_9b_prefix`
+// (never mutating `[9 .. 9 + raw_len)`, so buffered records remain intact on
+// write failure) and returns `*out_framed_ptr = raw_with_9b_prefix`.
+//
+// NOTE: `*out_framed_ptr` may alias `comp_buf->data()`; callers must finish
+// `PwriteAll` before invoking `TrimOversizedCompBuffer()`.
+Status EncodePreframedBlock(uint8_t* raw_with_9b_prefix, size_t raw_len,
+                            SpillCompressionCodec codec,
+                            TrackedByteBuffer* comp_buf,
+                            const uint8_t** out_framed_ptr,
+                            uint32_t* out_frame_disk_bytes) {
+  assert(raw_with_9b_prefix != nullptr);
+  assert(raw_len > 0u && raw_len <= SpillStream::kMaxFrameRawBytes);
+
+  const uint8_t* raw_payload =
+      raw_with_9b_prefix + SpillStream::kFrameHeaderBytes;
+
+  uint8_t flag = SpillStream::kFrameFlagRaw;
+  size_t stored_len = raw_len;
+  uint8_t* frame_base = raw_with_9b_prefix;
+
+  if (codec != SpillCompressionCodec::NONE && raw_len > 1u &&
+      comp_buf != nullptr) {
+    const size_t max_useful_comp = raw_len - 1u;
+    const size_t needed_cap = SpillStream::kFrameHeaderBytes + max_useful_comp;
+    if (Status res_st = comp_buf->Reserve(needed_cap, /*force=*/true);
+        !res_st.ok()) {
+      return res_st;
+    }
+
+    uint8_t* comp_dst = comp_buf->data() + SpillStream::kFrameHeaderBytes;
+    if (codec == SpillCompressionCodec::LZ4) {
+      if (raw_len <= static_cast<size_t>(LZ4_MAX_INPUT_SIZE)) {
+        const int comp_bytes = LZ4_compress_default(
+            reinterpret_cast<const char*>(raw_payload),
+            reinterpret_cast<char*>(comp_dst), static_cast<int>(raw_len),
+            static_cast<int>(max_useful_comp));
+        if (comp_bytes > 0 && static_cast<size_t>(comp_bytes) < raw_len) {
+          flag = SpillStream::kFrameFlagLz4;
+          stored_len = static_cast<size_t>(comp_bytes);
+          frame_base = comp_buf->data();
+        }
+      }
+    } else if (codec == SpillCompressionCodec::ZSTD) {
+      const size_t comp_bytes = ZSTD_compress(comp_dst, max_useful_comp,
+                                              raw_payload, raw_len,
+                                              kZstdSpillLevel);
+      if (!ZSTD_isError(comp_bytes) && comp_bytes > 0 && comp_bytes < raw_len) {
+        flag = SpillStream::kFrameFlagZstd;
+        stored_len = comp_bytes;
+        frame_base = comp_buf->data();
+      }
+    }
+  }
+
+  frame_base[0] = flag;
+  binary_codec::EncodeU32Le(static_cast<uint32_t>(raw_len), frame_base + 1);
+  binary_codec::EncodeU32Le(static_cast<uint32_t>(stored_len), frame_base + 5);
+
+  *out_framed_ptr = frame_base;
+  *out_frame_disk_bytes =
+      static_cast<uint32_t>(SpillStream::kFrameHeaderBytes + stored_len);
+  return Status::Ok();
+}
+
+// Shrinks a persistent compression buffer back to `normal_cap` after an
+// oversized frame attempt so one multi-MB record cannot pin oversized
+// `NON_SPILLABLE` capacity across subsequent small frames.
+void TrimOversizedCompBuffer(TrackedByteBuffer* comp_buf,
+                             size_t normal_cap) noexcept {
+  if (comp_buf == nullptr || comp_buf->capacity() <= normal_cap) {
+    return;
+  }
+  if (normal_cap == 0u) {
+    comp_buf->Reset();
+  } else {
+    comp_buf->ShrinkToFit(normal_cap);
+  }
+}
+
 Status DecompressBlockPayload(uint8_t flags, const uint8_t* stored_data,
                               size_t stored_len, uint8_t* out_raw,
                               size_t raw_len) {
@@ -186,33 +272,52 @@ Status OpenUniqueSpillFile(const std::string& spill_dir,
                          "spill directory is empty; cannot create spill file");
   }
 
-  std::error_code ec;
-  fs::create_directories(spill_dir, ec);
-  if (ec) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "failed to create spill directory '{}': {}",
-                          spill_dir, ec.message());
+  // Normalize trailing `/` on a local copy so POSIX `//` paths are never
+  // emitted while preserving root `"/"` safely.
+  std::string dir = spill_dir;
+  while (dir.size() > 1u && dir.back() == '/') {
+    dir.pop_back();
   }
 
   const uint64_t seq =
       g_spill_engine_file_seq.fetch_add(1, std::memory_order_relaxed);
   const std::string_view effective_prefix = prefix.empty() ? "spill" : prefix;
-  const fs::path path =
-      fs::path(spill_dir) / fmt::format("{}_{}.spill", effective_prefix, seq);
+  std::string path =
+      (dir == "/") ? fmt::format("/{}_{}.spill", effective_prefix, seq)
+                   : fmt::format("{}/{}_{}.spill", dir, effective_prefix, seq);
 
-  int fd = -1;
-  do {
-    fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  } while (fd < 0 && errno == EINTR);
+  auto open_once = [&]() noexcept -> int {
+    int opened = -1;
+    do {
+      opened =
+          ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    } while (opened < 0 && errno == EINTR);
+    return opened;
+  };
+
+  // Fast path: attempt `::open()` directly without `fs::create_directories()`
+  // so steady-state spill opens emit zero `stat()` syscalls. Only create
+  // missing parent directories and retry once on `ENOENT`.
+  int fd = open_once();
+  if (fd < 0 && errno == ENOENT) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "failed to create spill directory '{}': {}", dir,
+                            ec.message());
+    }
+    fd = open_once();
+  }
 
   if (fd < 0) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "failed to open spill file '{}': {}", path.string(),
+                          "failed to open spill file '{}': {}", path,
                           std::strerror(errno));
   }
 
   *out_fd = fd;
-  *out_path = path.string();
+  *out_path = std::move(path);
   return Status::Ok();
 }
 
@@ -1446,7 +1551,8 @@ SpillStream::SpillStream(std::string spill_dir, std::string file_prefix,
       codec_(codec),
       engine_(engine),
       mem_pool_(mem_pool),
-      write_buf_(mem_pool) {}
+      write_buf_(mem_pool),
+      comp_buf_(mem_pool) {}
 
 SpillStream::SpillStream(std::string spill_dir, std::string file_prefix,
                          bool enable_compression, SpillEngine* engine,
@@ -1471,6 +1577,7 @@ SpillStream::SpillStream(SpillStream&& other) noexcept
           std::exchange(other.logical_uncompressed_bytes_, 0)),
       record_count_(std::exchange(other.record_count_, 0)),
       write_buf_(std::move(other.write_buf_)),
+      comp_buf_(std::move(other.comp_buf_)),
       write_buf_len_(std::exchange(other.write_buf_len_, 0)) {}
 
 SpillStream& SpillStream::operator=(SpillStream&& other) noexcept {
@@ -1491,6 +1598,7 @@ SpillStream& SpillStream::operator=(SpillStream&& other) noexcept {
       std::exchange(other.logical_uncompressed_bytes_, 0);
   record_count_ = std::exchange(other.record_count_, 0);
   write_buf_ = std::move(other.write_buf_);
+  comp_buf_ = std::move(other.comp_buf_);
   write_buf_len_ = std::exchange(other.write_buf_len_, 0);
   return *this;
 }
@@ -1505,6 +1613,7 @@ void SpillStream::Configure(std::string spill_dir, std::string file_prefix,
   engine_ = engine;
   mem_pool_ = mem_pool;
   write_buf_ = TrackedByteBuffer(mem_pool_);
+  comp_buf_ = TrackedByteBuffer(mem_pool_);
 }
 
 void SpillStream::Configure(std::string spill_dir, std::string file_prefix,
@@ -1516,14 +1625,16 @@ void SpillStream::Configure(std::string spill_dir, std::string file_prefix,
             engine, mem_pool);
 }
 
-Status SpillStream::WriteFramedBlock(const uint8_t* raw_data, size_t raw_len) {
-  if (raw_len == 0) {
+Status SpillStream::WritePreframedBlock(uint8_t* raw_with_9b_prefix,
+                                        size_t raw_len) {
+  if (raw_len == 0u) {
     return Status::Ok();
   }
 
   if (fd_ < 0) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "SpillStream::WriteFramedBlock called without open fd");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SpillStream::WritePreframedBlock called without open fd");
   }
 
   if (raw_len > kMaxFrameRawBytes) {
@@ -1531,22 +1642,24 @@ Status SpillStream::WriteFramedBlock(const uint8_t* raw_data, size_t raw_len) {
                          "SpillStream frame exceeds maximum raw block size");
   }
 
-  uint8_t flags = kFrameFlagRaw;
-  const uint8_t* payload_ptr = raw_data;
-  size_t stored_len = raw_len;
+  // Ensure any oversized `comp_buf_` expansion is trimmed immediately after
+  // writing (or on error) so one large record cannot pin huge scratch memory.
+  constexpr size_t kCompNormalCap = kFrameHeaderBytes + kIoBufferBytes;
+  struct CompBufTrimGuard {
+    TrackedByteBuffer* buf;
+    size_t normal_cap;
+    ~CompBufTrimGuard() noexcept { TrimOversizedCompBuffer(buf, normal_cap); }
+  } trim_guard{&comp_buf_, kCompNormalCap};
 
-  // Use a scoped `TrackedByteBuffer` (`force = true`) so idle `SpillStream`s
-  // retain zero compression scratch between framed writes.
-  TrackedByteBuffer comp_buf(mem_pool_);
-  if (Status comp_st = CompressBlockBestEffort(
-          raw_data, raw_len, codec_, &comp_buf, /*force_mem=*/true, &flags,
-          &payload_ptr, &stored_len);
-      !comp_st.ok()) {
-    return comp_st;
+  const uint8_t* framed_ptr = nullptr;
+  uint32_t frame_disk_bytes = 0;
+  if (Status enc_st = EncodePreframedBlock(raw_with_9b_prefix, raw_len, codec_,
+                                           &comp_buf_, &framed_ptr,
+                                           &frame_disk_bytes);
+      !enc_st.ok()) {
+    return enc_st;
   }
 
-  const uint64_t frame_disk_bytes =
-      static_cast<uint64_t>(kFrameHeaderBytes + stored_len);
   if (engine_ != nullptr) {
     if (Status qst = engine_->TryReserveDiskBytes(frame_disk_bytes);
         !qst.ok()) {
@@ -1555,26 +1668,11 @@ Status SpillStream::WriteFramedBlock(const uint8_t* raw_data, size_t raw_len) {
     engine_->ThrottleWrite(frame_disk_bytes);
   }
 
-  uint8_t frame_hdr[kFrameHeaderBytes];
-  frame_hdr[0] = flags;
-  binary_codec::EncodeU32Le(static_cast<uint32_t>(raw_len), frame_hdr + 1);
-  binary_codec::EncodeU32Le(static_cast<uint32_t>(stored_len), frame_hdr + 5);
-
-  // Advance offsets strictly after both writes succeed; rollback quota and
-  // truncate back on error.
+  // Emit the 9-byte header + payload in ONE positional `pwrite()`. Roll back
+  // file length and quota reservation cleanly on I/O failure.
   const uint64_t start_offset = flushed_disk_bytes_;
-  if (const Status st = io_detail::PwriteAll(fd_, frame_hdr, kFrameHeaderBytes,
-                                             start_offset);
-      !st.ok()) {
-    (void)io_detail::FtruncateAll(fd_, start_offset);
-    if (engine_ != nullptr) {
-      engine_->ReleaseDiskBytes(frame_disk_bytes);
-    }
-    return st;
-  }
-
-  if (const Status st = io_detail::PwriteAll(fd_, payload_ptr, stored_len,
-                                             start_offset + kFrameHeaderBytes);
+  if (const Status st =
+          io_detail::PwriteAll(fd_, framed_ptr, frame_disk_bytes, start_offset);
       !st.ok()) {
     (void)io_detail::FtruncateAll(fd_, start_offset);
     if (engine_ != nullptr) {
@@ -1604,6 +1702,8 @@ Status SpillStream::AppendRecord(std::string_view payload) {
         "SpillStream record exceeds maximum frame raw byte limit");
   }
 
+  // Keep eager file creation on the first `AppendRecord()` call so
+  // `file_path()` is populated immediately after appending.
   if (fd_ < 0) {
     const std::string& effective_dir =
         (!spill_dir_.empty() || engine_ == nullptr) ? spill_dir_
@@ -1628,17 +1728,18 @@ Status SpillStream::AppendRecord(std::string_view payload) {
     }
 
     TrackedByteBuffer oversized_raw(mem_pool_);
-    if (Status res_st = oversized_raw.Reserve(rec_size, /*force=*/true);
+    if (Status res_st = oversized_raw.Reserve(kFrameHeaderBytes + rec_size,
+                                              /*force=*/true);
         !res_st.ok()) {
       return res_st;
     }
-    std::memcpy(oversized_raw.data(), header, sizeof(header));
+    uint8_t* dst = oversized_raw.data() + kFrameHeaderBytes;
+    std::memcpy(dst, header, sizeof(header));
     if (!payload.empty()) {
-      std::memcpy(oversized_raw.data() + sizeof(header), payload.data(),
-                  payload.size());
+      std::memcpy(dst + sizeof(header), payload.data(), payload.size());
     }
 
-    if (Status st = WriteFramedBlock(oversized_raw.data(), rec_size);
+    if (Status st = WritePreframedBlock(oversized_raw.data(), rec_size);
         !st.ok()) {
       return st;
     }
@@ -1647,8 +1748,9 @@ Status SpillStream::AppendRecord(std::string_view payload) {
     return Status::Ok();
   }
 
-  if (write_buf_.capacity() < kIoBufferBytes) {
-    if (Status res_st = write_buf_.Reserve(kIoBufferBytes, /*force=*/true);
+  constexpr size_t kWriteBufCap = kFrameHeaderBytes + kIoBufferBytes;
+  if (write_buf_.capacity() < kWriteBufCap) {
+    if (Status res_st = write_buf_.Reserve(kWriteBufCap, /*force=*/true);
         !res_st.ok()) {
       return res_st;
     }
@@ -1660,11 +1762,11 @@ Status SpillStream::AppendRecord(std::string_view payload) {
     }
   }
 
-  std::memcpy(write_buf_.data() + write_buf_len_, header, sizeof(header));
+  uint8_t* dst = write_buf_.data() + kFrameHeaderBytes + write_buf_len_;
+  std::memcpy(dst, header, sizeof(header));
   write_buf_len_ += sizeof(header);
   if (!payload.empty()) {
-    std::memcpy(write_buf_.data() + write_buf_len_, payload.data(),
-                payload.size());
+    std::memcpy(dst + sizeof(header), payload.data(), payload.size());
     write_buf_len_ += payload.size();
   }
   ++record_count_;
@@ -1672,11 +1774,11 @@ Status SpillStream::AppendRecord(std::string_view payload) {
 }
 
 Status SpillStream::FlushBufferedBlock() {
-  if (write_buf_len_ == 0) {
+  if (write_buf_len_ == 0u) {
     return Status::Ok();
   }
 
-  if (Status st = WriteFramedBlock(write_buf_.data(), write_buf_len_);
+  if (Status st = WritePreframedBlock(write_buf_.data(), write_buf_len_);
       !st.ok()) {
     return st;
   }
@@ -1690,6 +1792,7 @@ Status SpillStream::Flush() { return FlushBufferedBlock(); }
 void SpillStream::ReleaseWriteBuffer() noexcept {
   if (write_buf_len_ == 0u) {
     write_buf_.Reset();
+    comp_buf_.Reset();
   }
 }
 
@@ -1744,6 +1847,7 @@ SpillStream::Reader SpillStream::NewRangeReader(uint64_t start_offset,
 void SpillStream::RebindMemPool(OperatorMemoryPool* new_pool) noexcept {
   mem_pool_ = new_pool;
   write_buf_.RebindPool(new_pool);
+  comp_buf_.RebindPool(new_pool);
 }
 
 void SpillStream::Reader::Reset() noexcept {
@@ -1924,7 +2028,858 @@ void SpillStream::Reset() noexcept {
   logical_uncompressed_bytes_ = 0;
   record_count_ = 0;
   write_buf_.Reset();
+  comp_buf_.Reset();
   write_buf_len_ = 0;
+}
+
+// =============================================================================
+// SpillBackingFile
+// =============================================================================
+
+SpillBackingFile::SpillBackingFile(std::string spill_dir,
+                                   std::string file_prefix, SpillEngine* engine)
+    : spill_dir_(std::move(spill_dir)),
+      file_prefix_(std::move(file_prefix)),
+      engine_(engine) {}
+
+SpillBackingFile::~SpillBackingFile() noexcept {
+  int fd = fd_.exchange(-1, std::memory_order_acq_rel);
+  io_detail::CloseAndUnlink(&fd, &file_path_);
+  if (engine_ != nullptr) {
+    if (opened_) {
+      engine_->OnStreamFileClosed();
+    }
+    const uint64_t bytes = total_disk_bytes_.load(std::memory_order_relaxed);
+    if (bytes > 0u) {
+      engine_->ReleaseDiskBytes(bytes);
+    }
+  }
+}
+
+Status SpillBackingFile::AppendPreframedBlock(const uint8_t* framed_data,
+                                              uint32_t frame_disk_bytes,
+                                              uint32_t raw_bytes,
+                                              OperatorMemoryPool* mem_pool,
+                                              SpillBlockExtent* out_extent) {
+  if (framed_data == nullptr || out_extent == nullptr ||
+      frame_disk_bytes < SpillStream::kFrameHeaderBytes || raw_bytes == 0u ||
+      static_cast<size_t>(raw_bytes) > SpillStream::kMaxFrameRawBytes) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SpillBackingFile::AppendPreframedBlock received invalid arguments");
+  }
+
+  // Reserve disk quota and apply write throttling BEFORE acquiring `write_mu_`
+  // so sibling partition threads never stall behind another thread's sleep.
+  if (engine_ != nullptr) {
+    if (Status qst = engine_->TryReserveDiskBytes(frame_disk_bytes);
+        !qst.ok()) {
+      return qst;
+    }
+    engine_->ThrottleWrite(frame_disk_bytes);
+  }
+
+  uint64_t start_offset = 0;
+  {
+    std::lock_guard<std::mutex> lk(write_mu_);
+    if (!opened_) {
+      const std::string& effective_dir =
+          (!spill_dir_.empty() || engine_ == nullptr) ? spill_dir_
+                                                      : engine_->spill_dir();
+      int opened_fd = -1;
+      std::string opened_path;
+      if (Status open_st = io_detail::OpenUniqueSpillFile(
+              effective_dir, file_prefix_, &opened_fd, &opened_path);
+          !open_st.ok()) {
+        if (engine_ != nullptr) {
+          engine_->ReleaseDiskBytes(frame_disk_bytes);
+        }
+        return open_st;
+      }
+
+      file_path_ = std::move(opened_path);
+      fd_.store(opened_fd, std::memory_order_release);
+      opened_ = true;
+      if (engine_ != nullptr) {
+        engine_->OnStreamFileOpened();
+      }
+    }
+
+    const int local_fd = fd_.load(std::memory_order_relaxed);
+    start_offset = next_offset_;
+    if (Status write_st = io_detail::PwriteAll(local_fd, framed_data,
+                                               frame_disk_bytes, start_offset);
+        !write_st.ok()) {
+      (void)io_detail::FtruncateAll(local_fd, start_offset);
+      if (engine_ != nullptr) {
+        engine_->ReleaseDiskBytes(frame_disk_bytes);
+      }
+      // Note: `opened_` intentionally stays `true` so `~SpillBackingFile()`
+      // closes/unlinks `fd_` and calls `OnStreamFileClosed()` symmetrically.
+      return write_st;
+    }
+
+    next_offset_ = start_offset + frame_disk_bytes;
+    total_disk_bytes_.fetch_add(frame_disk_bytes, std::memory_order_relaxed);
+  }
+
+  if (engine_ != nullptr) {
+    engine_->RecordSpillWrite(frame_disk_bytes, raw_bytes);
+  }
+  if (mem_pool != nullptr) {
+    if (const auto& qpool = mem_pool->QueryPool(); qpool != nullptr) {
+      qpool->MarkSpilled();
+    }
+  }
+
+  *out_extent = SpillBlockExtent{
+      .offset = start_offset,
+      .disk_bytes = frame_disk_bytes,
+      .raw_bytes = raw_bytes,
+  };
+  return Status::Ok();
+}
+
+std::string SpillBackingFile::file_path() const {
+  std::lock_guard<std::mutex> lk(write_mu_);
+  return file_path_;
+}
+
+// =============================================================================
+// SpillPartitionHandle & SpillPartitionHandle::Reader
+// =============================================================================
+
+SpillPartitionHandle::Reader::Reader(Reader&& other) noexcept
+    : segments_(std::move(other.segments_)),
+      seg_idx_(std::exchange(other.seg_idx_, 0)),
+      ext_idx_(std::exchange(other.ext_idx_, 0)),
+      compressed_buf_(std::move(other.compressed_buf_)),
+      frame_buf_(std::move(other.frame_buf_)),
+      using_raw_buf_(std::exchange(other.using_raw_buf_, false)),
+      frame_pos_(std::exchange(other.frame_pos_, 0)),
+      frame_len_(std::exchange(other.frame_len_, 0)),
+      cur_payload_(std::move(other.cur_payload_)),
+      status_(std::move(other.status_)),
+      valid_(std::exchange(other.valid_, false)) {}
+
+SpillPartitionHandle::Reader& SpillPartitionHandle::Reader::operator=(
+    Reader&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+
+  Reset();
+  segments_ = std::move(other.segments_);
+  seg_idx_ = std::exchange(other.seg_idx_, 0);
+  ext_idx_ = std::exchange(other.ext_idx_, 0);
+  compressed_buf_ = std::move(other.compressed_buf_);
+  frame_buf_ = std::move(other.frame_buf_);
+  using_raw_buf_ = std::exchange(other.using_raw_buf_, false);
+  frame_pos_ = std::exchange(other.frame_pos_, 0);
+  frame_len_ = std::exchange(other.frame_len_, 0);
+  cur_payload_ = std::move(other.cur_payload_);
+  status_ = std::move(other.status_);
+  valid_ = std::exchange(other.valid_, false);
+  return *this;
+}
+
+void SpillPartitionHandle::Reader::Start(std::vector<Segment> segments) {
+  segments_ = std::move(segments);
+  seg_idx_ = 0;
+  ext_idx_ = 0;
+  using_raw_buf_ = false;
+  frame_pos_ = 0;
+  frame_len_ = 0;
+  cur_payload_.clear();
+  status_ = Status::Ok();
+  valid_ = false;
+  if (!segments_.empty()) {
+    Advance();
+  }
+}
+
+void SpillPartitionHandle::Reader::Reset() noexcept {
+  segments_.clear();
+  seg_idx_ = 0;
+  ext_idx_ = 0;
+  compressed_buf_.Reset();
+  frame_buf_.Reset();
+  using_raw_buf_ = false;
+  frame_pos_ = 0;
+  frame_len_ = 0;
+  cur_payload_.clear();
+  valid_ = false;
+}
+
+void SpillPartitionHandle::Reader::Next() {
+  if (!Valid()) {
+    return;
+  }
+  Advance();
+}
+
+bool SpillPartitionHandle::Reader::LoadNextExtent() {
+  while (seg_idx_ < segments_.size() &&
+         ext_idx_ >= segments_[seg_idx_].extents.size()) {
+    ++seg_idx_;
+    ext_idx_ = 0;
+  }
+
+  if (seg_idx_ >= segments_.size()) {
+    valid_ = false;
+    return false;
+  }
+
+  const Segment& seg = segments_[seg_idx_];
+  const SpillBlockExtent& ext = seg.extents[ext_idx_++];
+
+  if (seg.file == nullptr) {
+    status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SpillPartitionHandle::Reader missing backing file");
+    valid_ = false;
+    return false;
+  }
+
+  const int fd = seg.file->fd();
+  if (fd < 0) {
+    status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SpillPartitionHandle::Reader backing file is not open");
+    valid_ = false;
+    return false;
+  }
+
+  // Validate extent header bounds BEFORE allocating `compressed_buf_` so a
+  // corrupted extent cannot trigger an unbounded buffer reservation.
+  if (ext.disk_bytes < SpillStream::kFrameHeaderBytes) {
+    status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "corrupted spill extent: disk_bytes {} < frame header size {}",
+        ext.disk_bytes, SpillStream::kFrameHeaderBytes);
+    valid_ = false;
+    return false;
+  }
+
+  if (ext.raw_bytes == 0u ||
+      static_cast<size_t>(ext.raw_bytes) > SpillStream::kMaxFrameRawBytes) {
+    status_ = Status::Errorf(SqlState::INTERNAL_ERROR,
+                             "corrupted spill extent: invalid raw_bytes {}",
+                             ext.raw_bytes);
+    valid_ = false;
+    return false;
+  }
+
+  if (static_cast<size_t>(ext.disk_bytes) >
+      SpillStream::kFrameHeaderBytes + static_cast<size_t>(ext.raw_bytes)) {
+    status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "corrupted spill extent: disk_bytes {} exceeds header + raw_bytes {}",
+        ext.disk_bytes,
+        SpillStream::kFrameHeaderBytes + static_cast<size_t>(ext.raw_bytes));
+    valid_ = false;
+    return false;
+  }
+
+  if (Status c_st = compressed_buf_.Reserve(ext.disk_bytes, /*force=*/true);
+      !c_st.ok()) {
+    status_ = c_st;
+    valid_ = false;
+    return false;
+  }
+
+  // Read the full framed extent (9-byte header + stored payload) in ONE
+  // positional `pread()` without touching sibling partitions' extents.
+  if (Status read_st = io_detail::PreadAll(fd, compressed_buf_.data(),
+                                           ext.disk_bytes, ext.offset);
+      !read_st.ok()) {
+    status_ = read_st;
+    valid_ = false;
+    return false;
+  }
+
+  const uint8_t* hdr = compressed_buf_.data();
+  const uint8_t flags = hdr[0];
+  const uint32_t raw_len = binary_codec::DecodeU32Le(hdr + 1);
+  const uint32_t stored_len = binary_codec::DecodeU32Le(hdr + 5);
+
+  if (flags != SpillStream::kFrameFlagRaw &&
+      flags != SpillStream::kFrameFlagLz4 &&
+      flags != SpillStream::kFrameFlagZstd) {
+    status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "corrupted spill frame: unknown compression flag {}", flags);
+    valid_ = false;
+    return false;
+  }
+
+  if (raw_len == 0u ||
+      static_cast<size_t>(raw_len) > SpillStream::kMaxFrameRawBytes ||
+      raw_len != ext.raw_bytes) {
+    status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "corrupted spill frame: header raw_len {} != extent raw_bytes {}",
+        raw_len, ext.raw_bytes);
+    valid_ = false;
+    return false;
+  }
+
+  const uint32_t expected_stored_len =
+      ext.disk_bytes - static_cast<uint32_t>(SpillStream::kFrameHeaderBytes);
+  if (stored_len != expected_stored_len) {
+    status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "corrupted spill frame: header stored_len {} != extent payload {}",
+        stored_len, expected_stored_len);
+    valid_ = false;
+    return false;
+  }
+
+  if (flags == SpillStream::kFrameFlagRaw) {
+    if (stored_len != raw_len) {
+      status_ = Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "corrupted raw spill frame: stored_len {} != raw_len {}", stored_len,
+          raw_len);
+      valid_ = false;
+      return false;
+    }
+    // Zero-copy raw path: `Advance()` reads directly out of `compressed_buf_`
+    // starting at offset `kFrameHeaderBytes`.
+    using_raw_buf_ = true;
+  } else {
+    if (stored_len == 0u || stored_len >= raw_len) {
+      status_ = Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "corrupted compressed spill frame: invalid stored_len {} for "
+          "raw_len {}",
+          stored_len, raw_len);
+      valid_ = false;
+      return false;
+    }
+
+    if (Status f_st = frame_buf_.Reserve(raw_len, /*force=*/true);
+        !f_st.ok()) {
+      status_ = f_st;
+      valid_ = false;
+      return false;
+    }
+
+    if (Status dec_st = DecompressBlockPayload(
+            flags, compressed_buf_.data() + SpillStream::kFrameHeaderBytes,
+            stored_len, frame_buf_.data(), raw_len);
+        !dec_st.ok()) {
+      status_ = dec_st;
+      valid_ = false;
+      return false;
+    }
+    using_raw_buf_ = false;
+  }
+
+  frame_pos_ = 0;
+  frame_len_ = raw_len;
+  return true;
+}
+
+void SpillPartitionHandle::Reader::Advance() {
+  if (frame_pos_ == frame_len_) {
+    if (!LoadNextExtent()) {
+      return;
+    }
+  }
+
+  // Compute active payload base dynamically so move construction and move
+  // assignment never invalidate cached interior pointers.
+  const uint8_t* frame_base =
+      using_raw_buf_
+          ? (compressed_buf_.data() + SpillStream::kFrameHeaderBytes)
+          : frame_buf_.data();
+
+  if (frame_len_ - frame_pos_ < 4u) {
+    status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "truncated spill record header inside decompressed frame");
+    valid_ = false;
+    return;
+  }
+
+  const uint32_t payload_len =
+      binary_codec::DecodeU32Le(frame_base + frame_pos_);
+  frame_pos_ += 4u;
+
+  if (static_cast<size_t>(payload_len) > frame_len_ - frame_pos_) {
+    status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "truncated spill record payload inside decompressed frame");
+    valid_ = false;
+    return;
+  }
+
+  cur_payload_.assign(reinterpret_cast<const char*>(frame_base + frame_pos_),
+                      payload_len);
+  frame_pos_ += payload_len;
+  valid_ = true;
+}
+
+SpillPartitionHandle::SpillPartitionHandle(
+    std::shared_ptr<SpillBackingFile> file,
+    std::vector<SpillBlockExtent> extents, size_t record_count,
+    uint64_t total_disk_bytes, uint64_t total_uncompressed_bytes) noexcept
+    : record_count_(record_count),
+      total_disk_bytes_(total_disk_bytes),
+      total_uncompressed_bytes_(total_uncompressed_bytes) {
+  if (file != nullptr && !extents.empty()) {
+    segments_.push_back(Segment{std::move(file), std::move(extents)});
+  }
+}
+
+SpillPartitionHandle::SpillPartitionHandle(
+    SpillPartitionHandle&& other) noexcept
+    : segments_(std::move(other.segments_)),
+      record_count_(std::exchange(other.record_count_, 0)),
+      total_disk_bytes_(std::exchange(other.total_disk_bytes_, 0)),
+      total_uncompressed_bytes_(
+          std::exchange(other.total_uncompressed_bytes_, 0)) {}
+
+SpillPartitionHandle& SpillPartitionHandle::operator=(
+    SpillPartitionHandle&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+
+  segments_ = std::move(other.segments_);
+  record_count_ = std::exchange(other.record_count_, 0);
+  total_disk_bytes_ = std::exchange(other.total_disk_bytes_, 0);
+  total_uncompressed_bytes_ =
+      std::exchange(other.total_uncompressed_bytes_, 0);
+  return *this;
+}
+
+void SpillPartitionHandle::Append(SpillPartitionHandle&& other) noexcept {
+  if (this == &other) {
+    return;
+  }
+  if (other.record_count_ == 0u) {
+    other.Reset();
+    return;
+  }
+
+  for (Segment& seg : other.segments_) {
+    if (seg.file == nullptr || seg.extents.empty()) {
+      continue;
+    }
+    if (!segments_.empty() && segments_.back().file == seg.file) {
+      auto& dst = segments_.back().extents;
+      dst.reserve(dst.size() + seg.extents.size());
+      dst.insert(dst.end(), seg.extents.begin(), seg.extents.end());
+    } else {
+      segments_.push_back(std::move(seg));
+    }
+  }
+
+  record_count_ += other.record_count_;
+  total_disk_bytes_ += other.total_disk_bytes_;
+  total_uncompressed_bytes_ += other.total_uncompressed_bytes_;
+  other.Reset();
+}
+
+SpillPartitionHandle::Reader SpillPartitionHandle::NewReader(
+    OperatorMemoryPool* mem_pool) const {
+  Reader reader(mem_pool);
+  if (segments_.empty()) {
+    return reader;
+  }
+  reader.Start(segments_);
+  return reader;
+}
+
+void SpillPartitionHandle::Reset() noexcept {
+  segments_.clear();
+  record_count_ = 0;
+  total_disk_bytes_ = 0;
+  total_uncompressed_bytes_ = 0;
+}
+
+// =============================================================================
+// PartitionedSpillWriter
+// =============================================================================
+
+PartitionedSpillWriter::PartitionedSpillWriter(
+    PartitionedSpillWriter&& other) noexcept
+    : file_(std::move(other.file_)),
+      codec_(other.codec_),
+      engine_(std::exchange(other.engine_, nullptr)),
+      mem_pool_(std::exchange(other.mem_pool_, nullptr)),
+      part_buf_bytes_(
+          std::exchange(other.part_buf_bytes_, kDefaultPartitionBufferBytes)),
+      parts_(std::move(other.parts_)) {}
+
+PartitionedSpillWriter& PartitionedSpillWriter::operator=(
+    PartitionedSpillWriter&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+
+  Reset();
+  file_ = std::move(other.file_);
+  codec_ = other.codec_;
+  engine_ = std::exchange(other.engine_, nullptr);
+  mem_pool_ = std::exchange(other.mem_pool_, nullptr);
+  part_buf_bytes_ =
+      std::exchange(other.part_buf_bytes_, kDefaultPartitionBufferBytes);
+  parts_ = std::move(other.parts_);
+  return *this;
+}
+
+void PartitionedSpillWriter::Init(size_t num_partitions, std::string spill_dir,
+                                  std::string file_prefix,
+                                  SpillCompressionCodec codec,
+                                  SpillEngine* engine,
+                                  OperatorMemoryPool* mem_pool,
+                                  std::shared_ptr<SpillBackingFile> shared_file,
+                                  size_t part_buf_bytes) {
+  Reset();
+
+  codec_ = codec;
+  mem_pool_ = mem_pool;
+  part_buf_bytes_ = (part_buf_bytes == 0u)
+                        ? kDefaultPartitionBufferBytes
+                        : std::min(part_buf_bytes,
+                                   SpillStream::kMaxFrameRawBytes);
+
+  if (shared_file != nullptr) {
+    file_ = std::move(shared_file);
+  } else if (num_partitions > 0u) {
+    file_ = std::make_shared<SpillBackingFile>(std::move(spill_dir),
+                                               std::move(file_prefix), engine);
+  }
+  engine_ = (engine != nullptr) ? engine
+                                : (file_ != nullptr ? file_->engine() : nullptr);
+
+  parts_.reserve(num_partitions);
+  for (size_t i = 0; i < num_partitions; ++i) {
+    parts_.emplace_back(mem_pool_);
+  }
+}
+
+Status PartitionedSpillWriter::FlushPreframedSlot(PartitionSlot& slot,
+                                                  uint8_t* raw_with_9b_prefix,
+                                                  size_t raw_len) {
+  if (raw_len == 0u) {
+    return Status::Ok();
+  }
+  if (file_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PartitionedSpillWriter missing backing file");
+  }
+
+  const size_t comp_normal_cap =
+      SpillStream::kFrameHeaderBytes + part_buf_bytes_;
+  struct CompBufTrimGuard {
+    TrackedByteBuffer* buf;
+    size_t normal_cap;
+    ~CompBufTrimGuard() noexcept { TrimOversizedCompBuffer(buf, normal_cap); }
+  } trim_guard{&slot.comp_buf, comp_normal_cap};
+
+  const uint8_t* framed_ptr = nullptr;
+  uint32_t frame_disk_bytes = 0;
+  if (Status enc_st = EncodePreframedBlock(raw_with_9b_prefix, raw_len, codec_,
+                                           &slot.comp_buf, &framed_ptr,
+                                           &frame_disk_bytes);
+      !enc_st.ok()) {
+    return enc_st;
+  }
+
+  SpillBlockExtent extent;
+  if (Status app_st = file_->AppendPreframedBlock(
+          framed_ptr, frame_disk_bytes, static_cast<uint32_t>(raw_len),
+          mem_pool_, &extent);
+      !app_st.ok()) {
+    return app_st;
+  }
+
+  slot.extents.push_back(extent);
+  slot.total_disk_bytes += extent.disk_bytes;
+  slot.total_uncompressed_bytes += extent.raw_bytes;
+  return Status::Ok();
+}
+
+Status PartitionedSpillWriter::AppendRecord(size_t part_idx,
+                                            std::string_view payload) {
+  if (part_idx >= parts_.size()) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PartitionedSpillWriter partition index {} out of range "
+        "(num_partitions={})",
+        part_idx, parts_.size());
+  }
+  if (payload.size() > SpillStream::kMaxFrameRawBytes - 4u) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PartitionedSpillWriter record exceeds maximum frame raw byte limit");
+  }
+  if (file_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PartitionedSpillWriter is not initialized");
+  }
+
+  uint8_t header[4];
+  binary_codec::EncodeU32Le(static_cast<uint32_t>(payload.size()), header);
+
+  const size_t rec_size = sizeof(header) + payload.size();
+  PartitionSlot& slot = parts_[part_idx];
+
+  if (rec_size > part_buf_bytes_) {
+    if (Status st = FlushPartition(part_idx); !st.ok()) {
+      return st;
+    }
+
+    TrackedByteBuffer oversized_raw(mem_pool_);
+    if (Status res_st = oversized_raw.Reserve(
+            SpillStream::kFrameHeaderBytes + rec_size, /*force=*/true);
+        !res_st.ok()) {
+      return res_st;
+    }
+    uint8_t* dst = oversized_raw.data() + SpillStream::kFrameHeaderBytes;
+    std::memcpy(dst, header, sizeof(header));
+    if (!payload.empty()) {
+      std::memcpy(dst + sizeof(header), payload.data(), payload.size());
+    }
+
+    if (Status st = FlushPreframedSlot(slot, oversized_raw.data(), rec_size);
+        !st.ok()) {
+      return st;
+    }
+
+    ++slot.record_count;
+    return Status::Ok();
+  }
+
+  const size_t write_buf_cap = SpillStream::kFrameHeaderBytes + part_buf_bytes_;
+  if (slot.write_buf.capacity() < write_buf_cap) {
+    if (Status res_st = slot.write_buf.Reserve(write_buf_cap, /*force=*/true);
+        !res_st.ok()) {
+      return res_st;
+    }
+  }
+
+  if (slot.write_buf_len + rec_size > part_buf_bytes_) {
+    if (Status st = FlushPartition(part_idx); !st.ok()) {
+      return st;
+    }
+  }
+
+  uint8_t* dst = slot.write_buf.data() + SpillStream::kFrameHeaderBytes +
+                 slot.write_buf_len;
+  std::memcpy(dst, header, sizeof(header));
+  slot.write_buf_len += sizeof(header);
+  if (!payload.empty()) {
+    std::memcpy(dst + sizeof(header), payload.data(), payload.size());
+    slot.write_buf_len += payload.size();
+  }
+  ++slot.record_count;
+  return Status::Ok();
+}
+
+Status PartitionedSpillWriter::FlushPartition(size_t part_idx) {
+  if (part_idx >= parts_.size()) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PartitionedSpillWriter partition index {} out of range "
+        "(num_partitions={})",
+        part_idx, parts_.size());
+  }
+
+  PartitionSlot& slot = parts_[part_idx];
+  if (slot.write_buf_len == 0u) {
+    return Status::Ok();
+  }
+
+  if (Status st = FlushPreframedSlot(slot, slot.write_buf.data(),
+                                     slot.write_buf_len);
+      !st.ok()) {
+    return st;
+  }
+
+  slot.write_buf_len = 0;
+  return Status::Ok();
+}
+
+Status PartitionedSpillWriter::FlushAll() {
+  for (size_t p = 0; p < parts_.size(); ++p) {
+    if (Status st = FlushPartition(p); !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
+Status PartitionedSpillWriter::FlushPartitionAndRecord(
+    size_t part_idx, OperatorMemoryPool* tracker) {
+  if (Status st = FlushPartition(part_idx); !st.ok()) {
+    return st;
+  }
+
+  PartitionSlot& slot = parts_[part_idx];
+  const uint64_t delta_disk = slot.total_disk_bytes - slot.recorded_disk_bytes;
+  const uint64_t delta_raw =
+      slot.total_uncompressed_bytes - slot.recorded_uncompressed_bytes;
+  if (tracker != nullptr && (delta_disk > 0u || delta_raw > 0u)) {
+    const uint32_t runs = (slot.recorded_disk_bytes == 0u) ? 1u : 0u;
+    tracker->RecordSpill(delta_raw, delta_disk, runs);
+    slot.recorded_disk_bytes = slot.total_disk_bytes;
+    slot.recorded_uncompressed_bytes = slot.total_uncompressed_bytes;
+  }
+  return Status::Ok();
+}
+
+Status PartitionedSpillWriter::FlushAllAndRecord(OperatorMemoryPool* tracker) {
+  for (size_t p = 0; p < parts_.size(); ++p) {
+    if (Status st = FlushPartitionAndRecord(p, tracker); !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
+void PartitionedSpillWriter::ReleaseWriteBuffers() noexcept {
+  for (PartitionSlot& slot : parts_) {
+    if (slot.write_buf_len == 0u) {
+      slot.write_buf.Reset();
+      slot.comp_buf.Reset();
+    }
+  }
+}
+
+SpillPartitionHandle PartitionedSpillWriter::TakePartition(
+    size_t part_idx) noexcept {
+  assert(part_idx < parts_.size());
+  PartitionSlot& slot = parts_[part_idx];
+  assert(slot.write_buf_len == 0u &&
+         "PartitionedSpillWriter::TakePartition called with unflushed bytes");
+
+  SpillPartitionHandle handle;
+  if (slot.record_count > 0u && !slot.extents.empty() && file_ != nullptr) {
+    handle = SpillPartitionHandle(file_, std::move(slot.extents),
+                                  slot.record_count, slot.total_disk_bytes,
+                                  slot.total_uncompressed_bytes);
+  }
+
+  slot.extents.clear();
+  slot.record_count = 0;
+  slot.total_disk_bytes = 0;
+  slot.total_uncompressed_bytes = 0;
+  slot.recorded_disk_bytes = 0;
+  slot.recorded_uncompressed_bytes = 0;
+  slot.write_buf.Reset();
+  slot.comp_buf.Reset();
+  return handle;
+}
+
+SpillPartitionHandle::Reader PartitionedSpillWriter::NewPartitionReader(
+    size_t part_idx, OperatorMemoryPool* mem_pool) const {
+  OperatorMemoryPool* effective_pool =
+      (mem_pool != nullptr) ? mem_pool : mem_pool_;
+  SpillPartitionHandle::Reader reader(effective_pool);
+
+  if (part_idx >= parts_.size()) {
+    reader.status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PartitionedSpillWriter::NewPartitionReader partition index {} out of "
+        "range (num_partitions={})",
+        part_idx, parts_.size());
+    return reader;
+  }
+
+  const PartitionSlot& slot = parts_[part_idx];
+  assert(slot.write_buf_len == 0u &&
+         "PartitionedSpillWriter::NewPartitionReader requires flushed "
+         "partition");
+  if (slot.write_buf_len != 0u) {
+    reader.status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PartitionedSpillWriter::NewPartitionReader called with unflushed "
+        "partition buffer");
+    return reader;
+  }
+
+  if (slot.extents.empty() || file_ == nullptr) {
+    return reader;
+  }
+
+  std::vector<SpillPartitionHandle::Segment> segments;
+  segments.push_back(SpillPartitionHandle::Segment{file_, slot.extents});
+  reader.Start(std::move(segments));
+  return reader;
+}
+
+size_t PartitionedSpillWriter::RecordCount(size_t part_idx) const noexcept {
+  return (part_idx < parts_.size()) ? parts_[part_idx].record_count : 0u;
+}
+
+uint64_t PartitionedSpillWriter::TotalDiskBytes(
+    size_t part_idx) const noexcept {
+  return (part_idx < parts_.size()) ? parts_[part_idx].total_disk_bytes : 0u;
+}
+
+uint64_t PartitionedSpillWriter::TotalUncompressedBytes(
+    size_t part_idx) const noexcept {
+  return (part_idx < parts_.size()) ? parts_[part_idx].total_uncompressed_bytes
+                                    : 0u;
+}
+
+uint64_t PartitionedSpillWriter::TotalDiskBytes() const noexcept {
+  uint64_t sum = 0;
+  for (const PartitionSlot& slot : parts_) {
+    sum += slot.total_disk_bytes;
+  }
+  return sum;
+}
+
+uint64_t PartitionedSpillWriter::TotalUncompressedBytes() const noexcept {
+  uint64_t sum = 0;
+  for (const PartitionSlot& slot : parts_) {
+    sum += slot.total_uncompressed_bytes;
+  }
+  return sum;
+}
+
+bool PartitionedSpillWriter::HasAnyRecords() const noexcept {
+  for (const PartitionSlot& slot : parts_) {
+    if (slot.record_count > 0u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void PartitionedSpillWriter::RebindMemPool(
+    OperatorMemoryPool* new_pool) noexcept {
+  mem_pool_ = new_pool;
+  for (PartitionSlot& slot : parts_) {
+    slot.write_buf.RebindPool(new_pool);
+    slot.comp_buf.RebindPool(new_pool);
+  }
+}
+
+void PartitionedSpillWriter::Reset() noexcept {
+  for (PartitionSlot& slot : parts_) {
+    slot.write_buf.Reset();
+    slot.comp_buf.Reset();
+    slot.write_buf_len = 0;
+    slot.extents.clear();
+    slot.record_count = 0;
+    slot.total_disk_bytes = 0;
+    slot.total_uncompressed_bytes = 0;
+    slot.recorded_disk_bytes = 0;
+    slot.recorded_uncompressed_bytes = 0;
+  }
+  parts_.clear();
+  file_.reset();
+  engine_ = nullptr;
+  mem_pool_ = nullptr;
+  codec_ = SpillCompressionCodec::LZ4;
+  part_buf_bytes_ = kDefaultPartitionBufferBytes;
 }
 
 }  // namespace rocksql
