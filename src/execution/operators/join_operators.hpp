@@ -106,10 +106,12 @@ struct HashJoinProbeLocalState {
 // `HashJoinBuildSink` and `HashJoinProbeOp`.
 //
 // Member Destruction Order Invariant:
-//   `tracker` is declared FIRST so all collections/HTs/aux vectors release
-//   bytes before `tracker` destructs; all `SpillStream` members are
-//   declared BEFORE `SpillStream::Reader` members, and `Cleanup()`
-//   resets readers strictly before closing/unlinking spill files.
+//   `tracker` and `spill_scratch_pool` are declared FIRST so all collections,
+//   HTs, aux vectors, and spill writers/readers release bytes before their
+//   pools destruct; all `SpillBackingFile`, `PartitionedSpillWriter`, and
+//   `SpillPartitionHandle` members are declared BEFORE
+//   `SpillPartitionHandle::Reader` members, and `Cleanup()` resets readers
+//   strictly before releasing handles/writers/backing files.
 struct HashJoinState {
   static constexpr size_t kNumPartitions = 16;
   static constexpr uint32_t kMaxPartitionDepth = 4;
@@ -203,8 +205,8 @@ struct HashJoinState {
   };
 
   struct PendingPair {
-    SpillStream build_file;
-    SpillStream probe_file;
+    SpillPartitionHandle build_part;
+    SpillPartitionHandle probe_part;
     uint32_t depth = 0;
   };
 
@@ -438,7 +440,7 @@ struct HashJoinState {
   void ResetActiveProbeCursor() noexcept { spilled_probe_local.ResetCursor(); }
 
   // Streams the next output batch across spilled Grace Hash Join partition
-  // pairs, unmatched build rows, and `null_key_build_file`.
+  // pairs, unmatched build rows, and `null_key_build_handle`.
   [[nodiscard]] Result<SourceResult> NextSpilledOutputChunk(DataChunk* output);
 
   // Evaluates `SEMI`/`ANTI`/`MARK`/`SINGLE` against the active build slice when
@@ -499,10 +501,21 @@ struct HashJoinState {
   std::vector<std::unique_ptr<BuildPartition>> in_mem_partitions;
   bool use_partitioned_build = false;
 
-  // Spilled Grace-Hash partition files (declared BEFORE all `Reader`s).
-  std::vector<SpillStream> build_partitions;
-  std::vector<SpillStream> probe_partitions;
-  SpillStream null_key_build_file;
+  // Spilled Grace-Hash partition writers & handles (declared BEFORE all
+  // `Reader`s so open readers destruct before backing handles/writers).
+  // `build_partitions` and `null_key_build_writer` share ONE
+  // `build_spill_file` per worker/coordinator (strictly 1 OS fd per worker,
+  // even on `LEFT`/`FULL`/`RIGHT_ANTI` joins with NULL build keys).
+  std::shared_ptr<SpillBackingFile> build_spill_file;
+  PartitionedSpillWriter build_partitions;
+  PartitionedSpillWriter null_key_build_writer;
+  // Fixed `kNumPartitions`-slot handles indexed by `part_idx` after build
+  // `Finalize()` so `HashJoinProbeOp::PartitionSpilledProbeBatch` checks
+  // `build_part_handles[part_idx].Empty()` in O(1) before `PrepareSpilledPairs`
+  // compacts and prunes them into `pending_pairs`.
+  std::vector<SpillPartitionHandle> build_part_handles;
+  SpillPartitionHandle null_key_build_handle;
+  PartitionedSpillWriter probe_partitions;
   std::vector<PendingPair> pending_pairs;
 
   enum class SpillPhase : uint8_t {
@@ -519,15 +532,15 @@ struct HashJoinState {
   };
 
   SpillPhase spill_phase = SpillPhase::UNINITIALIZED;
-  SpillStream active_build_file;
-  SpillStream active_probe_file;
+  SpillPartitionHandle active_build_part;
+  SpillPartitionHandle active_probe_part;
   uint32_t active_pair_depth = 0;
   uint64_t active_pair_seed = 0;
   uint64_t active_unmatched_build_cursor = 0;
 
-  SpillStream::Reader active_build_reader;
-  SpillStream::Reader active_probe_reader;
-  SpillStream::Reader null_key_build_reader;
+  SpillPartitionHandle::Reader active_build_reader;
+  SpillPartitionHandle::Reader active_probe_reader;
+  SpillPartitionHandle::Reader null_key_build_reader;
 
   HashJoinProbeLocalState spilled_probe_local;
   DataChunk spilled_probe_chunk;
@@ -559,10 +572,11 @@ struct HashJoinState {
 
   // Parallel spilled Grace-Hash synchronization:
   //   - `probe_part_mu`: 16-way lock striping protecting chunk-batched writes
-  //     into `probe_partitions[p]` during parallel probe partitioning.
+  //     into `probe_partitions.AppendRecord(p, ...)` during parallel probe
+  //     partitioning.
   //   - `parallel_drain_mu`: protects claiming/pushing `pending_pairs` during
   //     concurrent partition-pair draining.
-  //   - `parallel_null_key_claimed`: guarantees `null_key_build_file` is
+  //   - `parallel_null_key_claimed`: guarantees `null_key_build_handle` is
   //     emitted at most once across concurrent drain workers.
   std::array<std::mutex, kNumPartitions> probe_part_mu;
   std::mutex parallel_drain_mu;

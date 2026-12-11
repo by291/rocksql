@@ -8,10 +8,11 @@
 //     allocation, auxiliary memory tracking, column-major build gather,
 //     deterministic cleanup, and serial worker-state combination.
 //   - `HashJoinBuildSink`: vectorized build key evaluation, FIFO duplicate-key
-//     hash table insertion, mid-build spill transition into 16 lazy
-//     `SpillStream` partitions + `null_key_build_file`, incremental Runtime
-//     Filter construction & publication, and parallel 16-partition radix
-//     combine/finalize (`CombineAndFinalizeTypedParallel`).
+//     hash table insertion, mid-build spill transition into single-fd
+//     `PartitionedSpillWriter` (16 partitions + `null_key_build_writer`),
+//     incremental Runtime Filter construction & publication, and parallel
+//     16-partition radix combine/finalize (`CombineAndFinalizeTypedParallel`)
+//     with O(1) zero-copy `SpillPartitionHandle` combine.
 // =============================================================================
 
 #include "execution/operators/hash_join_internal.hpp"
@@ -37,7 +38,8 @@ using hash_join_detail::CloneJoinWorkerMetadata;
 using hash_join_detail::CompactBuildRowHasDisqualifiedNullKey;
 using hash_join_detail::ContainsBuildKeyCompact;
 using hash_join_detail::ContainsBuildKeyInVectors;
-using hash_join_detail::CopyJoinSpillFileRecords;
+using hash_join_detail::EnsureBuildPartHandleSlots;
+using hash_join_detail::EnsureBuildSpillWriters;
 using hash_join_detail::EvaluateKeyExpressions;
 using hash_join_detail::FeedCompactRowToIncrementalRf;
 using hash_join_detail::FeedVectorRowToIncrementalRf;
@@ -374,22 +376,29 @@ void HashJoinState::ReportTelemetry() noexcept {
 }
 
 void HashJoinState::Cleanup() noexcept {
-  // Always destroy all open `SpillStream::Reader`s strictly BEFORE
-  // resetting/unlinking any backing `SpillStream`s.
-  active_build_reader = SpillStream::Reader{};
-  active_probe_reader = SpillStream::Reader{};
-  null_key_build_reader = SpillStream::Reader{};
+  // Always destroy all open `SpillPartitionHandle::Reader`s strictly BEFORE
+  // releasing handles, writers, and shared backing files.
+  active_build_reader.Reset();
+  active_probe_reader.Reset();
+  null_key_build_reader.Reset();
 
-  active_build_file.Reset();
-  active_probe_file.Reset();
-  null_key_build_file.Reset();
+  active_build_part.Reset();
+  active_probe_part.Reset();
+  null_key_build_handle.Reset();
 
-  ResetSpillPartitionFiles(&build_partitions);
-  ResetSpillPartitionFiles(&probe_partitions);
+  for (SpillPartitionHandle& h : build_part_handles) {
+    h.Reset();
+  }
+  build_part_handles.clear();
+
+  build_partitions.Reset();
+  null_key_build_writer.Reset();
+  probe_partitions.Reset();
+  build_spill_file.reset();
 
   for (PendingPair& pair : pending_pairs) {
-    pair.build_file.Reset();
-    pair.probe_file.Reset();
+    pair.build_part.Reset();
+    pair.probe_part.Reset();
   }
   pending_pairs.clear();
   spilled_rf_states.clear();
@@ -439,17 +448,7 @@ HashJoinBuildSink::HashJoinBuildSink(
 Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
                                                  std::string* spill_buf) {
   const ExecContext* ctx = (exec_ctx_ != nullptr) ? exec_ctx_ : state_->exec_ctx;
-  const SpillCompressionCodec compress = SpillCompressionForExec(ctx);
-  SpillEngine* engine = SpillEngineForExec(ctx);
-
-  InitSpillPartitionFiles(&state_->build_partitions, state_->spill_dir, "hj_b",
-                          /*depth=*/0, HashJoinState::kNumPartitions, compress,
-                          engine, &state_->spill_scratch_pool);
-  if (state_->PreservesUnmatchedBuild()) {
-    state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                          compress, engine,
-                                          &state_->spill_scratch_pool);
-  }
+  EnsureBuildSpillWriters(state_.get(), ctx);
 
   const RowLayout& build_layout = state_->build_layout;
   const TupleDataCollection& tuples = *state_->build_tuples;
@@ -489,7 +488,8 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
     if (CompactBuildRowHasDisqualifiedNullKey(build_layout, ptr, k,
                                               state_->null_safe_keys)) {
       if (state_->PreservesUnmatchedBuild()) {
-        if (Status st = state_->null_key_build_file.AppendRecord(*spill_buf);
+        if (Status st =
+                state_->null_key_build_writer.AppendRecord(0u, *spill_buf);
             !st.ok()) {
           return st;
         }
@@ -508,9 +508,8 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
 
     const uint64_t h =
         build_layout.HashCompactRowRange(ptr, 0, k, seed0, jsonb_scratch);
-    if (Status st =
-            state_->build_partitions[PartitionOfHash(h)].AppendRecord(
-                *spill_buf);
+    if (Status st = state_->build_partitions.AppendRecord(PartitionOfHash(h),
+                                                          *spill_buf);
         !st.ok()) {
       return st;
     }
@@ -624,8 +623,8 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
           state_->Cleanup();
           return st;
         }
-        if (Status st =
-                state_->null_key_build_file.AppendRecord(build_spill_buf_);
+        if (Status st = state_->null_key_build_writer.AppendRecord(
+                0u, build_spill_buf_);
             !st.ok()) {
           state_->Cleanup();
           return st;
@@ -658,8 +657,8 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
             state_->Cleanup();
             return st;
           }
-          if (Status st =
-                  state_->null_key_build_file.AppendRecord(build_spill_buf_);
+          if (Status st = state_->null_key_build_writer.AppendRecord(
+                  0u, build_spill_buf_);
               !st.ok()) {
             state_->Cleanup();
             return st;
@@ -708,9 +707,8 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
         state_->Cleanup();
         return st;
       }
-      if (Status st =
-              state_->build_partitions[PartitionOfHash(h)].AppendRecord(
-                  build_spill_buf_);
+      if (Status st = state_->build_partitions.AppendRecord(PartitionOfHash(h),
+                                                            build_spill_buf_);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -745,9 +743,8 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
           state_->Cleanup();
           return st;
         }
-        if (Status st =
-                state_->build_partitions[PartitionOfHash(h)].AppendRecord(
-                    build_spill_buf_);
+        if (Status st = state_->build_partitions.AppendRecord(
+                PartitionOfHash(h), build_spill_buf_);
             !st.ok()) {
           state_->Cleanup();
           return st;
@@ -818,23 +815,43 @@ Status HashJoinBuildSink::Finalize() {
   }
 
   if (state_->spilled) {
-    if (Status st = FlushAndRecordSpillPartitions(&state_->build_partitions,
-                                                  &state_->tracker);
-        !st.ok()) {
-      state_->Cleanup();
-      return st;
-    }
+    // Preserve all 16 fixed slots in `build_part_handles` indexed by
+    // `part_idx` so `HashJoinProbeOp::PartitionSpilledProbeBatch` can check
+    // emptiness in O(1) before `PrepareSpilledPairs()` compacts/prunes them.
+    EnsureBuildPartHandleSlots(state_.get());
 
-    if (state_->null_key_build_file.RecordCount() > 0) {
-      if (Status st = state_->null_key_build_file.Flush(); !st.ok()) {
+    if (state_->build_partitions.NumPartitions() > 0) {
+      if (Status st =
+              state_->build_partitions.FlushAllAndRecord(&state_->tracker);
+          !st.ok()) {
         state_->Cleanup();
         return st;
       }
-      state_->null_key_build_file.ReleaseWriteBuffer();
-      state_->tracker.RecordSpill(
-          state_->null_key_build_file.TotalUncompressedBytes(),
-          state_->null_key_build_file.TotalDiskBytes(), /*runs=*/1);
+      state_->build_partitions.ReleaseWriteBuffers();
+      for (size_t p = 0; p < state_->build_partitions.NumPartitions(); ++p) {
+        state_->build_part_handles[p].Append(
+            state_->build_partitions.TakePartition(p));
+      }
+      state_->build_partitions.Reset();
     }
+
+    if (state_->null_key_build_writer.NumPartitions() > 0) {
+      if (Status st = state_->null_key_build_writer.FlushAllAndRecord(
+              &state_->tracker);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      state_->null_key_build_writer.ReleaseWriteBuffers();
+      state_->null_key_build_handle.Append(
+          state_->null_key_build_writer.TakePartition(0u));
+      state_->null_key_build_writer.Reset();
+    }
+
+    // Release coordinator's direct backing-file handle; live
+    // `SpillPartitionHandle`s retain `shared_ptr<SpillBackingFile>` until
+    // drained or pruned.
+    state_->build_spill_file.reset();
   }
 
   if (exec_ctx_ != nullptr && exec_ctx_->config.enable_runtime_filter &&
@@ -984,19 +1001,13 @@ Status HashJoinState::CombineBuildStates(
   const bool preserve_unmatched_build = PreservesUnmatchedBuild();
 
   auto ensure_global_spill_ready = [&]() -> Status {
+    EnsureBuildPartHandleSlots(this);
     if (spilled) {
+      EnsureBuildSpillWriters(this, exec_ctx);
       return Status::Ok();
     }
 
-    const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx);
-    SpillEngine* engine = SpillEngineForExec(exec_ctx);
-    InitSpillPartitionFiles(&build_partitions, spill_dir, "hj_b", /*depth=*/0,
-                            kNumPartitions, compress, engine,
-                            &spill_scratch_pool);
-    if (preserve_unmatched_build) {
-      null_key_build_file.Configure(spill_dir, "hj_b_null", compress, engine,
-                                    &spill_scratch_pool);
-    }
+    EnsureBuildSpillWriters(this, exec_ctx);
 
     if (track_spilled_rf && spilled_rf_states.empty()) {
       spilled_rf_states.reserve(rf_builds.size());
@@ -1010,7 +1021,7 @@ Status HashJoinState::CombineBuildStates(
     }
 
     // Migrate any rows already merged into global `build_tuples` into the
-    // 16 spill partitions before releasing in-memory build RAM.
+    // single-fd 16-partition writer before releasing in-memory build RAM.
     if (build_tuples != nullptr) {
       for (uint64_t row_id = 0; row_id < build_tuples->RowCount(); ++row_id) {
         const uint8_t* ptr = build_tuples->RowPtr(row_id);
@@ -1020,7 +1031,7 @@ Status HashJoinState::CombineBuildStates(
         if (CompactBuildRowHasDisqualifiedNullKey(build_layout, ptr, k,
                                                   null_safe_keys)) {
           if (preserve_unmatched_build) {
-            if (Status st = null_key_build_file.AppendRecord(spill_buf);
+            if (Status st = null_key_build_writer.AppendRecord(0u, spill_buf);
                 !st.ok()) {
               return st;
             }
@@ -1038,7 +1049,7 @@ Status HashJoinState::CombineBuildStates(
         const uint64_t h = build_layout.HashCompactRowRange(
             ptr, 0, k, seed0, &jsonb_scratch);
         if (Status st =
-                build_partitions[PartitionOfHash(h)].AppendRecord(spill_buf);
+                build_partitions.AppendRecord(PartitionOfHash(h), spill_buf);
             !st.ok()) {
           return st;
         }
@@ -1056,34 +1067,35 @@ Status HashJoinState::CombineBuildStates(
     }
 
     if (local->spilled) {
-      // Concatenate each matching partition `[0..15]` into the single global
-      // `build_partitions[p]` and immediately unlink the local file.
-      for (size_t p = 0; p < local->build_partitions.size() &&
-                         p < build_partitions.size();
-           ++p) {
-        SpillStream& src_part = local->build_partitions[p];
-        if (src_part.RecordCount() == 0) {
-          src_part.Reset();
-          continue;
-        }
-        if (Status st = CopyJoinSpillFileRecords(
-                &src_part, &build_partitions[p], exec_ctx);
+      // Zero-copy O(1) handoff of each flushed worker partition handle into
+      // coordinator's fixed 16-slot `build_part_handles[p]` and
+      // `null_key_build_handle` — zero record copying or LZ4 re-compression.
+      if (local->build_partitions.NumPartitions() > 0) {
+        if (Status st = local->build_partitions.FlushAllAndRecord(&tracker);
             !st.ok()) {
           return st;
         }
-        src_part.Reset();
+        local->build_partitions.ReleaseWriteBuffers();
+        for (size_t p = 0; p < local->build_partitions.NumPartitions(); ++p) {
+          build_part_handles[p].Append(
+              local->build_partitions.TakePartition(p));
+        }
+        local->build_partitions.Reset();
       }
 
       if (preserve_unmatched_build &&
-          local->null_key_build_file.RecordCount() > 0) {
-        if (Status st = CopyJoinSpillFileRecords(&local->null_key_build_file,
-                                                 &null_key_build_file,
-                                                 exec_ctx);
+          local->null_key_build_writer.NumPartitions() > 0) {
+        if (Status st =
+                local->null_key_build_writer.FlushAllAndRecord(&tracker);
             !st.ok()) {
           return st;
         }
-        local->null_key_build_file.Reset();
+        local->null_key_build_writer.ReleaseWriteBuffers();
+        null_key_build_handle.Append(
+            local->null_key_build_writer.TakePartition(0u));
+        local->null_key_build_writer.Reset();
       }
+      local->build_spill_file.reset();
 
       if (!spilled_rf_states.empty()) {
         for (size_t idx = 0; idx < spilled_rf_states.size() &&
@@ -1098,7 +1110,8 @@ Status HashJoinState::CombineBuildStates(
     }
 
     // Local worker did not spill: stream its in-memory `build_tuples` directly
-    // into global spilled partitions + spilled runtime filters.
+    // into coordinator's single-fd spilled partitions + spilled runtime
+    // filters.
     if (local->build_tuples != nullptr) {
       const uint64_t lcount = local->build_tuples->RowCount();
       for (uint64_t row_id = 0; row_id < lcount; ++row_id) {
@@ -1115,7 +1128,7 @@ Status HashJoinState::CombineBuildStates(
         if (CompactBuildRowHasDisqualifiedNullKey(build_layout, ptr, k,
                                                   null_safe_keys)) {
           if (preserve_unmatched_build) {
-            if (Status st = null_key_build_file.AppendRecord(spill_buf);
+            if (Status st = null_key_build_writer.AppendRecord(0u, spill_buf);
                 !st.ok()) {
               return st;
             }
@@ -1133,7 +1146,7 @@ Status HashJoinState::CombineBuildStates(
         const uint64_t h = build_layout.HashCompactRowRange(
             ptr, 0, k, seed0, &jsonb_scratch);
         if (Status st =
-                build_partitions[PartitionOfHash(h)].AppendRecord(spill_buf);
+                build_partitions.AppendRecord(PartitionOfHash(h), spill_buf);
             !st.ok()) {
           return st;
         }
@@ -1197,7 +1210,7 @@ Status HashJoinState::CombineBuildStates(
           }
           if (has_null) {
             if (preserve_unmatched_build) {
-              if (Status st = null_key_build_file.AppendRecord(spill_buf);
+              if (Status st = null_key_build_writer.AppendRecord(0u, spill_buf);
                   !st.ok()) {
                 cleanup_all();
                 return st;
@@ -1214,8 +1227,8 @@ Status HashJoinState::CombineBuildStates(
             }
             const uint64_t h = build_layout.HashCompactRowRange(
                 src_ptr, 0, k, seed0, &jsonb_scratch);
-            if (Status st = build_partitions[PartitionOfHash(h)].AppendRecord(
-                    spill_buf);
+            if (Status st =
+                    build_partitions.AppendRecord(PartitionOfHash(h), spill_buf);
                 !st.ok()) {
               cleanup_all();
               return st;
@@ -1414,16 +1427,13 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
        (combined_resident_bytes + est_ht_bytes > wm));
 
   // ---------------------------------------------------------------------------
-  // Path A: Spilled Parallel Radix Build & Partition Merge
+  // Path A: Spilled Parallel Radix Build & Zero-Copy Partition Merge
   // ---------------------------------------------------------------------------
   if (must_spill) {
-    const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
-    SpillEngine* engine = SpillEngineForExec(exec_ctx_);
-
     // Phase 1: Every non-spilled input state serializes and partitions its own
-    // resident `build_tuples` into local `build_partitions[0..15]`,
-    // `null_key_build_file`, and `spilled_rf_states` concurrently across
-    // workers.
+    // resident `build_tuples` into its single-fd `build_partitions` +
+    // `null_key_build_writer` + `spilled_rf_states`, and EVERY input state
+    // flushes its staged partition blocks + releases write buffers in parallel.
     const uint32_t spill_w = static_cast<uint32_t>(
         std::min<size_t>(pool_workers, inputs.size()));
     std::atomic<size_t> next_in{0};
@@ -1440,75 +1450,80 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
               break;
             }
             HashJoinState* src = inputs[idx];
-            if (src->spilled) {
-              continue;
-            }
-
-            InitSpillPartitionFiles(&src->build_partitions, state_->spill_dir,
-                                    "hj_b", /*depth=*/0,
-                                    HashJoinState::kNumPartitions, compress,
-                                    engine, &src->spill_scratch_pool);
-            if (state_->PreservesUnmatchedBuild()) {
-              src->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                                 compress, engine,
-                                                 &src->spill_scratch_pool);
-            }
-            if (want_rf && src->spilled_rf_states.empty()) {
-              src->spilled_rf_states.reserve(state_->rf_builds.size());
-              for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-                auto rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                                 exec_ctx_, wm);
-                rf->BeginIncrementalSpilled(wm);
-                src->spilled_rf_states.push_back(std::move(rf));
+            if (!src->spilled) {
+              EnsureBuildSpillWriters(src, exec_ctx_);
+              if (want_rf && src->spilled_rf_states.empty()) {
+                src->spilled_rf_states.reserve(state_->rf_builds.size());
+                for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
+                  auto rf = MakeRuntimeFilterState(spec, state_->key_types,
+                                                   exec_ctx_, wm);
+                  rf->BeginIncrementalSpilled(wm);
+                  src->spilled_rf_states.push_back(std::move(rf));
+                }
               }
-            }
 
-            if (src->build_tuples != nullptr) {
-              const uint64_t cnt = src->build_tuples->RowCount();
-              for (uint64_t r = 0; r < cnt; ++r) {
-                if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
-                  if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-                    return st;
-                  }
-                }
-                const uint8_t* ptr = src->build_tuples->RowPtr(r);
-                if (Status st = build_layout.SerializeRow(ptr, &spill_buf);
-                    !st.ok()) {
-                  return st;
-                }
-                if (CompactBuildRowHasDisqualifiedNullKey(
-                        build_layout, ptr, k, state_->null_safe_keys)) {
-                  if (state_->PreservesUnmatchedBuild()) {
-                    if (Status st =
-                            src->null_key_build_file.AppendRecord(spill_buf);
-                        !st.ok()) {
+              if (src->build_tuples != nullptr) {
+                const uint64_t cnt = src->build_tuples->RowCount();
+                for (uint64_t r = 0; r < cnt; ++r) {
+                  if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+                    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
                       return st;
                     }
                   }
-                  continue;
-                }
-                if (!src->spilled_rf_states.empty()) {
-                  std::string comp_key_scratch;
-                  for (size_t rf_i = 0; rf_i < state_->rf_builds.size();
-                       ++rf_i) {
-                    FeedCompactRowToIncrementalRf(
-                        src->spilled_rf_states[rf_i].get(),
-                        state_->rf_builds[rf_i], build_layout, ptr,
-                        &jsonb_scratch, &comp_key_scratch);
+                  const uint8_t* ptr = src->build_tuples->RowPtr(r);
+                  if (Status st = build_layout.SerializeRow(ptr, &spill_buf);
+                      !st.ok()) {
+                    return st;
+                  }
+                  if (CompactBuildRowHasDisqualifiedNullKey(
+                          build_layout, ptr, k, state_->null_safe_keys)) {
+                    if (state_->PreservesUnmatchedBuild()) {
+                      if (Status st = src->null_key_build_writer.AppendRecord(
+                              0u, spill_buf);
+                          !st.ok()) {
+                        return st;
+                      }
+                    }
+                    continue;
+                  }
+                  if (!src->spilled_rf_states.empty()) {
+                    std::string comp_key_scratch;
+                    for (size_t rf_i = 0; rf_i < state_->rf_builds.size();
+                         ++rf_i) {
+                      FeedCompactRowToIncrementalRf(
+                          src->spilled_rf_states[rf_i].get(),
+                          state_->rf_builds[rf_i], build_layout, ptr,
+                          &jsonb_scratch, &comp_key_scratch);
+                    }
+                  }
+                  const uint64_t h = build_layout.HashCompactRowRange(
+                      ptr, 0, k, seed0, &jsonb_scratch);
+                  if (Status st = src->build_partitions.AppendRecord(
+                          PartitionOfHash(h), spill_buf);
+                      !st.ok()) {
+                    return st;
                   }
                 }
-                const uint64_t h = build_layout.HashCompactRowRange(
-                    ptr, 0, k, seed0, &jsonb_scratch);
-                if (Status st = src->build_partitions[PartitionOfHash(h)]
-                                    .AppendRecord(spill_buf);
-                    !st.ok()) {
-                  return st;
-                }
               }
+
+              src->ReleaseInMemoryBuild();
+              src->spilled = true;
             }
 
-            src->ReleaseInMemoryBuild();
-            src->spilled = true;
+            // Flush each worker's staged partition buffers in parallel so
+            // Phase 2 is a pure O(16 * W) metadata handoff on coordinator.
+            if (src->build_partitions.NumPartitions() > 0) {
+              if (Status st = src->build_partitions.FlushAll(); !st.ok()) {
+                return st;
+              }
+              src->build_partitions.ReleaseWriteBuffers();
+            }
+            if (src->null_key_build_writer.NumPartitions() > 0) {
+              if (Status st = src->null_key_build_writer.FlushAll(); !st.ok()) {
+                return st;
+              }
+              src->null_key_build_writer.ReleaseWriteBuffers();
+            }
           }
           return Status::Ok();
         });
@@ -1518,57 +1533,12 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
       return p1_st;
     }
 
-    // Ensure coordinator destination partition files exist before parallel
-    // merge.
-    if (state_->build_partitions.empty()) {
-      InitSpillPartitionFiles(&state_->build_partitions, state_->spill_dir,
-                              "hj_b", /*depth=*/0,
-                              HashJoinState::kNumPartitions, compress, engine,
-                              &state_->spill_scratch_pool);
-    }
-    if (state_->PreservesUnmatchedBuild() &&
-        state_->null_key_build_file.RecordCount() == 0) {
-      state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                            compress, engine,
-                                            &state_->spill_scratch_pool);
-    }
+    // Phase 2: O(16 * W) zero-copy handle handoff on coordinator. All worker
+    // blocks were already flushed in Phase 1, so `FlushAllAndRecord` records
+    // exact spill deltas onto `&state_->tracker` with zero disk I/O, zero
+    // coordinator spill files, and zero LZ4 re-compression.
+    EnsureBuildPartHandleSlots(state_.get());
 
-    // Phase 2: Concurrently concatenate worker partition files `p in [0..15]`
-    // into `state_->build_partitions[p]`.
-    const uint32_t merge_w = static_cast<uint32_t>(
-        std::min<size_t>(pool_workers, HashJoinState::kNumPartitions));
-    std::atomic<size_t> next_part{0};
-
-    Status p2_st = exec_ctx_->services.scheduler->RunParallel(
-        merge_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
-        [&](uint32_t /*wid*/) -> Status {
-          while (true) {
-            const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
-            if (p >= HashJoinState::kNumPartitions) {
-              break;
-            }
-            for (const auto& local : locals) {
-              if (p < local->build_partitions.size() &&
-                  local->build_partitions[p].RecordCount() > 0) {
-                if (Status st = CopyJoinSpillFileRecords(
-                        &local->build_partitions[p],
-                        &state_->build_partitions[p], state_->exec_ctx);
-                    !st.ok()) {
-                  return st;
-                }
-              }
-            }
-          }
-          return Status::Ok();
-        });
-
-    if (!p2_st.ok()) {
-      cleanup_all();
-      return p2_st;
-    }
-
-    // Merge `null_key_build_file` and worker Runtime Filter summaries on
-    // coordinator.
     if (want_rf && state_->spilled_rf_states.empty()) {
       state_->spilled_rf_states.reserve(state_->rf_builds.size());
       for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
@@ -1580,16 +1550,35 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     }
 
     for (auto& local : locals) {
-      if (state_->PreservesUnmatchedBuild() &&
-          local->null_key_build_file.RecordCount() > 0) {
-        if (Status st = CopyJoinSpillFileRecords(&local->null_key_build_file,
-                                                 &state_->null_key_build_file,
-                                                 state_->exec_ctx);
+      if (local->build_partitions.NumPartitions() > 0) {
+        if (Status st =
+                local->build_partitions.FlushAllAndRecord(&state_->tracker);
             !st.ok()) {
           cleanup_all();
           return st;
         }
+        local->build_partitions.ReleaseWriteBuffers();
+        for (size_t p = 0; p < local->build_partitions.NumPartitions(); ++p) {
+          state_->build_part_handles[p].Append(
+              local->build_partitions.TakePartition(p));
+        }
+        local->build_partitions.Reset();
       }
+      if (state_->PreservesUnmatchedBuild() &&
+          local->null_key_build_writer.NumPartitions() > 0) {
+        if (Status st = local->null_key_build_writer.FlushAllAndRecord(
+                &state_->tracker);
+            !st.ok()) {
+          cleanup_all();
+          return st;
+        }
+        local->null_key_build_writer.ReleaseWriteBuffers();
+        state_->null_key_build_handle.Append(
+            local->null_key_build_writer.TakePartition(0u));
+        local->null_key_build_writer.Reset();
+      }
+      local->build_spill_file.reset();
+
       if (want_rf && !local->spilled_rf_states.empty()) {
         for (size_t idx = 0; idx < state_->spilled_rf_states.size() &&
                              idx < local->spilled_rf_states.size();

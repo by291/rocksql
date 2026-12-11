@@ -18,18 +18,23 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "common/cooperative_scheduler.hpp"
 #include "common/hash_utils.hpp"
+#include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/operator.hpp"
+#include "execution/operators/join_operators.hpp"
 #include "execution/pipeline.hpp"
+#include "planner/physical_expr.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/hash_table.hpp"
 #include "runtime/tuple_data_collection.hpp"
@@ -1379,6 +1384,368 @@ TEST(CompactAggJoinUnitTest, ColumnMajorAppendChunkAndTryAppendChunkOomRollback)
 
     tdc.Reset();
     EXPECT_EQ(pool.UsedBytes(), 0u);
+  }
+}
+
+TEST(CompactAggJoinUnitTest, HashJoinSingleFdParallelAndOuterNullKeySpill) {
+  namespace fs = std::filesystem;
+  const fs::path spill_root =
+      fs::temp_directory_path() / "rocksql_hj_single_fd_unit";
+  std::error_code ec;
+  fs::remove_all(spill_root, ec);
+  fs::create_directories(spill_root, ec);
+  ASSERT_FALSE(ec);
+
+  struct DirCleanupGuard {
+    fs::path path;
+    ~DirCleanupGuard() noexcept {
+      std::error_code clean_ec;
+      fs::remove_all(path, clean_ec);
+    }
+  } dir_guard{spill_root};
+
+  const std::vector<LogicalType> kv_types = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+  };
+  const std::vector<LogicalType> out_types = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+  };
+
+  auto make_chunk = [&](int32_t start_id, size_t count, int32_t null_mod,
+                        char fill_ch) {
+    DataChunk chunk;
+    chunk.Initialize(kv_types, count);
+    const std::string pad(160, fill_ch);
+    for (size_t i = 0; i < count; ++i) {
+      const int32_t id = start_id + static_cast<int32_t>(i);
+      if (null_mod > 0 && (id % null_mod) == 0) {
+        chunk.data(0).SetNull(i);
+      } else {
+        chunk.data(0).SetInt4(i, id);
+      }
+      chunk.data(1).SetText(i, pad + "_" + std::to_string(id));
+    }
+    chunk.SetCardinality(count);
+    return chunk;
+  };
+
+  auto make_key_expr = []() {
+    std::vector<std::unique_ptr<PhysicalExpr>> keys;
+    keys.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    return keys;
+  };
+
+  // 1. Spilled `LEFT` and `FULL` outer joins with NULL build keys share
+  //    strictly 1 OS fd across `build_partitions` + `null_key_build_writer`
+  //    (never 2 or 17) and clean up to `active_stream_files == 0`.
+  for (JoinType jtype : {JoinType::LEFT, JoinType::FULL}) {
+    RootMemoryPool root(/*max_query_memory_bytes=*/32ULL * 1024ULL * 1024ULL,
+                        /*oltp_shield_bytes=*/0);
+    SpillEngine engine(spill_root.string());
+    {
+      ExecContext ctx;
+      ctx.services.memory_pool = &root;
+      ctx.services.spill_engine = &engine;
+      ctx.config.work_mem_bytes = kMinWorkMemBytes;
+      ctx.config.spill_dir = spill_root.string();
+      ctx.state.query_memory_pool =
+          std::make_shared<QueryMemoryPool>(&root, MemoryClass::STANDARD);
+
+      auto state = std::make_shared<HashJoinState>(&ctx);
+      state->join_type = jtype;
+      state->build_outer = true;
+      state->probe_outer = (jtype == JoinType::FULL);
+      state->output_build_first = true;
+      state->build_types = kv_types;
+      state->probe_types = kv_types;
+      state->output_types = out_types;
+
+      auto b_sink =
+          std::make_unique<HashJoinBuildSink>(state, make_key_expr(), &ctx);
+      // 2048 build rows: IDs [1..2048], every 8th row has a NULL key (256 NULL
+      // keys + 1792 non-NULL keys).
+      for (int32_t base = 1; base <= 2048; base += 256) {
+        DataChunk chunk = make_chunk(base, 256, /*null_mod=*/8, 'B');
+        ASSERT_TRUE(b_sink->Consume(chunk).ok());
+      }
+      ASSERT_TRUE(state->spilled);
+      ASSERT_TRUE(b_sink->Finalize().ok());
+
+      // Strictly ONE backing file shared by all 16 build partitions AND the
+      // NULL-key build partition, with zero live scratch memory post-Finalize.
+      EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
+      EXPECT_EQ(state->spill_scratch_pool.UsedBytes(), 0u);
+      EXPECT_EQ(state->build_part_handles.size(), HashJoinState::kNumPartitions);
+      EXPECT_EQ(state->null_key_build_handle.RecordCount(), 256u);
+
+      auto probe_op = std::make_unique<HashJoinProbeOp>(
+          state, make_key_expr(), /*residual=*/nullptr, &ctx);
+      DataChunk out;
+      out.Initialize(out_types, kStandardVectorSize);
+
+      uint64_t total_out = 0;
+      uint64_t matched_out = 0;
+      uint64_t null_key_build_out = 0;
+      uint64_t unmatched_nonnull_build_out = 0;
+      uint64_t unmatched_probe_out = 0;
+
+      auto tally_chunk = [&](const DataChunk& c) {
+        for (size_t r = 0; r < c.size(); ++r) {
+          ++total_out;
+          const bool b_payload_null = c.data(1).IsNull(r);
+          const bool p_payload_null = c.data(3).IsNull(r);
+          if (!b_payload_null && !p_payload_null) {
+            EXPECT_EQ(c.data(0).GetInt4(r), c.data(2).GetInt4(r));
+            ++matched_out;
+          } else if (!b_payload_null && p_payload_null) {
+            if (c.data(0).IsNull(r)) {
+              ++null_key_build_out;
+            } else {
+              ++unmatched_nonnull_build_out;
+            }
+          } else if (b_payload_null && !p_payload_null) {
+            ++unmatched_probe_out;
+          }
+        }
+      };
+
+      // Probe IDs [1025..3072]: every 16th row has a NULL key (128 NULL keys).
+      // Overlap with non-NULL build [1025..2048]: 1024 - 128 = 896 matches.
+      // Unmatched non-NULL build [1..1024]: 1024 - 128 = 896 rows.
+      // NULL-key build: 256 rows.
+      // Unmatched probe: [2049..3072] (1024 rows) + 64 NULL probes in
+      // [1025..2048] + 64 non-NULL probes matching build NULLs (id % 8 == 0 &&
+      // id % 16 != 0 in [1025..2048]) = 1152 rows (emitted ONLY for FULL).
+      for (int32_t base = 1025; base <= 3072; base += 256) {
+        DataChunk p_in = make_chunk(base, 256, /*null_mod=*/16, 'P');
+        while (true) {
+          auto res = probe_op->Execute(p_in, &out);
+          ASSERT_TRUE(res.ok()) << res.status().message();
+          tally_chunk(out);
+          if (res.value() == OperatorResult::NEED_MORE_INPUT) {
+            break;
+          }
+        }
+      }
+      // After probe phase and before Drain: at most 2 OS files total
+      // (1 build backing file + 1 probe backing file).
+      EXPECT_LE(engine.GetStats().active_stream_files, 2u);
+
+      while (true) {
+        auto res = probe_op->Drain(&out);
+        ASSERT_TRUE(res.ok()) << res.status().message();
+        tally_chunk(out);
+        if (res.value() == OperatorResult::FINISHED) {
+          break;
+        }
+      }
+
+      EXPECT_EQ(matched_out, 896u);
+      EXPECT_EQ(unmatched_nonnull_build_out, 896u);
+      EXPECT_EQ(null_key_build_out, 256u);
+      if (jtype == JoinType::FULL) {
+        EXPECT_EQ(unmatched_probe_out, 1152u);
+        EXPECT_EQ(total_out, 896u + 896u + 256u + 1152u);
+      } else {
+        EXPECT_EQ(unmatched_probe_out, 0u);
+        EXPECT_EQ(total_out, 896u + 896u + 256u);
+      }
+
+      probe_op->Close();
+      b_sink.reset();
+      state.reset();
+    }
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+  }
+
+  // 2. Spilled parallel `HashJoin` (`CombineAndFinalizeParallel` Path A with
+  //    4 workers + NULL keys + parallel probe & drain): strictly <= W OS fds
+  //    for build (1 fd/worker, 0 coordinator copy files) and 1 OS fd for probe,
+  //    zero-copy combine, and `active_stream_files == 0` on close.
+  {
+    RootMemoryPool root(/*max_query_memory_bytes=*/64ULL * 1024ULL * 1024ULL,
+                        /*oltp_shield_bytes=*/0);
+    SpillEngine engine(spill_root.string());
+    CooperativeSchedulerConfig sched_cfg;
+    sched_cfg.compute_cores = 4;
+    CooperativeScheduler scheduler(sched_cfg);
+    {
+      ExecContext ctx;
+      ctx.services.memory_pool = &root;
+      ctx.services.spill_engine = &engine;
+      ctx.services.scheduler = &scheduler;
+      ctx.config.work_mem_bytes = kMinWorkMemBytes;
+      ctx.config.spill_dir = spill_root.string();
+      ctx.config.max_parallel_workers = 4;
+      ctx.state.query_memory_pool =
+          std::make_shared<QueryMemoryPool>(&root, MemoryClass::STANDARD);
+
+      auto state = std::make_shared<HashJoinState>(&ctx);
+      state->join_type = JoinType::FULL;
+      state->build_outer = true;
+      state->probe_outer = true;
+      state->output_build_first = true;
+      state->build_types = kv_types;
+      state->probe_types = kv_types;
+      state->output_types = out_types;
+
+      auto coord_sink =
+          std::make_unique<HashJoinBuildSink>(state, make_key_expr(), &ctx);
+
+      constexpr uint32_t kWorkers = 4;
+      std::vector<std::unique_ptr<PhysicalSink>> owned_workers;
+      owned_workers.reserve(kWorkers);
+      for (uint32_t w = 0; w < kWorkers; ++w) {
+        owned_workers.push_back(coord_sink->CreateWorkerSink());
+      }
+
+      // Each of the 4 workers ingests 1536 unique rows (6144 build rows total;
+      // every 12th row has a NULL key -> 512 NULL-key rows + 5632 non-NULL).
+      Status build_st = scheduler.RunParallel(
+          kWorkers, WorkloadTier::L0_OLTP, []() { return Status::Ok(); },
+          [&](uint32_t wid) -> Status {
+            const int32_t base = static_cast<int32_t>(wid) * 1536 + 1;
+            for (int32_t off = 0; off < 1536; off += 256) {
+              DataChunk chunk = make_chunk(base + off, 256, /*null_mod=*/12,
+                                           static_cast<char>('A' + wid));
+              auto r = owned_workers[wid]->Consume(chunk);
+              if (!r.ok()) {
+                return r.status();
+              }
+            }
+            return Status::Ok();
+          });
+      ASSERT_TRUE(build_st.ok()) << build_st.message();
+
+      auto fin_res =
+          coord_sink->CombineAndFinalizeParallel(&owned_workers, kWorkers);
+      ASSERT_TRUE(fin_res.ok()) << fin_res.status().message();
+      ASSERT_TRUE(fin_res.value());
+      ASSERT_TRUE(state->spilled);
+
+      // Strictly 1 OS spill fd per worker (at most kWorkers = 4, ZERO
+      // coordinator copy files) and zero live scratch bytes post-Finalize.
+      EXPECT_GT(engine.GetStats().active_stream_files, 0u);
+      EXPECT_LE(engine.GetStats().active_stream_files, kWorkers);
+      EXPECT_EQ(state->spill_scratch_pool.UsedBytes(), 0u);
+      EXPECT_EQ(state->null_key_build_handle.RecordCount(), 512u);
+
+      // Parallel probe partitioning (4 workers) + parallel drain (4 workers).
+      auto coord_probe = std::make_unique<HashJoinProbeOp>(
+          state, make_key_expr(), /*residual=*/nullptr, &ctx);
+      std::vector<std::unique_ptr<PhysicalOperator>> probe_workers;
+      probe_workers.reserve(kWorkers);
+      for (uint32_t w = 0; w < kWorkers; ++w) {
+        probe_workers.push_back(coord_probe->CloneForWorker());
+      }
+
+      std::atomic<uint64_t> matched_rows{0};
+      std::atomic<uint64_t> unmatched_build_rows{0};
+      std::atomic<uint64_t> unmatched_probe_rows{0};
+
+      auto tally_atomic = [&](const DataChunk& c) {
+        uint64_t m = 0;
+        uint64_t ub = 0;
+        uint64_t up = 0;
+        for (size_t r = 0; r < c.size(); ++r) {
+          const bool b_null = c.data(1).IsNull(r);
+          const bool p_null = c.data(3).IsNull(r);
+          if (!b_null && !p_null) {
+            EXPECT_EQ(c.data(0).GetInt4(r), c.data(2).GetInt4(r));
+            ++m;
+          } else if (!b_null && p_null) {
+            ++ub;
+          } else if (b_null && !p_null) {
+            ++up;
+          }
+        }
+        matched_rows.fetch_add(m, std::memory_order_relaxed);
+        unmatched_build_rows.fetch_add(ub, std::memory_order_relaxed);
+        unmatched_probe_rows.fetch_add(up, std::memory_order_relaxed);
+      };
+
+      // Probe IDs [1..6144], no NULL probe keys -> matches all 5632 non-NULL
+      // build rows; remaining 512 probe rows (multiples of 12) are unmatched
+      // probes; 512 NULL-key build rows are unmatched builds.
+      Status probe_st = scheduler.RunParallel(
+          kWorkers, WorkloadTier::L0_OLTP, []() { return Status::Ok(); },
+          [&](uint32_t wid) -> Status {
+            DataChunk out;
+            out.Initialize(out_types, kStandardVectorSize);
+            const int32_t base = static_cast<int32_t>(wid) * 1536 + 1;
+            for (int32_t off = 0; off < 1536; off += 256) {
+              DataChunk p_in =
+                  make_chunk(base + off, 256, /*null_mod=*/0, 'P');
+              while (true) {
+                auto r = probe_workers[wid]->Execute(p_in, &out);
+                if (!r.ok()) {
+                  return r.status();
+                }
+                tally_atomic(out);
+                if (r.value() == OperatorResult::NEED_MORE_INPUT) {
+                  break;
+                }
+              }
+            }
+            probe_workers[wid]->Close();
+            return Status::Ok();
+          });
+      ASSERT_TRUE(probe_st.ok()) << probe_st.message();
+
+      // At most `kWorkers` build files + 1 shared probe backing file.
+      EXPECT_LE(engine.GetStats().active_stream_files, kWorkers + 1u);
+
+      auto prep_res = coord_probe->PrepareParallelDrain(kWorkers);
+      ASSERT_TRUE(prep_res.ok()) << prep_res.status().message();
+      const uint32_t drain_w = prep_res.value();
+      ASSERT_GT(drain_w, 0u);
+
+      std::vector<std::unique_ptr<PhysicalOperator>> drain_workers;
+      drain_workers.reserve(drain_w);
+      for (uint32_t w = 0; w < drain_w; ++w) {
+        drain_workers.push_back(
+            coord_probe->CreateParallelDrainWorker(drain_w));
+      }
+
+      Status drain_st = scheduler.RunParallel(
+          drain_w, WorkloadTier::L0_OLTP, []() { return Status::Ok(); },
+          [&](uint32_t wid) -> Status {
+            DataChunk out;
+            out.Initialize(out_types, kStandardVectorSize);
+            while (true) {
+              auto r = drain_workers[wid]->Drain(&out);
+              if (!r.ok()) {
+                return r.status();
+              }
+              tally_atomic(out);
+              if (r.value() == OperatorResult::FINISHED) {
+                break;
+              }
+            }
+            drain_workers[wid]->Close();
+            return Status::Ok();
+          });
+      ASSERT_TRUE(drain_st.ok()) << drain_st.message();
+
+      EXPECT_EQ(matched_rows.load(), 5632u);
+      EXPECT_EQ(unmatched_build_rows.load(), 512u);
+      EXPECT_EQ(unmatched_probe_rows.load(), 512u);
+
+      coord_probe->Close();
+      probe_workers.clear();
+      drain_workers.clear();
+      owned_workers.clear();
+      coord_sink.reset();
+      state.reset();
+    }
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(root.QueryCurrentBytes(), 0u);
   }
 }
 

@@ -1597,9 +1597,9 @@ HashJoinProbeOp::HashJoinProbeOp(
 }
 
 std::unique_ptr<PhysicalOperator> HashJoinProbeOp::CloneForWorker() const {
-  // Pre-allocate all 16 depth-0 probe partition files on the coordinator
+  // Pre-initialize the single-fd 16-partition probe writer on the coordinator
   // thread strictly before parallel probe workers spawn, eliminating any race
-  // on `state_->probe_partitions.empty()`.
+  // on `state_->probe_partitions.NumPartitions() == 0`.
   if (state_ != nullptr && state_->spilled) {
     state_->EnsureProbePartitionsInitialized();
   }
@@ -1667,7 +1667,8 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
     if (!build_empty) {
       const uint64_t h = probe_local_.probe_hashes[r];
       part_idx = PartitionOfHash(h);
-      build_empty = (state_->build_partitions[part_idx].RecordCount() == 0);
+      build_empty = (part_idx >= state_->build_part_handles.size() ||
+                     state_->build_part_handles[part_idx].Empty());
     }
 
     if (build_empty) {
@@ -1718,7 +1719,7 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
     if (owns_shared_cleanup_) {
       // Sequential fast path: zero mutexes, direct partition append.
       if (Status st =
-              state_->probe_partitions[part_idx].AppendRecord(spill_buf);
+              state_->probe_partitions.AppendRecord(part_idx, spill_buf);
           !st.ok()) {
         return st;
       }
@@ -1737,7 +1738,7 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
       }
       std::lock_guard<std::mutex> lk(state_->probe_part_mu[p]);
       for (const std::string& rec : batch_recs) {
-        if (Status st = state_->probe_partitions[p].AppendRecord(rec);
+        if (Status st = state_->probe_partitions.AppendRecord(p, rec);
             !st.ok()) {
           batch_recs.clear();
           return st;
@@ -1832,7 +1833,7 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
 
   // 1. Spilled Grace-Hash path: drives `NextSpilledOutputChunk()` uniformly
   //    for ALL join types (including `LEFT` and `FULL` unmatched build rows and
-  //    `null_key_build_file`).
+  //    `null_key_build_handle`).
   if (state_->spilled) {
     auto res = state_->NextSpilledOutputChunk(output);
     if (!res.ok()) {
@@ -2005,7 +2006,7 @@ Result<uint32_t> HashJoinProbeOp::PrepareParallelDrain(uint32_t max_workers) {
   const size_t work_units =
       state_->pending_pairs.size() +
       ((state_->PreservesUnmatchedBuild() &&
-        state_->null_key_build_file.RecordCount() > 0)
+        !state_->null_key_build_handle.Empty())
            ? 1u
            : 0u);
   if (work_units == 0) {

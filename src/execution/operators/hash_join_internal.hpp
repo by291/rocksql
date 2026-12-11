@@ -439,7 +439,7 @@ inline void EnsureLocalResidualExecutor(const PhysicalExpr& expr,
 }
 
 // =============================================================================
-// Vector Projection, Spill Record Copy & RAII Guard Helpers
+// Vector Projection, Single-FD Spill Setup & RAII Guard Helpers
 // =============================================================================
 
 // Returns true iff two `LogicalType`s share identical physical `VectorBuffer`
@@ -580,37 +580,41 @@ struct KeyAndCombinedRefGuard {
   }
 };
 
-// Copies every binary record from `src` into `dst` (flushing `src` first if
-// needed and respecting cooperative cancellation).
-[[nodiscard]] inline Status CopyJoinSpillFileRecords(
-    SpillStream* src, SpillStream* dst, const ExecContext* exec_ctx) {
-  if (src == nullptr || dst == nullptr || src->RecordCount() == 0) {
-    return Status::Ok();
+// Lazily initializes `state->build_partitions` (16 partitions) and, when
+// `PreservesUnmatchedBuild()`, `state->null_key_build_writer` (1 partition),
+// sharing ONE `SpillBackingFile` (`state->build_spill_file`) so each worker or
+// coordinator opens at most 1 OS spill fd even on outer joins with NULL keys.
+inline void EnsureBuildSpillWriters(HashJoinState* state,
+                                    const ExecContext* ctx) {
+  if (state->build_partitions.NumPartitions() > 0) {
+    return;
   }
 
-  if (Status st = src->Flush(); !st.ok()) {
-    return st;
+  const SpillCompressionCodec compress = SpillCompressionForExec(ctx);
+  SpillEngine* engine = SpillEngineForExec(ctx);
+  if (state->build_spill_file == nullptr) {
+    state->build_spill_file =
+        std::make_shared<SpillBackingFile>(state->spill_dir, "hj_b_d0", engine);
   }
+  state->build_partitions.Init(HashJoinState::kNumPartitions, state->spill_dir,
+                               "hj_b_d0", compress, engine,
+                               &state->spill_scratch_pool,
+                               state->build_spill_file);
+  if (state->PreservesUnmatchedBuild()) {
+    state->null_key_build_writer.Init(
+        /*num_partitions=*/1u, state->spill_dir, "hj_b_d0", compress, engine,
+        &state->spill_scratch_pool, state->build_spill_file);
+  }
+}
 
-  SpillStream::Reader reader = src->NewReader();
-  if (!reader.status().ok()) {
-    return reader.status();
+// Ensures `state->build_part_handles` holds exactly `kNumPartitions` indexed
+// slots (`[0 .. kNumPartitions)`) so zero-copy worker handle `Append`s and
+// `HashJoinProbeOp::PartitionSpilledProbeBatch` can index by `part_idx` in
+// O(1) before `PrepareSpilledPairs()` compacts/prunes them.
+inline void EnsureBuildPartHandleSlots(HashJoinState* state) {
+  if (state->build_part_handles.size() < HashJoinState::kNumPartitions) {
+    state->build_part_handles.resize(HashJoinState::kNumPartitions);
   }
-
-  size_t seen = 0;
-  while (reader.Valid()) {
-    if ((seen % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
-      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
-        return st;
-      }
-    }
-    if (Status st = dst->AppendRecord(reader.Payload()); !st.ok()) {
-      return st;
-    }
-    ++seen;
-    reader.Next();
-  }
-  return reader.status();
 }
 
 // Streams up to `max_rows` unmatched or null-key spilled build rows from
@@ -618,7 +622,7 @@ struct KeyAndCombinedRefGuard {
 // `state.build_outer` is true (`LEFT`/`FULL`; omitted for `RIGHT_ANTI`).
 // Returns the number of rows written (`0` indicates clean EOF on `reader`).
 [[nodiscard]] inline Result<size_t> StreamUnmatchedSpillBuildBatch(
-    const HashJoinState& state, SpillStream::Reader& reader,
+    const HashJoinState& state, SpillPartitionHandle::Reader& reader,
     DataChunk* output, size_t max_rows = kStandardVectorSize) {
   const size_t k = state.key_types.size();
   const size_t build_cols = state.build_types.size();
