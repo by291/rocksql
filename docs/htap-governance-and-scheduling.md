@@ -44,15 +44,21 @@ Memory accounting is organized as a strict 3-level tree (`src/common/memory_pool
   - Steady-state `OnMemberActivate()` (`active_members >= 1`) and `OnMemberDeactivate()` (`active_members >= 2`) run completely lock-free via `compare_exchange_weak`.
   - Only boundary `0 <-> 1` transitions acquire `edge_mu` so `RegisterSpillableGroup()` and `UnregisterSpillableGroup()` remain strictly synchronized with `active_members` with zero lost decrements or transient 0-dips.
 
-### 1.3 Cooperative Spill Arbitration (85% Cushion & `64 KiB` Floor)
+### 1.3 Cooperative Spill Arbitration (85% Cushion, `64 KiB` Floor & Fast-Path Polling)
 
 `RootMemoryPool::ComputeArbitratedBudget(work_mem_bytes, self_used_bytes, cls)` dynamically tightens spillable operator budgets under concurrency:
-- **85% Soft Cushion**: For `MemoryClass::STANDARD`, the soft arbitration target is `eff_cap = floor(olap_cap * 85 / 100)` (`kOlapSpillSoftRatioNum = 85`, `kOlapSpillSoftRatioDen = 100`), reserving 15% headroom inside `olap_cap` for small non-spillable buffers and spill I/O scratch.
+- **85% Soft Cushion & Precomputed `olap_soft_cap_`**: For `MemoryClass::STANDARD`, the soft arbitration target is `eff_cap = floor(olap_cap * 85 / 100)` (`kOlapSpillSoftRatioNum = 85`, `kOlapSpillSoftRatioDen = 100`), reserving 15% headroom inside `olap_cap` for small non-spillable buffers and spill I/O scratch. Because `global_limit_` and `oltp_shield_bytes_` are immutable after construction, `RootMemoryPool` precomputes `olap_soft_cap_ = (olap_cap / 100) * 85 + ((olap_cap % 100) * 85) / 100` once in its constructor, eliminating per-call 64-bit division and modulo instructions on the arbitration hot path.
 - **Pressure Accounting**: `pool = max(0, eff_cap - pool_pressure)`, where `pool_pressure = non_spillable + txn_write + columnar_cache` (+ `oltp_used` for `STANDARD` so OLAP spills proactively rather than pushing `total_tracked_bytes_` over `olap_cap`).
 - **Elastic Fair Share**: Let `N = max(1, active_spillable_groups_)`.
   - `N == 1`: `clamp(pool, eff_floor, work_mem_bytes)`.
   - `N >= 2`: `fair_share = clamp(pool / N, eff_floor, work_mem_bytes)`. When `total_used < eff_cap / 2`, operators may elastically burst up to `clamp(max(fair_share, pool / 2), eff_floor, work_mem_bytes)`.
 - **Minimum Arbitrated Floor**: `kMinArbitratedWorkMemBytes = 64 KiB` (`eff_floor = min(work_mem_bytes, 64 KiB)` for `STANDARD`, or `OltpProtectedFloor(work_mem_bytes)` up to `512 KiB` for `OLTP_SHIELDED`), ensuring tightening never returns `0` (`UNLIMITED`) or induces 1-row spill thrash.
+- **Single-Load `OperatorMemoryPool::ShouldSpill(additional_bytes)` Fast Path**:
+  - Returns `false` immediately when `work_mem_bytes_ == 0 && root_ == nullptr`.
+  - Loads `cls = MemClass()` and `used = UsedBytes()` **once** at entry (avoiding duplicate reads across budget and floor checks).
+  - Takes a zero-arbitration path (`eff_budget = work_mem_bytes_`, skipping `ComputeArbitratedBudget()`) whenever `root_ == nullptr || root_->MaxQueryMemoryBytes() == 0`.
+  - Preserves bit-exact `member_floor_0` vs. `shortcut_floor` semantics on `OLTP_SHIELDED` with a single load of `root_->OltpShieldedBytes()` and `stage_group_->ActiveMemberCount()`: `member_floor_0` clamps `stage_budget / members` using `additional_bytes = 0` (`cur_oltp <= shield`), while `shortcut_floor` governs the protected-floor early exit using the caller's `additional_bytes` (`additional_bytes <= shield - cur_oltp`). On `STANDARD` queries both floors collapse to `base_floor = min(work_mem_bytes_, 64 KiB)` with zero extra atomic loads.
+- **Operator-Side Growth-Gated & Strided Polling (`kSpillCheckStride = 256`)**: `TupleDataCollection::NextDataBlockGrowthBytes()` (`src/runtime/tuple_data_collection.hpp`) predicts exact impending `DataBlock` allocations at block boundaries and feeds `NextNewGroupGrowthBytes` (`HashAgg`) and `NextJoinBuildGrowthBytes` (`HashJoin`). Inner build/grouping loops gate pre-insert `ShouldSpill(growth)` calls on `(growth > 0 || (counter & 255) == 0)` and post-insert `ShouldSpill()` calls on `UsedBytes() != used_before`, eliminating per-row polling overhead while catching every allocation boundary before RAM overshoot.
 - **RAII Containers**: `TrackedByteBuffer` (`Reserve`/`Resize`/`ShrinkToFit`/`RebindPool`, returning SQLSTATE `53200` `OUT_OF_MEMORY` on failure with zero exceptions) and `TrackedReservation` guarantee deterministic leak-free releases. `OperatorMemoryPool` is non-copyable and non-movable and must always be declared before its child containers.
 
 ### 1.4 Unified `--total-memory-budget` Partitioning & Elastic `BlockCache`
@@ -79,9 +85,9 @@ When `block_cache_bytes` is not explicitly fixed by the user, `Database::Open()`
 
 ---
 
-## 2. Unified `SpillEngine`, `SpillStream` & `SortedSpillFile`
+## 2. Unified `SpillEngine`, `SpillStream`, Single-FD Partitioned Spill & `SortedSpillFile`
 
-All temporary spill I/O across query operators (`Sort`, `HashAgg`, `HashJoin`, `Distinct`), `TxnWriteBuffer`, and `ALTER TABLE` PK rewrites flows through `SpillEngine` (`src/common/io/spill_engine.{hpp,cpp}`) and `SortedSpillFile` (`src/common/io/sorted_spill_file.{hpp,cpp}`).
+All temporary spill I/O across all six Grace-Hash partitioned spill operators (`HashAgg`, `HashJoin`, `Distinct`, `SetOp`, `RecursiveUnion`, `StreamAgg`), single-stream / block-store operators (`Sort`, `Window`, `CTE`), `TxnWriteBuffer`, and `ALTER TABLE` PK rewrites flows through `SpillEngine` (`src/common/io/spill_engine.{hpp,cpp}`) and `SortedSpillFile` (`src/common/io/sorted_spill_file.{hpp,cpp}`).
 
 ### 2.1 Zero-Copy Block State Machine & Per-Pool O(1) Intrusive LRU
 
@@ -111,15 +117,57 @@ All temporary spill I/O across query operators (`Sort`, `HashAgg`, `HashJoin`, `
 
 Waiters calling `PinBlock()` or `DestroyBlock()` while a block is in `EVICTING` or `LOADING` sleep on `state_cv_` until the transition settles. On `EvictBlock()` failure (including `53100`), the moved-out `payload` vector is moved directly back into `entry->raw_data` and re-linked into LRU with zero data loss or copies.
 
-### 2.2 Framed `SpillStream`, `SortedSpillFile` & `UndoSpillLog`
+### 2.2 Framed `SpillStream`, I/O Fast-Paths, `SortedSpillFile` & `UndoSpillLog`
 
-- **9-Byte Framed `SpillStream`**: Buffers records in a 64 KiB (`kIoBufferBytes`) write buffer and emits framed blocks:
+- **Zero-`stat` `OpenUniqueSpillFile`**: Normalizes trailing `/` characters on a local directory copy (handling `dir == "/"` safely without emitting POSIX `"//"` paths), builds the unique `<dir>/<prefix>_<seq>.spill` path directly, and issues `::open(O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)` first. Calls `fs::create_directories()` **only** when `::open()` fails with `errno == ENOENT`, retrying `::open()` once and eliminating steady-state `stat()` metadata overhead on every file open.
+- **9-Byte Preframed `SpillStream` & Single-`pwrite()` Encoding (`EncodePreframedBlock`)**: Buffers records in a 64 KiB (`kIoBufferBytes`) write buffer with a 9-byte inline header prefix reserved ahead of payload bytes:
   `[codec_flag: 1B (0x00=raw, 0x01=LZ4, 0x02=ZSTD)] [raw_len: 4B LE] [stored_len: 4B LE] [payload: stored_len bytes]`
-  (`kMaxFrameRawBytes = 256 MiB`). All write, compression, and positional-`pread()` read scratch buffers use `TrackedByteBuffer(..., force = true)` so spilling at exact memory saturation guarantees forward progress without self-OOMing while staying 100% accounted in `OperatorMemoryPool`.
+  (`kMaxFrameRawBytes = 256 MiB`). The shared `EncodePreframedBlock` helper compresses into a persistent `TrackedByteBuffer comp_buf_` starting at offset `+9`, writes the 9-byte header inline onto either `comp_buf_` (when compressed output `< raw_len`) or the raw buffer's prefix (on raw fallback or `NONE`, leaving `[9 .. 9 + raw_len)` untouched so failed writes keep buffered payload intact), and emits **one** `::pwrite()` syscall per frame instead of separate header/payload writes. All write, compression, and positional-`pread()` read scratch buffers use `TrackedByteBuffer(..., force = true)` so spilling at exact memory saturation guarantees forward progress while staying 100% accounted in `OperatorMemoryPool`.
+- **Bounded `comp_buf_` Reuse & `ReleaseWriteBuffer()`**: Persistent `comp_buf_` eliminates per-frame buffer allocations and pool lock round-trips. Immediately after writing any oversized frame (`comp_buf_.capacity() > comp_buf_normal_cap`), `comp_buf_.ShrinkToFit(comp_buf_normal_cap)` releases excess `NON_SPILLABLE` capacity so a single multi-MiB frame never stays pinned until `Finalize()`. `ReleaseWriteBuffer()` resets both `write_buf_` and `comp_buf_` strictly when `write_buf_len_ == 0`.
 - **`SortedSpillFile` & `SpillMergeCursor`**: Appends immutable ascending-key runs (`[key_len: 4B LE][val_len: 4B LE][key][val]`), maintains min/max fence keys and one `SparseIndexEntry` per `64 KiB` (`kSparseIndexStrideBytes`), supports concurrent positional `pread()` `RunCursor` scans (`FORWARD` / `BACKWARD`), `SpillMergeCursor` K-Way min-heap merges (`OLDEST_FIRST` / `NEWEST_FIRST`), and K-Way `CompactRuns()` (triggered at `kMaxRunsBeforeCompaction = 16`) with atomic fd swap and old-file unlink.
 - **`UndoSpillLog`**: Chunked LIFO savepoint undo spill log using `pwrite()`/`pread()` + `ftruncate()` on `PopChunk()` so nested `ROLLBACK TO SAVEPOINT` reclaims disk space and quota immediately.
 
-### 2.3 Disk Quota (`53100`), Token-Bucket Throttling & Crash Cleanup
+### 2.3 Unified Single-FD Partitioned Spill (`SpillBackingFile`, `SpillPartitionHandle`, `PartitionedSpillWriter`)
+
+All six Grace-Hash partitioned spill operators (`HashAgg`, `HashJoin`, `Distinct`, `SetOp`, `RecursiveUnion`, `StreamAgg`) share a single-fd partitioned spill layer (`src/common/io/spill_engine.{hpp,cpp}`, `src/execution/spill_partition_set.hpp`) that multiplexes all `P` logical partitions (and paired writers such as raw + partial or build + null-key) onto one lazy OS file per worker/level and merges worker partitions across threads in $O(1)$ with zero record copying or re-compression:
+
+```
+  Worker / Stage PartitionedSpillWriter(s)          Ref-Counted Backing File
+  ┌─────────────────────────────────────────┐       ┌─────────────────────────────────┐
+  │ Slot 0: [16 KiB write_buf | comp_buf] ──┼──┐    │ SpillBackingFile (shared_ptr)   │
+  │ Slot 1: [16 KiB write_buf | comp_buf] ──┼──┼───▶│  • 1 lazy OS fd (0 if unused)   │
+  │  ...    (disjoint slots; parallel       │  │    │  • encode + quota + throttle    │
+  │          EncodePreframedBlock outside   │  │    │    OUTSIDE write_mu_            │
+  │          write_mu_)                     │  │    │  • 1 pwrite() -> Extent{off,    │
+  │ Slot P-1: [16 KiB write_buf | comp_buf]─┼──┘    │    disk_bytes, raw_bytes}       │
+  └──────────────────┬──────────────────────┘       └────────────────▲────────────────┘
+                     │ TakePartition(p) (O(1) move)                  │ shared_ptr ref
+                     ▼                                               │ (pread lock-free)
+  SpillPartitionHandle (per logical partition p)    SpillPartitionHandle::Reader
+  ┌─────────────────────────────────────────┐       ┌─────────────────────────────────┐
+  │ segments_: [ {file_w0, extents[]},      │──────▶│ Retains snapshot of segments_   │
+  │              {file_w1, extents[]}, ... ]│       │ 1 positional pread() per extent │
+  │ O(1) Append(other&&) coalesces same file│       │ Zero-copy raw via using_raw_buf_│
+  └─────────────────────────────────────────┘       └─────────────────────────────────┘
+```
+
+- **`SpillBlockExtent { offset, disk_bytes, raw_bytes }`**: Immutable on-disk byte range for one framed block (`disk_bytes = 9 + stored_len`; `raw_bytes` = exact uncompressed payload length).
+- **`SpillBackingFile`**: Ref-counted via `std::shared_ptr`, opening at most **1 lazy OS fd** on the first `AppendPreframedBlock()` (0 fds if no partition flushes):
+  - Compression and 9-byte framing run in callers strictly **outside** `write_mu_` (100% parallel across threads).
+  - `SpillEngine::TryReserveDiskBytes()` (enforcing `53100 DISK_FULL`) and `ThrottleWrite()` execute strictly **outside** `write_mu_`.
+  - Under `write_mu_`, lazily calls `OpenUniqueSpillFile` (releasing reserved disk bytes on open failure), executes one `::pwrite()`, and on `pwrite` error rolls back with `FtruncateAll(fd, start_offset)` + `ReleaseDiskBytes()` while keeping `opened_ = true`.
+  - `~SpillBackingFile()` (triggered when the last writer, handle, and reader drop) atomically closes and unlinks `fd_`, invokes `OnStreamFileClosed()` guarded strictly by `opened_`, and calls `ReleaseDiskBytes(total_disk_bytes_)`.
+- **`SpillPartitionHandle` & Lock-Free `Reader`**:
+  - Move-only multi-segment handle storing `segments_` (`{std::shared_ptr<SpillBackingFile> file, std::vector<SpillBlockExtent> extents}`), `record_count_`, `total_disk_bytes_`, and `total_uncompressed_bytes_`.
+  - **`Append(SpillPartitionHandle&& other)`**: $O(1)$ zero-copy partition combine with a self-append guard (`this != &other`) and adjacent-file segment coalescing (`segments_.back().file == seg.file`), eliminating worker-to-coordinator decompression/re-compression in `HashAgg`, `HashJoin`, and `Distinct`.
+  - **`SpillPartitionHandle::Reader`**: Retains a snapshot of `segments_` (keeping backing files alive independently of the writer/handle) and issues **1 positional `::pread()`** per `SpillBlockExtent` (zero sequential read-ahead waste across interleaved sibling partitions). Validates every frame (`ext.disk_bytes >= 9`, `stored_len == ext.disk_bytes - 9`, `raw_len == ext.raw_bytes`, `0 < raw_len <= 256 MiB`, valid codec flag, and `0 < stored_len < raw_len` for compressed frames) and reads `kFrameFlagRaw` payloads zero-copy by computing the active buffer base dynamically from `using_raw_buf_` in `Advance()` (move-safe with no cached raw pointers).
+- **`PartitionedSpillWriter`**:
+  - Uses `kDefaultPartitionBufferBytes = 16 KiB` per slot (~`512 KiB` peak across 16 active partitions for `write_buf` + `comp_buf`), sharing either a caller-provided `SpillBackingFile` (e.g., `HashAgg` raw + partial, `HashJoin` build + null-key or recursive child build + probe, `SetOp` left + right) or its own lazy file (`RecursiveUnion` keeps `seen_partitions_` and `cand_partitions_` on separate backing files so per-iteration candidate files unlink immediately).
+  - **Disjoint-Slot Thread Safety**: Concurrent `AppendRecord(p1, ...)` and `AppendRecord(p2, ...)` (`p1 != p2`, e.g., `HashJoinProbeOp` under 16-way striped `probe_part_mu`) operate on disjoint `PartitionSlot`s and flush through thread-safe `SpillBackingFile::AppendPreframedBlock()`.
+  - **Idempotent Delta Recording & Buffer Lifecycle**: `FlushPartitionAndRecord(p, tracker)` and `FlushAllAndRecord(tracker)` record only newly flushed `delta_raw` / `delta_disk` against per-slot `recorded_*` high-water marks (safe across multi-phase lifecycles and partial `53100 DISK_FULL` failures). `ReleaseWriteBuffers()` resets `write_buf` and `comp_buf` strictly on slots with `write_buf_len == 0`.
+  - **One-Shot vs. Iterative Consumption**: `TakePartition(p)` moves flushed extents into a `SpillPartitionHandle` and clears slot `p` (asserting `write_buf_len == 0`); `NewPartitionReader(p, mem_pool)` snapshots `{file_, parts_[p].extents}` without consuming slot `p` for iterative append-flush-read loops (`RecursiveUnionSource`).
+
+### 2.4 Disk Quota (`53100`), Token-Bucket Throttling & Crash Cleanup
 
 - **Global Disk Quota (`temp_file_limit_bytes`)**: Enforced atomically via `SpillEngine::TryReserveDiskBytes()` against `live_disk_bytes_`. Exceeding the quota fails cleanly with SQLSTATE `53100` (`DISK_FULL`), rolling back any partial file and quota reservation. Standalone `rocksql-server` CLI defaults `temp_file_limit` to `4 GiB` (configurable `[0, 1 TiB]`, `0` = unlimited).
 - **Token-Bucket Write Rate Limiter (`spill_io_limit_bytes_per_sec`)**: `ThrottleWrite()` caps idle burst accumulation to `max(64 KiB, rate * 0.1)` (`100 ms` of rate), deducts bytes under `rate_mu_`, and sleeps strictly outside `rate_mu_` in `<= 10 ms` slices checking `cancel_flag` so canceled queries exit promptly.
@@ -186,10 +234,69 @@ Intra-query parallel fanout (`RecommendedParallelWorkers`) is clamped to `[1, mi
 | `kYieldQuantumNs` | `2,000,000 ns` (`2 ms`) | Minimum CPU slice before yielding for `L0` preemption (bypassed immediately if `IsOverCoreCapFast()`) |
 | `kPollChunkStride` | `16` chunks | Amortizes `steady_clock::now()` syscalls so short OLTP queries pay zero clock overhead (also polls on `rows_delta >= 512`, spill, or `ShouldYieldFast()`) |
 
-**3-Line Cache-Isolated Atomics, Lock-Free `L0_OLTP` Direct Handoff & Spinner-Aware Spin-Park**: `CooperativeScheduler` separates read-mostly configuration limits (`ColdConfigAtomics`), slow-path/MLFQ coordination hints (`SlowPathHintAtomics`, staying 100% read-only in steady-state `L0_OLTP`), and the hot handoff line (`HandoffHotAtomics`: 64-bit `spinning_mask` + authoritative atomic `active_compute` / `general_running`), paired with 64 `alignas(128)` per-core `CoreWorkerSlot`s:
-- **Zero-Lock, Zero-Syscall `L0_OLTP` Fast Path**: Permanent core workers finishing an un-demoted `L0_OLTP` task with no runnable slow-path work (`slow_tier_runnable_count == 0`, which stays `0` even when `L1`/`L2` backlogs are capped at `olap_max_cores`), no yielded threads, and no pending thread reaps release their tokens atomically and—when concurrent spinners are below `MaxConcurrentSpinners(compute_cores) = min(compute_cores, min(max(4, compute_cores * 2 / 3), 8))`—enter a bounded cross-platform spin (`SpinForHandoff`, default `spin_before_park_us = 40 µs`, clamped `[0, 1000]`, `0` disables spinning). `SpinForHandoff` runs a 16-iteration clock-free fast-poll burst before lazily arming `SpinTimer` (using ARMv8 `CNTVCT_EL0`/`CNTFRQ_EL0` on Linux/macOS ARM64 with overflow/zero guards, and strided `steady_clock` every 64 pauses on `x86_64`), polls `slot.state` every pause and `slow_hints_` every 8 pauses, and uses unified `isb` / `_mm_pause` pauses with zero OS-specific `#ifdef`s. `L1_INTERACTIVE`, `L2_OLAP`, `L0_TXN_CONTROL`, and demoted tasks park immediately at 0% CPU (`spun_this_idle_cycle = (finish_tier != WorkloadTier::L0_OLTP)`). `TrySubmit(L0_OLTP)` claims the lowest-index spinning slot (`std::countr_zero` for automatic core-packing), re-checks `stopping` and `l0_waiting_count` (`seq_cst`, preventing `L0_TXN_CONTROL` priority inversion), reserves a compute token via CAS, and publishes the task via `release`/`acquire` with **0 `mu_` locks and 0 `cv.notify_one()` syscalls**.
-- **Spinner-Aware Wake Suppression & Dekker Handshakes**: `PlanGeneralWakeOrSpawnLocked()` and `RunParallel()` suppress redundant `general_cv_.notify_one()` / `notify_all()` calls whenever active spinners cover `EligibleGeneralDemandLocked()`, paired with `seq_cst` Dekker fences so no slow-path wakeup, yielded resume, or `Stop()` drain is ever lost. Idle startup cores (`lazy_start = false`) and `ReconfigureLimits()` wakeups park immediately without spinning (`spun_this_idle_cycle`).
-- **Lock-Free Yield Probe (`ShouldYieldFast`)**: `ShouldYieldFast()` pays only relaxed atomic loads on `SlowPathHintAtomics` / `HandoffHotAtomics` / `ColdConfigAtomics`; when true and the `2 ms` quantum has elapsed (or the tier breaches its core cap), `YieldIfHigherPriorityWaiting()` releases the worker's compute token, records `("CPU", "OlapThrottle")` on `SessionActivity`, parks on `resume_cv_` (using a side-effect-free `can_wake()` predicate and post-wait single token acquisition, waking immediately on `Stop()` or cancellation), and refreshes the worker's local clock on resume so parked wait time is never billed to query CPU time.
+#### Cache-Line-Isolated Atomic Layout & Per-Core Direct Handoff Slots
+
+`CooperativeScheduler` separates read-mostly configuration limits, slow-path MLFQ coordination hints, hot `L0_OLTP` handoff state, and per-core worker slots onto isolated cache lines so steady-state `L0_OLTP` tasks pay **0 `mu_` locks and 0 `general_cv_.notify_one()` syscalls** without false sharing:
+
+```
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ ColdConfigAtomics   (alignas(64) — Shared MESI; ctor/ReconfigureLimits) │
+  │   compute_cores, interactive_max_cores, olap_max_cores,                 │
+  │   max_queued_tasks, spin_before_park_us, reconfigure_epoch              │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ SlowPathHintAtomics (alignas(64) — 100% Read-Only in steady L0_OLTP;    │
+  │   written only under mu_ / Stop() via SyncSlowPathHintsLocked(seq_cst): │
+  │   l0_waiting_count, total_queued, slow_tier_runnable_count,             │
+  │   slow_eligible_count, active_l1, active_l2, yielded_total,             │
+  │   exited_workers_pending, started, stopping)                            │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ HandoffHotAtomics   (alignas(64) — ONLY shared mutated line on L0_OLTP) │
+  │   spinning_mask (uint64_t), active_compute, general_running             │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ handoff_slots_[0..63]  (64 × alignas(128) CoreWorkerSlot = 8 KiB)       │
+  │   state: HandoffSlotState { IDLE, SPINNING, READY, CANCELLED }          │
+  │   task:  std::function<void()>    |   direct_handoffs (per-slot atomic) │
+  └─────────────────────────────────────────────────────────────────────────┘
+```
+
+Permanent core workers (`is_core && !is_control`) allocate the lowest zero bit in `allocated_handoff_slots_mask_` (`< 64`, protected by `mu_`, released on worker retirement or spawn rollback); elastic compensation threads and `L0_TXN_CONTROL` threads receive `kNoHandoffSlot` and never spin.
+
+#### Authoritative Atomic Compute-Token Invariants
+
+- **Lock-Free Token Acquisition (`TryAcquireComputeToken(limit)`)**: Performs an `acq_rel`/`acquire` CAS loop incrementing `handoff_hot_.active_compute` only while `cur < limit`. Used both by fast-path `TrySubmit(L0_OLTP)` (strictly **after** claiming a spinner bit, avoiding phantom spikes on failure) and by slow-path `TryPopGeneralTaskLocked()` (strictly **before** popping when `!stopping_`; `stopping_` draining bypasses `compute_cores_`).
+- **Instruction-Level Thread-Count Invariant**: `general_running + blocked_general_threads_ + yielded_general_threads_ <= general_threads_` holds at every instruction because `general_running` is incremented only after decrementing `blocked`/`yielded` under `mu_`, owning an idle worker under `mu_`, or holding exclusive ownership of a claimed `SPINNING` slot.
+- **Single-Snapshot Reads Under `mu_`**: `AvailableGeneralWithRunningLocked(running)` reads `handoff_hot_.general_running` once per evaluation across `YieldIfHigherPriorityWaiting()`, `IsStrandingPreventionTriggeredLocked()`, and `ShouldWakeYieldedLocked()` (eliminating split-read anomalies), and `PlanGeneralWakeOrSpawnLocked()` shares one `seq_cst` snapshot of `active_compute` with `EligibleGeneralDemandLocked(active_compute)`.
+
+#### 5-Step `TryDirectHandoffL0Oltp` Protocol
+
+When `TrySubmit(L0_OLTP)` sees `started && !stopping && l0_waiting_count == 0` and queue capacity permits, it attempts lock-free direct handoff (falling through to `mu_` with `task` intact on any `false` return):
+1. **Zero-Write Hint Check**: Return `false` if `active_compute.load(relaxed) >= cold_config_.compute_cores.load(acquire)`.
+2. **Core-Packing Claim**: Claim the lowest set bit (`std::countr_zero(mask)`) in `handoff_hot_.spinning_mask` via `seq_cst` CAS, packing active OLTP traffic onto cores `0..K-1` so idle higher-index cores stay parked.
+3. **Priority-Inversion & Token Gate**: Re-check `slow_hints_.stopping` and `slow_hints_.l0_waiting_count > 0` (`seq_cst`, preventing `L0_OLTP` from overtaking queued `L0_TXN_CONTROL`) and call `TryAcquireComputeToken(compute_cores)`. If any check fails, publish `slot.state = CANCELLED` (`release`) and return `false`.
+4. **Task Publication**: Increment `handoff_hot_.general_running` (`release`), move `*task` into `slot.task`, and store `slot.state = READY` (`release`).
+5. **Total-Order Dekker Wake Check**: If `slow_hints_.slow_eligible_count.load(seq_cst) > 0`, call `general_cv_.notify_one()` (cold branch preventing lost slow-path wakeups if a concurrent slow producer suppressed a wake counting on this spinner).
+
+#### Fast-Finish Dekker Handshake & Cross-Platform `SpinForHandoff`
+
+- **Fast-Finish `seq_cst` Dekker Check**: After a permanent core worker completes an un-demoted `L0_OLTP` task with `spin_before_park_us > 0`, `!stopping`, matching `reconfigure_epoch`, `slow_tier_runnable_count == 0` (which stays `0` even when `L1`/`L2` backlogs are capped at `olap_max_cores`), `yielded_total == 0`, and `exited_workers_pending == 0`, it releases `general_running` (`release`) and `active_compute` (`seq_cst`), then performs `seq_cst` Dekker re-checks on `yielded_total`, `slow_tier_runnable_count`, `stopping`, and `exited_workers_pending`. If all remain clear, it enters `SpinForHandoff` with zero `mu_` locks; otherwise it falls into `mu_` to wake yielded workers, reap exited threads, or drain slow queues.
+- **Bounded Concurrent Spinners**: `MaxConcurrentSpinners(compute_cores) = min(compute_cores, min(max(4, compute_cores * 2 / 3), 8))` caps simultaneous spinners on high-core-count hosts (e.g., `1..4 -> compute_cores`, `8 -> 5`, `12..128 -> 8`). `HasSpinnerSlotAvailable()` is checked both in Stage 1 **before** `lk.unlock()` (avoiding wasted unlock/relock round-trips) and at `SpinForHandoff` entry before setting `spinning_mask`.
+- **OLTP-Only Spin Gate**: `spun_this_idle_cycle` starts `true` (so idle startup cores with `lazy_start = false` and `ReconfigureLimits()` wakeups park at 0% CPU) and is set to `(finish_tier != WorkloadTier::L0_OLTP)` after every task, guaranteeing `L1_INTERACTIVE`, `L2_OLAP`, `L0_TXN_CONTROL`, and demoted tasks park immediately at 0% CPU.
+- **Two-Stage `SpinTimer`, Strided Hints & Unified `CpuPause()`**:
+  - After `spinning_mask.fetch_or(bit, seq_cst)` and an immediate post-publish `seq_cst` Dekker check, `SpinForHandoff` executes a 16-iteration clock-free fast-poll burst (`kInitialFastPollIters = 16`) before lazily arming an idempotent stack-local `SpinTimer`.
+  - On GCC/Clang ARM64 (both Linux and macOS), `SpinTimer` reads `CNTVCT_EL0` against cached `CNTFRQ_EL0` with zero and multiplication-overflow guards (falling back transparently to `steady_clock` if unavailable); on `x86_64` and other targets, it samples `steady_clock` every `kPauseItersPerClockCheck = 64` pauses.
+  - Polls `slot.state` (`acquire`) on every iteration and checks `slow_hints_` / `reconfigure_epoch` every `kSlowHintCheckStride = 8` iterations (`(iter & 7) == 7`).
+  - `CpuPause()` executes `__asm__ __volatile__("isb" ::: "memory")` on GCC/Clang ARM64, `__isb(_ARM64_BARRIER_SY)` on MSVC ARM64, `_mm_pause()` on x86/x86_64, and `std::this_thread::yield()` elsewhere — with zero `#ifdef __APPLE__` branches.
+- **`CANCELLED` Return vs. `Withdraw` Protocol**:
+  - On `slot.state == CANCELLED` (producer already cleared `bit`): resets `slot.state = IDLE`, starts `SpinTimer` idempotently if still in the fast-poll burst, and re-checks `stopping`, slow work, `l0_waiting_count`, `reconfigure_epoch`, and expiry; if giving up, returns `FALLBACK_TO_SLOW_PATH` directly without entering `Withdraw` (entering `Withdraw` only if re-publishing `bit` immediately triggers the Dekker check).
+  - On `Withdraw`: executes `prev_mask = spinning_mask.fetch_and(~bit, seq_cst)`. If `(prev_mask & bit) != 0`, ownership is reclaimed (`slot.state = IDLE`, returns `FALLBACK_TO_SLOW_PATH`). If `(prev_mask & bit) == 0`, a producer claimed the slot mid-handoff: the worker tightly polls `slot.state` until `READY` (draining the already-accepted task even during `Stop()`) or `CANCELLED`.
+- **Spinner-Aware Wake Suppression & Lock-Free Yield Probe**: `PlanGeneralWakeOrSpawnLocked()` and `RunParallel()` suppress redundant `general_cv_.notify_one()` / `notify_all()` syscalls whenever `std::popcount(spinning_mask) >= EligibleGeneralDemandLocked()`. `ShouldYieldFast()` pays only relaxed atomic loads; when true and the `2 ms` quantum has elapsed (or the tier breaches its core cap), `YieldIfHigherPriorityWaiting()` releases the worker's compute token, records `("CPU", "OlapThrottle")` on `SessionActivity`, parks on `resume_cv_` (using a side-effect-free `can_wake()` predicate and post-wait single token acquisition, waking immediately on `Stop()` or cancellation), and refreshes the worker's local clock on resume so parked wait time is never billed to query CPU time.
+
+#### Dekker, Liveness & TSan Correctness Invariants
+
+1. **No Lost Wakeups (Slow Path vs. Spinners & Fast-Finish)**: Total-order `seq_cst` Dekker fences pair (a) slow-path enqueue (`SyncSlowPathHintsLocked` → read `spinning_mask`) with spinner entry (`fetch_or` → read `slow_eligible_count`/`slow_tier_runnable_count`), (b) slow-path enqueue with fast-path spinner claim (`spinning_mask` CAS → read `slow_eligible_count`), (c) timing-out spinners re-evaluating `pred()` under `mu_`, and (d) slow-path enqueue (`slow_tier_runnable_count` → read `active_compute`) with fast-finish token release (`active_compute` `fetch_sub` → read `slow_tier_runnable_count`).
+2. **No Stranded Yielded `L1`/`L2` Workers**: Yielding threads publish `yielded_total` (`seq_cst`) under `mu_` then read `active_compute` (`seq_cst`) in `can_wake()`; fast-finish decrements `active_compute` (`seq_cst`) then reads `yielded_total` (`seq_cst`), falling into `mu_` to notify `resume_cv_` whenever yielded workers exist.
+3. **Graceful `Stop()` Task Drain**: Every `L0_OLTP` task where `TrySubmit` returned `ACCEPTED` via direct handoff is guaranteed to run to completion before `Stop()` returns, because `Withdraw` must wait for and execute `READY` whenever `fetch_and(~bit)` sees the bit already cleared, and `Stop()` joins all workers.
+4. **TSan Cleanliness**: `CoreWorkerSlot::task` enforces strict single-writer / single-reader ownership separated by `spinning_mask` `seq_cst` claim (worker → producer happens-before) and `slot.state = READY` `release`/`acquire` publication (producer → worker happens-before), with zero concurrent non-atomic accesses.
 
 ### 4.3 `ScopedBlockingWait` Elastic Compensation & `30 s` Idle Shrink
 
@@ -218,6 +325,7 @@ Blocking engine wait sites (`LockManager`, `SsiManager`, `TxnManager` Group Comm
   │    • CooperativeScheduler::threads_mu_                                  │
   │    • SpillEngine::block_mu_     (OperatorMemoryPool called OUTSIDE)     │
   │    • SpillEngine::rate_mu_      (sleep_for runs strictly OUTSIDE)       │
+  │    • SpillBackingFile::write_mu_ (encode/quota/throttle OUTSIDE)        │
   │    • SpillableStageGroup::edge_mu (0 <-> 1 transitions only)            │
   │    • RootMemoryPool::elastic_mu_ (guarded by adjust_lock_ atomic_flag)  │
   └─────────────────────────────────────────────────────────────────────────┘
@@ -237,6 +345,7 @@ Blocking engine wait sites (`LockManager`, `SsiManager`, `TxnManager` Group Comm
 | `interactive_max_cores` | `clamp(max(olap_max_cores, ceil(compute_cores * 3 / 4)), olap_max_cores, compute_cores)` | Derived (`<= 75%` unless `olap_max_cores` is higher) |
 | `l0_control_reserved_threads` | `max(2, compute_cores / 2)` (elastic ceiling `4x`) | Derived |
 | `max_queued_tasks` | `4096` (bypassed by `L0_TXN_CONTROL` & `SubmitAsync`) | `>= 1` |
+| `spin_before_park_us` | `40 µs` (`0` disables direct-handoff spinning; live-updated by `ReconfigureLimits()`) | `[0, 1000]` (`CooperativeSchedulerConfig`-only) |
 | `worker_idle_shrink_ms` | `30,000 ms` (`30 s`) | Configurable |
 | `total_memory_budget_bytes` | `0` (independent knobs) or 10% headroom / 15% WBM / 75% elastic shared pool | `0` or `[32 MiB, 144 GiB]` |
 | `block_cache_bytes` | `128 MiB` (or elastic `[25%, 50%]` of `total_memory_budget`) | `[1 MiB, 64 GiB]` |
@@ -261,4 +370,6 @@ RockSQL exposes real-time, lock-safe snapshots of all four governance layers via
 | `pg_catalog.rocksql_spill_stats` | 1 | `active_blocks`, `resident_blocks`, `pinned_blocks`, `resident_bytes`, `live_disk_bytes`, `max_disk_bytes`, `total_spilled_bytes_{disk,raw}`, `eviction_count`, `reload_count`, `active_{stream,sorted}_files`, `write_rate_limit_bps` |
 | `pg_catalog.rocksql_scheduler_stats` | 1 | `compute_cores`, `olap_max_cores`, `interactive_max_cores`, `max_threads`, `active_{compute,l1,l2}_threads`, `blocked_threads`, `{live,peak}_os_threads`, `{l0_control,l0_oltp,l1,l2}_queued`, `demotions_{l0_to_l1,l1_to_l2}`, `cooperative_yields`, `rejected_submissions`, `{gc,auto_analyze}_thread_running` |
 
-Additionally, `pg_catalog.pg_stat_activity` projects live `workload_tier` (`L0_TXN_CONTROL`, `L0_OLTP`, `L1_INTERACTIVE`, `L2_OLAP`) and cooperative wait events (`("CPU", "OlapThrottle")`, `("WAL", "GroupCommit")`, `("WAL", "WalSync")`, `("IPC", "SafeSnapshot")`, `("Lock", ...)`). See [Operations & Observability](operations-and-observability.md) for monitoring runbooks.
+C++-only `CooperativeSchedulerStats` additionally exposes `direct_handoffs` (summed from per-slot relaxed counters in `GetStats()`, avoiding hot-path cross-core counter contention) and `wakeup_suppressions` while keeping the 20-column `pg_catalog.rocksql_scheduler_stats` SQL schema unchanged.
+
+Additionally, `pg_catalog.pg_stat_activity` projects live `workload_tier` (`L0_TXN_CONTROL`, `L0_OLTP`, `L1_INTERACTIVE`, `L2_OLAP`) and cooperative wait events (`("CPU", "OlapThrottle")`, `("WAL", "GroupCommit")`, `("WAL", "WalSync")`, `("WAL", "WalSyncWait")`, `("IPC", "SafeSnapshot")`, `("Lock", ...)`). See [Operations & Observability](operations-and-observability.md) for monitoring runbooks.

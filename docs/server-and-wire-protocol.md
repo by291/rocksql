@@ -1,8 +1,8 @@
 # RockSQL Server & Wire Protocol
 
-`rocksql_server` (`src/server/`) is the top-level orchestration layer hosting the embedded `Database` engine, transactional `Session` state machine, Metadata Lock (MDL) planner, table-driven `GucRegistry`, `ResourceScheduler`, and the asynchronous C++20 coroutine PostgreSQL v3 TCP wire server (`PgServer`, `PgConnection`, `PgWire`, `WireCodec`). Every wire connection and embedded C++ session shares one storage engine, one catalog, one memory pool, and one cooperative MLFQ scheduler.
+`rocksql_server` (`src/server/`) is the top-level orchestration layer hosting the embedded `Database` engine, transactional `Session` state machine, Metadata Lock (MDL) planner, table-driven `GucRegistry`, `ResourceScheduler`, and the asynchronous C++20 coroutine PostgreSQL v3 TCP and Unix Domain Socket (`AF_UNIX`) wire server (`PgServer`, `PgConnection`, `PgWire`, `WireCodec`). Every wire connection and embedded C++ session shares one storage engine, one catalog, one memory pool, and one cooperative MLFQ scheduler.
 
-See also: [System Architecture](architecture.md), [Query Optimizer](query-optimizer.md), [Execution Engine](execution-engine.md), [Transactions and Concurrency](transactions-and-concurrency.md), [HTAP Governance and Scheduling](htap-governance-and-scheduling.md), [Catalog and DDL](catalog-and-ddl.md).
+See also: [System Architecture](architecture.md), [Query Optimizer](query-optimizer.md), [Execution Engine](execution-engine.md), [Transactions and Concurrency](transactions-and-concurrency.md), [HTAP Governance and Scheduling](htap-governance-and-scheduling.md), [Catalog and DDL](catalog-and-ddl.md), [Operations and Observability](operations-and-observability.md), [Benchmarking and Profiling](benchmarking-and-profiling.md).
 
 ---
 
@@ -161,12 +161,87 @@ RockSQL operates a **single shared `CooperativeScheduler`** per `Database` servi
 
 All networking and PostgreSQL v3 framing live strictly inside `src/server/wire/`:
 
-- **Compile-firewall confinement**: `PgServer` hides all Asio types behind a PIMPL (`PgServer::Impl`); `<asio/...>` and `server/wire/*` never leak into `pg_server.hpp`, `pg_wire.hpp`, `Session`, `Database`, `ResourceScheduler`, or `CooperativeScheduler` (enforced by `scripts/check_layer_deps.py`).
-- **Multi-Reactor `PgServer` (`pg_server.{hpp,cpp}`)**: Runs `N` independent `ReactorShard`s (`--io-threads`, default `0` → auto `clamp(hw_cores / 2, 1, 4)`, POSIX thread names `rsql-io-<idx>`), each owning a dedicated `asio::io_context(1)`, uncontended `active_sockets_` map, `alignas(128)` `WireIoCounters`, and per-shard lock-free `InflightWireTaskTracker`. Reactor 0 runs async accept coroutines for IPv4/IPv6 TCP (default port `7654`, supporting `port = 0` ephemeral ports) and optional Unix Domain Sockets, accepting directly onto round-robin target shard `io_context`s (`async_accept(*shard.io_ctx, ...)`) with zero fd-migration syscalls. Enforces `max_connections` (default `1024`) across all shards via an atomic CAS slot counter (`active_connections_`), applies `SO_NOSIGPIPE`/`SIGPIPE` suppression, and exposes aggregated `WireIoStats` (`read_syscalls`, `write_syscalls`, `scheduler_hops`, `fused_pipeline_hops`) persisted across `Stop()`/`Start()` cycles plus `ServeClientFdForTest()` over `AF_UNIX` `socketpair()`.
-- **PostgreSQL-compatible Unix Domain Socket listener (`--unix-socket-dir`)**: When non-empty (standalone CLI default `"/tmp"`, embedded `DbConfig{}` default `""`), binds `<dir>/.s.PGSQL.<bound_port>` after TCP bind with `sun_path` length validation (macOS 104B / Linux 108B), `::lstat()` non-socket/symlink protection, non-blocking `AF_UNIX` `::connect()` live-vs-stale socket probing (unlinking only dead `ECONNREFUSED` sockets), `0700` owner-only permissions set before `listen()`, and automatic unlink on `Stop()` or `Start()` rollback.
-- **Lazy per-connection idle timer (`IdleTimerState` in `pg_connection.cpp`)**: Eliminates per-message `asio::experimental::parallel_group` (`operator||`) and `steady_timer` cancel/re-arm churn. Idle reads (`idle_in_transaction_session_timeout == 0`) issue zero timer operations; active in-transaction reads (`timeout > 0`, including CLI's 300s default) advance a plain `desired_deadline` and only re-arm the single per-connection `steady_timer` when disarmed or shrunk (`desired < armed_deadline`), guarded by a monotonic `timer_gen` counter. External `pg_terminate_backend` cancels the socket directly via `CancelSocket()`.
+- **Compile-firewall confinement**: `PgServer` hides all Asio types behind a PIMPL (`PgServer::Impl`); `<asio/...>` and `server/wire/*` never leak into `pg_server.hpp`, `pg_wire.hpp`, `config.hpp`, `Session`, `Database`, `ResourceScheduler`, or `CooperativeScheduler` (enforced by `scripts/check_layer_deps.py`).
 - **`BufferedAsyncStream` (`pg_wire_async.hpp`)**: Wraps `asio::generic::stream_protocol::socket` (supporting TCP and `AF_UNIX` identically) with an `8 KiB` inbound read buffer (`kReadBufferBytes = 8192`) enabling zero-syscall lookahead (`TryReadBufferedMessage()`) and an `8 KiB` outbound `PacketBuffer` (`kWriteFlushThresholdBytes = 8192`) coalescing multi-frame replies into single `async_write()` syscalls, with explicit flushes before socket reads, on `Flush` (`'H'`), between streaming batches, and on startup/fatal paths. All async operations use `asio::as_tuple(asio::use_awaitable)` so normal EOFs and peer resets never throw exceptions.
 - **`PgWire` & `WireCodec` (`pg_wire.{hpp,cpp}`, `wire_codec.{hpp,cpp}`)**: Provides `PacketBuffer` (`BeginFrame`/`FinishFrame` big-endian length patching), bounds-checked `PayloadReader` (every truncation or trailing byte returns `08P01` `PROTOCOL_VIOLATION` while preserving stream alignment), and defensive packet-size caps (`kMaxStartupPacketLen = 64 KiB`, `kMaxMessageLen = 16 MiB`).
+
+### Multi-Reactor `PgServer` Topology & Configuration (`pg_server.{hpp,cpp}`)
+
+```
+                              Reactor 0 (rsql-io-0)
+                  ┌──────────────────────────────────────────┐
+                  │ TcpAcceptLoop()   +   UnixAcceptLoop()   │
+                  │  • IPv4-first TCP       • .s.PGSQL.<port>│
+                  │  • FD_CLOEXEC, SO_NOSIGPIPE, TCP_NODELAY │
+                  │  • Global CAS on active_connections_     │
+                  │  • Round-robin NextTargetShard()         │
+                  └────────┬───────────────────────┬─────────┘
+             async_accept(*shard.io_ctx) + asio::post(DispatchAcceptedSocket)
+                           ▼                       ▼
+     ┌───────────────────────────────┐   ┌───────────────────────────────┐
+     │ ReactorShard[0] (alignas(128))│ … │ ReactorShard[N-1] (alignas)   │
+     │  • asio::io_context(1)        │   │  • asio::io_context(1)        │
+     │  • work_guard (FIFO release)  │   │  • work_guard (FIFO release)  │
+     │  • active_sockets_ (no mutex) │   │  • active_sockets_ (no mutex) │
+     │  • WireIoCounters (alignas)   │   │  • WireIoCounters (alignas)   │
+     │  • InflightWireTaskTracker    │   │  • InflightWireTaskTracker    │
+     └───────────────────────────────┘   └───────────────────────────────┘
+```
+
+- **Per-reactor `asio::io_context(1)` topology**: `PgServer` spawns `N` independent `alignas(128)` `ReactorShard`s (`rsql-io-0` .. `rsql-io-(N-1)`), each running a single-threaded `asio::io_context(/*concurrency_hint=*/1)` with zero-lock `active_sockets_`, cache-line-isolated `alignas(128)` `WireIoCounters`, and a per-shard `InflightWireTaskTracker`. Reactor 0 owns both TCP (`TcpAcceptLoop`) and optional UDS (`UnixAcceptLoop`) acceptors and constructs each accepted socket directly on the round-robin target shard's `io_context` (`async_accept(sock_on_target_io_ctx)` — zero fd-migration syscalls), then posts registration and `PgConnection::Serve` spawning via `asio::post(*shard.io_ctx, ...)`. Every connection stays strictly pinned to its target reactor thread for its entire lifetime.
+- **Architectural rationale**:
+  - *Over a shared `asio::io_context` + per-connection `asio::strand`*: Eliminates cross-thread contention on Asio's single `kqueue`/`epoll` reactor mutex and global op queue under high small-packet throughput, and avoids per-read/write `strand` dispatch overhead.
+  - *Over `SO_REUSEPORT` per-shard acceptors*: Avoids uneven loopback connection distribution on macOS and works uniformly across TCP and POSIX `AF_UNIX` stream sockets (which do not support `SO_REUSEPORT` path sharing).
+- **Constructor defaults, accessors & logging**:
+  - `PgServer(Database* db, std::string host, uint16_t port, uint32_t worker_threads = 0, uint32_t max_connections = 1024, uint32_t max_worker_threads = 0, uint32_t io_threads = 0, std::string unix_socket_dir = {})`.
+  - `io_threads == 0` auto-resolves via `ResolveIoThreads()` to `clamp(hw_cores / 2, 1, 4)` (falling back to `hw = 4` if unknown); explicit values clamp to `kMaxIoThreads = 64` (inheriting non-zero `DbConfig::io_threads` when the constructor arg is `0`).
+  - `unix_socket_dir` defaults to `""` (disabled) in embedded C++ `DbConfig{}` / `PgServer` so unit tests remain isolated, and defaults to `"/tmp"` in standalone `rocksql-server` CLI (`--unix-socket-dir ""` disables).
+  - Accessors: `io_threads()` (effective resolved shard count `>= 1`), `unix_socket_path()` (bound `<dir>/.s.PGSQL.<bound_port>`, or `""` if disabled/stopped), `bound_port()`, and `GetWireIoStats()` (aggregates `retired_io_stats_` + live `ReactorShard::io_counters` + persistent `test_io_counters_` for `ServeClientFdForTest()`).
+  - Global `max_connections` (default `1024`, `0` = unlimited) is enforced across all shards via an atomic CAS slot counter (`active_connections_`), released before socket close on connection exit so clients observing EOF immediately see freed capacity.
+  - Accepted UDS connections pass `peer_addr = "unix"` into `PgConnection::Serve`. Standalone `main.cpp` logs:
+    `server_started host={} port={} unix_socket="{}" io_threads={} data_dir="{}" ...`
+
+### Unix Domain Socket Startup Validation & Stale-Socket Recovery (`OpenUnixAcceptor`)
+
+When `unix_socket_dir` is non-empty, `PgServer::Start()` executes a strict 5-step validation and stale-socket recovery protocol:
+
+1. **Bind TCP first (`OpenTcpAcceptor`)**: Always binds TCP before UDS so `port == 0` resolves the OS-assigned `bound_port_` needed to form `<unix_socket_dir>/.s.PGSQL.<bound_port_>`.
+2. **Directory & `sun_path` bounds check**: Verifies `unix_socket_dir` exists and is a directory, and enforces `socket_path.size() < sizeof(sockaddr_un::sun_path)` (`< 104` bytes on macOS / `< 108` bytes on Linux, reserving the trailing NUL) — failing `Start()` explicitly instead of silently truncating.
+3. **`lstat()` non-socket / symlink protection**: Probes any pre-existing filesystem entry with `::lstat()` (never following symlinks) and fails without unlinking if `!S_ISSOCK(st.st_mode)` (never overwriting regular files, directories, or symlinks).
+4. **Non-blocking `AF_UNIX` `connect()` live-vs-stale probe**: Connects a temporary `O_NONBLOCK` `AF_UNIX` probe socket to the existing socket inode:
+   - `0` or `EAGAIN` / `EWOULDBLOCK` / `EINPROGRESS` / `EALREADY` / `EISCONN`: A live listener owns the socket → fails startup (`address_in_use`) **without** unlinking.
+   - `ECONNREFUSED`: Proves a stale socket file left by an ungraceful prior exit → safely `::unlink()`s before rebinding.
+   - Any other error (e.g., `EACCES`): Fails startup cleanly without unlinking.
+5. **Bind, `chmod 0700`, listen & rollback**: Opens `asio::local::stream_protocol::acceptor` on Reactor 0 with `FD_CLOEXEC`, binds the socket path, records `created_unix_socket_path_` immediately so any later `Start()` failure unlinks it via `CleanupStartFailure()`, restricts permissions with `::chmod(..., 0700)` (owner-only guard because RockSQL currently uses trust/`AuthenticationOk` auth without password or peer-credential checks), and calls `listen(max_listen_connections)`.
+
+### Deterministic `PgServer::Stop()` Teardown & FIFO Handoff Guard
+
+`PgServer::Stop()` is serialized by `lifecycle_mu_`, idempotent, and executes 7 ordered phases:
+
+1. **Signal & cancel active sessions**: Sets `stop_requested_.store(true, release)` and invokes `db_->session_registry()->CancelAllForShutdown()` so workers blocked in `LockManager`, `SsiManager`, or `pg_sleep` unwind immediately.
+2. **Close acceptors on Reactor 0**: Posts `InitiateAcceptShutdownOnReactor0()` to Reactor 0, closing `tcp_acceptor_` and `unix_acceptor_` so suspended `async_accept` coroutines wake with `operation_aborted` and exit.
+3. **FIFO cross-reactor handoff race guard**: Both `TcpAcceptLoop` and `UnixAcceptLoop` invoke `MaybeDispatchClientShutdownFromReactor0()` in their exit `ScopeExit` (as does `InitiateAcceptShutdownOnReactor0`). Only once **both** accept loops have exited (`!tcp_accept_running_ && !unix_accept_running_`) does Reactor 0 post `InitiateClientShutdownOnShard(i)` onto shards `0..N-1`. Because every accept-time `DispatchAcceptedSocket` handoff is posted from Reactor 0 prior to accept-loop exit and Asio `io_context` preserves FIFO order per producer, all in-flight handoffs execute on shard `i` strictly **before** `InitiateClientShutdownOnShard(i)` sets `shard.shutdown_posted_ = true`, shuts down and closes every entry in `shard.active_sockets_`, and releases `shard.work_guard` once `shutdown_posted_ && active_sockets_.empty()`.
+4. **Join reactor threads**: Joins all `reactors_[0..N-1]->thread`, guaranteeing zero client coroutines remain to submit new tasks onto `CooperativeScheduler`.
+5. **Drain in-flight scheduler tasks**: Calls `shard->inflight_tracker->WaitDrained()` on every shard so every worker lambda has exited `asio::post(...)` and released all `io_exec` handles prior to destroying shard `io_context`s.
+6. **Unlink UDS inode**: Unlinks `created_unix_socket_path_` (if non-empty) and clears it.
+7. **Aggregate counters & preserve scheduler**: Sums `interrupted_clients_` across shards, folds every shard's `WireIoCounters` into `retired_io_stats_` (preserving cumulative `GetWireIoStats()` across `Stop()`/`Start()` cycles), resets acceptors and `reactors_`, and logs `pg_server_stopped`. `Database`'s shared `CooperativeScheduler` is **never** stopped so callers can keep using `Database` or restart `PgServer`.
+
+### Lazy Idle Timer (`IdleTimerState`) & Lock-Free `InflightWireTaskTracker`
+
+- **`IdleTimerState` (`src/server/wire/pg_connection.cpp`)**: Single-threaded per-connection struct (zero locks, allocated once per connection) replacing per-message `asio::experimental::parallel_group` (`operator||`) and `steady_timer` cancel/re-arm churn:
+  - Fields: `asio::steady_timer timer`, `armed_deadline`, `desired_deadline`, monotonic `uint64_t timer_gen`, `timer_armed`, `waiting_for_read`, `timed_out`, `closed`.
+  - **Idle path (`idle_timeout_ms == 0`)**: Sets `waiting_for_read = true`, `desired_deadline = max`, and `co_await`s `wire_async::ReadMessage(*conn.stream_)` directly — zero timer syscalls.
+  - **In-transaction path (`idle_timeout_ms > 0`, including CLI's 300s default)**: Computes `desired_deadline = now + clamped_ms` and calls `ArmLazyIdleTimer()`, which arms `steady_timer` (bumping `timer_gen` so any raced stale completion in `io_ctx`'s queue is ignored) **only** if `!timer_armed || desired_deadline < armed_deadline`. On read completion, `waiting_for_read` and `desired_deadline` reset immediately **without cancelling `timer`**. When a previously armed timer later fires, if `waiting_for_read && now >= desired_deadline` it sets `timed_out = true` and calls `CancelSocket()`; if the deadline slid forward while active, it re-arms for the latest `desired_deadline`.
+  - External `pg_terminate_backend` posts `CancelSocket()` directly onto the connection's reactor executor via `SetTerminateCallback`. Connection teardown `ScopeExit` sets `closed = true` and cancels `timer` once.
+- **Post-`ReadMessage` 4-level wake priority (`PgConnection::Serve`)**:
+  1. `stop_requested` → disconnect (`"shutdown"`).
+  2. `!clean_eof_or_terminate && session_->activity()->IsTerminated()` → offload `AbortForTerminationAsync()` (`L0_TXN_CONTROL`), emit `FATAL 57P01` (`ADMIN_SHUTDOWN`, no `ReadyForQuery`), disconnect (`"terminated"`).
+  3. `idle_state->timed_out` → offload `OnIdleInTransactionTimeoutAsync()` (`L0_TXN_CONTROL`), emit `FATAL 25P03` (`IDLE_IN_TRANSACTION_SESSION_TIMEOUT`, no `ReadyForQuery`), disconnect (`"idle_in_transaction_timeout"`).
+  4. Normal `msg_res` handling via `DispatchMessageResult()`.
+- **Lock-free `InflightWireTaskTracker` (`src/server/wire/pg_connection.hpp`)**: Per-shard reference-counted barrier (`std::atomic<uint64_t> inflight_`, `std::atomic<bool> waiting_`, `std::mutex mu_`, `std::condition_variable cv_`):
+  - `Enter()`: `inflight_.fetch_add(1, relaxed)`.
+  - `Leave()`: decrements `inflight_` (`seq_cst`, strictly stronger than `acq_rel`) and loads `waiting_` (`seq_cst`); acquires `mu_` and calls `cv_.notify_all()` **only** when `inflight_` transitions `1 -> 0` while `waiting_ == true` (zero mutex acquisitions on the query hot path).
+  - `WaitDrained()`: locks `mu_`, stores `waiting_ = true` (`seq_cst`), waits on `cv_.wait(lk, inflight_.load(seq_cst) == 0)`, and resets `waiting_ = false`. The symmetric `seq_cst` Dekker ordering paired with lock-guarded `cv_.wait` eliminates StoreLoad missed wakeups on both x86-64 and ARM64 (`RCpc`).
 
 ---
 

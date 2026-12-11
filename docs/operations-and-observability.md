@@ -10,6 +10,7 @@ Related documentation:
 - [Transactions & Concurrency](./transactions-and-concurrency.md)
 - [Server & Wire Protocol](./server-and-wire-protocol.md)
 - [SQL Reference](./sql-reference.md)
+- [Benchmarking & Profiling](./benchmarking-and-profiling.md)
 
 ---
 
@@ -24,6 +25,7 @@ Standalone `rocksql-server` (`ParseServerConfig` in `src/server/cli_config.cpp`)
 | `--rocksdb-rate-limit-bytes-per-sec` | `104857600` (`100 MiB/s`) | `0` (unthrottled) | Bounds RocksDB background flush/compaction disk bandwidth so OLTP tail latency stays flat. |
 | `--temp-file-limit` | `4294967296` (`4 GiB`) | `0` (unlimited) | Caps cumulative spill files under `<data_dir>/tmp` across queries and large transactions (`53100`). |
 | `--auto-analyze-interval-ms` | `5000` ms | `0` (disabled) | Keeps CBO table/column/extended statistics fresh automatically in production servers. |
+| `--unix-socket-dir` | `"/tmp"` (disable with `""`) | `""` (disabled) | Enables PostgreSQL-compatible local `AF_UNIX` (`.s.PGSQL.<port>`, `0700`) access out of the box while keeping embedded C++ tests isolated. |
 
 ### Unified Memory Budget Partitioning & Suppression Rule
 
@@ -97,7 +99,7 @@ Byte-size flags use `CLI::AsSizeValue(false)` (binary IEC suffixes `KiB`/`MiB`/`
 
 | CLI Flag | Env Variable | Default | Valid Range | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--group-commit-delay-us` | `ROCKSQL_GROUP_COMMIT_DELAY_US` | `0` | `0..1000000` | Optional leader batching wait window in microseconds (`0` = natural backlog coalescing only). |
+| `--group-commit-delay-us` | `ROCKSQL_GROUP_COMMIT_DELAY_US` | `0` | `0..1000000` | Optional leader batching wait window in microseconds. `0` uses natural backlog coalescing on fast disks (`< 300 µs`), single writers, or `sync_wal = false`, and automatically enables cross-platform EMA-scaled adaptive coalescing (`min(ema / 16, 200 µs)`) under multi-writer `sync_wal = true` pressure when `ema_wal_sync_us >= 300 µs` and `max_batch_size >= 2`. |
 | `--group-commit-max-batch-size` | `ROCKSQL_GROUP_COMMIT_MAX_BATCH_SIZE` | `64` | `1..10000` | Max DML transactions coalesced into one RocksDB `WriteBatch`. |
 | `--group-commit-max-batch-bytes` | `ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES` | `4MiB` | `1B..1GiB` | Soft byte cap per coalesced `WriteBatch` (oversized solo txns still commit). |
 | `--txn-buffer-spill-bytes` | `ROCKSQL_TXN_BUFFER_SPILL_BYTES` | `16MiB` | `0..1GiB` | Per-txn write-buffer RAM threshold before spilling to `<data_dir>/tmp` (`0` disables). |
@@ -234,7 +236,7 @@ Inspectable via `SHOW <name>`; `SET` returns `0A000` (`feature_not_supported`):
 | `state` | `TEXT` | `'active'`, `'idle'`, `'idle in transaction'`, `'idle in transaction (aborted)'`. |
 | `backend_xid` / `backend_xmin` | `INT8` | Active transaction ID and its pinned MVCC snapshot `read_ts` (`NULL` when idle). |
 | `query` | `TEXT` | Currently executing or most recently executed SQL text. |
-| `wait_event_type` / `wait_event` | `TEXT` | Live blocking wait state (e.g., `('CPU', 'OlapThrottle')`, `('Timeout', 'PgSleep')`, lock/WAL/replica catch-up waits; `NULL` when running on CPU or idle). |
+| `wait_event_type` / `wait_event` | `TEXT` | Live blocking wait state (e.g., `('CPU', 'OlapThrottle')`, `('Timeout', 'PgSleep')`, `('WAL', 'WalSync')`, `('WAL', 'WalSyncWait')`, `('WAL', 'GroupCommit')`, and lock/replica catch-up waits; `NULL` when running on CPU or idle). |
 | `workload_tier` | `TEXT` | Active MLFQ tier (`'L0_TXN_CONTROL'`, `'L0_OLTP'`, `'L1_INTERACTIVE'`, `'L2_OLAP'`; `NULL` when idle). |
 
 ### 4.3 `pg_catalog.pg_locks` (8 Columns)
@@ -288,7 +290,7 @@ Emits one row per pool tier (`root`, `oltp_shielded`, `olap_spillable`, `non_spi
 | `live_disk_bytes` / `max_disk_bytes` | `INT8` | Currently live spilled disk bytes vs. `--temp-file-limit` (`0` = unlimited). |
 | `total_spilled_bytes_disk` / `total_spilled_bytes_raw` | `INT8` | Cumulative compressed disk bytes and uncompressed payload bytes spilled since startup. |
 | `eviction_count` / `reload_count` | `INT8` | Cumulative block evictions to disk and reloads from disk. |
-| `active_stream_files` / `active_sorted_files` | `INT8` | Currently open streaming spill files (HashJoin/HashAgg/TxnWriteBuffer) and sorted run files (Sort/Distinct). |
+| `active_stream_files` / `active_sorted_files` | `INT8` | `active_stream_files` counts open `SpillStream` (`Sort`, `MergeJoin`, `CTE`) and single-fd `SpillBackingFile` (`HashJoin`, `HashAgg`, `Distinct`, `SetOp`, `RecursiveUnion`, `StreamAgg`) files; `active_sorted_files` counts `SortedSpillFile`s (`TxnWriteBuffer`, `UpdatePlanBuffer`, `DmlTargetPkSet`). |
 | `write_rate_limit_bps` | `INT8` | Configured `--spill-io-limit-bytes-per-sec` (`0` = unlimited). |
 
 ### 4.7 `pg_catalog.rocksql_scheduler_stats` (20 Columns, 1 Row)
@@ -311,7 +313,7 @@ Emits one row per pool tier (`root`, `oltp_shielded`, `olap_spillable`, `non_spi
 | Column | Type | Meaning |
 | :--- | :--- | :--- |
 | `table_id`, `schema_name`, `table_name`, `replica_id` | `INT4`/`TEXT`/`INT8` | Table identifier, qualified name, and monotonic `r_<replica_id>` directory ID. |
-| `state` | `TEXT` | `'READY'`, `'BACKFILLING'`, or `'DROPPING'`. |
+| `state` | `TEXT` | `'READY'`, `'BACKFILLING'`, `'RESYNCING'`, or `'DROPPING'`. |
 | `compression` | `TEXT` | Outer PAX block codec (`'zstd'`, `'lz4'`, `'none'`). |
 | `row_group_target_rows` | `INT4` | Target rows per PAX RowGroup (`1024..1048576`, default `65536`). |
 | `applied_ts` | `INT8` | Highest commit timestamp durably persisted in `manifest.pb`. |
@@ -341,7 +343,7 @@ Emits one row per pool tier (`root`, `oltp_shielded`, `olap_spillable`, `non_spi
    ```
 3. **If queries fail with `53200` (`out_of_memory`)**:
    - Check `non_spillable` and `txn_write` rows. High `txn_write` indicates oversized uncommitted transactions: lower `--txn-buffer-spill-bytes` (default `16MiB`) or set `--txn-max-write-bytes` to guard against runaway writes.
-   - Lower session `work_mem` (default `4MB`) if many concurrent analytical queries hold high `active_spillable_groups`.
+   - Lower session `work_mem` (default `4MB`, or auto-derived `4MB..64MB` when `--total-memory-budget` is set) if many concurrent analytical queries hold high `active_spillable_groups`.
    - Ensure `columnar_cache` is accounted within budget when many wide tables hold active PAX replicas.
 
 ### 5.2 Columnar Replica Lifecycle & Lag Monitoring
