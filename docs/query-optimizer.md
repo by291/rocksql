@@ -197,6 +197,21 @@ Join reordering operates over maximal contiguous subtrees of `{INNER, CROSS, LEF
 5. **Pareto DP & Fallback**: For `n <= kMaxDphypNodes (20)` and within the `max_dphyp_csg_cmp_pairs = 10000` enumeration budget, enumerates connected subgraph-complement pairs (`EmitCsgCmp`), competing `HashJoin`, `MergeJoin`, `INLJ`, and `NestedLoopJoin`. Each subset `dp[mask]` retains a Pareto frontier of at most `kMaxParetoPlansPerSubset = 6` plans: the globally cheapest plan at index `0` plus up to 5 non-dominated ordered plans pruned against `CostModel::EstimateSortCost`. Dense cliques exceeding `n > 20` or the pair budget fall back cleanly to **GOO (Greedy Operator Ordering) + Linearized DP ($O(n^3)$)** reusing the identical CD-C validator and Pareto frontier.
 6. **Pure Logical Output**: Emits strictly logical `LogicalGet` / `LogicalFilter` / `LogicalJoin` trees with no physical annotations; all final physical algorithm choices belong to `PhysicalOptimizer`.
 
+### Stage 3.2 & Stage 4: Side-Effect-Safe Column Pruning (`src/optimizer/column_pruning.cpp`)
+
+Column pruning executes twice in the logical pipeline: once in **Stage 3.2 (Pre-DP)** so `COLUMNAR_PAX` leaf candidates in DPhyp price exact projected column widths rather than full-table schemas, and again as an idempotent **Stage 4 (Final)** pass over the chosen join tree.
+
+For any non-root (`!preserve_all`) `LogicalProjection` node whose `expressions`, `bindings`, and `schema` vectors are aligned, pruning evaluates each output column `i` independently rather than requiring every expression to be a plain `COLUMN_REF`:
+
+- **Retention Rule**: Output column `i` is kept iff `needed_bindings.contains(proj.bindings[i])` **or** `!IsSafeToPruneUnusedExpr(proj.expressions[i].get())`.
+- **`IsSafeToPruneUnusedExpr(const BoundExpr* expr)`**: Returns `false` if `expr == nullptr` or if `optimizer_detail::ComputeExprProperties(expr)` (`src/optimizer/expr_properties.hpp`) intersects the unsafe-drop bitmask:
+  ```cpp
+  kExprPropVolatile | kExprPropSubquery | kExprPropWindow |
+  kExprPropAggregate | kExprPropMayFaultCore
+  ```
+  Unused pure expressions — including `COLUMN_REF`, `CONSTANT` (such as decorrelation's `true AS __present`), `PARAM`, and non-faulting boolean/comparison operators — are dropped, while unused volatile calls (`random()`, `nextval()`), subqueries, window/aggregate functions, and fault-capable expressions (`1 / 0`, fallible `CAST`) are strictly preserved.
+- **Zero-Column Projections & `LogicalSubquery` Contract**: When all outputs of a non-root `LogicalProjection` are unused and drop-safe (e.g., `SELECT COUNT(*)` above an intermediate projection), the node compacts cleanly to `0` columns — matching `PhysicalProjectionNode`'s 0-column contract — and recurses into its child with only bindings referenced by the surviving expressions. `LogicalPlanKind::SUBQUERY` retains its separate PostgreSQL-style derived-table/view pruning contract unchanged, and root `SELECT` / DML outputs run with `preserve_all = true`.
+
 ---
 
 ## Property-Enforced `PhysicalOptimizer` (`src/optimizer/physical_optimizer.{hpp,cpp}`)
@@ -228,12 +243,36 @@ For each `LogicalGet` (with optional fused `LogicalFilter`), `LowerGetLeaf` comp
 - **5-Way Join Competition (`src/optimizer/physical_join_lowering.cpp`)**:
   1. `PhysicalHashJoinNode` (width-aware build-side orientation including cost-driven `RIGHT_SEMI`/`RIGHT_ANTI` flips when building the left side avoids large-side spills, `work_mem` spill-cliff penalty, parallel DOP modeling).
   2. `PhysicalMergeJoinNode` (pushes required join-key orders to children; wraps unsorted children in `PhysicalSortNode` only if still cheaper; propagates merged order properties via `PropagateMergeJoinProperties`).
-  3. `PhysicalIndexNestedLoopJoinNode` / **BKA-INLJ** (`src/optimizer/inlj_selection.cpp`: correlated outer-to-inner PK or secondary-index probes for `INNER`/`LEFT`/`SEMI`/`ANTI`, preserving outer order via `PropagateInljProperties`). `CostModel::EstimateInljCost` separates three RocksDB LSM probe regimes via `IsInljBkaPointLookup`: (a) non-covering secondary-index lookups (`inlj_probe_setup_cost` + `random_page_cost`), (b) full-key PK / unique covering-index BKA `MultiGet` point lookups (`inlj_probe_setup_cost` + `index_covering_row_cost`), and (c) non-BKA prefix / range seeks (`inlj_range_probe_setup_cost` + first-row `random_page_cost` + contiguous-row `index_covering_row_cost`).
+  3. `PhysicalIndexNestedLoopJoinNode` / **BKA-INLJ** (`src/optimizer/inlj_selection.cpp`: correlated outer-to-inner PK or secondary-index probes for `INNER`/`LEFT`/`SEMI`/`ANTI`, preserving outer order via `PropagateInljProperties`, priced via the 3-regime LSM cost model below).
   4. `PhysicalRangeJoinNode` / `PhysicalAsOfJoinNode` (interval `p >= b_lo AND p <= b_hi` and single-inequality `p <op> b_lo` joins over ordered scalar types, avoiding $O(N \cdot M)$ NLJ).
   5. `PhysicalNestedLoopJoinNode` (universal fallback for non-equi/volatile/cross joins).
 - **Ordered Aggregation & Distinct (`src/optimizer/physical_ordered_agg.cpp`)**: Competes `PhysicalHashAggNode` against `PhysicalStreamAggNode` (`GroupByOrderSatisfied`, pushing `BuildGroupByRequiredOrder` top-down) and `PhysicalDistinctNode` against `PhysicalSortedDistinctNode` (`DistinctOrderSatisfied`), plus index min/max single-row rewrites.
 - **Presorted `PartitionedTopN`**: `LogicalPartitionedTopN` competes its default hash-partitioned $O(N \log K)$ breaker (`input_presorted = false`) against a streaming $O(1)$-RAM presorted mode (`input_presorted = true`) by pushing `(partition_by, order_by)` down to the child.
 - **Small-`LIMIT` batch cap**: `PropagateSmallLimitBatchCap` stamps `max_batch_rows = limit + offset` (for caps `<= 16`) onto unfiltered leaf scans below pass-through `{PROJECTION, LIMIT}` chains so small-`LIMIT` OLTP probes read compact batches.
+
+#### 3-Regime LSM INLJ Cost Model & AQE-2 Parity (`src/optimizer/cost_model_logical.cpp`, `src/planner/plan_types.hpp`)
+
+RocksDB LSM point lookups and range seeks exhibit fundamentally different I/O costs: full-key unique probes execute as sorted Batched Key Access (BKA) `MultiGet` batches accelerated by SST Bloom filters, whereas composite-PK prefix or range probes cannot use Bloom filters or `MultiGet` and instead allocate an unsorted per-outer-row `TxnIterator` seeking across overlapping LSM levels.
+
+- **Exact BKA Point-Lookup Predicate (`CostModel::IsInljBkaPointLookup(table, spec)`)**: Provided for both `IndexScanSpec` and `PhysicalIndexScanSpec` via shared template `IsBkaPointLookupSpecT`, mirroring `PhysicalIndexScan::IsSinglePointLookupSpec()`. Returns `true` iff:
+  1. `spec.ranges.size() == 1` and `spec.ranges[0].is_point_lookup == true`, **and**
+  2. Full key arity is equality-matched:
+     - Primary key (`!spec.index.has_value()`): `!table.pk_col_indices.empty() && eq_prefix_exprs.size() == table.pk_col_indices.size()`.
+     - Secondary index (`spec.index.has_value()`): `spec.index->is_unique && !spec.index->key_columns.empty() && eq_prefix_exprs.size() == spec.index->key_columns.size()`.
+- **3-Regime `CostModel::EstimateInljCost` Formulas** (with $S = \max(1, \text{inner\_range\_count})$, $R = \max(0, \text{per\_probe\_inner\_rows})$, $r_{\text{res}} = \text{has\_residual\_filter} ? \text{inlj\_residual\_row\_cost} : 0$, and $C_{\text{setup}} = \text{is\_bka\_point\_lookup} ? \text{inlj\_probe\_setup\_cost}\,(10.0) : \text{inlj\_range\_probe\_setup\_cost}\,(30.0)$):
+
+| Regime | Condition | Physical LSM Behavior | Per-Probe Inner Row Cost (`inner_rows_cost`) |
+| :--- | :--- | :--- | :--- |
+| **1. Non-covering Secondary Index** | `!inner_no_extra_lookup` | Secondary seek + random PK lookup per matched row | $R \cdot (\text{random\_page\_cost} \cdot \text{WF}_{\text{table}} + r_{\text{res}})$ |
+| **2. Full-Key BKA Point Lookup** | `inner_no_extra_lookup && is_bka_point_lookup` | Batched sorted `MultiGet` + SST Bloom filter | $R \cdot (\text{index\_covering\_row\_cost} \cdot \text{WF}_{\text{index}} + r_{\text{res}})$ |
+| **3. Non-BKA Prefix / Range Seek** | `inner_no_extra_lookup && !is_bka_point_lookup` | Per-row `TxnIterator` seek; first row per seek pays random SST block decompression, contiguous rows scan sequentially | $R_1 \cdot (\text{random\_page\_cost} \cdot \text{WF}_{\text{index}} + r_{\text{res}}) + R_{\text{cont}} \cdot (\text{index\_covering\_row\_cost} \cdot \text{WF}_{\text{index}} + r_{\text{res}})$ where $R_1 = \min(R, S)$, $R_{\text{cont}} = \max(0, R - R_1)$ |
+
+  Total join cost combines all terms as:
+
+  $$C_{\text{INLJ}} = C_{\text{outer}} + N_{\text{outer}} \cdot \bigl(\text{inner\_rows\_cost} + C_{\text{setup}} \cdot S\bigr) + N_{\text{out}} \cdot \text{join\_output\_row\_cost}$$
+
+  Both `BuildBestInljCandidate` (`src/optimizer/inlj_selection.cpp`) and `PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN` (`src/optimizer/cost_model_physical.cpp`) compute `is_bka_point_lookup = CostModel::IsInljBkaPointLookup(*table, spec)` explicitly, keeping full-key OLTP/BKA point probes fast while preventing medium/large-outer composite-PK prefix joins from outbidding parallel `HashJoin + SeqScan + RuntimeFilter`.
+- **Runtime AQE-2 Parity (`AdaptiveJoinCostSpec` in `src/planner/plan_types.hpp`)**: Physical lowering snapshots `CostParameters` (`default_table_rows`, `seq_page_cost`, `random_page_cost`, `index_covering_row_cost = 1.2`, `inlj_probe_setup_cost = 10.0`, `inlj_range_probe_setup_cost = 30.0`, `hash_build_row_cost = 1.5`, `hash_probe_row_cost = 1.0`, `spill_io_penalty = 3.0`) onto `PhysicalIndexNestedLoopJoinNode::adaptive_cost_spec` so `AdaptiveInljProbeOp` (`src/execution/operators/adaptive_join.cpp`) honors session cost parameters without depending on `src/optimizer/`. At runtime, `AdaptiveInljProbeOp` evaluates full key-column arity for `is_unique_point` (both PK and unique secondary indexes) and sets `no_extra_lookup = !inner_spec_.index.has_value() || inner_spec_.is_covering`, mirroring the exact 3-regime cost model when deciding mid-execution INLJ-to-HashJoin switches.
 
 ### Runtime Filter Pushdown (`src/optimizer/runtime_filter_pushdown.cpp`)
 
