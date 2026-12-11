@@ -2880,7 +2880,7 @@ TEST(CooperativeSchedulerTest,
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     // Phase 2A: Release workers one-by-one after occupying all 12 cores so the
-    // first 4 occupy the spinner slots and the remaining 8 are bounded cleanly.
+    // first 8 occupy the spinner slots and the remaining 4 are bounded cleanly.
     for (uint32_t i = 0; i < kCores; ++i) {
       ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
                                 [&, i]() {
@@ -2916,9 +2916,9 @@ TEST(CooperativeSchedulerTest,
           std::max(max_spinners_observed, sched.SpinningWorkersForTest());
     }
 
-    // Soft cap `MaxConcurrentSpinners(12) == 4`; allow minimal benign soft-cap
+    // Soft cap `MaxConcurrentSpinners(12) == 8`; allow minimal benign soft-cap
     // race slack (+2) while strictly proving excess cores do not spin.
-    EXPECT_LE(max_spinners_observed, 6u);
+    EXPECT_LE(max_spinners_observed, 10u);
     EXPECT_LT(max_spinners_observed, kCores);
 
     // Phase 2B: Simultaneous 12-worker barrier release to stress concurrent

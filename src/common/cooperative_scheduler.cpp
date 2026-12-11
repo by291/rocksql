@@ -174,9 +174,11 @@ inline void CpuPause() noexcept {
 // Cap simultaneous spinning workers so idle excess cores on 14..128-core hosts
 // park cleanly instead of burning full `spin_before_park_us` loops while
 // `TryDirectHandoffL0Oltp` packs handoffs onto the lowest spinning slots.
+// Capping at 8 absorbs 8-way concurrent OLTP bursts without slow-path fallbacks
+// while still keeping excess cores parked on 12..128-core servers.
 inline uint32_t MaxConcurrentSpinners(uint32_t compute_cores) noexcept {
-  constexpr uint32_t kMaxSpinnersCap = 4u;
-  const uint32_t scaled = std::max(2u, compute_cores / 3u);
+  constexpr uint32_t kMaxSpinnersCap = 8u;
+  const uint32_t scaled = std::max(4u, (compute_cores * 2u) / 3u);
   return std::min(compute_cores, std::min(scaled, kMaxSpinnersCap));
 }
 
