@@ -35,6 +35,7 @@
 // =============================================================================
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -203,6 +204,7 @@ class TxnManager {
   // Deterministic test hooks (no-ops unless installed by unit tests).
   void SetBeforeWriteBatchHookForTest(
       std::function<Status(size_t batch_txn_count)> hook);
+  void SetBeforeStage2HookForTest(std::function<void(uint64_t max_ts)> hook);
   void SetBeforeWalSyncHookForTest(
       std::function<Status(uint64_t max_ts)> hook);
 
@@ -284,6 +286,7 @@ class TxnManager {
   void NotifyFollowerLocked(CommitRequest* req, Status status,
                             uint64_t commit_ts, bool bumped_ts);
   [[nodiscard]] Status InvokeBeforeWriteBatchHook(size_t batch_txn_count) const;
+  void InvokeBeforeStage2Hook(uint64_t max_ts) const;
   [[nodiscard]] Status InvokeBeforeWalSyncHook(uint64_t max_ts) const;
   [[nodiscard]] Status InvokeLargeTxnChunkHook(size_t chunk_idx) const;
   [[nodiscard]] Status InvokeRecoveryChunkHook(size_t chunk_idx) const;
@@ -381,8 +384,33 @@ class TxnManager {
   //   `TableWriteTsTracker` / `CommitWatermarkTracker::mu_` (leaves).
   std::atomic<uint64_t> written_to_wal_ts_{0};
 
+  // Active DML write-commit concurrency counter (incremented via RAII strictly
+  // for non-barrier, non-force_solo DML commits after the read-only/empty fast
+  // path). Ignores read-only transactions so concurrent SELECTs never trigger
+  // adaptive coalescing for a single writer.
+  std::atomic<uint32_t> in_flight_dml_commits_{0};
+
   std::mutex wal_sync_mu_;
-  uint64_t synced_ts_ = 0;
+  std::condition_variable wal_sync_cv_;
+  std::atomic<uint64_t> synced_ts_{0};
+  bool wal_sync_in_progress_ = false;
+  bool wal_sync_failed_ = false;
+  Status wal_sync_fail_status_ = Status::Ok();
+
+  // Adaptive sync coalescing telemetry (guarded by `wal_sync_mu_`; atomic
+  // mirrors read lock-free by Stage 1 / `AcquireLeadershipOrWait`):
+  uint64_t ema_wal_sync_us_ = 0;        // EWMA of `engine_->SyncWAL()` wall time
+  uint64_t last_synced_wave_txns_ = 0;  // txns covered by last completed sync
+  std::chrono::steady_clock::time_point last_sync_complete_tp_{};
+  bool has_completed_wal_sync_ = false;
+  std::atomic<uint64_t> adaptive_stage1_delay_us_{0};
+  std::atomic<uint64_t> adaptive_target_wave_txns_{1};
+
+  // Lock-free mirror of
+  // `(before_write_batch_hook_ || before_stage2_hook_ || before_wal_sync_hook_)`,
+  // updated under `test_hook_mu_` in all setters so deterministic unit-test
+  // hooks bypass adaptive sleep windows and skip `test_hook_mu_` when unused.
+  std::atomic<bool> has_test_hooks_{false};
 
   mutable std::mutex publish_mu_;
   std::condition_variable publish_cv_;
@@ -397,6 +425,7 @@ class TxnManager {
   // installation/copy; never held while invoking either callback.
   mutable std::mutex test_hook_mu_;
   std::function<Status(size_t batch_txn_count)> before_write_batch_hook_;
+  std::function<void(uint64_t max_ts)> before_stage2_hook_;
   std::function<Status(uint64_t max_ts)> before_wal_sync_hook_;
   std::function<Status(size_t chunk_idx)> large_txn_chunk_hook_;
   std::function<Status(size_t chunk_idx)> recovery_chunk_hook_;

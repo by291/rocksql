@@ -15,6 +15,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,6 +42,37 @@ uint64_t DecodeUint64BE(std::string_view bytes) {
 }
 
 constexpr std::string_view kPendingLargeTxnPrefix = "pending_large_txn:";
+
+// Cross-platform EMA-scaled adaptive WAL sync coalescing bounds:
+//   - Below `kAdaptiveMinSyncUs` (e.g., fast local NVMe `fdatasync` at
+//     100-250 us), adaptive coalescing stays completely disabled (`0 us`).
+//   - Above `kAdaptiveMinSyncUs`, the coalesce budget is `min(ema / 16, 200 us)`
+//     so slow fsync devices (cloud EBS, macOS APFS `F_FULLFSYNC`) break 2-wave
+//     ping-pong phase-lock at <= ~5% of one fsync cost.
+constexpr uint64_t kAdaptiveMinSyncUs = 300;
+constexpr uint64_t kAdaptiveMaxDelayUs = 200;
+
+class ScopedInFlightDmlGuard {
+ public:
+  ScopedInFlightDmlGuard(std::atomic<uint32_t>* counter, bool active) noexcept
+      : counter_(active ? counter : nullptr) {
+    if (counter_ != nullptr) {
+      counter_->fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  ~ScopedInFlightDmlGuard() {
+    if (counter_ != nullptr) {
+      counter_->fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+
+  ScopedInFlightDmlGuard(const ScopedInFlightDmlGuard&) = delete;
+  ScopedInFlightDmlGuard& operator=(const ScopedInFlightDmlGuard&) = delete;
+
+ private:
+  std::atomic<uint32_t>* counter_ = nullptr;
+};
 
 // Formats `"pending_large_txn:<20-digit zero-padded ts>:"` for prefix scanning
 // every manifest chunk belonging to `commit_ts`.
@@ -310,7 +342,7 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
 
   watermark_ = std::make_shared<CommitWatermarkTracker>(recovered_ts);
   written_to_wal_ts_.store(recovered_ts, std::memory_order_release);
-  synced_ts_ = recovered_ts;
+  synced_ts_.store(recovered_ts, std::memory_order_release);
   next_publish_ts_ = recovered_ts + 1;
 
   std::shared_ptr<CommitWatermarkTracker> wm = watermark_;
@@ -528,11 +560,23 @@ bool TxnManager::AcquireLeadershipOrWait(CommitRequest* req) {
       queued_dml_bytes_ += req->estimated_bytes;
     }
 
-    // Wake a Leader sleeping inside `delay_us` immediately if a solo barrier
-    // or solo spilled txn arrives, or if queued DML transactions saturate
-    // either batch ceiling.
+    // Match Stage 1's active batch-size wakeup threshold: explicit `delay_us > 0`
+    // wakes strictly at `max_batch_size`, whereas an active adaptive coalescing
+    // window seals early once queued DML count reaches the observed wave size.
+    uint64_t seal_size_threshold = group_commit_config_.max_batch_size;
+    if (sync_wal_ && group_commit_config_.delay_us == 0 &&
+        !has_test_hooks_.load(std::memory_order_acquire) &&
+        adaptive_stage1_delay_us_.load(std::memory_order_acquire) > 0) {
+      seal_size_threshold = std::min<uint64_t>(
+          group_commit_config_.max_batch_size,
+          adaptive_target_wave_txns_.load(std::memory_order_acquire));
+    }
+
+    // Wake a Leader sleeping inside `delay_us` (or an adaptive coalescing
+    // window) immediately if a solo barrier or solo spilled txn arrives, or if
+    // queued DML transactions saturate the active batch ceiling.
     if (req->is_barrier || req->force_solo ||
-        queued_dml_count_ + 1 >= group_commit_config_.max_batch_size ||
+        queued_dml_count_ + 1 >= seal_size_threshold ||
         leader_dml_bytes_ + queued_dml_bytes_ >=
             group_commit_config_.max_batch_bytes) {
       leader_wait_cv_.notify_one();
@@ -613,6 +657,9 @@ void TxnManager::NotifyFollowerLocked(CommitRequest* req, Status status,
 }
 
 Status TxnManager::InvokeBeforeWriteBatchHook(size_t batch_txn_count) const {
+  if (!has_test_hooks_.load(std::memory_order_acquire)) {
+    return Status::Ok();
+  }
   std::function<Status(size_t)> hook;
   {
     std::lock_guard<std::mutex> lock(test_hook_mu_);
@@ -624,7 +671,24 @@ Status TxnManager::InvokeBeforeWriteBatchHook(size_t batch_txn_count) const {
   return Status::Ok();
 }
 
+void TxnManager::InvokeBeforeStage2Hook(uint64_t max_ts) const {
+  if (!has_test_hooks_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::function<void(uint64_t)> hook;
+  {
+    std::lock_guard<std::mutex> lock(test_hook_mu_);
+    hook = before_stage2_hook_;
+  }
+  if (hook) {
+    hook(max_ts);
+  }
+}
+
 Status TxnManager::InvokeBeforeWalSyncHook(uint64_t max_ts) const {
+  if (!has_test_hooks_.load(std::memory_order_acquire)) {
+    return Status::Ok();
+  }
   std::function<Status(uint64_t)> hook;
   {
     std::lock_guard<std::mutex> lock(test_hook_mu_);
@@ -1176,15 +1240,29 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
 
   if (!leader_req->force_solo) {
     std::unique_lock<std::mutex> q_lock(commit_queue_mu_);
+    uint64_t eff_delay_us = 0;
+    uint64_t seal_size_threshold = group_commit_config_.max_batch_size;
     if (group_commit_config_.delay_us > 0) {
-      // Bound wait duration to avoid `steady_clock::time_point` overflow.
+      // Bound wait duration to avoid `steady_clock::time_point` overflow while
+      // preserving exact explicit `delay_us` / `max_batch_size` semantics.
       constexpr uint64_t kMaxDelayUs = 60ULL * 1000ULL * 1000ULL;
-      const uint64_t bounded_delay_us =
-          std::min(group_commit_config_.delay_us, kMaxDelayUs);
+      eff_delay_us = std::min(group_commit_config_.delay_us, kMaxDelayUs);
+    } else if (sync_wal_ && group_commit_config_.max_batch_size >= 2 &&
+               !has_test_hooks_.load(std::memory_order_acquire)) {
+      eff_delay_us = adaptive_stage1_delay_us_.load(std::memory_order_acquire);
+      if (eff_delay_us > 0) {
+        seal_size_threshold = std::min<uint64_t>(
+            group_commit_config_.max_batch_size,
+            adaptive_target_wave_txns_.load(std::memory_order_acquire));
+      }
+    }
+
+    if (eff_delay_us > 0) {
       const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::microseconds(bounded_delay_us);
+                            std::chrono::microseconds(eff_delay_us);
       auto ready_to_seal = [&]() -> bool {
         return queued_barrier_count_ > 0 || queued_force_solo_count_ > 0 ||
+               queued_dml_count_ + 1 >= seal_size_threshold ||
                queued_dml_count_ + 1 >= group_commit_config_.max_batch_size ||
                leader_req->estimated_bytes + queued_dml_bytes_ >=
                    group_commit_config_.max_batch_bytes;
@@ -1524,34 +1602,178 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   }
   written_to_wal_ts_.store(max_ts, std::memory_order_release);
   ReleaseOrHandoffLeader();
+  InvokeBeforeStage2Hook(max_ts);
 
   // ===========================================================================
-  // Stage 2: Coalesced `SyncWAL()` (`wal_sync_mu_`)
+  // Stage 2: Decoupled Coalesced `SyncWAL()` (`wal_sync_mu_` + `wal_sync_cv_`)
   // ===========================================================================
   Status sync_status = Status::Ok();
   if (sync_wal_ && !wal_sync_poisoned_fast_.load(std::memory_order_acquire)) {
-    std::unique_lock<std::mutex> sync_lock(wal_sync_mu_);
-    if (!wal_sync_poisoned_fast_.load(std::memory_order_acquire)) {
-      if (synced_ts_ >= max_ts) {
-        stat_coalesced_wal_syncs_.fetch_add(1, std::memory_order_relaxed);
-      } else {
+    // Lock-free fast path: `synced_ts_` only advances with `release` after
+    // `engine_->SyncWAL()` returns `Status::Ok()`. Already-durable batches skip
+    // `wal_sync_mu_` completely so they never suffer mutex-convoy stalls behind
+    // an unrelated in-flight `SyncWAL()`.
+    if (synced_ts_.load(std::memory_order_acquire) >= max_ts) {
+      stat_coalesced_wal_syncs_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      std::unique_lock<std::mutex> sync_lock(wal_sync_mu_);
+      for (;;) {
+        // Strict check order:
+        //   1. Already durably covered by a completed `SyncWAL()` (matches the
+        //      lock-free fast path even if a subsequent batch failed).
+        //   2. Earlier Stage-2 failure: propagate `wal_sync_fail_status_` so an
+        //      out-of-order earlier batch (`first_ts < failed_batch.first_ts`)
+        //      enters Stage 3 with `!sync_status.ok()`, poisons `publish_mu_`,
+        //      and NEVER publishes unsynced MemTable writes!
+        //   3. Stage-3 fail-stop poison already published under `publish_mu_`.
+        //   4. Another Leader owns `SyncWAL()`: wait on `wal_sync_cv_` wrapped
+        //      in `ScopedBlockingWait` so scheduler compute tokens stay free.
+        //   5. Claim `wal_sync_in_progress_ = true` and execute `SyncWAL()`
+        //      with `wal_sync_mu_` UNLOCKED.
+        if (synced_ts_.load(std::memory_order_acquire) >= max_ts) {
+          stat_coalesced_wal_syncs_.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+        if (wal_sync_failed_) {
+          sync_status = wal_sync_fail_status_;
+          break;
+        }
+        if (wal_sync_poisoned_fast_.load(std::memory_order_acquire)) {
+          break;
+        }
+        if (wal_sync_in_progress_) {
+          sync_lock.unlock();
+          {
+            ScopedWaitEvent wait_event(leader_req->activity, "WAL",
+                                       "WalSyncWait");
+            ScopedBlockingWait blocking_wait;
+            sync_lock.lock();
+            wal_sync_cv_.wait(sync_lock, [&]() {
+              return !wal_sync_in_progress_ ||
+                     synced_ts_.load(std::memory_order_acquire) >= max_ts ||
+                     wal_sync_failed_ ||
+                     wal_sync_poisoned_fast_.load(std::memory_order_acquire);
+            });
+            sync_lock.unlock();
+          }
+          sync_lock.lock();
+          continue;
+        }
+
+        wal_sync_in_progress_ = true;
+
+        // Optional Stage-2 straggler anti-ping-pong grace: if a partial wave
+        // arrives right after `SyncWAL #K` woke a larger wave, sleep up to the
+        // remaining EMA-scaled budget (`<= 200 us`) with zero mutexes held so
+        // the woken wave appends to WAL before `SyncWAL #K+1`. Steady-state
+        // full waves (`unsynced_txns >= last_synced_wave_txns_`) add 0 us.
+        uint64_t stage2_grace_us = 0;
+        std::chrono::steady_clock::time_point grace_deadline{};
+        if (!leader_req->force_solo && group_commit_config_.delay_us == 0 &&
+            group_commit_config_.max_batch_size >= 2 &&
+            has_completed_wal_sync_ && last_synced_wave_txns_ >= 2u &&
+            ema_wal_sync_us_ >= kAdaptiveMinSyncUs &&
+            !has_test_hooks_.load(std::memory_order_acquire)) {
+          const uint64_t cur_written =
+              written_to_wal_ts_.load(std::memory_order_acquire);
+          const uint64_t cur_synced =
+              synced_ts_.load(std::memory_order_relaxed);
+          const uint64_t unsynced_txns =
+              (cur_written > cur_synced) ? (cur_written - cur_synced) : 0u;
+          if (unsynced_txns < last_synced_wave_txns_) {
+            const uint64_t budget_us =
+                std::min(ema_wal_sync_us_ / 16u, kAdaptiveMaxDelayUs);
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t since_last_sync_us =
+                (now > last_sync_complete_tp_)
+                    ? static_cast<uint64_t>(
+                          std::chrono::duration_cast<std::chrono::microseconds>(
+                              now - last_sync_complete_tp_)
+                              .count())
+                    : 0u;
+            if (since_last_sync_us < budget_us) {
+              stage2_grace_us = budget_us - since_last_sync_us;
+              grace_deadline =
+                  now + std::chrono::microseconds(stage2_grace_us);
+            }
+          }
+        }
+
+        // Release `wal_sync_mu_` BEFORE any grace sleep, test hook, or
+        // `engine_->SyncWAL()` syscall.
+        sync_lock.unlock();
+
+        uint64_t target_sync_ts = 0;
+        uint64_t sync_elapsed_us = 0;
         {
           ScopedWaitEvent wait_event(leader_req->activity, "WAL", "WalSync");
           ScopedBlockingWait blocking_wait;
+          if (stage2_grace_us > 0) {
+            std::this_thread::sleep_until(grace_deadline);
+          }
           sync_status = InvokeBeforeWalSyncHook(max_ts);
           if (sync_status.ok()) {
             // Snapshot `written_to_wal_ts_` right before `SyncWAL()` so every
             // overlapping Stage 1 batch whose `WriteBatch(sync=false)` already
             // returned is durably covered by this single fsync.
-            const uint64_t target_sync_ts =
+            target_sync_ts =
                 written_to_wal_ts_.load(std::memory_order_acquire);
+            const auto sync_start = std::chrono::steady_clock::now();
             sync_status = engine_->SyncWAL();
-            if (sync_status.ok()) {
-              synced_ts_ = std::max(synced_ts_, target_sync_ts);
+            const auto sync_end = std::chrono::steady_clock::now();
+            if (sync_end > sync_start) {
+              sync_elapsed_us = static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                      sync_end - sync_start)
+                      .count());
             }
           }
         }
+
+        sync_lock.lock();
+        wal_sync_in_progress_ = false;
         stat_wal_sync_calls_.fetch_add(1, std::memory_order_relaxed);
+        if (sync_status.ok()) {
+          const uint64_t prev_synced =
+              synced_ts_.load(std::memory_order_relaxed);
+          const uint64_t new_synced = std::max(prev_synced, target_sync_ts);
+          synced_ts_.store(new_synced, std::memory_order_release);
+
+          ema_wal_sync_us_ =
+              has_completed_wal_sync_
+                  ? ((ema_wal_sync_us_ * 3u + sync_elapsed_us) / 4u)
+                  : sync_elapsed_us;
+          last_synced_wave_txns_ =
+              (new_synced > prev_synced) ? (new_synced - prev_synced) : 0u;
+          last_sync_complete_tp_ = std::chrono::steady_clock::now();
+          has_completed_wal_sync_ = true;
+
+          const uint64_t budget_us =
+              std::min(ema_wal_sync_us_ / 16u, kAdaptiveMaxDelayUs);
+          const bool multi_writer =
+              (last_synced_wave_txns_ >= 2u) ||
+              (in_flight_dml_commits_.load(std::memory_order_relaxed) >= 2u);
+          const bool enable_adaptive =
+              (group_commit_config_.max_batch_size >= 2u) && multi_writer &&
+              (ema_wal_sync_us_ >= kAdaptiveMinSyncUs);
+          // Safe even when `max_batch_size == 1` (avoids `std::clamp` UB).
+          const uint64_t target_wave = std::min<uint64_t>(
+              std::max<uint64_t>(last_synced_wave_txns_, uint64_t{2}),
+              uint64_t{group_commit_config_.max_batch_size});
+          adaptive_target_wave_txns_.store(target_wave,
+                                           std::memory_order_release);
+          adaptive_stage1_delay_us_.store(enable_adaptive ? budget_us : 0u,
+                                          std::memory_order_release);
+        } else {
+          if (!wal_sync_failed_) {
+            wal_sync_failed_ = true;
+            wal_sync_fail_status_ = sync_status;
+          }
+          adaptive_stage1_delay_us_.store(0u, std::memory_order_release);
+        }
+        wal_sync_cv_.notify_all();
+        sync_lock.unlock();
+        break;
       }
     }
   }
@@ -2165,8 +2387,12 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
       written_to_wal_ts_.store(restore_ts, std::memory_order_release);
       {
         std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+        assert(!wal_sync_in_progress_);
         if (sync_wal_) {
-          synced_ts_ = std::max(synced_ts_, restore_ts);
+          const uint64_t prev_synced =
+              synced_ts_.load(std::memory_order_relaxed);
+          synced_ts_.store(std::max(prev_synced, restore_ts),
+                           std::memory_order_release);
         }
         std::lock_guard<std::mutex> p_lock(publish_mu_);
         next_publish_ts_ = restore_ts + 1;
@@ -2177,8 +2403,17 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
     }
 
     // Rollback itself failed (storage unrecoverable): poison `TxnManager`
-    // fail-stop without advancing `VisibleTs()`.
+    // fail-stop without advancing `VisibleTs()`, acquiring `wal_sync_mu_`
+    // strictly before `publish_mu_`.
     {
+      std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+      assert(!wal_sync_in_progress_);
+      if (!wal_sync_failed_) {
+        wal_sync_failed_ = true;
+        wal_sync_fail_status_ = rb_st;
+      }
+      adaptive_stage1_delay_us_.store(0u, std::memory_order_release);
+      wal_sync_cv_.notify_all();
       std::lock_guard<std::mutex> p_lock(publish_mu_);
       if (!wal_sync_poisoned_) {
         wal_sync_poisoned_ = true;
@@ -2226,8 +2461,11 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
   written_to_wal_ts_.store(commit_ts, std::memory_order_release);
   {
     std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+    assert(!wal_sync_in_progress_);
     if (sync_wal_) {
-      synced_ts_ = std::max(synced_ts_, commit_ts);
+      const uint64_t prev_synced = synced_ts_.load(std::memory_order_relaxed);
+      synced_ts_.store(std::max(prev_synced, commit_ts),
+                       std::memory_order_release);
     }
     std::lock_guard<std::mutex> p_lock(publish_mu_);
     next_publish_ts_ = commit_ts + 1;
@@ -2557,8 +2795,12 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
           written_to_wal_ts_.store(restore_ts, std::memory_order_release);
           {
             std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+            assert(!wal_sync_in_progress_);
             if (sync_wal_) {
-              synced_ts_ = std::max(synced_ts_, restore_ts);
+              const uint64_t prev_synced =
+                  synced_ts_.load(std::memory_order_relaxed);
+              synced_ts_.store(std::max(prev_synced, restore_ts),
+                               std::memory_order_release);
             }
             std::lock_guard<std::mutex> p_lock(publish_mu_);
             next_publish_ts_ = restore_ts + 1;
@@ -2568,6 +2810,14 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
         }
 
         {
+          std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+          assert(!wal_sync_in_progress_);
+          if (!wal_sync_failed_) {
+            wal_sync_failed_ = true;
+            wal_sync_fail_status_ = rb_st;
+          }
+          adaptive_stage1_delay_us_.store(0u, std::memory_order_release);
+          wal_sync_cv_.notify_all();
           std::lock_guard<std::mutex> p_lock(publish_mu_);
           if (!wal_sync_poisoned_) {
             wal_sync_poisoned_ = true;
@@ -2643,8 +2893,11 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     written_to_wal_ts_.store(commit_ts, std::memory_order_release);
     {
       std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+      assert(!wal_sync_in_progress_);
       if (sync_wal_) {
-        synced_ts_ = std::max(synced_ts_, commit_ts);
+        const uint64_t prev_synced = synced_ts_.load(std::memory_order_relaxed);
+        synced_ts_.store(std::max(prev_synced, commit_ts),
+                         std::memory_order_release);
       }
       std::lock_guard<std::mutex> p_lock(publish_mu_);
       next_publish_ts_ = commit_ts + 1;
@@ -2794,6 +3047,9 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
       !has_ddl && (txn->write_buffer_.HasSpilledData() || is_large_chunked);
   req.estimated_bytes = has_ddl ? 0 : est_write_bytes;
 
+  const ScopedInFlightDmlGuard in_flight_dml_guard(
+      &in_flight_dml_commits_, !has_ddl && !req.force_solo);
+
   const bool is_leader = AcquireLeadershipOrWait(&req);
   if (has_ddl) {
     assert(is_leader &&
@@ -2873,13 +3129,17 @@ uint64_t TxnManager::TryAdvanceIdleWatermarkForGc(uint64_t expected_ts,
     if (!active_leader_ && (force_bump || expected_ts != last_idle_gc_bumped_ts_) &&
         registry_->ActiveTxnCount() == 0) {
       std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
+      assert(!wal_sync_in_progress_);
       std::lock_guard<std::mutex> p_lock(publish_mu_);
       if (!wal_sync_poisoned_ && (next_publish_ts_ - 1) == expected_ts &&
           watermark_->TryAdvanceIdleTs(expected_ts)) {
         const uint64_t new_ts = expected_ts + 1;
         written_to_wal_ts_.store(new_ts, std::memory_order_release);
         if (sync_wal_) {
-          synced_ts_ = std::max(synced_ts_, new_ts);
+          const uint64_t prev_synced =
+              synced_ts_.load(std::memory_order_relaxed);
+          synced_ts_.store(std::max(prev_synced, new_ts),
+                           std::memory_order_release);
         }
         next_publish_ts_ = new_ts + 1;
         last_idle_gc_bumped_ts_ = new_ts;
@@ -2920,12 +3180,30 @@ void TxnManager::SetBeforeWriteBatchHookForTest(
     std::function<Status(size_t batch_txn_count)> hook) {
   std::lock_guard<std::mutex> lock(test_hook_mu_);
   before_write_batch_hook_ = std::move(hook);
+  has_test_hooks_.store(static_cast<bool>(before_write_batch_hook_) ||
+                            static_cast<bool>(before_stage2_hook_) ||
+                            static_cast<bool>(before_wal_sync_hook_),
+                        std::memory_order_release);
+}
+
+void TxnManager::SetBeforeStage2HookForTest(
+    std::function<void(uint64_t max_ts)> hook) {
+  std::lock_guard<std::mutex> lock(test_hook_mu_);
+  before_stage2_hook_ = std::move(hook);
+  has_test_hooks_.store(static_cast<bool>(before_write_batch_hook_) ||
+                            static_cast<bool>(before_stage2_hook_) ||
+                            static_cast<bool>(before_wal_sync_hook_),
+                        std::memory_order_release);
 }
 
 void TxnManager::SetBeforeWalSyncHookForTest(
     std::function<Status(uint64_t max_ts)> hook) {
   std::lock_guard<std::mutex> lock(test_hook_mu_);
   before_wal_sync_hook_ = std::move(hook);
+  has_test_hooks_.store(static_cast<bool>(before_write_batch_hook_) ||
+                            static_cast<bool>(before_stage2_hook_) ||
+                            static_cast<bool>(before_wal_sync_hook_),
+                        std::memory_order_release);
 }
 
 void TxnManager::SetLargeTxnChunkHook(

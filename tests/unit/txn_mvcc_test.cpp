@@ -3845,3 +3845,430 @@ TEST(TxnMvccTest, SuppressChangeCaptureOnFullTableRewrite) {
 
   std::filesystem::remove_all(tmp);
 }
+
+TEST(TxnMvccTest,
+     DecoupledWalSyncEliminatesConvoyAndPreservesOutOfOrderFailStop) {
+  // Helper polling `SessionActivity::wait_event()` until it equals `expected`
+  // or a bounded timeout elapses (deterministic happens-before observation of
+  // `ScopedWaitEvent` transitions without fixed sleeps).
+  auto wait_for_event = [](const SessionActivity& act,
+                           std::string_view expected) -> bool {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const char* ev = act.wait_event();
+      if (ev != nullptr && std::string_view(ev) == expected) {
+        return true;
+      }
+      std::this_thread::yield();
+    }
+    return false;
+  };
+
+  // ===========================================================================
+  // Subtest 1: Lock-free bypass + zero-convoy Stage-2 wait (`wal_sync_mu_` is
+  // NEVER held across `engine_->SyncWAL()`).
+  // ===========================================================================
+  {
+    const auto tmp = std::filesystem::temp_directory_path() /
+                     "rocksql_txn_decoupled_wal_sync_bypass_test";
+    std::filesystem::remove_all(tmp);
+    auto eng = RocksEngine::Open(tmp.string()).value();
+
+    GroupCommitConfig gc_cfg;
+    gc_cfg.delay_us = 0;
+    gc_cfg.max_batch_size = 64;
+    gc_cfg.max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
+    TxnManager mgr(eng.get(), /*sync_wal=*/true, gc_cfg);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool pause_sync_1_entered = false;
+    bool release_sync_1 = false;
+    bool pause_stage2_5_entered = false;
+    bool release_stage2_5 = false;
+    bool pause_sync_4_entered = false;
+    bool release_sync_4 = false;
+    bool pause_sync_6_entered = false;
+    bool release_sync_6 = false;
+    int wal_sync_hook_calls = 0;
+
+    mgr.SetBeforeStage2HookForTest([&](uint64_t max_ts) {
+      std::unique_lock<std::mutex> lock(mu);
+      if (max_ts == 5) {
+        pause_stage2_5_entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release_stage2_5; });
+      }
+    });
+
+    mgr.SetBeforeWalSyncHookForTest([&](uint64_t max_ts) -> Status {
+      std::unique_lock<std::mutex> lock(mu);
+      ++wal_sync_hook_calls;
+      if (max_ts == 1) {
+        pause_sync_1_entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release_sync_1; });
+      } else if (max_ts == 4) {
+        pause_sync_4_entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release_sync_4; });
+      } else if (max_ts == 6) {
+        pause_sync_6_entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release_sync_6; });
+      }
+      return Status::Ok();
+    });
+
+    // Part 1a: Batch 1 (`ts=1`) holds `wal_sync_in_progress_ = true` inside
+    // `BeforeWalSyncHook(1)` with `wal_sync_mu_` UNLOCKED. Batch 2 (`ts=2`) and
+    // Batch 3 (`ts=3`) complete Stage 1 and immediately enter
+    // `ScopedWaitEvent("WAL", "WalSyncWait")` on `wal_sync_cv_` (impossible if
+    // `wal_sync_mu_` were still held across `SyncWAL()`), then all three
+    // complete with ONE `SyncWAL()`.
+    auto make_insert_txn = [&](int32_t pk) {
+      auto t = mgr.Begin();
+      EXPECT_TRUE(
+          t->BufferPut(MakeRowKey(1, pk), MakeRowValue(pk), WriteIntent::INSERT)
+              .ok());
+      EXPECT_TRUE(t->CommitStatement().ok());
+      return t;
+    };
+
+    auto t1 = make_insert_txn(1);
+    auto t2 = make_insert_txn(2);
+    auto t3 = make_insert_txn(3);
+    SessionActivity act1(/*pid=*/101);
+    SessionActivity act2(/*pid=*/102);
+    SessionActivity act3(/*pid=*/103);
+
+    Status st1 = Status::Ok();
+    Status st2 = Status::Ok();
+    Status st3 = Status::Ok();
+    std::thread th1([&]() { st1 = mgr.Commit(t1.get(), nullptr, &act1); });
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                              [&]() { return pause_sync_1_entered; }));
+    }
+    EXPECT_TRUE(wait_for_event(act1, "WalSync"));
+
+    std::thread th2([&]() { st2 = mgr.Commit(t2.get(), nullptr, &act2); });
+    ASSERT_TRUE(wait_for_event(act2, "WalSyncWait"));
+
+    std::thread th3([&]() { st3 = mgr.Commit(t3.get(), nullptr, &act3); });
+    ASSERT_TRUE(wait_for_event(act3, "WalSyncWait"));
+    ASSERT_GE(mgr.WrittenToWalTsForTest(), 3u);
+
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      release_sync_1 = true;
+    }
+    cv.notify_all();
+    th1.join();
+    th2.join();
+    th3.join();
+
+    ASSERT_TRUE(st1.ok()) << st1.message();
+    ASSERT_TRUE(st2.ok()) << st2.message();
+    ASSERT_TRUE(st3.ok()) << st3.message();
+    EXPECT_EQ(mgr.CurrentTimestamp(), 3u);
+    {
+      const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+      EXPECT_EQ(stats.wal_sync_calls, 1u);
+      EXPECT_EQ(stats.coalesced_wal_syncs, 2u);
+      EXPECT_EQ(wal_sync_hook_calls, 1);
+    }
+
+    // Part 1b: Lock-free fast-path bypass while a LATER `SyncWAL()` is paused.
+    // Batch 4 (`ts=4`) syncs both Batch 4 and Batch 5 (`ts=5`, paused before
+    // Stage 2 so `synced_ts_` advances to `5`). Batch 6 (`ts=6`) then enters
+    // `BeforeWalSyncHook(6)` and pauses (`wal_sync_in_progress_ == true`).
+    // Releasing Batch 5 MUST complete IMMEDIATELY via `synced_ts_ >= 5` while
+    // Batch 6 is STILL paused in `BeforeWalSyncHook(6)`!
+    auto t4 = make_insert_txn(4);
+    auto t5 = make_insert_txn(5);
+    auto t6 = make_insert_txn(6);
+
+    Status st4 = Status::Ok();
+    Status st5 = Status::Ok();
+    Status st6 = Status::Ok();
+    std::thread th4([&]() { st4 = mgr.Commit(t4.get()); });
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                              [&]() { return pause_sync_4_entered; }));
+    }
+
+    std::thread th5([&]() { st5 = mgr.Commit(t5.get()); });
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                              [&]() { return pause_stage2_5_entered; }));
+    }
+    ASSERT_GE(mgr.WrittenToWalTsForTest(), 5u);
+
+    // Release Batch 4 so its `SyncWAL()` covers `ts=4` and `ts=5` (`synced_ts_
+    // == 5`) and finishes Stage 3 (`next_publish_ts_ == 5`).
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      release_sync_4 = true;
+    }
+    cv.notify_all();
+    th4.join();
+    ASSERT_TRUE(st4.ok()) << st4.message();
+    EXPECT_EQ(mgr.CurrentTimestamp(), 4u);
+
+    // Batch 6 enters `BeforeWalSyncHook(6)` and pauses (`wal_sync_in_progress_
+    // == true`).
+    std::thread th6([&]() { st6 = mgr.Commit(t6.get()); });
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                              [&]() { return pause_sync_6_entered; }));
+    }
+
+    // Release Batch 5: MUST bypass `wal_sync_mu_` lock-free and finish while
+    // Batch 6 is STILL blocked inside `BeforeWalSyncHook(6)`.
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      release_stage2_5 = true;
+    }
+    cv.notify_all();
+    th5.join();
+    ASSERT_TRUE(st5.ok()) << st5.message();
+    EXPECT_EQ(mgr.CurrentTimestamp(), 5u);
+
+    // Release Batch 6 and verify final counters.
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      release_sync_6 = true;
+    }
+    cv.notify_all();
+    th6.join();
+    ASSERT_TRUE(st6.ok()) << st6.message();
+    EXPECT_EQ(mgr.CurrentTimestamp(), 6u);
+
+    const CommitPipelineStats final_stats = mgr.GetCommitPipelineStats();
+    EXPECT_EQ(final_stats.wal_sync_calls, 3u);
+    EXPECT_EQ(final_stats.coalesced_wal_syncs, 3u);
+    EXPECT_EQ(final_stats.total_batches, 6u);
+    EXPECT_EQ(wal_sync_hook_calls, 3);
+
+    mgr.SetBeforeStage2HookForTest(nullptr);
+    mgr.SetBeforeWalSyncHookForTest(nullptr);
+    std::filesystem::remove_all(tmp);
+  }
+
+  // ===========================================================================
+  // Subtest 2: Out-of-order Stage-2 failure propagation.
+  // Batch 2 (`max_ts == 2`) reaches `BeforeWalSyncHook` BEFORE Batch 1
+  // (`max_ts == 1`) enters Stage 2 and fails `SyncWAL()`. Batch 1 MUST inherit
+  // `wal_sync_fail_status_`, MUST NOT publish unsynced data (`VisibleTs == 0`),
+  // MUST NOT issue a duplicate `SyncWAL()`, and subsequent commits MUST reject
+  // cleanly as poisoned.
+  // ===========================================================================
+  {
+    const auto tmp = std::filesystem::temp_directory_path() /
+                     "rocksql_txn_out_of_order_stage2_fail_test";
+    std::filesystem::remove_all(tmp);
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), /*sync_wal=*/true);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool batch1_paused_before_stage2 = false;
+    bool release_batch1_to_stage2 = false;
+    std::atomic<int> wal_sync_hook_calls{0};
+
+    mgr.SetBeforeStage2HookForTest([&](uint64_t max_ts) {
+      std::unique_lock<std::mutex> lock(mu);
+      if (max_ts == 1) {
+        batch1_paused_before_stage2 = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return release_batch1_to_stage2; });
+      }
+    });
+
+    mgr.SetBeforeWalSyncHookForTest([&](uint64_t /*max_ts*/) -> Status {
+      wal_sync_hook_calls.fetch_add(1, std::memory_order_relaxed);
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "injected out-of-order SyncWAL EIO");
+    });
+
+    auto t1 = mgr.Begin();
+    ASSERT_TRUE(
+        t1->BufferPut(MakeRowKey(1, 1), MakeRowValue(11), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(t1->CommitStatement().ok());
+
+    auto t2 = mgr.Begin();
+    ASSERT_TRUE(
+        t2->BufferPut(MakeRowKey(1, 2), MakeRowValue(22), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(t2->CommitStatement().ok());
+
+    SessionActivity act2(/*pid=*/202);
+    Status st1 = Status::Ok();
+    Status st2 = Status::Ok();
+
+    // Start Batch 1 and pause it strictly between Stage 1 handoff and Stage 2.
+    std::thread th1([&]() { st1 = mgr.Commit(t1.get()); });
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                              [&]() { return batch1_paused_before_stage2; }));
+    }
+
+    // Batch 2 completes Stage 1, enters Stage 2 AHEAD of Batch 1, fails
+    // `BeforeWalSyncHook(2)`, sets `wal_sync_failed_ = true`, and blocks in
+    // Stage 3 (`CommitPublishOrder`) waiting for `next_publish_ts_ == 2`.
+    std::thread th2([&]() { st2 = mgr.Commit(t2.get(), nullptr, &act2); });
+    ASSERT_TRUE(wait_for_event(act2, "CommitPublishOrder"));
+    EXPECT_EQ(wal_sync_hook_calls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
+
+    // Release Batch 1: it MUST observe `wal_sync_failed_`, propagate
+    // `wal_sync_fail_status_` into Stage 3, poison `publish_mu_`, keep
+    // `VisibleTs() == 0`, and wake Batch 2 without invoking `SyncWAL()` again.
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      release_batch1_to_stage2 = true;
+    }
+    cv.notify_all();
+
+    th1.join();
+    th2.join();
+
+    EXPECT_FALSE(st1.ok());
+    EXPECT_NE(st1.message().find("injected out-of-order SyncWAL EIO"),
+              std::string::npos)
+        << st1.message();
+    EXPECT_FALSE(st2.ok());
+    EXPECT_NE(st2.message().find("injected out-of-order SyncWAL EIO"),
+              std::string::npos)
+        << st2.message();
+    EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
+    EXPECT_EQ(wal_sync_hook_calls.load(std::memory_order_acquire), 1);
+
+    mgr.Abort(t1.get());
+    mgr.Abort(t2.get());
+
+    // Subsequent commits MUST immediately reject as poisoned.
+    auto t3 = mgr.Begin();
+    ASSERT_TRUE(
+        t3->BufferPut(MakeRowKey(1, 3), MakeRowValue(33), WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(t3->CommitStatement().ok());
+    const Status st3 = mgr.Commit(t3.get());
+    EXPECT_FALSE(st3.ok());
+    EXPECT_NE(st3.message().find("injected out-of-order SyncWAL EIO"),
+              std::string::npos)
+        << st3.message();
+    EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
+    mgr.Abort(t3.get());
+
+    mgr.SetBeforeStage2HookForTest(nullptr);
+    mgr.SetBeforeWalSyncHookForTest(nullptr);
+    std::filesystem::remove_all(tmp);
+  }
+
+  // ===========================================================================
+  // Subtest 3: `max_batch_size == 1` UBSan safety + hookless multi-thread
+  // `sync_wal=true` adaptive coalescing stress.
+  // ===========================================================================
+  {
+    const auto tmp = std::filesystem::temp_directory_path() /
+                     "rocksql_txn_max_batch_1_sync_wal_test";
+    std::filesystem::remove_all(tmp);
+    auto eng = RocksEngine::Open(tmp.string()).value();
+
+    GroupCommitConfig gc_cfg;
+    gc_cfg.delay_us = 0;
+    gc_cfg.max_batch_size = 1;
+    gc_cfg.max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
+    TxnManager mgr(eng.get(), /*sync_wal=*/true, gc_cfg);
+
+    constexpr int kThreads = 4;
+    constexpr int kTxnsPerThread = 8;
+    std::vector<std::thread> workers;
+    std::atomic<int> failures{0};
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t]() {
+        for (int i = 0; i < kTxnsPerThread; ++i) {
+          auto tx = mgr.Begin();
+          const int32_t pk = t * 100 + i;
+          if (!tx->BufferPut(MakeRowKey(1, pk), MakeRowValue(pk),
+                             WriteIntent::INSERT)
+                   .ok() ||
+              !tx->CommitStatement().ok() || !mgr.Commit(tx.get()).ok()) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(mgr.CurrentTimestamp(),
+              static_cast<uint64_t>(kThreads * kTxnsPerThread));
+    const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+    EXPECT_EQ(stats.committed_txns,
+              static_cast<uint64_t>(kThreads * kTxnsPerThread));
+    EXPECT_EQ(stats.max_batch_size, 1u);
+    EXPECT_EQ(stats.wal_sync_calls + stats.coalesced_wal_syncs,
+              stats.total_batches);
+
+    std::filesystem::remove_all(tmp);
+  }
+
+  {
+    const auto tmp = std::filesystem::temp_directory_path() /
+                     "rocksql_txn_adaptive_coalesce_stress_test";
+    std::filesystem::remove_all(tmp);
+    auto eng = RocksEngine::Open(tmp.string()).value();
+
+    GroupCommitConfig gc_cfg;
+    gc_cfg.delay_us = 0;
+    gc_cfg.max_batch_size = 64;
+    gc_cfg.max_batch_bytes = 4ULL * 1024ULL * 1024ULL;
+    TxnManager mgr(eng.get(), /*sync_wal=*/true, gc_cfg);
+
+    constexpr int kThreads = 8;
+    constexpr int kTxnsPerThread = 15;
+    std::vector<std::thread> workers;
+    std::atomic<int> failures{0};
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t]() {
+        for (int i = 0; i < kTxnsPerThread; ++i) {
+          auto tx = mgr.Begin();
+          const int32_t pk = 10000 + t * 100 + i;
+          if (!tx->BufferPut(MakeRowKey(1, pk), MakeRowValue(pk),
+                             WriteIntent::INSERT)
+                   .ok() ||
+              !tx->CommitStatement().ok() || !mgr.Commit(tx.get()).ok()) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(mgr.CurrentTimestamp(),
+              static_cast<uint64_t>(kThreads * kTxnsPerThread));
+    const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
+    EXPECT_EQ(stats.committed_txns,
+              static_cast<uint64_t>(kThreads * kTxnsPerThread));
+    EXPECT_EQ(stats.wal_sync_calls + stats.coalesced_wal_syncs,
+              stats.total_batches);
+    EXPECT_LT(stats.wal_sync_calls, stats.committed_txns);
+
+    std::filesystem::remove_all(tmp);
+  }
+}
