@@ -8,14 +8,20 @@
 //     NULL`, `-0.0 == +0.0`, `NaN == NaN`, `INTERVAL '1 mon' == '30 days'`,
 //     `JSONB '1' == '1.0'`), releasing hash-table RAM in `Finalize()`.
 //   - Spill path (Partitioned Grace Hash): upon exceeding `work_mem` (or
-//     `RootMemoryPool::max_query_memory_bytes`), lazily opens up to 16 partition
-//     files, migrates existing unique rows, releases in-memory RAM, and streams
-//     all subsequent rows directly to their target partition by upper hash bits.
+//     `RootMemoryPool::max_query_memory_bytes`), lazily initializes a single-FD
+//     16-partition `PartitionedSpillWriter` (1 OS fd per worker), migrates
+//     existing unique rows, releases in-memory RAM, and streams all subsequent
+//     rows directly to their target partition by upper hash bits. Parallel
+//     `CombineTypedWorkers` zero-copy appends spilled workers' flushed
+//     `SpillPartitionHandle`s into fixed 16-slot coordinator handles without
+//     record copying or LZ4 re-compression; `Finalize()` compacts non-empty
+//     slots into `pending_partitions`.
 //   - Streaming `DistinctSource`: loads and deduplicates ONE partition at a
-//     time using a fresh per-depth hash seed, immediately unlinking each
-//     partition file once loaded. If a skewed partition still exceeds
-//     `work_mem` (and holds > 1 unique row with `depth < kMaxPartitionDepth`),
-//     recursively re-partitions it into 16 deeper child partitions.
+//     time using a fresh per-depth hash seed, immediately dropping each
+//     consumed partition handle so backing files unlink promptly. If a skewed
+//     partition still exceeds `work_mem` (and holds > 1 unique row with
+//     `depth < kMaxPartitionDepth`), recursively re-partitions it into a
+//     single-FD 16-way child `PartitionedSpillWriter`.
 //   - Deterministic teardown: `DistinctSource::Close()` and `~DistinctState()`
 //     unlink all active/pending partition files, release `OperatorMemoryPool`
 //     bytes, and flush delta-only telemetry on completion, early `LIMIT`, or
@@ -94,10 +100,15 @@ void DistinctState::Cleanup() noexcept {
     tuples->Reset();
   }
 
-  ResetSpillPartitionFiles(&sink_partitions);
+  sink_partitions.Reset();
+
+  for (SpillPartitionHandle& handle : combined_part_handles) {
+    handle.Reset();
+  }
+  combined_part_handles.clear();
 
   for (PendingPartition& part : pending_partitions) {
-    part.file.Reset();
+    part.part.Reset();
   }
   pending_partitions.clear();
 
@@ -126,20 +137,16 @@ DistinctSink::DistinctSink(std::shared_ptr<DistinctState> state,
 
 Status DistinctSink::TransitionToSpill(std::string* jsonb_scratch,
                                        std::string* spill_buf) {
-  state_->sink_partitions.clear();
-  state_->sink_partitions.reserve(DistinctState::kNumPartitions);
-  for (size_t p = 0; p < DistinctState::kNumPartitions; ++p) {
-    state_->sink_partitions.emplace_back(
-        state_->spill_dir, fmt::format("distinct_d0_p{}", p),
-        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
-        &state_->spill_scratch_pool);
-  }
+  state_->sink_partitions.Init(
+      DistinctState::kNumPartitions, state_->spill_dir, "distinct_d0",
+      SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
+      &state_->spill_scratch_pool);
 
   const RowLayout& layout = state_->layout;
   const TupleDataCollection& tuples = *state_->tuples;
   const uint64_t seed0 = HashSeedForDepth(0);
 
-  // Migrate every already-deduplicated in-memory row into its partition file.
+  // Migrate every already-deduplicated in-memory row into its partition slot.
   for (uint64_t row_id = 0; row_id < tuples.RowCount(); ++row_id) {
     if ((row_id % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
       if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
@@ -154,7 +161,7 @@ Status DistinctSink::TransitionToSpill(std::string* jsonb_scratch,
     if (Status st = layout.SerializeRow(row_ptr, spill_buf); !st.ok()) {
       return st;
     }
-    if (Status st = state_->sink_partitions[part_idx].AppendRecord(*spill_buf);
+    if (Status st = state_->sink_partitions.AppendRecord(part_idx, *spill_buf);
         !st.ok()) {
       return st;
     }
@@ -204,7 +211,7 @@ Result<SinkResult> DistinctSink::Consume(const DataChunk& chunk) {
           !st.ok()) {
         return st;
       }
-      if (Status st = state_->sink_partitions[part_idx].AppendRecord(spill_buf);
+      if (Status st = state_->sink_partitions.AppendRecord(part_idx, spill_buf);
           !st.ok()) {
         return st;
       }
@@ -234,7 +241,7 @@ Result<SinkResult> DistinctSink::Consume(const DataChunk& chunk) {
           !st.ok()) {
         return st;
       }
-      if (Status st = state_->sink_partitions[part_idx].AppendRecord(spill_buf);
+      if (Status st = state_->sink_partitions.AppendRecord(part_idx, spill_buf);
           !st.ok()) {
         return st;
       }
@@ -275,26 +282,39 @@ Status DistinctSink::Finalize() {
     return Status::Ok();
   }
 
-  // Flush all non-empty spilled partitions onto `pending_partitions` so
-  // `DistinctSource` deduplicates them one partition at a time.
-  for (size_t p = 0; p < state_->sink_partitions.size(); ++p) {
-    SpillStream& part = state_->sink_partitions[p];
-    if (part.RecordCount() == 0) {
-      part.Reset();
-      continue;
-    }
-
-    if (Status st = part.Flush(); !st.ok()) {
+  // Ensure the fixed 16-slot merge array exists, flush coordinator's own
+  // `sink_partitions` (if any rows were spilled locally or merged from
+  // unspilled workers), zero-copy append each slot into
+  // `combined_part_handles[p]`, and compact all non-empty slots into
+  // `pending_partitions` (guaranteeing at most ONE `PendingPartition` per
+  // slot `p`, zero duplicates, and zero disk-to-disk record copies).
+  if (state_->combined_part_handles.size() < DistinctState::kNumPartitions) {
+    state_->combined_part_handles.resize(DistinctState::kNumPartitions);
+  }
+  if (state_->sink_partitions.NumPartitions() > 0) {
+    if (Status st = state_->sink_partitions.FlushAllAndRecord(&state_->tracker);
+        !st.ok()) {
       return st;
     }
-    part.ReleaseWriteBuffer();
-
-    state_->tracker.RecordSpill(part.TotalUncompressedBytes(),
-                                part.TotalDiskBytes(), /*runs=*/1);
-    state_->pending_partitions.push_back(
-        DistinctState::PendingPartition{std::move(part), /*depth=*/0});
+    state_->sink_partitions.ReleaseWriteBuffers();
+    for (size_t p = 0; p < state_->sink_partitions.NumPartitions() &&
+                       p < state_->combined_part_handles.size();
+         ++p) {
+      state_->combined_part_handles[p].Append(
+          state_->sink_partitions.TakePartition(p));
+    }
+    state_->sink_partitions.Reset();
   }
-  state_->sink_partitions.clear();
+
+  for (SpillPartitionHandle& handle : state_->combined_part_handles) {
+    if (!handle.Empty()) {
+      state_->pending_partitions.push_back(
+          DistinctState::PendingPartition{std::move(handle), /*depth=*/0});
+    } else {
+      handle.Reset();
+    }
+  }
+  state_->combined_part_handles.clear();
 
   state_->ReportTelemetry();
   state_->finalized = true;
@@ -348,50 +368,63 @@ Status DistinctSink::CombineTypedWorkers(
   std::string jsonb_scratch;
   std::string spill_buf;
 
-  auto ensure_spilled = [&]() -> Status {
-    if (state_->spilled) {
-      return Status::Ok();
+  auto cleanup_all = [&]() noexcept {
+    for (DistinctSink* rw : worker_sinks) {
+      if (rw->state_ != nullptr) {
+        rw->state_->Cleanup();
+      }
     }
-    return TransitionToSpill(&jsonb_scratch, &spill_buf);
+    state_->Cleanup();
   };
 
-  auto spill_local_into_global = [&](DistinctState* local) -> Status {
-    if (Status st = ensure_spilled(); !st.ok()) {
-      return st;
+  auto ensure_combined_slots = [&]() {
+    if (state_->combined_part_handles.size() < DistinctState::kNumPartitions) {
+      state_->combined_part_handles.resize(DistinctState::kNumPartitions);
     }
+  };
+
+  auto ensure_coordinator_writer = [&]() -> Status {
+    if (!state_->spilled) {
+      return TransitionToSpill(&jsonb_scratch, &spill_buf);
+    }
+    if (state_->sink_partitions.NumPartitions() == 0) {
+      state_->sink_partitions.Init(
+          DistinctState::kNumPartitions, state_->spill_dir, "distinct_d0",
+          SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
+          &state_->spill_scratch_pool);
+    }
+    return Status::Ok();
+  };
+
+  auto merge_local_into_spilled_global = [&](DistinctState* local) -> Status {
+    ensure_combined_slots();
     if (local->spilled) {
-      // Concatenate matching partition `[0..15]` files into ONE single global
-      // `sink_partitions[p]` per partition and immediately unlink locals.
-      for (size_t p = 0; p < local->sink_partitions.size() &&
-                         p < state_->sink_partitions.size();
-           ++p) {
-        SpillStream& src_part = local->sink_partitions[p];
-        if (src_part.RecordCount() == 0) {
-          src_part.Reset();
-          continue;
-        }
-        if (Status st = src_part.Flush(); !st.ok()) {
+      // Zero-copy combine: flush worker's single-FD `sink_partitions`, record
+      // exact spill deltas once onto coordinator `&state_->tracker`, release
+      // worker write buffers, and O(1)-append each flushed
+      // `SpillPartitionHandle` into `state_->combined_part_handles[p]`.
+      if (local->sink_partitions.NumPartitions() > 0) {
+        if (Status st =
+                local->sink_partitions.FlushAllAndRecord(&state_->tracker);
+            !st.ok()) {
           return st;
         }
-        SpillStream::Reader reader = src_part.NewReader();
-        while (reader.Valid()) {
-          if (Status st =
-                  state_->sink_partitions[p].AppendRecord(reader.Payload());
-              !st.ok()) {
-            return st;
-          }
-          reader.Next();
+        local->sink_partitions.ReleaseWriteBuffers();
+        for (size_t p = 0; p < local->sink_partitions.NumPartitions() &&
+                           p < state_->combined_part_handles.size();
+             ++p) {
+          state_->combined_part_handles[p].Append(
+              local->sink_partitions.TakePartition(p));
         }
-        if (!reader.status().ok()) {
-          return reader.status();
-        }
-        reader = SpillStream::Reader{};
-        src_part.Reset();
+        local->sink_partitions.Reset();
       }
       return Status::Ok();
     }
 
-    if (local->tuples != nullptr) {
+    if (local->tuples != nullptr && local->tuples->RowCount() > 0) {
+      if (Status st = ensure_coordinator_writer(); !st.ok()) {
+        return st;
+      }
       const uint64_t lcount = local->tuples->RowCount();
       for (uint64_t row_id = 0; row_id < lcount; ++row_id) {
         if ((row_id % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
@@ -404,9 +437,8 @@ Status DistinctSink::CombineTypedWorkers(
         if (Status st = layout.SerializeRow(ptr, &spill_buf); !st.ok()) {
           return st;
         }
-        if (Status st =
-                state_->sink_partitions[PartitionOfHash(h)].AppendRecord(
-                    spill_buf);
+        if (Status st = state_->sink_partitions.AppendRecord(PartitionOfHash(h),
+                                                             spill_buf);
             !st.ok()) {
           return st;
         }
@@ -416,36 +448,48 @@ Status DistinctSink::CombineTypedWorkers(
   };
 
   if (any_spilled) {
+    ensure_combined_slots();
+    if (!state_->spilled) {
+      if (state_->tuples != nullptr && state_->tuples->RowCount() > 0) {
+        if (Status st = TransitionToSpill(&jsonb_scratch, &spill_buf);
+            !st.ok()) {
+          cleanup_all();
+          return st;
+        }
+      } else {
+        state_->ht.Reset();
+        if (state_->tuples != nullptr) {
+          state_->tuples->Reset();
+        }
+        state_->spilled = true;
+      }
+    }
+
     for (DistinctSink* w : worker_sinks) {
       if (w->state_ == nullptr) {
         continue;
       }
-      Status st = spill_local_into_global(w->state_.get());
+      Status st = merge_local_into_spilled_global(w->state_.get());
       w->state_->Cleanup();
       if (!st.ok()) {
-        for (DistinctSink* rw : worker_sinks) {
-          if (rw->state_) {
-            rw->state_->Cleanup();
-          }
-        }
-        state_->Cleanup();
+        cleanup_all();
         return st;
       }
     }
     return Status::Ok();
   }
 
-  // In-memory HT merge (transitioning seamlessly to 16-way spill if combined
-  // unique rows cross `work_mem`).
+  // In-memory HT merge (transitioning seamlessly to 16-way single-FD spill if
+  // combined unique rows cross `work_mem`).
   for (DistinctSink* w : worker_sinks) {
     if (w->state_ == nullptr) {
       continue;
     }
     if (state_->spilled) {
-      Status st = spill_local_into_global(w->state_.get());
+      Status st = merge_local_into_spilled_global(w->state_.get());
       w->state_->Cleanup();
       if (!st.ok()) {
-        state_->Cleanup();
+        cleanup_all();
         return st;
       }
       continue;
@@ -456,8 +500,7 @@ Status DistinctSink::CombineTypedWorkers(
       for (uint64_t row_id = 0; row_id < lcount; ++row_id) {
         if ((row_id % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
           if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-            w->state_->Cleanup();
-            state_->Cleanup();
+            cleanup_all();
             return st;
           }
         }
@@ -466,16 +509,13 @@ Status DistinctSink::CombineTypedWorkers(
 
         if (state_->spilled) {
           if (Status st = layout.SerializeRow(ptr, &spill_buf); !st.ok()) {
-            w->state_->Cleanup();
-            state_->Cleanup();
+            cleanup_all();
             return st;
           }
-          if (Status st =
-                  state_->sink_partitions[PartitionOfHash(h)].AppendRecord(
-                      spill_buf);
+          if (Status st = state_->sink_partitions.AppendRecord(
+                  PartitionOfHash(h), spill_buf);
               !st.ok()) {
-            w->state_->Cleanup();
-            state_->Cleanup();
+            cleanup_all();
             return st;
           }
           continue;
@@ -494,21 +534,17 @@ Status DistinctSink::CombineTypedWorkers(
             state_->tracker.ShouldSpill(growth_bytes)) {
           if (Status st = TransitionToSpill(&jsonb_scratch, &spill_buf);
               !st.ok()) {
-            w->state_->Cleanup();
-            state_->Cleanup();
+            cleanup_all();
             return st;
           }
           if (Status st = layout.SerializeRow(ptr, &spill_buf); !st.ok()) {
-            w->state_->Cleanup();
-            state_->Cleanup();
+            cleanup_all();
             return st;
           }
-          if (Status st =
-                  state_->sink_partitions[PartitionOfHash(h)].AppendRecord(
-                      spill_buf);
+          if (Status st = state_->sink_partitions.AppendRecord(
+                  PartitionOfHash(h), spill_buf);
               !st.ok()) {
-            w->state_->Cleanup();
-            state_->Cleanup();
+            cleanup_all();
             return st;
           }
           continue;
@@ -521,8 +557,7 @@ Status DistinctSink::CombineTypedWorkers(
             state_->tracker.ShouldSpill()) {
           if (Status st = TransitionToSpill(&jsonb_scratch, &spill_buf);
               !st.ok()) {
-            w->state_->Cleanup();
-            state_->Cleanup();
+            cleanup_all();
             return st;
           }
         }
@@ -540,10 +575,11 @@ Status DistinctSink::CombineTypedWorkers(
 
 namespace {
 
-// Processes one spilled `PendingPartition` into `state->tuples` (unlinking the
-// consumed parent file immediately). If skew exceeds `state->tracker`'s
-// `work_mem`, recursively splits into `kNumPartitions` deeper child partitions
-// appended to `*out_children` and leaves `state->tuples` empty.
+// Processes one spilled `PendingPartition` into `state->tuples` (releasing the
+// consumed parent handle immediately so its backing file unlinks promptly). If
+// skew exceeds `state->tracker`'s `work_mem`, recursively splits into a
+// single-FD `kNumPartitions`-way child `PartitionedSpillWriter`, appends
+// non-empty child handles to `*out_children`, and leaves `state->tuples` empty.
 Status LoadSingleDistinctPartition(
     DistinctState* state, DistinctState::PendingPartition&& part,
     std::vector<DistinctState::PendingPartition>* out_children) {
@@ -558,7 +594,8 @@ Status LoadSingleDistinctPartition(
   bool split_triggered = false;
 
   {
-    SpillStream::Reader reader = part.file.NewReader();
+    SpillPartitionHandle::Reader reader =
+        part.part.NewReader(&state->spill_scratch_pool);
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -596,21 +633,17 @@ Status LoadSingleDistinctPartition(
       // Recursive skew guard: if this partition still exceeds `work_mem`
       // (and holds > 1 unique row so a single oversized row does not cascade
       // needlessly through all depths), split buffered unique rows plus the
-      // remaining unread stream into 16 deeper child partitions.
+      // remaining unread stream into a single-FD 16-way child writer.
       const uint64_t growth_bytes = state->ht.NextGrowthBytes();
       if (state->tuples->RowCount() > 1 &&
           part.depth < DistinctState::kMaxPartitionDepth &&
           state->tracker.ShouldSpill(growth_bytes)) {
-        std::vector<SpillStream> children;
-        children.reserve(DistinctState::kNumPartitions);
-        for (size_t c = 0; c < DistinctState::kNumPartitions; ++c) {
-          children.emplace_back(
-              state->spill_dir,
-              fmt::format("distinct_d{}_p{}", part.depth + 1, c),
-              SpillCompressionForExec(state->exec_ctx),
-              SpillEngineForExec(state->exec_ctx),
-              &state->spill_scratch_pool);
-        }
+        PartitionedSpillWriter children;
+        children.Init(
+            DistinctState::kNumPartitions, state->spill_dir,
+            fmt::format("distinct_d{}", part.depth + 1),
+            SpillCompressionForExec(state->exec_ctx),
+            SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
 
         // 1. Spill all already-buffered unique rows from `state->tuples`.
         for (uint64_t row_id = 0; row_id < state->tuples->RowCount();
@@ -628,14 +661,14 @@ Status LoadSingleDistinctPartition(
             return st;
           }
           if (Status st =
-                  children[PartitionOfHash(rh)].AppendRecord(spill_buf);
+                  children.AppendRecord(PartitionOfHash(rh), spill_buf);
               !st.ok()) {
             return st;
           }
         }
 
         // 2. Spill the current triggering record (`raw_rec`, hash `h`).
-        if (Status st = children[PartitionOfHash(h)].AppendRecord(raw_rec);
+        if (Status st = children.AppendRecord(PartitionOfHash(h), raw_rec);
             !st.ok()) {
           return st;
         }
@@ -660,8 +693,7 @@ Status LoadSingleDistinctPartition(
           }
           const uint64_t nh =
               layout.HashCompactRow(probe_buf.Data(), seed, &jsonb_scratch);
-          if (Status st =
-                  children[PartitionOfHash(nh)].AppendRecord(next_rec);
+          if (Status st = children.AppendRecord(PartitionOfHash(nh), next_rec);
               !st.ok()) {
             return st;
           }
@@ -674,20 +706,18 @@ Status LoadSingleDistinctPartition(
         state->ht.Reset();
         state->tuples->Reset();
 
-        for (SpillStream& child : children) {
-          if (child.RecordCount() == 0) {
-            child.Reset();
-            continue;
-          }
-          if (Status st = child.Flush(); !st.ok()) {
-            return st;
-          }
-          child.ReleaseWriteBuffer();
-          state->tracker.RecordSpill(child.TotalUncompressedBytes(),
-                                     child.TotalDiskBytes(), /*runs=*/1);
-          out_children->push_back(DistinctState::PendingPartition{
-              std::move(child), part.depth + 1});
+        if (Status st = children.FlushAllAndRecord(&state->tracker); !st.ok()) {
+          return st;
         }
+        children.ReleaseWriteBuffers();
+        for (size_t c = 0; c < children.NumPartitions(); ++c) {
+          SpillPartitionHandle ch = children.TakePartition(c);
+          if (!ch.Empty()) {
+            out_children->push_back(DistinctState::PendingPartition{
+                std::move(ch), part.depth + 1});
+          }
+        }
+        children.Reset();
 
         split_triggered = true;
         break;
@@ -707,8 +737,9 @@ Status LoadSingleDistinctPartition(
     }
   }
 
-  // Reader is closed; unlink the consumed parent partition immediately.
-  part.file.Reset();
+  // Reader is closed; drop the consumed parent handle immediately so its
+  // backing file unlinks as soon as all sibling handles finish.
+  part.part.Reset();
 
   if (!split_triggered) {
     // Partition fit in memory; release its hash table before streaming rows.
@@ -843,7 +874,7 @@ struct DistinctGlobalState final : public GlobalSourceState {
   void Close() noexcept override {
     std::lock_guard<std::mutex> lk(part_mu);
     for (auto& part : pending_partitions) {
-      part.file.Reset();
+      part.part.Reset();
     }
     pending_partitions.clear();
   }
@@ -945,14 +976,12 @@ class DistinctWorkerSource final : public PhysicalSource {
         part = std::move(global_->pending_partitions.back());
         global_->pending_partitions.pop_back();
       }
-      part.file.RebindMemPool(&worker_state_->spill_scratch_pool);
-
       std::vector<DistinctState::PendingPartition> local_children;
       if (Status st = LoadSingleDistinctPartition(
               worker_state_.get(), std::move(part), &local_children);
           !st.ok()) {
         for (auto& c : local_children) {
-          c.file.Reset();
+          c.part.Reset();
         }
         return st;
       }
@@ -960,7 +989,6 @@ class DistinctWorkerSource final : public PhysicalSource {
       if (!local_children.empty()) {
         std::lock_guard<std::mutex> lk(global_->part_mu);
         for (auto& c : local_children) {
-          c.file.RebindMemPool(&global_->state->spill_scratch_pool);
           global_->pending_partitions.push_back(std::move(c));
         }
       }

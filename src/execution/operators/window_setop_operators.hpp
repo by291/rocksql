@@ -53,8 +53,8 @@ struct SetOpState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    SpillStream left_file;
-    SpillStream right_file;
+    SpillPartitionHandle left_part;
+    SpillPartitionHandle right_part;
     uint32_t depth = 0;
   };
 
@@ -96,8 +96,11 @@ struct SetOpState {
   std::vector<int64_t> right_counts;
   uint64_t tracked_count_vec_bytes = 0;
 
-  std::vector<SpillStream> left_partitions;
-  std::vector<SpillStream> right_partitions;
+  // Single OS backing file shared lazily across depth-0 `left_partitions` and
+  // `right_partitions` (1 OS fd total instead of 32 per-partition fds).
+  std::shared_ptr<SpillBackingFile> depth0_spill_file;
+  PartitionedSpillWriter left_partitions;
+  PartitionedSpillWriter right_partitions;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t in_mem_actual_rows = 0;

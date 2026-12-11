@@ -18,6 +18,8 @@
 #include "execution/operators/cte_subquery_operators.hpp"
 #include "execution/spill_partition_set.hpp"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -1047,12 +1049,11 @@ void WorkTableScanSource::Close() noexcept {
 namespace {
 
 [[nodiscard]] constexpr uint64_t RecursiveHashSeed(uint32_t depth) noexcept {
-  return static_cast<uint64_t>(depth) * 0x9e3779b97f4a7c15ULL;
+  return SpillHashSeedForDepth(depth);
 }
 
 [[nodiscard]] constexpr size_t RecursivePartitionOfHash(uint64_t hash) noexcept {
-  return static_cast<size_t>((hash >> 32) %
-                             RecursiveUnionSource::kNumPartitions);
+  return SpillPartitionOfHash(hash, RecursiveUnionSource::kNumPartitions);
 }
 
 }  // namespace
@@ -1142,16 +1143,17 @@ Status RecursiveUnionSource::SpillSeenSetToDisk() {
 
   const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
   SpillEngine* engine = SpillEngineForExec(exec_ctx_);
-  seen_partitions_.resize(kNumPartitions);
-  cand_partitions_.resize(kNumPartitions);
-  for (size_t p = 0; p < kNumPartitions; ++p) {
-    seen_partitions_[p].Configure(
-        spill_dir_, "rec_seen_" + std::to_string(p), compress, engine,
-        &spill_scratch_pool_);
-    cand_partitions_[p].Configure(
-        spill_dir_, "rec_cand_" + std::to_string(p), compress, engine,
-        &spill_scratch_pool_);
-  }
+  // CRITICAL INVARIANT: `seen_partitions_` and `cand_partitions_` MUST each
+  // own a strictly separate `SpillBackingFile` (`shared_file = nullptr`).
+  // `seen_partitions_` persists for the entire lifetime of the recursive union,
+  // whereas `cand_partitions_` is reset and re-initialized with a brand-new
+  // `SpillBackingFile` at the end of every `DedupSpilledIteration()` so
+  // iteration `t`'s discarded duplicate candidates unlink immediately before
+  // iteration `t + 1`.
+  seen_partitions_.Init(kNumPartitions, spill_dir_, "rec_seen", compress,
+                        engine, &spill_scratch_pool_);
+  cand_partitions_.Init(kNumPartitions, spill_dir_, "rec_cand", compress,
+                        engine, &spill_scratch_pool_);
 
   const uint64_t seen_rows =
       (in_mem_seen_ != nullptr) ? in_mem_seen_->RowCount() : 0;
@@ -1170,21 +1172,16 @@ Status RecursiveUnionSource::SpillSeenSetToDisk() {
     if (Status st = layout_.SerializeRow(row_ptr, &serialize_buf_); !st.ok()) {
       return st;
     }
-    if (Status st = seen_partitions_[p].AppendRecord(serialize_buf_);
+    if (Status st = seen_partitions_.AppendRecord(p, serialize_buf_);
         !st.ok()) {
       return st;
     }
   }
 
-  for (SpillStream& sf : seen_partitions_) {
-    if (sf.RecordCount() > 0) {
-      if (Status st = sf.Flush(); !st.ok()) {
-        return st;
-      }
-      tracker_.RecordSpill(sf.TotalUncompressedBytes(), sf.TotalDiskBytes(),
-                           /*runs=*/1);
-    }
+  if (Status st = seen_partitions_.FlushAllAndRecord(&tracker_); !st.ok()) {
+    return st;
   }
+  seen_partitions_.ReleaseWriteBuffers();
 
   // Drop in-memory hash table & seen tuples immediately.
   seen_ht_.Reset();
@@ -1220,7 +1217,7 @@ Status RecursiveUnionSource::ProcessChunkUnionDistinct(
           !st.ok()) {
         return st;
       }
-      if (Status st = cand_partitions_[p].AppendRecord(serialize_buf_);
+      if (Status st = cand_partitions_.AppendRecord(p, serialize_buf_);
           !st.ok()) {
         return st;
       }
@@ -1262,7 +1259,7 @@ Status RecursiveUnionSource::ProcessChunkUnionDistinct(
             !st.ok()) {
           return st;
         }
-        if (Status st = cand_partitions_[p].AppendRecord(serialize_buf_);
+        if (Status st = cand_partitions_.AppendRecord(p, serialize_buf_);
             !st.ok()) {
           return st;
         }
@@ -1299,30 +1296,36 @@ Status RecursiveUnionSource::ProcessChunkUnionDistinct(
 }
 
 Status RecursiveUnionSource::DedupPartitionRecursive(
-    SpillStream* seen_file, SpillStream* cand_file,
-    SpillStream* root_seen_append, uint32_t depth) {
-  if (cand_file->RecordCount() == 0) {
+    const SpillPartitionHandle* seen_handle,
+    const SpillPartitionHandle& cand_handle, size_t root_seen_part_idx,
+    uint32_t depth) {
+  if (cand_handle.Empty()) {
     return Status::Ok();
   }
 
-  if (Status st = cand_file->Flush(); !st.ok()) {
-    return st;
-  }
-  if (seen_file->RecordCount() > 0) {
-    if (Status st = seen_file->Flush(); !st.ok()) {
-      return st;
-    }
-  }
+  const bool has_seen =
+      (seen_handle != nullptr)
+          ? !seen_handle->Empty()
+          : (seen_partitions_.RecordCount(root_seen_part_idx) > 0);
+  auto open_seen_reader = [&]() -> SpillPartitionHandle::Reader {
+    return (seen_handle != nullptr)
+               ? seen_handle->NewReader(&spill_scratch_pool_)
+               : seen_partitions_.NewPartitionReader(root_seen_part_idx,
+                                                     &spill_scratch_pool_);
+  };
 
   const uint64_t seed = RecursiveHashSeed(depth);
   TupleDataCollection local_seen(layout_, &tracker_);
   LinearProbingHashTable local_ht(&tracker_);
   bool need_repartition = false;
 
-  // 1. Load `seen_file` into `local_seen` + `local_ht`, checking `work_mem`
+  // 1. Load `seen` into `local_seen` + `local_ht`, checking `work_mem`
   //    before exceeding budget so skewed partitions re-partition recursively.
-  if (seen_file->RecordCount() > 0) {
-    auto reader = seen_file->NewReader();
+  if (has_seen) {
+    SpillPartitionHandle::Reader reader = open_seen_reader();
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
     size_t loaded = 0;
     while (reader.Valid()) {
       if ((loaded & 1023u) == 0 && exec_ctx_ != nullptr) {
@@ -1362,26 +1365,30 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
 
     const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
     SpillEngine* engine = SpillEngineForExec(exec_ctx_);
-    std::vector<SpillStream> sub_seen(kNumPartitions);
-    std::vector<SpillStream> sub_cand(kNumPartitions);
-    for (size_t s = 0; s < kNumPartitions; ++s) {
-      sub_seen[s].Configure(
-          spill_dir_,
-          "rec_subseen_d" + std::to_string(next_depth) + "_" +
-              std::to_string(s),
-          compress, engine, &spill_scratch_pool_);
-      sub_cand[s].Configure(
-          spill_dir_,
-          "rec_subcand_d" + std::to_string(next_depth) + "_" +
-              std::to_string(s),
-          compress, engine, &spill_scratch_pool_);
-    }
+    // Share ONE local `SpillBackingFile` across `sub_seen` and `sub_cand`
+    // (1 OS fd instead of 32 fds), then flush, release write buffers, extract
+    // handles, and `.Reset()` BOTH writers strictly BEFORE recursing so write
+    // buffers do not accumulate across recursion depths.
+    auto sub_backing = std::make_shared<SpillBackingFile>(
+        spill_dir_, fmt::format("rec_sub_d{}", next_depth), engine);
+    PartitionedSpillWriter sub_seen;
+    PartitionedSpillWriter sub_cand;
+    sub_seen.Init(kNumPartitions, spill_dir_,
+                  fmt::format("rec_subseen_d{}", next_depth), compress, engine,
+                  &spill_scratch_pool_, sub_backing);
+    sub_cand.Init(kNumPartitions, spill_dir_,
+                  fmt::format("rec_subcand_d{}", next_depth), compress, engine,
+                  &spill_scratch_pool_, sub_backing);
+    sub_backing.reset();
 
     RowLayout::RowBuffer row_buf;
 
-    // Re-partition `seen_file` into `sub_seen[0..15]`.
-    {
-      auto sr = seen_file->NewReader();
+    // Re-partition `seen` into `sub_seen[0..15]`.
+    if (has_seen) {
+      SpillPartitionHandle::Reader sr = open_seen_reader();
+      if (!sr.status().ok()) {
+        return sr.status();
+      }
       while (sr.Valid()) {
         if (Status st = layout_.DeserializeRowToBuffer(sr.Payload(), &row_buf);
             !st.ok()) {
@@ -1390,7 +1397,7 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
         const uint64_t h =
             layout_.HashCompactRow(row_buf.Data(), next_seed, &jsonb_scratch_);
         const size_t s = RecursivePartitionOfHash(h);
-        if (Status st = sub_seen[s].AppendRecord(sr.Payload()); !st.ok()) {
+        if (Status st = sub_seen.AppendRecord(s, sr.Payload()); !st.ok()) {
           return st;
         }
         sr.Next();
@@ -1400,9 +1407,13 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
       }
     }
 
-    // Re-partition `cand_file` into `sub_cand[0..15]`.
+    // Re-partition `cand_handle` into `sub_cand[0..15]`.
     {
-      auto cr = cand_file->NewReader();
+      SpillPartitionHandle::Reader cr =
+          cand_handle.NewReader(&spill_scratch_pool_);
+      if (!cr.status().ok()) {
+        return cr.status();
+      }
       while (cr.Valid()) {
         if (Status st = layout_.DeserializeRowToBuffer(cr.Payload(), &row_buf);
             !st.ok()) {
@@ -1411,7 +1422,7 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
         const uint64_t h =
             layout_.HashCompactRow(row_buf.Data(), next_seed, &jsonb_scratch_);
         const size_t s = RecursivePartitionOfHash(h);
-        if (Status st = sub_cand[s].AppendRecord(cr.Payload()); !st.ok()) {
+        if (Status st = sub_cand.AppendRecord(s, cr.Payload()); !st.ok()) {
           return st;
         }
         cr.Next();
@@ -1421,28 +1432,56 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
       }
     }
 
+    std::vector<SpillPartitionHandle> sub_seen_handles(kNumPartitions);
+    std::vector<SpillPartitionHandle> sub_cand_handles(kNumPartitions);
     for (size_t s = 0; s < kNumPartitions; ++s) {
-      if (sub_cand[s].RecordCount() == 0) {
-        sub_seen[s].Reset();
-        sub_cand[s].Reset();
+      if (sub_cand.RecordCount(s) == 0) {
         continue;
       }
-      if (Status st = DedupPartitionRecursive(&sub_seen[s], &sub_cand[s],
-                                              root_seen_append, next_depth);
+      if (sub_seen.RecordCount(s) > 0) {
+        if (Status st = sub_seen.FlushPartitionAndRecord(s, &tracker_);
+            !st.ok()) {
+          return st;
+        }
+      }
+      if (Status st = sub_cand.FlushPartitionAndRecord(s, &tracker_);
           !st.ok()) {
         return st;
       }
-      sub_seen[s].Reset();
-      sub_cand[s].Reset();
+      sub_seen_handles[s] = sub_seen.TakePartition(s);
+      sub_cand_handles[s] = sub_cand.TakePartition(s);
+    }
+    sub_seen.ReleaseWriteBuffers();
+    sub_cand.ReleaseWriteBuffers();
+    sub_seen.Reset();
+    sub_cand.Reset();
+
+    for (size_t s = 0; s < kNumPartitions; ++s) {
+      if (sub_cand_handles[s].Empty()) {
+        continue;
+      }
+      if (Status st = DedupPartitionRecursive(
+              &sub_seen_handles[s], sub_cand_handles[s], root_seen_part_idx,
+              next_depth);
+          !st.ok()) {
+        return st;
+      }
+      sub_seen_handles[s].Reset();
+      sub_cand_handles[s].Reset();
     }
     return Status::Ok();
   }
 
-  // 2. Stream `cand_file`: probe `local_ht`, insert novel rows into `local_ht`
-  //    (deduping intra-iteration duplicates), persist them into
-  //    `root_seen_append`, and append to `next_working_table_`.
+  // 2. Stream `cand_handle`: probe `local_ht`, insert novel rows into
+  //    `local_ht` (deduping intra-iteration duplicates), persist them into
+  //    `seen_partitions_[root_seen_part_idx]`, and append to
+  //    `next_working_table_`.
   RowLayout::RowBuffer cand_buf;
-  auto cand_reader = cand_file->NewReader();
+  SpillPartitionHandle::Reader cand_reader =
+      cand_handle.NewReader(&spill_scratch_pool_);
+  if (!cand_reader.status().ok()) {
+    return cand_reader.status();
+  }
   size_t probed = 0;
 
   while (cand_reader.Valid()) {
@@ -1471,7 +1510,8 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
       }
       (void)local_ht.InsertUnique(h, new_id_res.value());
 
-      if (Status st = root_seen_append->AppendRecord(rec); !st.ok()) {
+      if (Status st = seen_partitions_.AppendRecord(root_seen_part_idx, rec);
+          !st.ok()) {
         return st;
       }
       if (Status st = next_working_table_->AppendSerializedRow(rec); !st.ok()) {
@@ -1492,44 +1532,59 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
 Status RecursiveUnionSource::DedupSpilledIteration() {
   const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
   SpillEngine* engine = SpillEngineForExec(exec_ctx_);
+
+  // Flush candidate buffers and extract handles, then immediately reset
+  // `cand_partitions_` so iteration `t`'s candidate `SpillBackingFile` unlinks
+  // as soon as all candidate handles finish below (never retained by
+  // `seen_partitions_`).
+  if (Status st = cand_partitions_.FlushAll(); !st.ok()) {
+    return st;
+  }
+  cand_partitions_.ReleaseWriteBuffers();
+
+  std::vector<SpillPartitionHandle> cand_handles(kNumPartitions);
   for (size_t p = 0; p < kNumPartitions; ++p) {
-    if (cand_partitions_[p].RecordCount() == 0) {
+    cand_handles[p] = cand_partitions_.TakePartition(p);
+  }
+  cand_partitions_.Reset();
+
+  for (size_t p = 0; p < kNumPartitions; ++p) {
+    if (cand_handles[p].Empty()) {
       continue;
     }
 
-    const uint64_t before_disk_bytes = seen_partitions_[p].TotalDiskBytes();
-    const uint64_t before_uncompressed_bytes =
-        seen_partitions_[p].TotalUncompressedBytes();
+    if (seen_partitions_.RecordCount(p) > 0) {
+      if (Status st = seen_partitions_.FlushPartition(p); !st.ok()) {
+        return st;
+      }
+    }
+
     if (Status st = DedupPartitionRecursive(
-            &seen_partitions_[p], &cand_partitions_[p], &seen_partitions_[p],
-            /*depth=*/0);
+            /*seen_handle=*/nullptr, cand_handles[p],
+            /*root_seen_part_idx=*/p, /*depth=*/0);
         !st.ok()) {
       return st;
     }
 
-    // Reset consumed candidate file immediately and flush newly appended
-    // records in `seen_partitions_[p]`.
-    cand_partitions_[p].Reset();
-    cand_partitions_[p].Configure(spill_dir_, "rec_cand_" + std::to_string(p),
-                                  compress, engine, &spill_scratch_pool_);
+    // Drop consumed candidate handle immediately so its backing file unlinks
+    // as soon as the final partition finishes.
+    cand_handles[p].Reset();
 
-    if (seen_partitions_[p].RecordCount() > 0) {
-      if (Status st = seen_partitions_[p].Flush(); !st.ok()) {
+    // Flush newly appended records in `seen_partitions_` slot `p` and
+    // idempotently record ONLY the flushed byte delta onto `tracker_`.
+    if (seen_partitions_.RecordCount(p) > 0) {
+      if (Status st = seen_partitions_.FlushPartitionAndRecord(p, &tracker_);
+          !st.ok()) {
         return st;
-      }
-      const uint64_t after_disk_bytes = seen_partitions_[p].TotalDiskBytes();
-      const uint64_t after_uncompressed_bytes =
-          seen_partitions_[p].TotalUncompressedBytes();
-      if (after_disk_bytes > before_disk_bytes) {
-        const uint64_t delta_uncompressed =
-            (after_uncompressed_bytes > before_uncompressed_bytes)
-                ? (after_uncompressed_bytes - before_uncompressed_bytes)
-                : 0;
-        tracker_.RecordSpill(delta_uncompressed,
-                             after_disk_bytes - before_disk_bytes, /*runs=*/1);
       }
     }
   }
+
+  // Reclaim write scratch on `seen_partitions_` and initialize a fresh,
+  // strictly separate `SpillBackingFile` for iteration `t + 1`'s candidates.
+  seen_partitions_.ReleaseWriteBuffers();
+  cand_partitions_.Init(kNumPartitions, spill_dir_, "rec_cand", compress,
+                        engine, &spill_scratch_pool_);
 
   ReportTelemetry();
   return Status::Ok();
@@ -1796,14 +1851,8 @@ void RecursiveUnionSource::Close() noexcept {
     in_mem_seen_->Reset();
     in_mem_seen_.reset();
   }
-  for (SpillStream& sf : seen_partitions_) {
-    sf.Reset();
-  }
-  seen_partitions_.clear();
-  for (SpillStream& cf : cand_partitions_) {
-    cf.Reset();
-  }
-  cand_partitions_.clear();
+  seen_partitions_.Reset();
+  cand_partitions_.Reset();
 
   ReportTelemetry();
   closed_ = true;

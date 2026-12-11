@@ -26,7 +26,9 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/status.hpp"
@@ -36,10 +38,13 @@
 #include "execution/exec_context.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
+#include "execution/operators/cte_subquery_operators.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/operators/stream_agg_distinct_operators.hpp"
+#include "execution/operators/window_setop_operators.hpp"
+#include "planner/physical_plan.hpp"
 #include "runtime/tuple_data_collection.hpp"
 #include "runtime/vector.hpp"
 #include "function/aggregate_function.hpp"
@@ -4165,6 +4170,513 @@ TEST(AggRadixSortTest, HashAggSingleFdPartitionedSpillAndZeroCopyCombine) {
     EXPECT_EQ(count_spill_files(), 0u);
     EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
+
+  std::filesystem::remove_all(spill_root, ec);
+}
+
+TEST(AggRadixSortTest, DistinctSingleFdPartitionedSpillAndZeroCopyCombine) {
+  const std::filesystem::path spill_root =
+      std::filesystem::temp_directory_path() /
+      "rocksql_distinct_single_fd_zero_copy_test";
+  std::error_code ec;
+  std::filesystem::remove_all(spill_root, ec);
+  std::filesystem::create_directories(spill_root, ec);
+
+  auto count_spill_files = [&]() -> size_t {
+    size_t n = 0;
+    std::error_code it_ec;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(spill_root, it_ec)) {
+      if (entry.is_regular_file() &&
+          entry.path().filename().string().ends_with(".spill")) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  const LogicalType int4_t{TypeId::INT4};
+  const LogicalType text_t{TypeId::TEXT};
+  const std::vector<LogicalType> kSchema{int4_t, text_t};
+  constexpr uint64_t kTightWorkMem = kMinWorkMemBytes;
+
+  // 1. Parallel spilled `Distinct` (`W = 4` spilled workers): zero-copy combine
+  //    keeps strictly `<= W` OS backing files (0 coordinator files, 0 copies),
+  //    at most `kNumPartitions` compacted pending partitions, exact dedup, and
+  //    0 active files on completion.
+  {
+    RootMemoryPool mm(0);
+    SpillEngine engine(spill_root.string());
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.services.spill_engine = &engine;
+    ctx.config.work_mem_bytes = kTightWorkMem;
+    ctx.config.spill_dir = spill_root.string();
+
+    auto global_state = std::make_shared<DistinctState>(&ctx);
+    auto global_sink =
+        std::make_unique<DistinctSink>(global_state, kSchema, &ctx);
+
+    constexpr size_t kWorkers = 4;
+    constexpr size_t kRowsPerWorker = 1500;
+    const std::string pad(80, 'd');
+
+    std::vector<std::unique_ptr<PhysicalSink>> workers;
+    workers.reserve(kWorkers);
+    std::set<std::pair<std::optional<int32_t>, std::optional<std::string>>>
+        expected;
+
+    for (size_t w = 0; w < kWorkers; ++w) {
+      auto ws = global_sink->CreateWorkerSink();
+      ASSERT_NE(ws, nullptr);
+      for (size_t offset = 0; offset < kRowsPerWorker;
+           offset += kStandardVectorSize) {
+        const size_t batch =
+            std::min<size_t>(kStandardVectorSize, kRowsPerWorker - offset);
+        DataChunk chunk;
+        chunk.Initialize(kSchema, batch);
+        for (size_t r = 0; r < batch; ++r) {
+          const size_t seq = offset + r;
+          if ((seq % 250) == 0) {
+            chunk.data(0).SetNull(r);
+            chunk.data(1).SetNull(r);
+            expected.insert({std::nullopt, std::nullopt});
+          } else {
+            const int32_t k = static_cast<int32_t>((seq + w * 200) % 1800);
+            const std::string txt = pad + std::to_string(k);
+            chunk.data(0).SetInt4(r, k);
+            chunk.data(1).SetText(r, txt);
+            expected.insert({k, txt});
+          }
+        }
+        chunk.SetCardinality(batch);
+        ASSERT_TRUE(ws->Consume(chunk).ok());
+      }
+      workers.push_back(std::move(ws));
+    }
+
+    ASSERT_TRUE(global_sink->CombineWorkerSinks(&workers).ok());
+    workers.clear();
+    ASSERT_TRUE(global_sink->Finalize().ok());
+
+    EXPECT_TRUE(global_state->spilled);
+    // Strictly <= W OS files (all 4 workers spilled -> 4 fds, 0 coordinator fds).
+    EXPECT_LE(engine.GetStats().active_stream_files, kWorkers);
+    EXPECT_GE(engine.GetStats().active_stream_files, 1u);
+    EXPECT_LE(global_state->pending_partitions.size(),
+              DistinctState::kNumPartitions);
+    EXPECT_EQ(global_state->spill_scratch_pool.UsedBytes(), 0u);
+    EXPECT_GT(global_state->tracker.SpilledBytesDisk(), 0u);
+
+    DistinctSource src(global_state, kSchema);
+    DataChunk out;
+    out.Initialize(kSchema, kStandardVectorSize);
+    std::set<std::pair<std::optional<int32_t>, std::optional<std::string>>>
+        actual;
+    size_t total_rows = 0;
+    while (true) {
+      auto sr = src.GetData(&out);
+      ASSERT_TRUE(sr.ok()) << sr.status().message();
+      if (sr.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < out.size(); ++r) {
+        std::optional<int32_t> c0 =
+            out.data(0).IsNull(r) ? std::nullopt
+                                  : std::optional<int32_t>(out.data(0).GetInt4(r));
+        std::optional<std::string> c1 =
+            out.data(1).IsNull(r)
+                ? std::nullopt
+                : std::optional<std::string>(out.data(1).GetText(r));
+        actual.insert({std::move(c0), std::move(c1)});
+        ++total_rows;
+      }
+    }
+    src.Close();
+
+    EXPECT_EQ(total_rows, expected.size());
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+  }
+
+  // 2. Mixed spilled + unspilled workers + early `Close()` cleanup.
+  {
+    RootMemoryPool mm(0);
+    SpillEngine engine(spill_root.string());
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.services.spill_engine = &engine;
+    ctx.config.work_mem_bytes = kTightWorkMem;
+    ctx.config.spill_dir = spill_root.string();
+
+    auto global_state = std::make_shared<DistinctState>(&ctx);
+    auto global_sink =
+        std::make_unique<DistinctSink>(global_state, kSchema, &ctx);
+    const std::string pad(80, 'm');
+
+    std::vector<std::unique_ptr<PhysicalSink>> workers;
+    for (size_t w = 0; w < 2; ++w) {
+      auto ws = global_sink->CreateWorkerSink();
+      ASSERT_NE(ws, nullptr);
+      const size_t nrows = (w == 0) ? 1500u : 24u;
+      for (size_t offset = 0; offset < nrows; offset += kStandardVectorSize) {
+        const size_t batch =
+            std::min<size_t>(kStandardVectorSize, nrows - offset);
+        DataChunk chunk;
+        chunk.Initialize(kSchema, batch);
+        for (size_t r = 0; r < batch; ++r) {
+          const int32_t k = static_cast<int32_t>(offset + r + w * 5000);
+          chunk.data(0).SetInt4(r, k);
+          chunk.data(1).SetText(r, pad + std::to_string(k));
+        }
+        chunk.SetCardinality(batch);
+        ASSERT_TRUE(ws->Consume(chunk).ok());
+      }
+      workers.push_back(std::move(ws));
+    }
+
+    ASSERT_TRUE(global_sink->CombineWorkerSinks(&workers).ok());
+    workers.clear();
+    ASSERT_TRUE(global_sink->Finalize().ok());
+    EXPECT_LE(engine.GetStats().active_stream_files, 2u);
+    EXPECT_LE(global_state->pending_partitions.size(),
+              DistinctState::kNumPartitions);
+    EXPECT_EQ(global_state->spill_scratch_pool.UsedBytes(), 0u);
+
+    DistinctSource src(global_state, kSchema);
+    src.Close();
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+  }
+
+  std::filesystem::remove_all(spill_root, ec);
+}
+
+TEST(AggRadixSortTest, SetOpAndStreamAggSingleFdPartitionedSpill) {
+  const std::filesystem::path spill_root =
+      std::filesystem::temp_directory_path() /
+      "rocksql_setop_streamagg_single_fd_test";
+  std::error_code ec;
+  std::filesystem::remove_all(spill_root, ec);
+  std::filesystem::create_directories(spill_root, ec);
+
+  auto count_spill_files = [&]() -> size_t {
+    size_t n = 0;
+    std::error_code it_ec;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(spill_root, it_ec)) {
+      if (entry.is_regular_file() &&
+          entry.path().filename().string().ends_with(".spill")) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  const LogicalType int4_t{TypeId::INT4};
+  const LogicalType int8_t{TypeId::INT8};
+  const LogicalType text_t{TypeId::TEXT};
+  constexpr uint64_t kTightWorkMem = kMinWorkMemBytes;
+
+  // 1. `SetOp` (`INTERSECT ALL` and `EXCEPT ALL`): depth-0 left + right share
+  //    strictly 1 OS backing file (`active_stream_files == 1`), exact parity
+  //    against in-memory execution, 0 scratch retained, and 0 files on finish.
+  {
+    const std::vector<LogicalType> kSetOpSchema{int4_t, text_t};
+    const std::string pad(90, 's');
+
+    auto run_setop = [&](SetOpKind kind, uint64_t work_mem,
+                         bool check_single_fd) {
+      RootMemoryPool mm(0);
+      SpillEngine engine(spill_root.string());
+      ExecContext ctx;
+      ctx.services.memory_pool = &mm;
+      ctx.services.spill_engine = &engine;
+      ctx.config.work_mem_bytes = work_mem;
+      ctx.config.spill_dir = spill_root.string();
+
+      auto state = std::make_shared<SetOpState>(kind, kSetOpSchema, &ctx);
+      SetOpSink left_sink(state, /*is_right=*/false, &ctx);
+      SetOpSink right_sink(state, /*is_right=*/true, &ctx);
+
+      // Left: keys 0..1199 (keys 0..399 appear twice).
+      constexpr size_t kLeftRows = 1600;
+      for (size_t offset = 0; offset < kLeftRows;
+           offset += kStandardVectorSize) {
+        const size_t batch =
+            std::min<size_t>(kStandardVectorSize, kLeftRows - offset);
+        DataChunk chunk;
+        chunk.Initialize(kSetOpSchema, batch);
+        for (size_t r = 0; r < batch; ++r) {
+          const int32_t k = static_cast<int32_t>((offset + r) % 1200);
+          chunk.data(0).SetInt4(r, k);
+          chunk.data(1).SetText(r, pad + std::to_string(k));
+        }
+        chunk.SetCardinality(batch);
+        EXPECT_TRUE(left_sink.Consume(chunk).ok());
+      }
+      EXPECT_TRUE(left_sink.Finalize().ok());
+      if (check_single_fd) {
+        EXPECT_TRUE(state->spilled);
+        EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
+        EXPECT_EQ(state->spill_scratch_pool.UsedBytes(), 0u);
+      }
+
+      // Right: keys 200..1399 (overlap 200..1199; 200..599 appear twice).
+      constexpr size_t kRightRows = 1600;
+      for (size_t offset = 0; offset < kRightRows;
+           offset += kStandardVectorSize) {
+        const size_t batch =
+            std::min<size_t>(kStandardVectorSize, kRightRows - offset);
+        DataChunk chunk;
+        chunk.Initialize(kSetOpSchema, batch);
+        for (size_t r = 0; r < batch; ++r) {
+          const int32_t k = static_cast<int32_t>(200 + ((offset + r) % 1200));
+          chunk.data(0).SetInt4(r, k);
+          chunk.data(1).SetText(r, pad + std::to_string(k));
+        }
+        chunk.SetCardinality(batch);
+        EXPECT_TRUE(right_sink.Consume(chunk).ok());
+      }
+      EXPECT_TRUE(right_sink.Finalize().ok());
+      if (check_single_fd) {
+        // Left + right depth-0 writers share ONE backing file (1 fd total).
+        EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
+        EXPECT_EQ(state->spill_scratch_pool.UsedBytes(), 0u);
+      }
+
+      SetOpSource src(state, kSetOpSchema);
+      DataChunk out;
+      out.Initialize(kSetOpSchema, kStandardVectorSize);
+      std::map<int32_t, int64_t> counts;
+      while (true) {
+        auto sr = src.GetData(&out);
+        EXPECT_TRUE(sr.ok()) << sr.status().message();
+        if (!sr.ok() || sr.value() == SourceResult::FINISHED) {
+          break;
+        }
+        for (size_t r = 0; r < out.size(); ++r) {
+          counts[out.data(0).GetInt4(r)] += 1;
+        }
+      }
+      src.Close();
+
+      EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+      EXPECT_EQ(count_spill_files(), 0u);
+      EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+      return counts;
+    };
+
+    for (SetOpKind kind : {SetOpKind::INTERSECT, SetOpKind::INTERSECT_ALL,
+                           SetOpKind::EXCEPT, SetOpKind::EXCEPT_ALL}) {
+      auto expected =
+          run_setop(kind, /*work_mem=*/64 * 1024 * 1024, /*check_single_fd=*/false);
+      auto spilled =
+          run_setop(kind, /*work_mem=*/kTightWorkMem, /*check_single_fd=*/true);
+      EXPECT_EQ(spilled, expected);
+    }
+  }
+
+  // 2. `PhysicalStreamAgg` with spilled `COUNT(DISTINCT payload)`: parity
+  //    against in-memory execution and `active_stream_files == 0` on finish.
+  {
+    const AggregateFunction* count_fn =
+        FunctionRegistry::Instance().LookupAggregate("count");
+    ASSERT_NE(count_fn, nullptr);
+    const std::vector<LogicalType> kInSchema{int4_t, text_t};
+    const std::vector<LogicalType> kOutSchema{int4_t, int8_t};
+    const std::string pad(100, 'a');
+
+    auto run_stream_agg = [&](uint64_t work_mem) {
+      RootMemoryPool mm(0);
+      SpillEngine engine(spill_root.string());
+      ExecContext ctx;
+      ctx.services.memory_pool = &mm;
+      ctx.services.spill_engine = &engine;
+      ctx.config.work_mem_bytes = work_mem;
+      ctx.config.spill_dir = spill_root.string();
+
+      std::vector<std::unique_ptr<PhysicalExpr>> gb;
+      gb.push_back(std::make_unique<PhysicalColumnRefExpr>(0u, int4_t));
+      std::vector<PhysicalAggSpec> aggs;
+      {
+        PhysicalAggSpec s;
+        s.func = count_fn;
+        s.return_type = int8_t;
+        s.is_distinct = true;
+        s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(1u, text_t));
+        aggs.push_back(std::move(s));
+      }
+
+      PhysicalStreamAgg op(std::move(gb), std::move(aggs), kOutSchema, &ctx);
+      std::map<int32_t, int64_t> out_map;
+      DataChunk out;
+
+      for (int32_t grp = 0; grp < 3; ++grp) {
+        constexpr size_t kRowsPerGroup = 1600;
+        for (size_t offset = 0; offset < kRowsPerGroup;
+             offset += kStandardVectorSize) {
+          const size_t batch =
+              std::min<size_t>(kStandardVectorSize, kRowsPerGroup - offset);
+          DataChunk in;
+          in.Initialize(kInSchema, batch);
+          for (size_t r = 0; r < batch; ++r) {
+            const size_t uniq = (offset + r) % (900 + grp * 100);
+            in.data(0).SetInt4(r, grp);
+            in.data(1).SetText(r, pad + std::to_string(uniq));
+          }
+          in.SetCardinality(batch);
+          auto er = op.Execute(in, &out);
+          EXPECT_TRUE(er.ok()) << er.status().message();
+          for (size_t r = 0; r < out.size(); ++r) {
+            out_map[out.data(0).GetInt4(r)] = out.data(1).GetInt8(r);
+          }
+        }
+      }
+
+      auto dr = op.Drain(&out);
+      EXPECT_TRUE(dr.ok()) << dr.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        out_map[out.data(0).GetInt4(r)] = out.data(1).GetInt8(r);
+      }
+      op.Close();
+
+      EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+      EXPECT_EQ(count_spill_files(), 0u);
+      EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+      return out_map;
+    };
+
+    auto expected = run_stream_agg(64 * 1024 * 1024);
+    auto spilled = run_stream_agg(kTightWorkMem);
+    EXPECT_EQ(spilled, expected);
+    ASSERT_EQ(spilled.size(), 3u);
+    EXPECT_EQ(spilled[0], 900);
+    EXPECT_EQ(spilled[1], 1000);
+    EXPECT_EQ(spilled[2], 1100);
+  }
+
+  std::filesystem::remove_all(spill_root, ec);
+}
+
+TEST(AggRadixSortTest, RecursiveUnionSingleFdMultiIterationCandUnlinkAndParity) {
+  const std::filesystem::path spill_root =
+      std::filesystem::temp_directory_path() /
+      "rocksql_recursive_union_single_fd_test";
+  std::error_code ec;
+  std::filesystem::remove_all(spill_root, ec);
+  std::filesystem::create_directories(spill_root, ec);
+
+  auto count_spill_files = [&]() -> size_t {
+    size_t n = 0;
+    std::error_code it_ec;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(spill_root, it_ec)) {
+      if (entry.is_regular_file() &&
+          entry.path().filename().string().ends_with(".spill")) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  const LogicalType int4_t{TypeId::INT4};
+  const LogicalType text_t{TypeId::TEXT};
+  const std::vector<LogicalType> kOutTypes{int4_t, text_t};
+  const std::vector<ColumnSchema> kOutSchema{{"id", int4_t}, {"pad", text_t}};
+  constexpr uint64_t kCteId = 42;
+  const std::string pad(120, 'r');
+
+  // Anchor: 700 rows `(0..699, pad)` — exceeds `work_mem = 64 KiB` immediately.
+  std::vector<std::vector<std::unique_ptr<PhysicalExpr>>> anchor_rows;
+  anchor_rows.reserve(700);
+  for (int32_t i = 0; i < 700; ++i) {
+    std::vector<std::unique_ptr<PhysicalExpr>> row;
+    row.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(i)));
+    row.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeText(pad)));
+    anchor_rows.push_back(std::move(row));
+  }
+  PhysicalValuesNode anchor_plan(kOutSchema, std::move(anchor_rows));
+
+  // Recursive term: `SELECT (id + 350) % 2100, pad FROM worktable(42)`.
+  // Runs 5 spilled fixpoint iterations discovering 350 novel rows per step
+  // (`0..2099`) plus overlapping duplicates that MUST unlink every iteration.
+  std::vector<std::unique_ptr<PhysicalExpr>> proj_exprs;
+  proj_exprs.push_back(std::make_unique<PhysicalBinaryExpr>(
+      BinaryOp::MOD, int4_t,
+      std::make_unique<PhysicalBinaryExpr>(
+          BinaryOp::ADD, int4_t,
+          std::make_unique<PhysicalColumnRefExpr>(0u, int4_t),
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(350))),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(2100))));
+  proj_exprs.push_back(std::make_unique<PhysicalColumnRefExpr>(1u, text_t));
+
+  PhysicalProjectionNode recursive_plan(
+      std::move(proj_exprs), kOutSchema,
+      std::make_unique<PhysicalWorkTableScanNode>(kCteId, "rec", "rec",
+                                                  kOutSchema));
+
+  auto run_recursive = [&](uint64_t work_mem, uint64_t* out_peak_active_files) {
+    RootMemoryPool mm(0);
+    SpillEngine engine(spill_root.string());
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.services.spill_engine = &engine;
+    ctx.state.work_table_registry = std::make_shared<
+        std::unordered_map<uint64_t, std::shared_ptr<WorkingTableState>>>();
+    ctx.config.work_mem_bytes = work_mem;
+    ctx.config.spill_dir = spill_root.string();
+
+    RecursiveUnionSource src(kCteId, /*union_all=*/false, kOutTypes,
+                             &anchor_plan, &recursive_plan,
+                             /*plan_node=*/nullptr, /*txn=*/nullptr,
+                             /*catalog=*/nullptr, /*tel=*/nullptr, &ctx);
+
+    DataChunk out;
+    std::set<int32_t> seen_ids;
+    size_t total_rows = 0;
+    uint64_t peak_active_files = 0;
+    while (true) {
+      auto sr = src.GetData(&out);
+      EXPECT_TRUE(sr.ok()) << sr.status().message();
+      peak_active_files =
+          std::max(peak_active_files, engine.GetStats().active_stream_files);
+      if (!sr.ok() || sr.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < out.size(); ++r) {
+        seen_ids.insert(out.data(0).GetInt4(r));
+        ++total_rows;
+      }
+    }
+    src.Close();
+
+    if (out_peak_active_files != nullptr) {
+      *out_peak_active_files = peak_active_files;
+    }
+    EXPECT_EQ(total_rows, seen_ids.size());
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+    return seen_ids;
+  };
+
+  uint64_t in_mem_peak_files = 0;
+  auto expected = run_recursive(64 * 1024 * 1024, &in_mem_peak_files);
+  EXPECT_EQ(in_mem_peak_files, 0u);
+  ASSERT_EQ(expected.size(), 2100u);
+
+  uint64_t spilled_peak_files = 0;
+  auto spilled = run_recursive(kMinWorkMemBytes, &spilled_peak_files);
+  EXPECT_EQ(spilled, expected);
+  // Across 5 spilled iterations: `seen_partitions_` (1 fd) + unlinked-per-iter
+  // `cand_partitions_` (<= 1 fd, never retained across iterations) stays
+  // strictly bounded (`<= 2` active stream files, vs 32+ previously).
+  EXPECT_GE(spilled_peak_files, 1u);
+  EXPECT_LE(spilled_peak_files, 2u);
 
   std::filesystem::remove_all(spill_root, ec);
 }

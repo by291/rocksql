@@ -356,17 +356,20 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
     return Status::Ok();
   }
 
+  auto init_distinct_spill_partitions = [&]() {
+    dt->spill_partitions.Init(
+        StreamAggDistinctTracker::kNumPartitions, spill_dir_,
+        fmt::format("streamagg_dist_g{}_a{}_d0", group_seq_, agg_idx),
+        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
+        &spill_scratch_pool_);
+    dt->spilled = true;
+  };
+
   // Trigger Partition-Freeze spill for a single giant group whose distinct
   // argument set exceeds `work_mem`.
   if (!dt->spilled && !spill_dir_.empty() && dt->keys->RowCount() > 0 &&
       tracker_.ShouldSpill(dt->ht.NextGrowthBytes())) {
-    InitSpillPartitionFiles(
-        &dt->spill_partitions, spill_dir_,
-        fmt::format("streamagg_dist_g{}_a{}", group_seq_, agg_idx),
-        /*depth=*/0, StreamAggDistinctTracker::kNumPartitions,
-        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
-        &spill_scratch_pool_);
-    dt->spilled = true;
+    init_distinct_spill_partitions();
   }
 
   if (dt->spilled) {
@@ -376,7 +379,7 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
     }
     const size_t part_idx =
         SpillPartitionOfHash(h, StreamAggDistinctTracker::kNumPartitions);
-    return dt->spill_partitions[part_idx].AppendRecord(*spill_buf);
+    return dt->spill_partitions.AppendRecord(part_idx, *spill_buf);
   }
 
   const uint64_t new_row = dt->keys->AppendRowFromVectors(arg_vecs, row_idx);
@@ -390,13 +393,7 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
   // Post-append check for wide variable-length distinct payloads (`TEXT`,
   // `BYTEA`, `JSONB`).
   if (!dt->spilled && !spill_dir_.empty() && tracker_.ShouldSpill()) {
-    InitSpillPartitionFiles(
-        &dt->spill_partitions, spill_dir_,
-        fmt::format("streamagg_dist_g{}_a{}", group_seq_, agg_idx),
-        /*depth=*/0, StreamAggDistinctTracker::kNumPartitions,
-        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_),
-        &spill_scratch_pool_);
-    dt->spilled = true;
+    init_distinct_spill_partitions();
   }
 
   return Status::Ok();
@@ -407,7 +404,7 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
   std::string spill_buf;
 
   struct PendingDistPart {
-    SpillStream file;
+    SpillPartitionHandle part;
     uint32_t depth = 0;
   };
 
@@ -421,20 +418,20 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
     uint8_t* slot =
         (state_buf_ != nullptr) ? (state_buf_ + spec.state_offset) : nullptr;
 
-    std::vector<PendingDistPart> worklist;
-    for (SpillStream& part : dt->spill_partitions) {
-      if (part.RecordCount() == 0) {
-        part.Reset();
-        continue;
-      }
-      if (Status st = part.Flush(); !st.ok()) {
-        return st;
-      }
-      tracker_.RecordSpill(part.TotalUncompressedBytes(), part.TotalDiskBytes(),
-                           /*runs=*/1);
-      worklist.push_back(PendingDistPart{std::move(part), /*depth=*/0});
+    if (Status st = dt->spill_partitions.FlushAllAndRecord(&tracker_);
+        !st.ok()) {
+      return st;
     }
-    dt->spill_partitions.clear();
+    dt->spill_partitions.ReleaseWriteBuffers();
+
+    std::vector<PendingDistPart> worklist;
+    for (size_t p = 0; p < dt->spill_partitions.NumPartitions(); ++p) {
+      SpillPartitionHandle h = dt->spill_partitions.TakePartition(p);
+      if (!h.Empty()) {
+        worklist.push_back(PendingDistPart{std::move(h), /*depth=*/0});
+      }
+    }
+    dt->spill_partitions.Reset();
 
     // Drop frozen in-memory hash table & keys to reclaim RAM before loading
     // spilled distinct partitions one at a time.
@@ -473,119 +470,118 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
           !spill_dir_.empty() &&
           (next_depth < StreamAggDistinctTracker::kMaxPartitionDepth);
 
-      std::vector<SpillStream> child_parts;
+      // Single-FD writer per recursion level (1 fd instead of 16 fds); RAII
+      // guarantees backing-file cleanup on all normal and error/cancel paths.
+      PartitionedSpillWriter child_parts;
       bool resplit_active = false;
 
-      SpillStream::Reader reader = part.file.NewReader();
-      if (!reader.status().ok()) {
-        part.file.Reset();
-        return reader.status();
-      }
+      {
+        SpillPartitionHandle::Reader reader =
+            part.part.NewReader(&spill_scratch_pool_);
+        if (!reader.status().ok()) {
+          return reader.status();
+        }
 
-      auto flush_batch = [&]() -> Status {
-        const size_t n = d_batch.size();
-        for (size_t r = 0; r < n; ++r) {
-          if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
-            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-              return st;
+        auto flush_batch = [&]() -> Status {
+          const size_t n = d_batch.size();
+          for (size_t r = 0; r < n; ++r) {
+            if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
             }
-          }
 
-          const uint64_t h =
-              dt->layout.HashChunkRow(d_batch, r, cur_seed, &jsonb_scratch);
-          const uint64_t* found = dt->ht.Find(h, [&](uint64_t existing_row) {
-            return dt->layout.EqualCompactRowToChunk(
-                dt->keys->RowPtr(existing_row), d_batch, r);
-          });
-          if (found != nullptr) {
-            continue;
-          }
+            const uint64_t h =
+                dt->layout.HashChunkRow(d_batch, r, cur_seed, &jsonb_scratch);
+            const uint64_t* found =
+                dt->ht.Find(h, [&](uint64_t existing_row) {
+                  return dt->layout.EqualCompactRowToChunk(
+                      dt->keys->RowPtr(existing_row), d_batch, r);
+                });
+            if (found != nullptr) {
+              continue;
+            }
 
-          if (!resplit_active && can_resplit && dt->keys->RowCount() > 0 &&
-              tracker_.ShouldSpill(dt->ht.NextGrowthBytes())) {
-            InitSpillPartitionFiles(
-                &child_parts, spill_dir_,
-                fmt::format("streamagg_dist_g{}_a{}", group_seq_, j),
-                next_depth, StreamAggDistinctTracker::kNumPartitions,
-                SpillCompressionForExec(exec_ctx_),
-                SpillEngineForExec(exec_ctx_), &spill_scratch_pool_);
-            resplit_active = true;
-          }
+            if (!resplit_active && can_resplit && dt->keys->RowCount() > 0 &&
+                tracker_.ShouldSpill(dt->ht.NextGrowthBytes())) {
+              child_parts.Init(
+                  StreamAggDistinctTracker::kNumPartitions, spill_dir_,
+                  fmt::format("streamagg_dist_g{}_a{}_d{}", group_seq_, j,
+                              next_depth),
+                  SpillCompressionForExec(exec_ctx_),
+                  SpillEngineForExec(exec_ctx_), &spill_scratch_pool_);
+              resplit_active = true;
+            }
 
-          if (resplit_active) {
-            if (Status st = dt->layout.SerializeChunkRow(d_batch, r, &spill_buf);
+            if (resplit_active) {
+              if (Status st =
+                      dt->layout.SerializeChunkRow(d_batch, r, &spill_buf);
+                  !st.ok()) {
+                return st;
+              }
+              const size_t cidx = SpillPartitionOfHash(
+                  h, StreamAggDistinctTracker::kNumPartitions);
+              if (Status st = child_parts.AppendRecord(cidx, spill_buf);
+                  !st.ok()) {
+                return st;
+              }
+              continue;
+            }
+
+            const uint64_t new_row = dt->keys->AppendRow(d_batch, r);
+            (void)dt->ht.InsertUnique(h, new_row);
+            if (Status st = UpdateSlotWithTracking(spec, arg_ptrs, r, slot);
                 !st.ok()) {
               return st;
             }
-            const size_t cidx = SpillPartitionOfHash(
-                h, StreamAggDistinctTracker::kNumPartitions);
-            if (Status st = child_parts[cidx].AppendRecord(spill_buf);
-                !st.ok()) {
-              return st;
-            }
-            continue;
           }
+          d_batch.Reset();
+          return Status::Ok();
+        };
 
-          const uint64_t new_row = dt->keys->AppendRow(d_batch, r);
-          (void)dt->ht.InsertUnique(h, new_row);
-          if (Status st = UpdateSlotWithTracking(spec, arg_ptrs, r, slot);
+        size_t batch_row = 0;
+        for (; reader.Valid(); reader.Next()) {
+          if (Status st = dt->layout.DeserializeRowToChunk(
+                  reader.Payload(), 0, arity, &d_batch, batch_row);
               !st.ok()) {
             return st;
           }
+          ++batch_row;
+          d_batch.SetCardinality(batch_row);
+          if (batch_row == kStandardVectorSize) {
+            if (Status st = flush_batch(); !st.ok()) {
+              return st;
+            }
+            batch_row = 0;
+          }
         }
-        d_batch.Reset();
-        return Status::Ok();
-      };
+        if (!reader.status().ok()) {
+          return reader.status();
+        }
 
-      size_t batch_row = 0;
-      for (; reader.Valid(); reader.Next()) {
-        if (Status st = dt->layout.DeserializeRowToChunk(
-                reader.Payload(), 0, arity, &d_batch, batch_row);
-            !st.ok()) {
-          part.file.Reset();
-          ResetSpillPartitionFiles(&child_parts);
-          return st;
-        }
-        ++batch_row;
-        d_batch.SetCardinality(batch_row);
-        if (batch_row == kStandardVectorSize) {
+        if (batch_row > 0) {
           if (Status st = flush_batch(); !st.ok()) {
-            part.file.Reset();
-            ResetSpillPartitionFiles(&child_parts);
             return st;
           }
-          batch_row = 0;
         }
-      }
-      if (!reader.status().ok()) {
-        part.file.Reset();
-        ResetSpillPartitionFiles(&child_parts);
-        return reader.status();
       }
 
-      if (batch_row > 0) {
-        if (Status st = flush_batch(); !st.ok()) {
-          part.file.Reset();
-          ResetSpillPartitionFiles(&child_parts);
-          return st;
-        }
-      }
-      part.file.Reset();
+      // Drop consumed parent handle immediately so its backing file unlinks
+      // once all sibling handles at this level complete.
+      part.part.Reset();
 
       if (resplit_active) {
-        for (SpillStream& cp : child_parts) {
-          if (cp.RecordCount() == 0) {
-            cp.Reset();
-            continue;
-          }
-          if (Status st = cp.Flush(); !st.ok()) {
-            ResetSpillPartitionFiles(&child_parts);
-            return st;
-          }
-          tracker_.RecordSpill(cp.TotalUncompressedBytes(), cp.TotalDiskBytes(),
-                               /*runs=*/1);
-          worklist.push_back(PendingDistPart{std::move(cp), next_depth});
+        if (Status st = child_parts.FlushAllAndRecord(&tracker_); !st.ok()) {
+          return st;
         }
+        child_parts.ReleaseWriteBuffers();
+        for (size_t c = 0; c < child_parts.NumPartitions(); ++c) {
+          SpillPartitionHandle ch = child_parts.TakePartition(c);
+          if (!ch.Empty()) {
+            worklist.push_back(PendingDistPart{std::move(ch), next_depth});
+          }
+        }
+        child_parts.Reset();
       }
     }
 

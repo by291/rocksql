@@ -49,7 +49,7 @@ struct DistinctState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    SpillStream file;
+    SpillPartitionHandle part;
     uint32_t depth = 0;
   };
 
@@ -82,7 +82,14 @@ struct DistinctState {
   std::unique_ptr<TupleDataCollection> tuples;
   LinearProbingHashTable ht;
 
-  std::vector<SpillStream> sink_partitions;
+  // Single-FD partitioned spill writer for this worker/coordinator (strictly 1
+  // OS fd per worker instead of 16 per-partition fds).
+  PartitionedSpillWriter sink_partitions;
+  // Fixed 16-slot coordinator merge accumulator populated during zero-copy
+  // `CombineTypedWorkers` and compacted into `pending_partitions` in
+  // `Finalize()` (guaranteeing at most one `PendingPartition` per slot
+  // `p in [0..kNumPartitions - 1]` with zero duplicates and zero copies).
+  std::vector<SpillPartitionHandle> combined_part_handles;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;

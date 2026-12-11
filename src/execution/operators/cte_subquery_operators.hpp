@@ -294,8 +294,9 @@ class RecursiveUnionSource final : public PhysicalSource {
   [[nodiscard]] Status FinishIterationAndAdvance();
   [[nodiscard]] Status DedupSpilledIteration();
   [[nodiscard]] Status DedupPartitionRecursive(
-      SpillStream* seen_file, SpillStream* cand_file,
-      SpillStream* root_seen_append, uint32_t depth);
+      const SpillPartitionHandle* seen_handle,
+      const SpillPartitionHandle& cand_handle, size_t root_seen_part_idx,
+      uint32_t depth);
   void ReportTelemetry() noexcept;
 
   OperatorMemoryPool tracker_;
@@ -324,8 +325,14 @@ class RecursiveUnionSource final : public PhysicalSource {
 
   bool seen_spilled_ = false;
   uint64_t spill_emit_start_row_ = 0;
-  std::vector<SpillStream> seen_partitions_;
-  std::vector<SpillStream> cand_partitions_;
+  // `seen_partitions_` and `cand_partitions_` MUST use strictly separate
+  // `SpillBackingFile` instances: `seen_partitions_` lives until the recursive
+  // union completes, whereas `cand_partitions_` is reset and re-initialized
+  // with a fresh `SpillBackingFile` at the end of every
+  // `DedupSpilledIteration()` so iteration `t`'s discarded duplicates unlink
+  // immediately before iteration `t + 1`.
+  PartitionedSpillWriter seen_partitions_;
+  PartitionedSpillWriter cand_partitions_;
 
   uint64_t emit_cursor_ = 0;
   std::optional<SpillStream::Reader> emit_spill_reader_;

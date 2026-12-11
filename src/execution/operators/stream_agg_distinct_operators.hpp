@@ -69,17 +69,14 @@ struct StreamAggDistinctTracker {
     if (keys != nullptr) {
       keys->Reset();
     }
-    for (SpillStream& part : spill_partitions) {
-      part.Reset();
-    }
-    spill_partitions.clear();
+    spill_partitions.Reset();
     spilled = false;
   }
 
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> keys;
   LinearProbingHashTable ht;
-  std::vector<SpillStream> spill_partitions;
+  PartitionedSpillWriter spill_partitions;
   bool spilled = false;
 };
 
