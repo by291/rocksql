@@ -1,7 +1,7 @@
 # RockSQL Unified Single-FD Partitioned Spill & Zero-Copy Combine Design (Iteration G / 3A)
 
 **Date:** 2026-12-11
-**Status:** Draft (Builder-Checked — Pending User Approval)
+**Status:** Implemented (2026-12-11)
 **Scope:**
 - **G1 (`SpillEngine` / `SpillStream` I/O Fast-Path):** `src/common/io/spill_engine.{hpp,cpp}`
 - **G2 (Single-FD `SpillBackingFile`, `SpillPartitionHandle`, & `PartitionedSpillWriter`):** `src/common/io/spill_engine.{hpp,cpp}`, `src/execution/spill_partition_set.hpp`
