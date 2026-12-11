@@ -97,7 +97,7 @@ rocksql_common
 
 | # | Target | `PUBLIC` Engine Deps | `PUBLIC` Third-Party | `PRIVATE` Third-Party | Primary Components & Source Directory |
 |---|---|---|---|---|---|
-| 1 | `rocksql_common` | *(none)* | `fmt`, `spdlog`, `xxHash`, `unordered_dense` | `simdjson`, `re2`, `lz4`, `zstd` | `src/common/`: `Value`, `LogicalType`, `Status`/`SqlState`, `BinaryCodec`, `CompositeCodec`, binary JSONB, timezone, `RootMemoryPool`, `SpillEngine`, `SortedSpillFile`, `CooperativeScheduler`, `WorkloadBudget`, `SessionActivity`, `DbConfig` |
+| 1 | `rocksql_common` | *(none)* | `fmt`, `spdlog`, `xxHash`, `unordered_dense` | `simdjson`, `re2`, `lz4`, `zstd` | `src/common/`: `Value`, `LogicalType`, `Status`/`SqlState`, `BinaryCodec`, `CompositeCodec`, binary JSONB, timezone, `RootMemoryPool`, `SpillEngine`, `SpillBackingFile`, `PartitionedSpillWriter`, `SpillPartitionHandle`, `SortedSpillFile`, `CooperativeScheduler`, `WorkloadBudget`, `SessionActivity`, `DbConfig` |
 | 2 | `rocksql_storage` | `rocksql_common` | *(inherited)* | `RocksDB::rocksdb` | `src/storage/`: `RocksEngine` (Pimpl), `StorageAccess`, `StorageIterator`, `StorageWriteBatch`, `KeyCodec`, `RowCodec`, `ScanReadOptions`, `storage_perf` |
 | 3 | `rocksql_txn` | `rocksql_storage` | `unordered_dense` | *(none)* | `src/txn/`: `Transaction`, `TxnManager` (group commit, large-txn chunked pre-write), `TxnWriteBuffer`, `TxnIterator`, `LockManager` (row + MDL + deadlock), `SsiManager`, `CommitWatermarkTracker`, `ChangeStream`, `MvccGc` |
 | 4 | `rocksql_catalog` | `rocksql_txn` | *(inherited)* | `protobuf::libprotobuf` | `src/catalog/`: MVCC UDT `cf_meta` catalog (`Catalog`, `CatalogStore`, `catalog_codec`), `SequenceManager`, `StatsManager`, `DeferredDropQueue`, virtual `pg_catalog` views |
@@ -181,7 +181,7 @@ rocksql_common
 1. **Buffered Writes & Row Locks**: DML operators acquire row-level locks (`LockManager`, escalating non-blockingly to table locks at `5,000` held row locks per `(txn, table)`) and stage `0x01`/`0x02` mutations into `TxnWriteBuffer` (spilling to `<data_dir>/tmp` once resident bytes exceed `txn_buffer_spill_bytes`, default `16 MiB`). Under `SERIALIZABLE`, `SsiManager` tracks `SIRead` locks and rw-antidependency cycles.
 2. **Pipelined Group Commit (`TxnManager`)**: On `COMMIT`, concurrent writers coalesce into Leader-Follower commit batches (up to `64` transactions or `4 MiB` per coalesced `StorageWriteBatch`; large transactions exceeding `txn_commit_chunk_bytes = 16 MiB` stream in bounded-RAM chunks journaled via `cf_sys["pending_large_txn:*"]`):
    - **Validation & Staging**: Validates write-write conflicts via `BatchHasPutInTimestampRange` / `MultiGetAtTimestamp`, stamps commit timestamps, updates `cf_sys["meta:last_commit_ts"]`, and writes `StorageWriteBatch` to RocksDB.
-   - **Coalesced WAL Fsync**: Calls `RocksEngine::SyncWAL()` when `sync_wal = true`.
+   - **Decoupled Coalesced WAL Fsync**: Lock-free `synced_ts_` piggybacking for already-durable batches, mutex-decoupled `RocksEngine::SyncWAL()` (`wal_sync_mu_` released across I/O with `ScopedBlockingWait` on `wal_sync_cv_` and out-of-order fail-stop propagation), plus cross-platform EMA-scaled adaptive coalescing (`>= 300 µs`, up to `200 µs`, zero delay on single writers or fast NVMe) when `sync_wal = true` and `group_commit_delay_us = 0`.
    - **Watermark Publication & ChangeStream**: Calls `CommitWatermarkTracker::Complete(commit_ts)`, publishes subscribed table deltas into `ChangeStream`'s bounded `64 MiB` ring buffer (zero overhead when `HasAnySubscriber() == false`), records committed table mutation deltas in `Catalog`, and triggers `ColumnarManager::WakeSync()`.
 3. **Async Columnar Ingestion & Compaction**: `ReplicaSyncWorker` runs cooperatively at `WorkloadTier::L1_INTERACTIVE`, polling `ChangeStream`, updating `SegmentDeleteMap` and `DeltaStore`, advancing `visible_ts`, and auto-flushing to immutable `.pax` segments at `row_group_target_rows` (`65,536`) or `16 MiB` delta bytes. Background GC and `VACUUM` invoke the 3-step lock-free `L2_OLAP` compactor once a replica reaches `>= 8` segments or `>= 20%` reclaimable deletes.
 
@@ -248,9 +248,10 @@ RockSQL manages all C/C++ third-party dependencies declaratively through vcpkg (
 | `xxhash` | `PUBLIC` on `rocksql_common` | `XXH3-64` checksums for PAX Mini-Blocks, PAX footers, `.del` files, spill blocks, and hash-join/hash-agg kernels |
 | `unordered-dense` | `PUBLIC` on `rocksql_common`, `rocksql_txn` | `ankerl::unordered_dense` flat open-addressed hash maps/sets across optimizer, execution, txn, and columnar engines |
 | `spdlog` & `fmt` | `PUBLIC` on `rocksql_common` | Structured logging (`stderr` + optional 50 MiB × 5 rotating file sink) and type-safe string formatting |
-| `asio` | `PRIVATE` to `rocksql_server` | Standalone async TCP/socket reactor for PostgreSQL v3 wire protocol |
-| `cli11` | `PRIVATE` to `rocksql_server` | CLI flags, environment variable binding, and config-file parsing for `rocksql-server` |
+| `asio` | `PRIVATE` to `rocksql_server` | Multi-Reactor async TCP + `AF_UNIX` Unix Domain Socket server for PostgreSQL v3 wire protocol |
+| `cli11` | `PRIVATE` to `rocksql_server`, `rocksql_bench_macro` | CLI flags, environment variable binding, and config-file parsing for `rocksql-server` and macro benchmarks |
 | `gtest` | `PRIVATE` to test binaries | GoogleTest unit & embedded integration test suites (`BUILD_TESTING=ON`) |
+| `benchmark` | `PRIVATE` to Layer 1 microbenchmark binaries | Google Benchmark C++ microbenchmark harness (`ROCKSQL_BUILD_BENCHMARKS=ON`, excluded from `ctest` and sanitizer presets) |
 
 ---
 
@@ -261,4 +262,4 @@ RockSQL manages all C/C++ third-party dependencies declaratively through vcpkg (
 - **Transactions, MVCC & Catalog**: [transactions-and-concurrency.md](transactions-and-concurrency.md) | [catalog-and-ddl.md](catalog-and-ddl.md)
 - **Query Processing**: [query-optimizer.md](query-optimizer.md) | [execution-engine.md](execution-engine.md)
 - **HTAP Governance & Server**: [htap-governance-and-scheduling.md](htap-governance-and-scheduling.md) | [server-and-wire-protocol.md](server-and-wire-protocol.md)
-- **Reference, Operations & Development**: [sql-reference.md](sql-reference.md) | [operations-and-observability.md](operations-and-observability.md) | [development-and-conventions.md](development-and-conventions.md)
+- **Reference, Operations, Development & Benchmarking**: [sql-reference.md](sql-reference.md) | [operations-and-observability.md](operations-and-observability.md) | [development-and-conventions.md](development-and-conventions.md) | [benchmarking-and-profiling.md](benchmarking-and-profiling.md)

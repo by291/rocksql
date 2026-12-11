@@ -2,6 +2,8 @@
 
 Local three-layer benchmarking, noise-aware regression diffing, and CPU/EXPLAIN hotspot profiling for RockSQL, orchestrated by [`benchmarks/bench.py`](bench.py).
 
+For the complete architecture reference (JSON Schema v1, Layer 1 Micro matrix, Layer 2 Macro CLI contract & contention/parity model, `pgbench -i` bypass rationale, `compare` counter thresholds, two-tier safety guardrails, and `profile wire` thread-role classification), see [`docs/benchmarking-and-profiling.md`](../docs/benchmarking-and-profiling.md).
+
 > **Note:** Benchmarks are local-only engineering tools (`ROCKSQL_BUILD_BENCHMARKS=ON` in `default`/`bench`, `OFF` in `asan-ubsan`/`tsan`) and are intentionally excluded from `ctest` so regular test loops stay fast.
 
 ---

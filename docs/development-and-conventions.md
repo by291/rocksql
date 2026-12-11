@@ -11,6 +11,7 @@ Related documentation:
 - [HTAP Governance & Scheduling](./htap-governance-and-scheduling.md)
 - [SQL Reference](./sql-reference.md)
 - [Operations & Observability](./operations-and-observability.md)
+- [Benchmarking & Profiling](./benchmarking-and-profiling.md)
 
 ---
 
@@ -20,17 +21,18 @@ Related documentation:
 
 - **C++20 Compiler**: Apple Clang 15+, Clang 16+, or GCC 12+ (`-Wall -Wextra -Wpedantic`, `CMAKE_CXX_EXTENSIONS OFF`).
 - **Build System**: CMake 3.22+ and Ninja.
-- **Dependencies**: `vcpkg` with `VCPKG_ROOT` exported in your environment (manifest dependencies in `vcpkg.json`: `RocksDB`, `lz4`, `zstd`, `simdjson`, `xxHash`, `unordered_dense`, `re2`, `unofficial-libpg-query`, `protobuf`, `spdlog`, `fmt`, `CLI11`, `asio`, `GTest`).
+- **Dependencies**: `vcpkg` with `VCPKG_ROOT` exported in your environment (manifest dependencies in `vcpkg.json`: `RocksDB`, `lz4`, `zstd`, `simdjson`, `xxHash`, `unordered_dense`, `re2`, `unofficial-libpg-query`, `protobuf`, `spdlog`, `fmt`, `CLI11`, `asio`, `GTest`, `benchmark`).
 - **Optional E2E Tooling**: Python 3.10+ (provisioned via `bash scripts/setup-e2e-venv.sh` into `.venv/` with `psycopg`, `pytest`, `ruff`) and PostgreSQL `psql` client (e.g., `brew install postgresql@18`).
 
 ### 1.2 CMake Presets (`CMakePresets.json`)
 
 | Preset | Build Dir | Build Type & Flags | Test Environment & Purpose |
 | :--- | :--- | :--- | :--- |
-| `default` | `build/` | `RelWithDebInfo` | Primary development, benchmarks, full CTest runs (`CMAKE_EXPORT_COMPILE_COMMANDS=ON`). |
-| `debug` | `build-debug/` | `Debug` (`-O0 -g`) | Interactive debugging with all `assert()` checks active. |
-| `asan-ubsan` | `build-asan/` | `RelWithDebInfo` + `-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all` | `ASAN_OPTIONS=detect_leaks=0:detect_container_overflow=0:halt_on_error=1:abort_on_error=1`, `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`. |
-| `tsan` | `build-tsan/` | `RelWithDebInfo` + `-fsanitize=thread -fno-omit-frame-pointer` | `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1` for data-race & lock-order verification. |
+| `default` | `build/` | `RelWithDebInfo` (`ROCKSQL_BUILD_BENCHMARKS=ON`) | Primary development and full CTest runs (`CMAKE_EXPORT_COMPILE_COMMANDS=ON`). |
+| `bench` | `build-bench/` | `RelWithDebInfo` + `-O3 -g -fno-omit-frame-pointer` (`ROCKSQL_BUILD_BENCHMARKS=ON`) | Dedicated local benchmarking and `sample`/`perf` CPU profiling (`rocksql_benchmarks` meta-target). |
+| `debug` | `build-debug/` | `Debug` (`-O0 -g`, `ROCKSQL_BUILD_BENCHMARKS=OFF`) | Interactive debugging with all `assert()` checks active. |
+| `asan-ubsan` | `build-asan/` | `RelWithDebInfo` + `-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all` (`ROCKSQL_BUILD_BENCHMARKS=OFF`) | `ASAN_OPTIONS=detect_leaks=0:detect_container_overflow=0:halt_on_error=1:abort_on_error=1`, `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`. |
+| `tsan` | `build-tsan/` | `RelWithDebInfo` + `-fsanitize=thread -fno-omit-frame-pointer` (`ROCKSQL_BUILD_BENCHMARKS=OFF`) | `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1` for data-race & lock-order verification. |
 
 ```bash
 # Configure & build default preset
@@ -169,9 +171,9 @@ While the GTest suites above remain fast `ctest` regression gates, longitudinal 
 
 - **Layer 1 (Micro)**: `rocksql_bench_storage_runtime`, `rocksql_bench_columnar_exec`, and `rocksql_bench_txn_engine` (Google Benchmark, DAG-layered).
 - **Layer 2 (Macro)**: `rocksql_bench_macro` (embedded OLTP, zero-recompile external `.sql` OLAP with Row vs. Columnar parity checks, spill, and HTAP isolation).
-- **Layer 3 (Wire)**: Managed `rocksql-server` + `pgbench` + `psycopg3` streaming over loopback TCP.
+- **Layer 3 (Wire)**: Managed `rocksql-server` + `pgbench` + `psycopg3` streaming over loopback TCP & Unix Domain Sockets (`c4`/`c16`/`c32`), plus native `bench.py profile wire` reactor/worker attribution.
 
-See [benchmarks/README.md](../benchmarks/README.md) for prerequisites, scale presets, `--safe` vs. `full` resource profiles, `compare` diffs, and `EXPLAIN` + `sample`/`perf` profiling workflows.
+See [Benchmarking & Profiling Architecture](./benchmarking-and-profiling.md) for the full design reference (JSON Schema v1, safety guardrails, comparison rules, and profiling internals) and [benchmarks/README.md](../benchmarks/README.md) for day-to-day CLI recipes.
 
 ---
 

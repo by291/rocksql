@@ -109,12 +109,13 @@ FROM pg_catalog.rocksql_memory_pools;
 Measured on `-O3` / `RelWithDebInfo` (Apple Silicon) via the integrated 3-layer benchmark suite ([`benchmarks/README.md`](benchmarks/README.md)):
 
 - **Live Wire OLTP (`pgbench`, Multi-Reactor + UDS)**:
-  - **PK point select (Prepared)**: **182.3k QPS** (`P99 0.14 ms`) over UDS `c16` / **121.7k QPS** (`P99 0.34 ms`) over TCP `c32` (Embedded 8T: **213.2k QPS**)
-  - **6-statement RW transfer (`READ COMMITTED`, async WAL)**: **27.0k TPS** (**162k** wire SQL/s, `P99 0.75 ms`) over UDS `c16` / **20.0k TPS** over TCP `c32`
-  - **100K-row result streaming (`psycopg3` TCP)**: **4.85M rows/s** (`P99 10.33 ms`)
-- **50-column wide-table selective AP scan (ZoneMap + Late Materialization)**: **34.85x speedup**, **11,648x I/O reduction** vs. row store
-- **50-column wide-table full narrow AP scan**: **27.23x speedup**, **2,949x I/O reduction** vs. row store
-- **Concurrent OLTP (`sync_wal=true`) P99 latency under continuous OLAP scan load**: **8.08 ms**
+  - **PK point select (Prepared)**: **204.1k QPS** over UDS `c16` / **114.1k QPS** over TCP `c16` (Embedded 4T: **320.6k QPS**, `P99 0.03 ms`; Embedded 8T: **311.5k QPS**, `P99 0.08 ms`)
+  - **Durable `sync_wal = true` PK updates (8T adaptive Group Commit)**: **1,999 ops/s** (**8.03x** linear scaling over 1T, `P99 4.17 ms`)
+  - **6-statement RW transfer (`READ COMMITTED`, async WAL)**: **26.9k TPS** (**161k** wire SQL/s) over UDS `c16`
+  - **100K-row result streaming (`psycopg3` TCP)**: **2.91M–4.85M rows/s**
+- **50-column wide-table AP scans (PAX ZoneMap + Late Materialization)**: **44.4x speedup** on selective scans (`0.25 ms` vs. `11.11 ms`) and **30.1x speedup** on full narrow scans (`0.36 ms` vs. `10.83 ms`, up to `11,648x` I/O reduction)
+- **TPC-H Columnar vs. RowStore**: Q04 **34.9x** (`0.52 ms` vs. `18.13 ms`), Q06 **17.6x** (`0.95 ms`), Q17 **17.3x** (`1.90 ms`), Q03 **12.0x** (`1.05 ms`), Q18 **7.0x** (`7.41 ms` vs. `52.08 ms`), single-fd `HashAgg` spill **28.14 ms** (`-48.2%` vs. multi-fd baseline)
+- **Concurrent OLTP (`sync_wal=true`) P99 latency under continuous OLAP scan load**: **8.11 ms** (`0.69x` isolation ratio, `21.6k` OLAP QPM)
 - **Verification**:
   - C++ unit, integration, `SIGKILL` crash-recovery, and SQL Logic Tests (`ctest --test-dir build -LE e2e`)
   - Live TCP & UDS `psycopg3` / `psql` / raw wire E2E tests (`.venv/bin/pytest tests/e2e/`)
@@ -125,7 +126,7 @@ Measured on `-O3` / `RelWithDebInfo` (Apple Silicon) via the integrated 3-layer 
 
 ## Documentation
 
-Detailed engineering documentation is organized into 12 focused reference guides under [`docs/`](docs/):
+Detailed engineering documentation is organized into 13 focused reference guides under [`docs/`](docs/) (plus the quick-start cookbook in [`benchmarks/README.md`](benchmarks/README.md)):
 
 | Document | Topics Covered |
 | :--- | :--- |
@@ -141,7 +142,7 @@ Detailed engineering documentation is organized into 12 focused reference guides
 | [SQL Dialect, Types & Error Reference](docs/sql-reference.md) | All 15 data types & PG OIDs, coercion lattices, complete DDL/DML/analytical SQL syntax, 111 scalar + aggregate + table functions, `EXPLAIN (ANALYZE, BUFFERS)` telemetry guide, `SQLSTATE` error codes |
 | [Operations, GUCs & Observability](docs/operations-and-observability.md) | Safe standalone vs. embedded defaults, complete CLI flags / `ROCKSQL_*` env vars / TOML config, all 49 GUCs, all 29 `pg_catalog` & 5 live `rocksql_*` telemetry views, operational runbooks |
 | [Development, Testing & Engineering Conventions](docs/development-and-conventions.md) | Build presets (`default`, `debug`, `asan-ubsan`, `tsan`, `bench`), 3-tier CTest architecture, `SIGKILL` recovery & HTAP benchmarks, Global Lock Hierarchy DAG, C++20/firewall invariants, contributor extension recipes |
-| [Formal Benchmark & Profiling Guide](benchmarks/README.md) | 3-layer local benchmark suite (Micro / Embedded Macro / Live TCP & UDS Wire), `bench.py` CLI workflows, noise-aware regression diffing, and `EXPLAIN` + `sample`/`perf` CPU profiling |
+| [Benchmarking & Profiling Architecture](docs/benchmarking-and-profiling.md) | 3-layer local benchmark framework (Micro / Embedded Macro / Live TCP & UDS Wire), CMake `bench` preset, JSON Schema v1, noise-aware regression diffing, two-tier safety guardrails, `EXPLAIN` + `sample`/`perf` & `profile wire` diagnostics (quick-start cookbook: [`benchmarks/README.md`](benchmarks/README.md)) |
 
 ---
 
