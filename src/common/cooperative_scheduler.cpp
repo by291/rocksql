@@ -27,6 +27,8 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
     defined(_M_IX86)
 #include <immintrin.h>
+#elif defined(_M_ARM64)
+#include <intrin.h>
 #endif
 
 #include "common/blocking_wait_scope.hpp"
@@ -153,11 +155,14 @@ std::chrono::milliseconds ResolveIdleTimeout(uint64_t timeout_ms) noexcept {
 
 // Architecture-specific spin-wait pause hint that avoids pipeline speculation
 // penalties and memory-order clear storms during bounded direct-handoff spins.
+// On both Apple Silicon and Linux ARM64 servers (Neoverse/Ampere), `yield` is
+// a 1-cycle NOP whereas `isb` provides a ~10-25 cycle pause across GCC/Clang
+// and MSVC (`__isb`).
 inline void CpuPause() noexcept {
-#if defined(__aarch64__) && defined(__APPLE__)
-  asm volatile("isb" ::: "memory");
-#elif defined(__aarch64__) || defined(_M_ARM64)
-  asm volatile("yield" ::: "memory");
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+  __asm__ __volatile__("isb" ::: "memory");
+#elif defined(_M_ARM64)
+  __isb(_ARM64_BARRIER_SY);
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
     defined(_M_IX86)
   _mm_pause();
@@ -165,6 +170,83 @@ inline void CpuPause() noexcept {
   std::this_thread::yield();
 #endif
 }
+
+// Cap simultaneous spinning workers so idle excess cores on 14..128-core hosts
+// park cleanly instead of burning full `spin_before_park_us` loops while
+// `TryDirectHandoffL0Oltp` packs handoffs onto the lowest spinning slots.
+inline uint32_t MaxConcurrentSpinners(uint32_t compute_cores) noexcept {
+  constexpr uint32_t kMaxSpinnersCap = 4u;
+  const uint32_t scaled = std::max(2u, compute_cores / 3u);
+  return std::min(compute_cores, std::min(scaled, kMaxSpinnersCap));
+}
+
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+inline uint64_t ReadCntFrqHz() noexcept {
+  static const uint64_t kFreq = []() noexcept -> uint64_t {
+    uint64_t freq = 0;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+  }();
+  return kFreq;
+}
+
+inline uint64_t ReadCntVct() noexcept {
+  uint64_t val = 0;
+  __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(val));
+  return val;
+}
+#endif
+
+// Stack-local spin deadline timer with lazy, idempotent `Start()`.
+// Uses the ARM64 architectural virtual counter (`CNTVCT_EL0` / `CNTFRQ_EL0`)
+// on both Linux ARM64 and macOS ARM64 (~1 ns, zero syscall/vDSO overhead),
+// falling back transparently to `std::chrono::steady_clock` on x86_64,
+// other architectures, or if `CNTFRQ_EL0` reports 0 / an out-of-range rate.
+struct SpinTimer {
+  explicit SpinTimer(uint32_t spin_us) noexcept : spin_us_(spin_us) {}
+
+  void Start() noexcept {
+    if (started_) {
+      return;
+    }
+    started_ = true;
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    const uint64_t freq = ReadCntFrqHz();
+    const uint64_t max_us = std::max<uint64_t>(uint64_t{spin_us_}, 1000ULL);
+    const bool use_hw =
+        (freq > 0u) &&
+        (freq <= (std::numeric_limits<uint64_t>::max() - 999'999ULL) / max_us);
+    if (use_hw) {
+      use_hw_counter_ = true;
+      start_ticks_ = ReadCntVct();
+      budget_ticks_ = (uint64_t{spin_us_} * freq + 999'999ULL) / 1'000'000ULL;
+      return;
+    }
+#endif
+    deadline_ = std::chrono::steady_clock::now() +
+                std::chrono::microseconds(spin_us_);
+  }
+
+  [[nodiscard]] bool Expired() const noexcept {
+    assert(started_);
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    if (use_hw_counter_) {
+      return (ReadCntVct() - start_ticks_) >= budget_ticks_;
+    }
+#endif
+    return std::chrono::steady_clock::now() >= deadline_;
+  }
+
+ private:
+  uint32_t spin_us_ = 0;
+  bool started_ = false;
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+  bool use_hw_counter_ = false;
+  uint64_t start_ticks_ = 0;
+  uint64_t budget_ticks_ = 0;
+#endif
+  std::chrono::steady_clock::time_point deadline_{};
+};
 
 }  // namespace
 
@@ -536,6 +618,11 @@ CooperativeSchedulerStats CooperativeScheduler::GetStats() const noexcept {
       .direct_handoffs = total_direct_handoffs,
       .wakeup_suppressions = wakeup_suppressions_,
   };
+}
+
+uint32_t CooperativeScheduler::SpinningWorkersForTest() const noexcept {
+  return static_cast<uint32_t>(std::popcount(
+      handoff_hot_.spinning_mask.load(std::memory_order_acquire)));
 }
 
 // -----------------------------------------------------------------------------
@@ -1201,6 +1288,15 @@ bool CooperativeScheduler::TryAcquireComputeToken(uint32_t limit) noexcept {
   return false;
 }
 
+bool CooperativeScheduler::HasSpinnerSlotAvailable() const noexcept {
+  const uint32_t compute_limit =
+      cold_config_.compute_cores.load(std::memory_order_acquire);
+  const uint32_t max_spinners = MaxConcurrentSpinners(compute_limit);
+  const uint64_t cur_mask =
+      handoff_hot_.spinning_mask.load(std::memory_order_relaxed);
+  return static_cast<uint32_t>(std::popcount(cur_mask)) < max_spinners;
+}
+
 bool CooperativeScheduler::TryDirectHandoffL0Oltp(
     std::function<void()>* task) noexcept {
   if (task == nullptr) {
@@ -1274,7 +1370,7 @@ CooperativeScheduler::HandoffResult CooperativeScheduler::SpinForHandoff(
 
   const uint32_t spin_us =
       cold_config_.spin_before_park_us.load(std::memory_order_acquire);
-  if (spin_us == 0u) {
+  if (spin_us == 0u || !HasSpinnerSlotAvailable()) {
     return HandoffResult::FALLBACK_TO_SLOW_PATH;
   }
 
@@ -1319,50 +1415,95 @@ CooperativeScheduler::HandoffResult CooperativeScheduler::SpinForHandoff(
                local_reconfig_epoch;
   };
 
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+  auto should_withdraw_relaxed = [&]() noexcept -> bool {
+    return slow_hints_.stopping.load(std::memory_order_relaxed) ||
+           has_slow_work(std::memory_order_relaxed) ||
+           cold_config_.reconfigure_epoch.load(std::memory_order_relaxed) !=
+               local_reconfig_epoch;
+  };
+
+  SpinTimer timer(spin_us);
 
   if (publish_and_dekker_check()) {
-    constexpr uint32_t kPauseItersPerClockCheck = 32;
-    while (std::chrono::steady_clock::now() < deadline) {
-      bool withdraw = false;
-      for (uint32_t iter = 0; iter < kPauseItersPerClockCheck; ++iter) {
+    constexpr uint32_t kInitialFastPollIters = 16u;
+    constexpr uint32_t kPauseItersPerClockCheck = 64u;
+    constexpr uint32_t kSlowHintCheckStride = 8u;
+    static_assert((kSlowHintCheckStride & (kSlowHintCheckStride - 1u)) == 0u,
+                  "kSlowHintCheckStride must be a power of two");
+
+    enum class BurstOutcome : uint8_t {
+      CONTINUE = 0,
+      GOT_TASK = 1,
+      RETURN_SLOW_PATH = 2,
+      WITHDRAW = 3,
+    };
+
+    // Shared inner poll burst: polls `slot.state` on every iteration for
+    // sub-15ns handoff latency and checks `slow_hints_` every 8 iterations
+    // (`(iter & 7u) == 7u`) to cut cross-core cache-line traffic.
+    auto run_poll_burst = [&](uint32_t iters) noexcept -> BurstOutcome {
+      for (uint32_t iter = 0; iter < iters; ++iter) {
         const uint8_t st = slot.state.load(std::memory_order_acquire);
         if (st == static_cast<uint8_t>(HandoffSlotState::READY)) {
-          return consume_ready_slot();
+          return BurstOutcome::GOT_TASK;
         }
         if (st == static_cast<uint8_t>(HandoffSlotState::CANCELLED)) {
           // Producer already cleared `bit` before writing `CANCELLED`;
-          // reset to `IDLE` and only re-publish if no slow work/stop raced.
+          // reset to `IDLE` and only re-publish if no slow work/stop raced
+          // and the spin deadline has not elapsed. Never fall into `Withdraw`
+          // without first re-publishing `bit`.
           slot.state.store(static_cast<uint8_t>(HandoffSlotState::IDLE),
                            std::memory_order_relaxed);
+          timer.Start();
           if (slow_hints_.stopping.load(std::memory_order_seq_cst) ||
               has_slow_work(std::memory_order_seq_cst) ||
               slow_hints_.l0_waiting_count.load(std::memory_order_seq_cst) >
                   0u ||
               cold_config_.reconfigure_epoch.load(std::memory_order_seq_cst) !=
                   local_reconfig_epoch ||
-              std::chrono::steady_clock::now() >= deadline) {
-            return HandoffResult::FALLBACK_TO_SLOW_PATH;
+              timer.Expired()) {
+            return BurstOutcome::RETURN_SLOW_PATH;
           }
           if (!publish_and_dekker_check()) {
-            withdraw = true;
-            break;
+            return BurstOutcome::WITHDRAW;
           }
           continue;
         }
 
-        if (slow_hints_.stopping.load(std::memory_order_relaxed) ||
-            has_slow_work(std::memory_order_relaxed) ||
-            cold_config_.reconfigure_epoch.load(std::memory_order_relaxed) !=
-                local_reconfig_epoch) {
-          withdraw = true;
-          break;
+        if ((iter & (kSlowHintCheckStride - 1u)) ==
+                (kSlowHintCheckStride - 1u) &&
+            should_withdraw_relaxed()) {
+          return BurstOutcome::WITHDRAW;
         }
         CpuPause();
       }
-      if (withdraw) {
-        break;
+      return BurstOutcome::CONTINUE;
+    };
+
+    // Phase 1: Clock-free initial fast-poll burst so immediate back-to-back
+    // `L0_OLTP` handoffs execute 0 clock reads on every OS and architecture.
+    BurstOutcome outcome = run_poll_burst(kInitialFastPollIters);
+    if (outcome == BurstOutcome::GOT_TASK) {
+      return consume_ready_slot();
+    }
+    if (outcome == BurstOutcome::RETURN_SLOW_PATH) {
+      return HandoffResult::FALLBACK_TO_SLOW_PATH;
+    }
+
+    // Phase 2: Timed spin loop sampling `timer.Expired()` once per 64 pauses.
+    if (outcome == BurstOutcome::CONTINUE) {
+      timer.Start();
+      while (!timer.Expired()) {
+        outcome = run_poll_burst(kPauseItersPerClockCheck);
+        if (outcome == BurstOutcome::GOT_TASK) {
+          return consume_ready_slot();
+        }
+        if (outcome == BurstOutcome::RETURN_SLOW_PATH) {
+          return HandoffResult::FALLBACK_TO_SLOW_PATH;
+        }
+        if (outcome == BurstOutcome::WITHDRAW) {
+          break;
+        }
       }
     }
   }
@@ -2054,7 +2195,8 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
         if (stay_permanent && handoff_slot_idx < kMaxHandoffSlots &&
             !spun_this_idle_cycle &&
             cold_config_.spin_before_park_us.load(std::memory_order_relaxed) >
-                0u) {
+                0u &&
+            HasSpinnerSlotAvailable()) {
           spun_this_idle_cycle = true;
           lk.unlock();
           if (SpinForHandoff(handoff_slot_idx, local_reconfig_epoch, &task) ==
@@ -2065,6 +2207,9 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
           continue;
         }
 
+        // Once a worker parks on `general_cv_`, reconfig or spurious wakeups
+        // must re-park directly without entering a fresh idle spin cycle.
+        spun_this_idle_cycle = true;
         ++sleeping_general_workers_;
         if (stay_permanent) {
           general_cv_.wait(lk, pred);
@@ -2149,8 +2294,6 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
     };
 
     for (;;) {
-      spun_this_idle_cycle = false;
-
       // Move `task` into an inner block inside `try` so both execution and
       // destruction of user captures occur outside `mu_` and uncaught
       // exceptions never leak compute/tier tokens.
@@ -2163,6 +2306,10 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
       }
 
       const WorkloadTier finish_tier = g_tls_state.current_tier;
+      // Only `L0_OLTP` tasks arm the 1-shot direct-handoff spin; `L1`, `L2`,
+      // `L0_TXN_CONTROL`, and mid-flight demoted tasks park immediately at 0%
+      // CPU once their work drains.
+      spun_this_idle_cycle = (finish_tier != WorkloadTier::L0_OLTP);
       const bool can_fast_finish =
           (handoff_slot_idx < kMaxHandoffSlots) && stay_permanent &&
           (finish_tier == WorkloadTier::L0_OLTP) &&

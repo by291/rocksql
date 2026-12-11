@@ -266,6 +266,9 @@ class CooperativeScheduler {
   // and cumulative counters.
   [[nodiscard]] CooperativeSchedulerStats GetStats() const noexcept;
 
+  // Test-only lock-free snapshot of currently spinning core worker count.
+  [[nodiscard]] uint32_t SpinningWorkersForTest() const noexcept;
+
  private:
   static constexpr uint32_t kMaxHandoffSlots = 64;
   static constexpr uint32_t kNoHandoffSlot = UINT32_MAX;
@@ -380,6 +383,7 @@ class CooperativeScheduler {
   void HandleExitBlocking() noexcept;
 
   [[nodiscard]] bool TryAcquireComputeToken(uint32_t limit) noexcept;
+  [[nodiscard]] bool HasSpinnerSlotAvailable() const noexcept;
   [[nodiscard]] bool TryDirectHandoffL0Oltp(
       std::function<void()>* task) noexcept;
   [[nodiscard]] HandoffResult SpinForHandoff(

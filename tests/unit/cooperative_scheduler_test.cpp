@@ -29,6 +29,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -2744,6 +2745,268 @@ TEST(CooperativeSchedulerTest, DirectHandoffReconfigureShrinkRetiresExcessCore) 
   EXPECT_EQ(sched.GetStats().live_os_threads, 4u);
 
   sched.Stop();
+}
+
+TEST(CooperativeSchedulerTest,
+     OlapTasksDoNotSpinAndConcurrentSpinnersAreBounded) {
+  // Subtest 1: Pure `L2_OLAP`, `L1_INTERACTIVE`, `RunParallel`, and mid-flight
+  // demoted tasks do NOT arm `SpinForHandoff`; workers park immediately at 0%
+  // CPU (`direct_handoffs == 0`, `SpinningWorkersForTest() == 0`), whereas a
+  // subsequent sequential `L0_OLTP` burst still hits direct handoffs.
+  {
+    CooperativeSchedulerConfig cfg;
+    cfg.compute_cores = 4;
+    cfg.max_threads = 16;
+    cfg.olap_max_cores = 4;
+    cfg.interactive_max_cores = 4;
+    cfg.spin_before_park_us = 1000;
+    cfg.lazy_start = false;
+
+    CooperativeScheduler sched(cfg);
+
+    constexpr uint32_t kOlapTasks = 8;
+    constexpr uint32_t kInteractiveTasks = 8;
+    TestLatch non_oltp_done(kOlapTasks + kInteractiveTasks);
+
+    for (uint32_t i = 0; i < kOlapTasks; ++i) {
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                                [&]() { non_oltp_done.CountDown(); },
+                                /*fair_key=*/100u + i),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+    for (uint32_t i = 0; i < kInteractiveTasks; ++i) {
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L1_INTERACTIVE,
+                                [&]() { non_oltp_done.CountDown(); },
+                                /*fair_key=*/200u + i),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+    ASSERT_TRUE(non_oltp_done.WaitFor(std::chrono::seconds(2)));
+
+    std::atomic<uint32_t> parallel_ran{0};
+    Status par_st = sched.RunParallel(
+        4, WorkloadTier::L2_OLAP, []() { return Status::Ok(); },
+        [&parallel_ran](uint32_t /*wid*/) {
+          parallel_ran.fetch_add(1, std::memory_order_relaxed);
+          return Status::Ok();
+        });
+    ASSERT_TRUE(par_st.ok());
+    EXPECT_EQ(parallel_ran.load(std::memory_order_acquire), 4u);
+
+    // Also verify a task that enters as `L0_OLTP` and demotes mid-flight to
+    // `L2_OLAP` leaves `spun_this_idle_cycle = true` and parks without spinning.
+    TestLatch demoted_done(1);
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                sched.OnThreadTierDemoted(
+                                    WorkloadTier::L0_OLTP,
+                                    WorkloadTier::L2_OLAP);
+                                demoted_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(demoted_done.WaitFor(std::chrono::seconds(2)));
+
+    ASSERT_TRUE(WaitUntil([&]() {
+      const auto s = sched.GetStats();
+      return s.active_compute_threads == 0u && s.l1_queued == 0u &&
+             s.l2_queued == 0u;
+    }));
+    EXPECT_EQ(sched.SpinningWorkersForTest(), 0u);
+    EXPECT_EQ(sched.GetStats().direct_handoffs, 0u);
+
+    // Immediately submit a follow-up `L0_OLTP` task without sleeping: because
+    // zero workers armed `SpinForHandoff`, this first `L0_OLTP` task MUST go
+    // through the slow path (`direct_handoffs == 0`).
+    TestLatch first_oltp_done(1);
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() { first_oltp_done.CountDown(); }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(first_oltp_done.WaitFor(std::chrono::seconds(2)));
+    EXPECT_EQ(sched.GetStats().direct_handoffs, 0u);
+
+    // Contrast: follow-up sequential `L0_OLTP` tasks right after the first
+    // `L0_OLTP` task hit the now-armed spinner and observe `direct_handoffs`.
+    for (int i = 0; i < 32; ++i) {
+      std::atomic<bool> done{false};
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                [&]() {
+                                  done.store(true, std::memory_order_release);
+                                }),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+      while (!done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+    EXPECT_GE(sched.GetStats().direct_handoffs, 1u);
+
+    sched.Stop();
+  }
+
+  // Subtest 2: High `compute_cores = 12` caps simultaneous spinners cleanly
+  // (`MaxConcurrentSpinners(12) == 4`), parking excess cores while preserving
+  // `L0_OLTP` direct handoffs.
+  {
+    constexpr uint32_t kCores = 12;
+    CooperativeSchedulerConfig cfg;
+    cfg.compute_cores = kCores;
+    cfg.max_threads = 24;
+    cfg.olap_max_cores = 6;
+    cfg.interactive_max_cores = 9;
+    cfg.spin_before_park_us = 1000;
+    cfg.lazy_start = false;
+
+    std::array<TestGate, kCores> gates;
+    TestLatch all_started(kCores);
+    std::array<std::atomic<bool>, kCores> task_done{};
+    for (auto& d : task_done) {
+      d.store(false, std::memory_order_relaxed);
+    }
+
+    TestLatch barrier_started(kCores);
+    TestGate barrier_release;
+    TestLatch barrier_done(kCores);
+
+    CooperativeScheduler sched(cfg);
+    struct AllGatesOpenGuard {
+      std::array<TestGate, kCores>& list;
+      TestGate& barrier;
+      ~AllGatesOpenGuard() {
+        for (TestGate& g : list) {
+          g.Open();
+        }
+        barrier.Open();
+      }
+    } gate_guard{gates, barrier_release};
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    // Phase 2A: Release workers one-by-one after occupying all 12 cores so the
+    // first 4 occupy the spinner slots and the remaining 8 are bounded cleanly.
+    for (uint32_t i = 0; i < kCores; ++i) {
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                [&, i]() {
+                                  all_started.CountDown();
+                                  gates[i].Wait();
+                                  task_done[i].store(true,
+                                                     std::memory_order_release);
+                                }),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+    ASSERT_TRUE(all_started.WaitFor(std::chrono::seconds(5)));
+
+    uint32_t max_spinners_observed = 0;
+    for (uint32_t i = 0; i < kCores; ++i) {
+      gates[i].Open();
+      while (!task_done[i].load(std::memory_order_acquire)) {
+        max_spinners_observed =
+            std::max(max_spinners_observed, sched.SpinningWorkersForTest());
+        std::this_thread::yield();
+      }
+      // Wait briefly for the released worker to release its compute token so
+      // `spinning_mask` reflects its spin/park decision before releasing next.
+      const uint32_t expected_remaining = kCores - i - 1u;
+      const auto poll_deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+      while (sched.GetStats().active_compute_threads > expected_remaining &&
+             std::chrono::steady_clock::now() < poll_deadline) {
+        max_spinners_observed =
+            std::max(max_spinners_observed, sched.SpinningWorkersForTest());
+        std::this_thread::yield();
+      }
+      max_spinners_observed =
+          std::max(max_spinners_observed, sched.SpinningWorkersForTest());
+    }
+
+    // Soft cap `MaxConcurrentSpinners(12) == 4`; allow minimal benign soft-cap
+    // race slack (+2) while strictly proving excess cores do not spin.
+    EXPECT_LE(max_spinners_observed, 6u);
+    EXPECT_LT(max_spinners_observed, kCores);
+
+    // Phase 2B: Simultaneous 12-worker barrier release to stress concurrent
+    // `HasSpinnerSlotAvailable()` / `SpinForHandoff()` under TSan, followed by
+    // verifying `direct_handoffs > 0` on subsequent `L0_OLTP` traffic.
+    for (uint32_t i = 0; i < kCores; ++i) {
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                [&]() {
+                                  barrier_started.CountDown();
+                                  barrier_release.Wait();
+                                  barrier_done.CountDown();
+                                }),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+    ASSERT_TRUE(barrier_started.WaitFor(std::chrono::seconds(5)));
+    barrier_release.Open();
+    ASSERT_TRUE(barrier_done.WaitFor(std::chrono::seconds(5)));
+
+    for (int i = 0; i < 64; ++i) {
+      std::atomic<bool> done{false};
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                [&]() {
+                                  done.store(true, std::memory_order_release);
+                                }),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+      while (!done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+    EXPECT_GT(sched.GetStats().direct_handoffs, 0u);
+    ASSERT_TRUE(WaitUntil([&]() {
+      return sched.GetStats().active_compute_threads == 0u &&
+             sched.SpinningWorkersForTest() == 0u;
+    }));
+
+    sched.Stop();
+  }
+
+  // Subtest 3: `SpinTimer` enforces `spin_before_park_us` deadline cleanly:
+  // workers time out and park (`SpinningWorkersForTest() == 0`), the next
+  // `L0_OLTP` wakes via slow path without hanging, and rapid follow-ups still
+  // achieve direct handoffs before expiry.
+  {
+    CooperativeSchedulerConfig cfg;
+    cfg.compute_cores = 2;
+    cfg.max_threads = 8;
+    cfg.spin_before_park_us = 200;
+    cfg.lazy_start = false;
+
+    CooperativeScheduler sched(cfg);
+
+    TestLatch arm_done(1);
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() { arm_done.CountDown(); }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(arm_done.WaitFor(std::chrono::seconds(2)));
+
+    // Sleep well past `spin_before_park_us = 200us` so `SpinTimer::Expired()`
+    // transitions the worker back to parked sleep.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(sched.SpinningWorkersForTest(), 0u);
+    const uint64_t handoffs_after_park = sched.GetStats().direct_handoffs;
+
+    // Next `L0_OLTP` must wake via slow path cleanly without hanging.
+    TestLatch wake_done(1);
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() { wake_done.CountDown(); }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(wake_done.WaitFor(std::chrono::seconds(2)));
+    EXPECT_EQ(sched.GetStats().direct_handoffs, handoffs_after_park);
+
+    // Rapid sequential `L0_OLTP` tasks right after waking must still hit
+    // direct handoffs within the 200us `SpinTimer` window.
+    for (int i = 0; i < 32; ++i) {
+      std::atomic<bool> done{false};
+      ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                [&]() {
+                                  done.store(true, std::memory_order_release);
+                                }),
+                CooperativeScheduler::SubmitStatus::ACCEPTED);
+      while (!done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+    EXPECT_GT(sched.GetStats().direct_handoffs, handoffs_after_park);
+
+    sched.Stop();
+  }
 }
 
 }  // namespace
