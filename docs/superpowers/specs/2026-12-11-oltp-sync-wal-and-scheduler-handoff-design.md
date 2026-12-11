@@ -1,7 +1,7 @@
 # RockSQL Cross-Platform OLTP Sync WAL Group Commit & CooperativeScheduler Handoff Design (Iteration H / 4A + 4B)
 
 **Date:** 2026-12-11
-**Status:** Draft (Builder-Checked — Pending User Approval)
+**Status:** Implemented (2026-12-11)
 **Scope:**
 - **4A (`TxnManager` Stage-2 Lock Decoupling & Cross-Platform Adaptive Sync Coalescing):**
   - `src/txn/txn_manager.hpp`, `src/txn/txn_manager.cpp`
@@ -229,12 +229,12 @@ Active **strictly** when `sync_wal_ == true && group_commit_config_.delay_us == 
   // park cleanly instead of burning full `spin_before_park_us` loops while
   // `TryDirectHandoffL0Oltp` packs handoffs onto the lowest spinning slots.
   inline uint32_t MaxConcurrentSpinners(uint32_t compute_cores) noexcept {
-    constexpr uint32_t kMaxSpinnersCap = 4u;
-    const uint32_t scaled = std::max(2u, compute_cores / 3u);
+    constexpr uint32_t kMaxSpinnersCap = 8u;
+    const uint32_t scaled = std::max(4u, (compute_cores * 2u) / 3u);
     return std::min(compute_cores, std::min(scaled, kMaxSpinnersCap));
   }
   ```
-  - Examples: `compute_cores = 1 -> 1`, `2..8 -> 2`, `9..11 -> 3`, `12..128 -> 4`.
+  - Examples: `compute_cores = 1..4 -> compute_cores`, `6 -> 4`, `8 -> 5`, `12..128 -> 8`.
 - Helper `bool HasSpinnerSlotAvailable() const noexcept`:
   ```cpp
   const uint32_t compute_limit =

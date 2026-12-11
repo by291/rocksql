@@ -132,8 +132,10 @@ Stack-allocated `CommitRequest` nodes enqueue onto `commit_queue_` (zero heap al
 ```
   Stage 1: Leader Validation & Non-Sync WAL Append     [Active Leader Role]
   ┌─────────────────────────────────────────────────────────────────────────┐
-  │ 1. Optional delay_us wait (wakes early on barrier, force_solo,          │
-  │    max_batch_size [default 64], or max_batch_bytes [default 4 MiB])     │
+  │ 1. Optional delay_us wait — or, when sync_wal=true & delay_us=0 under   │
+  │    multi-writer pressure & EMA SyncWAL >= 300 us, cross-platform        │
+  │    adaptive coalescing up to min(ema/16, 200 us) — waking early on      │
+  │    wave target, barrier, force_solo, max_batch_size [64], or 4 MiB      │
   │ 2. If batch has any SERIALIZABLE txn: wait on publish_cv_ until         │
   │    in_flight_ssi_batches_ == 0 (non-SSI batches never wait)             │
   │ 3. Sequential StageAndValidateTxnWrites() per txn (256-key MultiGet     │
@@ -146,11 +148,15 @@ Stack-allocated `CommitRequest` nodes enqueue onto `commit_queue_` (zero heap al
   └───────────────────────────────────┬─────────────────────────────────────┘
                                       │ Next Leader starts Stage 1 immediately
                                       ▼
-  Stage 2: Coalesced SyncWAL                           [wal_sync_mu_]
+  Stage 2: Decoupled Coalesced SyncWAL     [atomic synced_ts_ / wal_sync_cv_]
   ┌─────────────────────────────────────────────────────────────────────────┐
-  │ If synced_ts_ >= max_ts: stat_coalesced_wal_syncs_++ (free piggyback!)  │
-  │ Else: target = written_to_wal_ts_.load(acquire); engine_->SyncWAL();    │
-  │       synced_ts_ = max(synced_ts_, target); stat_wal_sync_calls_++      │
+  │ Lock-free fast path: synced_ts_.load(acquire) >= max_ts -> free piggyback│
+  │ Else under brief wal_sync_mu_: wait on wal_sync_cv_ (ScopedBlockingWait)│
+  │   if wal_sync_in_progress_, or claim slot & UNLOCK wal_sync_mu_ before  │
+  │   optional straggler grace (<=200 us when unsynced_txns < wave) and     │
+  │   engine_->SyncWAL() (snapshot written_to_wal_ts_ right before fsync).  │
+  │   On ok: advance atomic synced_ts_, update EWMA, notify_all.            │
+  │   On error: latch wal_sync_failed_ + wal_sync_fail_status_ & notify_all │
   └───────────────────────────────────┬─────────────────────────────────────┘
                                       ▼
   Stage 3: Strictly Ordered Publication                [publish_mu_]
@@ -170,7 +176,7 @@ Stack-allocated `CommitRequest` nodes enqueue onto `commit_queue_` (zero heap al
   - Leader invokes PostCommitMutationCallback (AUTO-ANALYZE stats deltas)
 ```
 
-**Fail-Stop WAL Durability Poisoning**: If `WriteBatch(sync=false)` fails in Stage 1, no bytes entered RocksDB's MemTable, so `TxnManager` rolls back SSI and `watermark_->RollbackOrSettle()` cleanly without poisoning. If `SyncWAL()` fails in Stage 2, bytes are already in RocksDB's MemTable; Stage 3 sets `wal_sync_poisoned_ = true` (and atomic `wal_sync_poisoned_fast_`), freezes `VisibleTs()` permanently (never calling `watermark_->Complete()` or `ChangeStream::Publish()`), cancels pending SSI commits, advances `next_publish_ts_` so all pipelined waiters wake cleanly, and rejects subsequent commits with the latched I/O error.
+**Fail-Stop WAL Durability Poisoning**: If `WriteBatch(sync=false)` fails in Stage 1, no bytes entered RocksDB's MemTable, so `TxnManager` rolls back SSI and `watermark_->RollbackOrSettle()` cleanly without poisoning. If `SyncWAL()` fails in Stage 2, bytes are already in RocksDB's MemTable; Stage 2 latches `wal_sync_failed_` + `wal_sync_fail_status_` under `wal_sync_mu_` and wakes `wal_sync_cv_` waiters (propagating the error directly to any out-of-order earlier Stage 2 batch so unsynced writes can never publish and no duplicate `SyncWAL()` fires), and Stage 3 sets `wal_sync_poisoned_ = true` (and atomic `wal_sync_poisoned_fast_`), freezes `VisibleTs()` permanently (never calling `watermark_->Complete()` or `ChangeStream::Publish()`), cancels pending SSI commits, advances `next_publish_ts_` so all pipelined waiters wake cleanly, and rejects subsequent commits with the latched I/O error.
 
 **Conflict Validation Details (`StageAndValidateTxnWrites`)**:
 - Keys stream in ascending order in 256-key chunks (`kValidationChunkSize = 256`), switching to `kOlapScanReadOptions` (`fill_cache = false`) when `write_count() >= 1000` (`kBulkTxnCacheBypassWrites`).
