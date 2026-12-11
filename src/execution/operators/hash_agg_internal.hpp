@@ -436,6 +436,8 @@ void AppendLenPrefixedBytes(std::string_view payload, std::string* out);
     const HashAggGroupState& grp, std::string* key_buf, std::string* agg_buf,
     std::string* out);
 
+void EnsurePendingHandleSlots(HashAggState* state);
+
 void EnsurePartialAggPartitions(HashAggState* state);
 
 void EnsureGlobalPartialAggFile(HashAggState* state);
@@ -446,13 +448,9 @@ void EnsureGlobalPartialAggFile(HashAggState* state);
                                                    std::string* rec_buf);
 
 [[nodiscard]] Status ReplayUngroupedPartialFile(HashAggState* state,
-                                                SpillStream* file);
+                                                SpillPartitionHandle* handle);
 
 void EnsureSinkPartitions(HashAggState* state);
-
-[[nodiscard]] Status CopySpillFileRecords(SpillStream* src,
-                                          SpillStream* dst,
-                                          const ExecContext* exec_ctx);
 
 [[nodiscard]] Status SpillResidentGroupsToPartialPartitions(
     HashAggState* src, HashAggState* dst, std::string* jsonb_scratch,

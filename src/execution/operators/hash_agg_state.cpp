@@ -9,9 +9,9 @@
 // Hard Invariants:
 //   - `HashAggState::DestroyActiveGroups()` invokes non-trivial aggregate
 //     `destroy` hooks strictly BEFORE `state_arena.Reset()`.
-//   - Every `SpillStream` created for distinct trackers, raw sink
-//     partitions, or partial-aggregate partitions is wired to
-//     `SpillEngineForExec(state->exec_ctx)`.
+//   - Every `PartitionedSpillWriter` / `SpillBackingFile` created for distinct
+//     trackers, raw sink partitions, or partial-aggregate partitions is wired
+//     to `SpillEngineForExec(state->exec_ctx)`.
 // =============================================================================
 
 #include "execution/operators/hash_agg_internal.hpp"
@@ -132,11 +132,14 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
     return Status::Ok();
   }
 
+  // Each `DistinctAggTracker` owns its own dedicated `SpillBackingFile`
+  // (never sharing `state->worker_spill_file`) so draining tracker `j` unlinks
+  // its disk file immediately before tracker `j + 1` begins.
   auto init_distinct_spill_partitions = [&]() {
-    InitSpillPartitionFiles(
-        &dt->spill_partitions, state->spill_dir,
-        fmt::format("hashagg_dist_a{}", agg_idx), /*depth=*/0,
-        HashAggState::kNumPartitions, SpillCompressionForExec(state->exec_ctx),
+    dt->spill_partitions.Init(
+        HashAggState::kNumPartitions, state->spill_dir,
+        fmt::format("hashagg_dist_a{}_d0", agg_idx),
+        SpillCompressionForExec(state->exec_ctx),
         SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
     dt->spilled = true;
   };
@@ -155,7 +158,7 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
       return st;
     }
     const size_t part_idx = PartitionOfHash(h);
-    return dt->spill_partitions[part_idx].AppendRecord(*spill_buf);
+    return dt->spill_partitions.AppendRecord(part_idx, *spill_buf);
   }
 
   // Record unseen `(group_id, args...)` in RAM and update aggregate state once.
@@ -200,22 +203,28 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
 
     const AggregateExecSpec& spec = state->agg_specs[j];
 
-    // Flush all non-empty top-level distinct spill files onto a local worklist.
-    std::vector<HashAggState::PendingPartition> worklist;
-    for (SpillStream& part : dt->spill_partitions) {
-      if (part.RecordCount() == 0) {
-        part.Reset();
-        continue;
-      }
-      if (Status st = part.Flush(); !st.ok()) {
-        return st;
-      }
-      state->tracker.RecordSpill(part.TotalUncompressedBytes(),
-                                 part.TotalDiskBytes(), /*runs=*/1);
-      worklist.push_back(HashAggState::PendingPartition{
-          std::move(part), SpillStream{}, /*depth=*/0});
+    struct DistinctPendingPart {
+      SpillPartitionHandle handle;
+      uint32_t depth = 0;
+    };
+
+    // Flush and record all non-empty top-level distinct partitions onto a local
+    // worklist, then drop the writer's backing-file reference so tracker `j`'s
+    // file unlinks as soon as its worklist drains.
+    if (Status st = dt->spill_partitions.FlushAllAndRecord(&state->tracker);
+        !st.ok()) {
+      return st;
     }
-    dt->spill_partitions.clear();
+    dt->spill_partitions.ReleaseWriteBuffers();
+
+    std::vector<DistinctPendingPart> worklist;
+    for (size_t p = 0; p < dt->spill_partitions.NumPartitions(); ++p) {
+      SpillPartitionHandle h = dt->spill_partitions.TakePartition(p);
+      if (!h.Empty()) {
+        worklist.push_back(DistinctPendingPart{std::move(h), /*depth=*/0});
+      }
+    }
+    dt->spill_partitions.Reset();
 
     // Release frozen in-memory hash table & keys to reclaim RAM before reading
     // spilled distinct partitions.
@@ -242,7 +251,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
         }
       }
 
-      HashAggState::PendingPartition part = std::move(worklist.back());
+      DistinctPendingPart part = std::move(worklist.back());
       worklist.pop_back();
 
       dt->ht.Reset();
@@ -250,19 +259,20 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
 
       const uint64_t seed = HashSeedForDepth(part.depth + 1);
       bool part_frozen = false;
-      std::vector<SpillStream> child_parts;
+      PartitionedSpillWriter child_parts;
 
       auto freeze_distinct_part = [&]() {
-        InitSpillPartitionFiles(
-            &child_parts, state->spill_dir, fmt::format("hashagg_dist_a{}", j),
-            part.depth + 1, HashAggState::kNumPartitions,
+        child_parts.Init(
+            HashAggState::kNumPartitions, state->spill_dir,
+            fmt::format("hashagg_dist_a{}_d{}", j, part.depth + 1),
             SpillCompressionForExec(state->exec_ctx),
             SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
         part_frozen = true;
       };
 
       {
-        SpillStream::Reader reader = part.file.NewReader();
+        SpillPartitionHandle::Reader reader =
+            part.handle.NewReader(&state->spill_scratch_pool);
         if (!reader.status().ok()) {
           return reader.status();
         }
@@ -319,7 +329,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
                 return st;
               }
               const size_t c_idx = PartitionOfHash(h);
-              if (Status st = child_parts[c_idx].AppendRecord(spill_buf);
+              if (Status st = child_parts.AppendRecord(c_idx, spill_buf);
                   !st.ok()) {
                 return st;
               }
@@ -353,23 +363,24 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
         }
       }
 
-      // Unlink consumed partition file immediately.
-      part.file.Reset();
+      // Drop consumed partition handle immediately so the backing file unlinks
+      // as soon as all partitions from this level finish.
+      part.handle.Reset();
 
       if (part_frozen) {
-        for (SpillStream& child : child_parts) {
-          if (child.RecordCount() == 0) {
-            child.Reset();
-            continue;
-          }
-          if (Status st = child.Flush(); !st.ok()) {
-            return st;
-          }
-          state->tracker.RecordSpill(child.TotalUncompressedBytes(),
-                                     child.TotalDiskBytes(), /*runs=*/1);
-          worklist.push_back(HashAggState::PendingPartition{
-              std::move(child), SpillStream{}, part.depth + 1});
+        if (Status st = child_parts.FlushAllAndRecord(&state->tracker);
+            !st.ok()) {
+          return st;
         }
+        child_parts.ReleaseWriteBuffers();
+        for (size_t c = 0; c < child_parts.NumPartitions(); ++c) {
+          SpillPartitionHandle ch = child_parts.TakePartition(c);
+          if (!ch.Empty()) {
+            worklist.push_back(
+                DistinctPendingPart{std::move(ch), part.depth + 1});
+          }
+        }
+        child_parts.Reset();
       }
     }
 
@@ -652,32 +663,57 @@ Status SerializePartialGroupRecord(const HashAggState& state,
   return Status::Ok();
 }
 
+namespace {
+
+// Lazily creates the single OS backing file shared across one worker or
+// coordinator's `sink_partitions` and `partial_agg_partitions`.
+[[nodiscard]] std::shared_ptr<SpillBackingFile> EnsureWorkerSpillFile(
+    HashAggState* state) {
+  if (state->worker_spill_file == nullptr) {
+    state->worker_spill_file = std::make_shared<SpillBackingFile>(
+        state->spill_dir, "hashagg", SpillEngineForExec(state->exec_ctx));
+  }
+  return state->worker_spill_file;
+}
+
+}  // namespace
+
+void EnsurePendingHandleSlots(HashAggState* state) {
+  if (state->pending_raw_handles.size() != HashAggState::kNumPartitions) {
+    state->pending_raw_handles.resize(HashAggState::kNumPartitions);
+  }
+  if (state->pending_partial_handles.size() != HashAggState::kNumPartitions) {
+    state->pending_partial_handles.resize(HashAggState::kNumPartitions);
+  }
+}
+
 void EnsurePartialAggPartitions(HashAggState* state) {
-  if (!state->partial_agg_partitions.empty()) {
+  if (state->partial_agg_partitions.NumPartitions() > 0) {
     return;
   }
 
-  InitSpillPartitionFiles(
-      &state->partial_agg_partitions, state->spill_dir, "hashagg_pagg",
-      /*depth=*/0, HashAggState::kNumPartitions,
+  state->partial_agg_partitions.Init(
+      HashAggState::kNumPartitions, state->spill_dir, "hashagg",
       SpillCompressionForExec(state->exec_ctx),
-      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
+      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool,
+      EnsureWorkerSpillFile(state));
 }
 
 void EnsureGlobalPartialAggFile(HashAggState* state) {
-  if (!state->partial_agg_partitions.empty()) {
+  if (state->partial_agg_partitions.NumPartitions() > 0) {
     return;
   }
 
-  state->partial_agg_partitions.emplace_back(
-      state->spill_dir, "hashagg_pagg_global",
+  state->partial_agg_partitions.Init(
+      /*num_partitions=*/1, state->spill_dir, "hashagg",
       SpillCompressionForExec(state->exec_ctx),
-      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
+      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool,
+      EnsureWorkerSpillFile(state));
 }
 
 // Serializes the single ungrouped global group (`src->groups[0]`) into
-// `dst->partial_agg_partitions[0]` so unbounded accumulators (e.g. `array_agg`)
-// stay within `work_mem` during `Consume`.
+// `dst->partial_agg_partitions` slot 0 so unbounded accumulators (e.g.
+// `array_agg`) stay within `work_mem` during `Consume`.
 Status SpillUngroupedGlobalToPartial(HashAggState* src, HashAggState* dst,
                                      std::string* agg_buf,
                                      std::string* rec_buf) {
@@ -702,24 +738,20 @@ Status SpillUngroupedGlobalToPartial(HashAggState* src, HashAggState* dst,
     }
     AppendLenPrefixedBytes(*agg_buf, rec_buf);
   }
-  return dst->partial_agg_partitions[0].AppendRecord(*rec_buf);
+  return dst->partial_agg_partitions.AppendRecord(0, *rec_buf);
 }
 
-// Replays all spilled global partial aggregate records from `file` into
-// `state->groups[0]` via `deserialize` + `combine`, then unlinks `file`.
-Status ReplayUngroupedPartialFile(HashAggState* state, SpillStream* file) {
-  if (file == nullptr || file->RecordCount() == 0) {
-    if (file != nullptr) {
-      file->Reset();
+// Replays all already-flushed and already-recorded global partial aggregate
+// records from `handle` into `state->groups[0]` via `deserialize` + `combine`,
+// then drops `handle` immediately.
+Status ReplayUngroupedPartialFile(HashAggState* state,
+                                  SpillPartitionHandle* handle) {
+  if (handle == nullptr || handle->Empty()) {
+    if (handle != nullptr) {
+      handle->Reset();
     }
     return Status::Ok();
   }
-
-  if (Status st = file->Flush(); !st.ok()) {
-    return st;
-  }
-  state->tracker.RecordSpill(file->TotalUncompressedBytes(),
-                             file->TotalDiskBytes(), /*runs=*/1);
 
   if (state->groups.empty()) {
     state->groups.emplace_back();
@@ -734,7 +766,8 @@ Status ReplayUngroupedPartialFile(HashAggState* state, SpillStream* file) {
   tmp_agg_buf.Allocate(state->group_state_bytes, state->group_state_align);
 
   {
-    SpillStream::Reader reader = file->NewReader();
+    SpillPartitionHandle::Reader reader =
+        handle->NewReader(&state->spill_scratch_pool);
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -767,61 +800,20 @@ Status ReplayUngroupedPartialFile(HashAggState* state, SpillStream* file) {
     }
   }
 
-  file->Reset();
+  handle->Reset();
   return Status::Ok();
 }
 
 void EnsureSinkPartitions(HashAggState* state) {
-  if (!state->sink_partitions.empty()) {
+  if (state->sink_partitions.NumPartitions() > 0) {
     return;
   }
 
-  InitSpillPartitionFiles(
-      &state->sink_partitions, state->spill_dir, "hashagg", /*depth=*/0,
-      HashAggState::kNumPartitions, SpillCompressionForExec(state->exec_ctx),
-      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool);
-}
-
-// Streams all records from `src` into `dst`, then unlinks `src` immediately.
-Status CopySpillFileRecords(SpillStream* src, SpillStream* dst,
-                            const ExecContext* exec_ctx) {
-  if (src == nullptr || dst == nullptr || src->RecordCount() == 0) {
-    if (src != nullptr) {
-      src->Reset();
-    }
-    return Status::Ok();
-  }
-
-  if (Status st = src->Flush(); !st.ok()) {
-    return st;
-  }
-
-  {
-    SpillStream::Reader reader = src->NewReader();
-    if (!reader.status().ok()) {
-      return reader.status();
-    }
-
-    size_t count = 0;
-    while (reader.Valid()) {
-      if ((count % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
-        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
-          return st;
-        }
-      }
-      if (Status st = dst->AppendRecord(reader.Payload()); !st.ok()) {
-        return st;
-      }
-      ++count;
-      reader.Next();
-    }
-    if (!reader.status().ok()) {
-      return reader.status();
-    }
-  }
-
-  src->Reset();
-  return Status::Ok();
+  state->sink_partitions.Init(
+      HashAggState::kNumPartitions, state->spill_dir, "hashagg",
+      SpillCompressionForExec(state->exec_ctx),
+      SpillEngineForExec(state->exec_ctx), &state->spill_scratch_pool,
+      EnsureWorkerSpillFile(state));
 }
 
 // Serializes every resident group in `src` into `dst->partial_agg_partitions`
@@ -856,7 +848,7 @@ Status SpillResidentGroupsToPartialPartitions(HashAggState* src,
       return st;
     }
     const size_t p = PartitionOfHash(h);
-    if (Status st = dst->partial_agg_partitions[p].AppendRecord(*rec_buf);
+    if (Status st = dst->partial_agg_partitions.AppendRecord(p, *rec_buf);
         !st.ok()) {
       return st;
     }
@@ -1091,14 +1083,28 @@ void HashAggState::Cleanup() noexcept {
   }
   partitioned_results.clear();
 
-  ResetSpillPartitionFiles(&sink_partitions);
-  ResetSpillPartitionFiles(&partial_agg_partitions);
+  sink_partitions.Reset();
+  partial_agg_partitions.Reset();
+
+  for (SpillPartitionHandle& handle : pending_raw_handles) {
+    handle.Reset();
+  }
+  pending_raw_handles.clear();
+
+  for (SpillPartitionHandle& handle : pending_partial_handles) {
+    handle.Reset();
+  }
+  pending_partial_handles.clear();
+
+  ungrouped_partial_handle.Reset();
 
   for (PendingPartition& part : pending_partitions) {
-    part.file.Reset();
-    part.partial_agg_file.Reset();
+    part.raw_part.Reset();
+    part.partial_part.Reset();
   }
   pending_partitions.clear();
+
+  worker_spill_file.reset();
 
   ReportTelemetry();
   closed = true;

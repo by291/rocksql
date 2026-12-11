@@ -267,8 +267,8 @@ struct HashAggState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    SpillStream file;
-    SpillStream partial_agg_file;
+    SpillPartitionHandle raw_part;
+    SpillPartitionHandle partial_part;
     uint32_t depth = 0;
   };
 
@@ -287,23 +287,21 @@ struct HashAggState {
     DistinctAggTracker(const DistinctAggTracker&) = delete;
     DistinctAggTracker& operator=(const DistinctAggTracker&) = delete;
 
-    // Resets in-memory hash/tuple buffers and unlinks any open spill partitions.
+    // Resets in-memory hash/tuple buffers and unlinks any open spill backing
+    // file owned by this distinct tracker.
     void Reset() noexcept {
       ht.Reset();
       if (keys != nullptr) {
         keys->Reset();
       }
-      for (SpillStream& part : spill_partitions) {
-        part.Reset();
-      }
-      spill_partitions.clear();
+      spill_partitions.Reset();
       spilled = false;
     }
 
     RowLayout layout;
     std::unique_ptr<TupleDataCollection> keys;
     LinearProbingHashTable ht;
-    std::vector<SpillStream> spill_partitions;
+    PartitionedSpillWriter spill_partitions;
     bool spilled = false;
   };
 
@@ -398,8 +396,19 @@ struct HashAggState {
   // holds zero-copy finalized per-partition result collections
   // bound directly to `tracker` without single-threaded global re-hashing.
   std::vector<std::unique_ptr<TupleDataCollection>> partitioned_results;
-  std::vector<SpillStream> sink_partitions;
-  std::vector<SpillStream> partial_agg_partitions;
+  // Single OS backing file shared lazily across this worker/coordinator's
+  // `sink_partitions` and `partial_agg_partitions` (strictly 1 fd per worker).
+  std::shared_ptr<SpillBackingFile> worker_spill_file;
+  PartitionedSpillWriter sink_partitions;
+  PartitionedSpillWriter partial_agg_partitions;
+  // Fixed 16-slot coordinator merge accumulators used during zero-copy combine
+  // and compacted into `pending_partitions` in `Finalize()` (at most one
+  // `PendingPartition` per partition slot `p in [0..15]`).
+  std::vector<SpillPartitionHandle> pending_raw_handles;
+  std::vector<SpillPartitionHandle> pending_partial_handles;
+  // Zero-copy combined partial-aggregate handle for ungrouped global
+  // aggregates (`!has_set_id_col && num_group_cols == 0`).
+  SpillPartitionHandle ungrouped_partial_handle;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;

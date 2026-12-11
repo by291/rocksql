@@ -3909,5 +3909,265 @@ TEST(AggRadixSortTest, HashAggAndHashJoinBoundedPreSizingUnderTightWorkMem) {
   std::filesystem::remove_all(spill_root, ec);
 }
 
+TEST(AggRadixSortTest, HashAggSingleFdPartitionedSpillAndZeroCopyCombine) {
+  const AggregateFunction* sum_fn =
+      FunctionRegistry::Instance().LookupAggregate("sum");
+  const AggregateFunction* count_fn =
+      FunctionRegistry::Instance().LookupAggregate("count");
+  ASSERT_NE(sum_fn, nullptr);
+  ASSERT_NE(count_fn, nullptr);
+
+  const std::filesystem::path spill_root =
+      std::filesystem::temp_directory_path() /
+      "rocksql_hashagg_single_fd_zero_copy_test";
+  std::error_code ec;
+  std::filesystem::remove_all(spill_root, ec);
+  std::filesystem::create_directories(spill_root, ec);
+
+  auto count_spill_files = [&]() -> size_t {
+    size_t n = 0;
+    std::error_code it_ec;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(spill_root, it_ec)) {
+      if (entry.is_regular_file() &&
+          entry.path().filename().string().ends_with(".spill")) {
+        ++n;
+      }
+    }
+    return n;
+  };
+
+  const LogicalType int4_t{TypeId::INT4};
+  const LogicalType int8_t{TypeId::INT8};
+  const std::vector<LogicalType> kInputTypes{int4_t, int8_t};
+  const std::vector<LogicalType> kOutputTypes{int4_t, int8_t, int8_t};
+  constexpr uint64_t kTightWorkMem = kMinWorkMemBytes;
+
+  auto make_agg_sink = [&](std::shared_ptr<HashAggState> state,
+                           const ExecContext* ctx) {
+    state->output_types = kOutputTypes;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
+    gb.push_back(std::make_unique<PhysicalColumnRefExpr>(0u, int4_t));
+    std::vector<PhysicalAggSpec> aggs;
+    {
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = int8_t;
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(1u, int8_t));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = count_fn;
+      s.return_type = int8_t;
+      s.is_star = true;
+      aggs.push_back(std::move(s));
+    }
+    return std::make_unique<HashAggSink>(std::move(state), std::move(gb),
+                                         std::move(aggs), ctx);
+  };
+
+  // 1. Serial spilled `HashAgg`: strictly 1 OS backing file after `Finalize()`,
+  //    0 scratch bytes retained, exact results, and 0 active files on finish.
+  {
+    RootMemoryPool mm(0);
+    SpillEngine engine(spill_root.string());
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.services.spill_engine = &engine;
+    ctx.config.work_mem_bytes = kTightWorkMem;
+    ctx.config.spill_dir = spill_root.string();
+
+    auto state = std::make_shared<HashAggState>(&ctx);
+    auto sink = make_agg_sink(state, &ctx);
+
+    std::map<int32_t, std::pair<int64_t, int64_t>> expected;
+    constexpr size_t kRows = 5000;
+    for (size_t offset = 0; offset < kRows; offset += kStandardVectorSize) {
+      const size_t batch =
+          std::min<size_t>(kStandardVectorSize, kRows - offset);
+      DataChunk chunk;
+      chunk.Initialize(kInputTypes, batch);
+      for (size_t r = 0; r < batch; ++r) {
+        const int32_t k = static_cast<int32_t>((offset + r) % 4000);
+        const int64_t v = static_cast<int64_t>(offset + r + 1);
+        chunk.data(0).SetInt4(r, k);
+        chunk.data(1).SetInt8(r, v);
+        expected[k].first += v;
+        expected[k].second += 1;
+      }
+      chunk.SetCardinality(batch);
+      ASSERT_TRUE(sink->Consume(chunk).ok());
+    }
+
+    ASSERT_TRUE(state->spilled);
+    ASSERT_TRUE(sink->Finalize().ok());
+    EXPECT_EQ(engine.GetStats().active_stream_files, 1u);
+    EXPECT_LE(state->pending_partitions.size(), HashAggState::kNumPartitions);
+    EXPECT_EQ(state->spill_scratch_pool.UsedBytes(), 0u);
+
+    HashAggSource src(state, kOutputTypes);
+    DataChunk out;
+    out.Initialize(kOutputTypes, kStandardVectorSize);
+    std::map<int32_t, std::pair<int64_t, int64_t>> actual;
+    while (true) {
+      auto sr = src.GetData(&out);
+      ASSERT_TRUE(sr.ok()) << sr.status().message();
+      if (sr.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < out.size(); ++r) {
+        actual[out.data(0).GetInt4(r)] = {out.data(1).GetInt8(r),
+                                          out.data(2).GetInt8(r)};
+      }
+    }
+    src.Close();
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+  }
+
+  // 2. Parallel spilled `HashAgg` (`CombineAndFinalizeParallel` Path A):
+  //    4 spilled workers share 1 OS fd each (0 coordinator files), zero
+  //    duplicate `pending_partitions`, exact results, and 0 files on finish.
+  {
+    RootMemoryPool mm(0);
+    SpillEngine engine(spill_root.string());
+    CooperativeScheduler scheduler(CooperativeSchedulerConfig{
+        .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.services.spill_engine = &engine;
+    ctx.services.scheduler = &scheduler;
+    ctx.config.max_parallel_workers = 4;
+    ctx.config.work_mem_bytes = kTightWorkMem;
+    ctx.config.spill_dir = spill_root.string();
+
+    auto global_state = std::make_shared<HashAggState>(&ctx);
+    auto global_sink = make_agg_sink(global_state, &ctx);
+
+    constexpr size_t kWorkers = 4;
+    constexpr size_t kRowsPerWorker = 4000;
+    std::vector<std::unique_ptr<PhysicalSink>> workers;
+    workers.reserve(kWorkers);
+    std::map<int32_t, std::pair<int64_t, int64_t>> expected;
+
+    for (size_t w = 0; w < kWorkers; ++w) {
+      auto ws = global_sink->CreateWorkerSink();
+      ASSERT_NE(ws, nullptr);
+      for (size_t offset = 0; offset < kRowsPerWorker;
+           offset += kStandardVectorSize) {
+        const size_t batch =
+            std::min<size_t>(kStandardVectorSize, kRowsPerWorker - offset);
+        DataChunk chunk;
+        chunk.Initialize(kInputTypes, batch);
+        for (size_t r = 0; r < batch; ++r) {
+          // Overlap keys across workers so partial + raw partitions merge
+          // across every worker segment.
+          const int32_t k = static_cast<int32_t>((offset + r + w * 250) % 3500);
+          const int64_t v = static_cast<int64_t>(w + 1) * 10 +
+                            static_cast<int64_t>(offset + r);
+          chunk.data(0).SetInt4(r, k);
+          chunk.data(1).SetInt8(r, v);
+          expected[k].first += v;
+          expected[k].second += 1;
+        }
+        chunk.SetCardinality(batch);
+        ASSERT_TRUE(ws->Consume(chunk).ok());
+      }
+      workers.push_back(std::move(ws));
+    }
+
+    auto par_res = global_sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(par_res.ok()) << par_res.status().message();
+    EXPECT_TRUE(par_res.value());
+    workers.clear();
+
+    // Strictly 1 backing file per spilled worker, 0 coordinator files!
+    EXPECT_TRUE(global_state->spilled);
+    EXPECT_EQ(engine.GetStats().active_stream_files, kWorkers);
+    EXPECT_LE(global_state->pending_partitions.size(),
+              HashAggState::kNumPartitions);
+    EXPECT_EQ(global_state->spill_scratch_pool.UsedBytes(), 0u);
+
+    HashAggSource src(global_state, kOutputTypes);
+    DataChunk out;
+    out.Initialize(kOutputTypes, kStandardVectorSize);
+    std::map<int32_t, std::pair<int64_t, int64_t>> actual;
+    while (true) {
+      auto sr = src.GetData(&out);
+      ASSERT_TRUE(sr.ok()) << sr.status().message();
+      if (sr.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < out.size(); ++r) {
+        actual[out.data(0).GetInt4(r)] = {out.data(1).GetInt8(r),
+                                          out.data(2).GetInt8(r)};
+      }
+    }
+    src.Close();
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+  }
+
+  // 3. Serial `CombineWorkers` Case 2a with mixed spilled + unspilled workers
+  //    and early `Close()` cancellation cleanup (`active_stream_files == 0`).
+  {
+    RootMemoryPool mm(0);
+    SpillEngine engine(spill_root.string());
+    ExecContext ctx;
+    ctx.services.memory_pool = &mm;
+    ctx.services.spill_engine = &engine;
+    ctx.config.work_mem_bytes = kTightWorkMem;
+    ctx.config.spill_dir = spill_root.string();
+
+    auto global_state = std::make_shared<HashAggState>(&ctx);
+    auto global_sink = make_agg_sink(global_state, &ctx);
+
+    std::vector<std::unique_ptr<PhysicalSink>> workers;
+    // Worker 0: spills heavily; Worker 1: stays resident (unspilled).
+    for (size_t w = 0; w < 2; ++w) {
+      auto ws = global_sink->CreateWorkerSink();
+      ASSERT_NE(ws, nullptr);
+      const size_t nrows = (w == 0) ? 4000u : 64u;
+      for (size_t offset = 0; offset < nrows; offset += kStandardVectorSize) {
+        const size_t batch =
+            std::min<size_t>(kStandardVectorSize, nrows - offset);
+        DataChunk chunk;
+        chunk.Initialize(kInputTypes, batch);
+        for (size_t r = 0; r < batch; ++r) {
+          const int32_t k = static_cast<int32_t>(offset + r);
+          chunk.data(0).SetInt4(r, k);
+          chunk.data(1).SetInt8(r, static_cast<int64_t>(k));
+        }
+        chunk.SetCardinality(batch);
+        ASSERT_TRUE(ws->Consume(chunk).ok());
+      }
+      workers.push_back(std::move(ws));
+    }
+
+    ASSERT_TRUE(global_sink->CombineWorkerSinks(&workers).ok());
+    workers.clear();
+    ASSERT_TRUE(global_sink->Finalize().ok());
+    // Worker 0 (1 fd) + coordinator file for unspilled Worker 1 (1 fd) <= 2.
+    EXPECT_LE(engine.GetStats().active_stream_files, 2u);
+    EXPECT_LE(global_state->pending_partitions.size(),
+              HashAggState::kNumPartitions);
+    EXPECT_EQ(global_state->spill_scratch_pool.UsedBytes(), 0u);
+
+    // Early close before draining must unlink every backing file cleanly.
+    HashAggSource src(global_state, kOutputTypes);
+    src.Close();
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+    EXPECT_EQ(count_spill_files(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
+  }
+
+  std::filesystem::remove_all(spill_root, ec);
+}
+
 }  // namespace
 }  // namespace rocksql

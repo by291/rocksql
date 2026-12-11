@@ -26,6 +26,7 @@ namespace rocksql {
 
 using hash_agg_detail::AlignUp;
 using hash_agg_detail::ComputeBoundedHtBudgetBytes;
+using hash_agg_detail::EnsurePendingHandleSlots;
 using hash_agg_detail::EnsureSinkPartitions;
 using hash_agg_detail::FinalizeActiveGroupsToResults;
 using hash_agg_detail::HashSeedForDepth;
@@ -677,7 +678,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           state_->DestroyActiveGroups();
           state_->spilled = true;
           state_->resident_flushed_to_partial = true;
-        } else if (state_->sink_partitions.empty() &&
+        } else if (state_->sink_partitions.NumPartitions() == 0 &&
                    !state_->spill_dir.empty() &&
                    state_->group_keys->RowCount() > 0 &&
                    state_->tracker.ShouldSpill()) {
@@ -704,7 +705,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           group_idx = static_cast<size_t>(*found);
         } else {
           const bool raw_frozen =
-              state_->spilled && !state_->sink_partitions.empty();
+              state_->spilled && state_->sink_partitions.NumPartitions() > 0;
           if (!raw_frozen && !state_->spill_dir.empty() &&
               state_->group_keys->RowCount() > 0) {
             const uint64_t growth = NextNewGroupGrowthBytes(*state_);
@@ -715,7 +716,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
             }
           }
 
-          if (state_->spilled && !state_->sink_partitions.empty()) {
+          if (state_->spilled && state_->sink_partitions.NumPartitions() > 0) {
             ensure_local_spill();
             if (Status st = state_->spill_layout.SerializeVectorTuple(
                     local_spill_cols, r, &spill_buf_);
@@ -723,8 +724,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
               return st;
             }
             const size_t part_idx = PartitionOfHash(h);
-            if (Status st =
-                    state_->sink_partitions[part_idx].AppendRecord(spill_buf_);
+            if (Status st = state_->sink_partitions.AppendRecord(part_idx,
+                                                                 spill_buf_);
                 !st.ok()) {
               return st;
             }
@@ -744,7 +745,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           }
           (void)state_->group_ht.InsertUnique(h, new_gid);
 
-          if (!state_->spill_dir.empty() && state_->sink_partitions.empty() &&
+          if (!state_->spill_dir.empty() &&
+              state_->sink_partitions.NumPartitions() == 0 &&
               state_->tracker.UsedBytes() != used_before &&
               state_->tracker.ShouldSpill()) {
             init_sink_partitions();
@@ -809,7 +811,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         group_idx = static_cast<size_t>(*found);
       } else {
         const bool raw_frozen =
-            state_->spilled && !state_->sink_partitions.empty();
+            state_->spilled && state_->sink_partitions.NumPartitions() > 0;
         if (!raw_frozen && !state_->spill_dir.empty() &&
             state_->group_keys->RowCount() > 0) {
           const uint64_t growth = NextNewGroupGrowthBytes(*state_);
@@ -820,7 +822,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           }
         }
 
-        if (state_->spilled && !state_->sink_partitions.empty()) {
+        if (state_->spilled && state_->sink_partitions.NumPartitions() > 0) {
           ensure_local_spill();
           if (Status st = state_->spill_layout.SerializeVectorTuple(
                   local_spill_cols, r, &spill_buf_);
@@ -829,7 +831,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           }
           const size_t part_idx = PartitionOfHash(h);
           if (Status st =
-                  state_->sink_partitions[part_idx].AppendRecord(spill_buf_);
+                  state_->sink_partitions.AppendRecord(part_idx, spill_buf_);
               !st.ok()) {
             return st;
           }
@@ -849,7 +851,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         }
         (void)state_->group_ht.InsertUnique(h, new_gid);
 
-        if (!state_->spill_dir.empty() && state_->sink_partitions.empty() &&
+        if (!state_->spill_dir.empty() &&
+            state_->sink_partitions.NumPartitions() == 0 &&
             state_->tracker.UsedBytes() != used_before &&
             state_->tracker.ShouldSpill()) {
           init_sink_partitions();
@@ -918,7 +921,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         state_->DestroyActiveGroups();
         state_->spilled = true;
         state_->resident_flushed_to_partial = true;
-      } else if (state_->sink_partitions.empty()) {
+      } else if (state_->sink_partitions.NumPartitions() == 0) {
         init_sink_partitions();
       }
     }
@@ -981,6 +984,61 @@ Status HashAggSink::Finalize() {
                          "HashAggSink::Finalize: schema arity mismatch");
   }
 
+  // Reconcile any hot-group partial aggregate flushes before finalizing active
+  // groups so no group key is ever double-emitted across RAM and disk. Running
+  // this before empty-table synthesis also avoids creating an unnecessary
+  // coordinator spill file when all ungrouped partial records arrived via
+  // zero-copy worker handles.
+  if (state_->resident_flushed_to_partial) {
+    std::string jsonb_scratch;
+    std::string key_buf;
+    std::string agg_buf;
+    std::string rec_buf;
+    if (!state_->has_set_id_col && state_->num_group_cols == 0) {
+      if (!state_->groups.empty()) {
+        if (Status st = SpillUngroupedGlobalToPartial(
+                state_.get(), state_.get(), &agg_buf, &rec_buf);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->DestroyActiveGroups();
+      }
+      if (state_->partial_agg_partitions.NumPartitions() > 0) {
+        if (Status st = state_->partial_agg_partitions.FlushAllAndRecord(
+                &state_->tracker);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->partial_agg_partitions.ReleaseWriteBuffers();
+        state_->ungrouped_partial_handle.Append(
+            state_->partial_agg_partitions.TakePartition(0));
+        state_->partial_agg_partitions.Reset();
+      }
+      state_->worker_spill_file.reset();
+      if (!state_->ungrouped_partial_handle.Empty()) {
+        if (Status st = ReplayUngroupedPartialFile(
+                state_.get(), &state_->ungrouped_partial_handle);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+      }
+      state_->spilled = false;
+      state_->resident_flushed_to_partial = false;
+    } else if (!state_->groups.empty()) {
+      if (Status st = SpillResidentGroupsToPartialPartitions(
+              state_.get(), state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
+              &rec_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      state_->DestroyActiveGroups();
+    }
+  }
+
   // Empty-table SQL semantics:
   //   - Ungrouped global aggregate (`GROUP BY` absent, `!has_set_id_col`) with
   //     0 input rows synthesizes 1 default group emitting `(0, NULL, ...)`.
@@ -1024,104 +1082,76 @@ Status HashAggSink::Finalize() {
     }
   }
 
-  // Reconcile any hot-group partial aggregate flushes before finalizing active
-  // groups so no group key is ever double-emitted across RAM and disk.
-  if (state_->resident_flushed_to_partial) {
-    std::string jsonb_scratch;
-    std::string key_buf;
-    std::string agg_buf;
-    std::string rec_buf;
-    if (!state_->has_set_id_col && state_->num_group_cols == 0) {
-      if (!state_->groups.empty()) {
-        if (Status st = SpillUngroupedGlobalToPartial(
-                state_.get(), state_.get(), &agg_buf, &rec_buf);
-            !st.ok()) {
-          state_->Cleanup();
-          return st;
-        }
-        state_->DestroyActiveGroups();
-      }
-      if (!state_->partial_agg_partitions.empty()) {
-        if (Status st = ReplayUngroupedPartialFile(
-                state_.get(), &state_->partial_agg_partitions[0]);
-            !st.ok()) {
-          state_->Cleanup();
-          return st;
-        }
-        state_->partial_agg_partitions.clear();
-      }
-      state_->spilled = false;
-      state_->resident_flushed_to_partial = false;
-    } else if (!state_->groups.empty()) {
-      if (Status st = SpillResidentGroupsToPartialPartitions(
-              state_.get(), state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
-              &rec_buf);
-          !st.ok()) {
-        state_->Cleanup();
-        return st;
-      }
-      state_->DestroyActiveGroups();
-    }
-  }
-
   if (Status st = FinalizeActiveGroupsToResults(state_.get()); !st.ok()) {
     state_->Cleanup();
     return st;
   }
 
-  // Flush all non-empty spilled partitions (pairing raw `sink_partitions[p]`
-  // with parallel-combine `partial_agg_partitions[p]`) onto
-  // `pending_partitions` so `HashAggSource` reconciles them one partition at a
-  // time.
-  if (state_->spilled || state_->resident_flushed_to_partial) {
-    for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
-      const bool has_raw = (p < state_->sink_partitions.size() &&
-                            state_->sink_partitions[p].RecordCount() > 0);
-      const bool has_partial =
-          (p < state_->partial_agg_partitions.size() &&
-           state_->partial_agg_partitions[p].RecordCount() > 0);
-
-      SpillStream raw_file;
-      if (p < state_->sink_partitions.size()) {
-        if (has_raw) {
-          if (Status st = state_->sink_partitions[p].Flush(); !st.ok()) {
-            state_->Cleanup();
-            return st;
-          }
-          state_->sink_partitions[p].ReleaseWriteBuffer();
-          state_->tracker.RecordSpill(
-              state_->sink_partitions[p].TotalUncompressedBytes(),
-              state_->sink_partitions[p].TotalDiskBytes(), /*runs=*/1);
-          raw_file = std::move(state_->sink_partitions[p]);
-        } else {
-          state_->sink_partitions[p].Reset();
-        }
+  // Flush coordinator writers, fold into fixed 16-slot handles alongside any
+  // zero-copy worker handles, release all write scratch (`UsedBytes() == 0`),
+  // and compact non-empty slots into at most one `PendingPartition` per `p`.
+  if (state_->spilled || state_->resident_flushed_to_partial ||
+      state_->sink_partitions.NumPartitions() > 0 ||
+      state_->partial_agg_partitions.NumPartitions() > 0 ||
+      !state_->pending_raw_handles.empty() ||
+      !state_->pending_partial_handles.empty()) {
+    if (state_->sink_partitions.NumPartitions() > 0) {
+      if (Status st = state_->sink_partitions.FlushAllAndRecord(
+              &state_->tracker);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
       }
-
-      SpillStream partial_file;
-      if (p < state_->partial_agg_partitions.size()) {
-        if (has_partial) {
-          if (Status st = state_->partial_agg_partitions[p].Flush(); !st.ok()) {
-            state_->Cleanup();
-            return st;
-          }
-          state_->partial_agg_partitions[p].ReleaseWriteBuffer();
-          state_->tracker.RecordSpill(
-              state_->partial_agg_partitions[p].TotalUncompressedBytes(),
-              state_->partial_agg_partitions[p].TotalDiskBytes(), /*runs=*/1);
-          partial_file = std::move(state_->partial_agg_partitions[p]);
-        } else {
-          state_->partial_agg_partitions[p].Reset();
-        }
+      state_->sink_partitions.ReleaseWriteBuffers();
+      EnsurePendingHandleSlots(state_.get());
+      for (size_t p = 0; p < state_->sink_partitions.NumPartitions(); ++p) {
+        state_->pending_raw_handles[p].Append(
+            state_->sink_partitions.TakePartition(p));
       }
-
-      if (has_raw || has_partial) {
-        state_->pending_partitions.push_back(HashAggState::PendingPartition{
-            std::move(raw_file), std::move(partial_file), /*depth=*/0});
-      }
+      state_->sink_partitions.Reset();
     }
-    state_->sink_partitions.clear();
-    state_->partial_agg_partitions.clear();
+
+    if (state_->partial_agg_partitions.NumPartitions() > 0) {
+      if (Status st = state_->partial_agg_partitions.FlushAllAndRecord(
+              &state_->tracker);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      state_->partial_agg_partitions.ReleaseWriteBuffers();
+      EnsurePendingHandleSlots(state_.get());
+      for (size_t p = 0; p < state_->partial_agg_partitions.NumPartitions();
+           ++p) {
+        state_->pending_partial_handles[p].Append(
+            state_->partial_agg_partitions.TakePartition(p));
+      }
+      state_->partial_agg_partitions.Reset();
+    }
+
+    // Release coordinator's direct backing-file handle; live
+    // `SpillPartitionHandle`s retain `std::shared_ptr<SpillBackingFile>` until
+    // drained.
+    state_->worker_spill_file.reset();
+
+    if (!state_->pending_raw_handles.empty() ||
+        !state_->pending_partial_handles.empty()) {
+      for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
+        SpillPartitionHandle raw_part;
+        if (p < state_->pending_raw_handles.size()) {
+          raw_part = std::move(state_->pending_raw_handles[p]);
+        }
+        SpillPartitionHandle partial_part;
+        if (p < state_->pending_partial_handles.size()) {
+          partial_part = std::move(state_->pending_partial_handles[p]);
+        }
+        if (!raw_part.Empty() || !partial_part.Empty()) {
+          state_->pending_partitions.push_back(HashAggState::PendingPartition{
+              std::move(raw_part), std::move(partial_part), /*depth=*/0});
+        }
+      }
+      state_->pending_raw_handles.clear();
+      state_->pending_partial_handles.clear();
+    }
   }
 
   state_->ReportTelemetry();
