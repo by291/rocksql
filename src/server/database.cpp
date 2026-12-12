@@ -82,7 +82,9 @@ Database::~Database() {
     txn_manager_->SetPostAbortCallback(nullptr);
   }
   if (catalog_ != nullptr) {
-    (void)catalog_->FlushDirtyMutationCounters();
+    LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+               "shutdown_flush_mutation_counters_failed",
+               catalog_->FlushDirtyMutationCounters());
     catalog_->SetColumnarDropCallback(nullptr);
     catalog_->SetOldestActiveReadTsCallback(nullptr);
     catalog_->SetTelemetryProvider(nullptr);
@@ -92,7 +94,9 @@ Database::~Database() {
   //    replicas strictly BEFORE closing `ChangeStream` and tearing down
   //    `memory_pool_` / `engine_`.
   if (columnar_manager_ != nullptr) {
-    (void)columnar_manager_->FlushAllReplicas();
+    LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
+               "shutdown_flush_columnar_replicas_failed",
+               columnar_manager_->FlushAllReplicas());
     columnar_manager_->Stop();
   }
 
@@ -606,8 +610,20 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   // Launch background workers only after all owned subsystems are constructed.
   Database* raw_db = db.get();
   db->resource_scheduler_->StartMaintenance(
-      [raw_db]() { (void)raw_db->RunVacuumBody("background"); },
-      [raw_db]() { (void)raw_db->RunAutoAnalyzeBody("background"); });
+      [raw_db]() {
+        auto res = raw_db->RunVacuumBody("background");
+        if (!res.ok()) {
+          LogIfError(LogComp::STORAGE, LogLevel::WARN,
+                     "background_vacuum_failed", res.status());
+        }
+      },
+      [raw_db]() {
+        auto res = raw_db->RunAutoAnalyzeBody("background");
+        if (!res.ok()) {
+          LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                     "background_auto_analyze_failed", res.status());
+        }
+      });
 
   return db;
 }
@@ -797,7 +813,9 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // non-sync WAL) from background maintenance even when no GC watermark advance
   // is needed.
   if (catalog_ != nullptr) {
-    (void)catalog_->FlushDirtyMutationCounters();
+    LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+               "vacuum_flush_mutation_counters_failed",
+               catalog_->FlushDirtyMutationCounters(), KV("trigger", trigger));
   }
 
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
@@ -812,13 +830,21 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   if (columnar_manager_ != nullptr &&
       columnar_manager_->ActiveReplicaCount() > 0) {
     if (trigger == "vacuum") {
-      (void)columnar_manager_->FlushAllReplicas();
-      (void)columnar_manager_->CompactEligibleReplicas(
-          oldest_active_read_ts, /*schedule_async=*/false);
+      LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
+                 "vacuum_columnar_flush_failed",
+                 columnar_manager_->FlushAllReplicas(), KV("trigger", trigger));
+      LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
+                 "vacuum_columnar_compact_failed",
+                 columnar_manager_->CompactEligibleReplicas(
+                     oldest_active_read_ts, /*schedule_async=*/false),
+                 KV("trigger", trigger));
     } else {
       columnar_manager_->WakeSync();
-      (void)columnar_manager_->CompactEligibleReplicas(
-          oldest_active_read_ts, /*schedule_async=*/true);
+      LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
+                 "vacuum_columnar_compact_failed",
+                 columnar_manager_->CompactEligibleReplicas(
+                     oldest_active_read_ts, /*schedule_async=*/true),
+                 KV("trigger", trigger));
     }
   }
 
@@ -1009,7 +1035,10 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
   // Flush dirty sharded mutation counters before checking due tables so
   // restarts preserve accumulated `AUTO-ANALYZE` progress and live deltas.
   if (catalog_ != nullptr) {
-    (void)catalog_->FlushDirtyMutationCounters();
+    LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+               "auto_analyze_flush_mutation_counters_failed",
+               catalog_->FlushDirtyMutationCounters(), KV("trigger", trigger),
+               KV("phase", "pre"));
   }
 
   const std::vector<uint32_t> due_tables = catalog_->GetTablesDueForAutoAnalyze(
@@ -1153,7 +1182,10 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
 
   // Persist updated `analyzed_at_modifications` and post-`ANALYZE` live deltas.
   if (catalog_ != nullptr && summary.tables_analyzed > 0) {
-    (void)catalog_->FlushDirtyMutationCounters();
+    LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+               "auto_analyze_flush_mutation_counters_failed",
+               catalog_->FlushDirtyMutationCounters(), KV("trigger", trigger),
+               KV("phase", "post"));
   }
 
   if (summary.tables_analyzed > 0 || summary.tables_skipped_locked > 0) {

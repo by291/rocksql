@@ -135,8 +135,17 @@ void PrebuiltColumnarBackfill::CleanupStagingDirNow() noexcept {
   if (staging_dir.empty()) {
     return;
   }
+
   std::error_code ec;
   std::filesystem::remove_all(staging_dir, ec);
+  if (ec) {
+    try {
+      RSQL_LOG(COLUMNAR, WARN, "columnar_staging_cleanup_failed",
+               KV("table_id", table_id), KV("replica_id", new_replica_id),
+               KV("dir", staging_dir), KV("msg", ec.message()));
+    } catch (...) {
+    }
+  }
 }
 
 Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,

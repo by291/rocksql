@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "catalog/catalog_codec.hpp"
+#include "common/logging.hpp"
 #include "catalog/deferred_drop_queue.hpp"
 #include "catalog/sequence_manager.hpp"
 #include "catalog/stats_manager.hpp"
@@ -1712,14 +1713,24 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
 
   if (!scan_st.ok() || !apply_st.ok()) {
     // Defensive fallback: should never happen because all staged `0x03` writes
-    // were validated and encoded by `CatalogStore`.
+    // were validated and encoded by `CatalogStore`. Log ERROR so any corrupted
+    // or mismatched RYOW delta is immediately visible rather than silently
+    // serving a stale snapshot.
+    const Status& fail_st = !scan_st.ok() ? scan_st : apply_st;
+    RSQL_LOG(TXN, ERROR, "catalog_ryow_snapshot_fallback",
+             KV("txn_id", txn.txn_id()), KV("sqlstate", fail_st.sql_state()),
+             KV("msg", fail_st.message()));
     return base;
   }
 
   // Shallow-copy `*base` (zero `TableCatalogEntry` deep copies) and apply only
   // this transaction's uncommitted deltas incrementally.
   auto merged = std::make_shared<CatalogSnapshot>(*base);
-  if (!merged->ApplyIncrementalMetaDelta(deltas).ok()) {
+  if (const Status merge_st = merged->ApplyIncrementalMetaDelta(deltas);
+      !merge_st.ok()) {
+    RSQL_LOG(TXN, ERROR, "catalog_ryow_snapshot_fallback",
+             KV("txn_id", txn.txn_id()), KV("sqlstate", merge_st.sql_state()),
+             KV("msg", merge_st.message()));
     return base;
   }
   return merged;

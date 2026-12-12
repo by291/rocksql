@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "common/binary_codec.hpp"
+#include "common/logging.hpp"
 
 namespace rocksql {
 
@@ -117,7 +118,13 @@ Status SortedSpillFile::AppendSortedRun(
     if (opened_here) {
       Reset();
     } else {
-      (void)io_detail::FtruncateAll(fd_, run.start_offset);
+      try {
+        LogIfError(LogComp::STORAGE, LogLevel::WARN,
+                   "spill_rollback_truncate_failed",
+                   io_detail::FtruncateAll(fd_, run.start_offset),
+                   KV("offset", run.start_offset));
+      } catch (...) {
+      }
     }
   };
 
@@ -1013,7 +1020,10 @@ Status UndoSpillLog::PushChunk(std::string_view serialized_chunk,
       if (opened_here) {
         Reset();
       } else {
-        (void)io_detail::FtruncateAll(fd_, total_disk_bytes_);
+        LogIfError(LogComp::STORAGE, LogLevel::WARN,
+                   "spill_rollback_truncate_failed",
+                   io_detail::FtruncateAll(fd_, total_disk_bytes_),
+                   KV("offset", total_disk_bytes_));
       }
       return write_st;
     }

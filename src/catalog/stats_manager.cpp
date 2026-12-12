@@ -644,12 +644,23 @@ Status StatsManager::UpdateTableStats(
 
   if (!published) {
     if (repair_delete_key) {
-      (void)engine_->DeleteSys(StatsKey(tid), /*sync_wal=*/false);
+      LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                 "stats_sys_persist_failed",
+                 engine_->DeleteSys(StatsKey(tid), /*sync_wal=*/false),
+                 KV("op", "repair_delete"), KV("table_id", tid));
     } else if (repair_repersist != nullptr) {
       if (auto re_pb =
               catalog_detail::SerializeTableStatsProto(*repair_repersist);
           re_pb.ok()) {
-        (void)engine_->PutSys(StatsKey(tid), re_pb.value(), /*sync_wal=*/false);
+        LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                   "stats_sys_persist_failed",
+                   engine_->PutSys(StatsKey(tid), re_pb.value(),
+                                   /*sync_wal=*/false),
+                   KV("op", "repair_repersist"), KV("table_id", tid));
+      } else {
+        LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                   "stats_sys_persist_failed", re_pb.status(),
+                   KV("op", "repair_serialize"), KV("table_id", tid));
       }
     }
     if (table_dropped) {
@@ -786,6 +797,9 @@ Status StatsManager::UpdateTableStats(
                                  persist_delta),
             /*sync_wal=*/false);
         !mut_st.ok()) {
+      LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                 "stats_sys_persist_failed", mut_st, KV("op", "put_mutation"),
+                 KV("table_id", tid));
       std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
       if (!slot->dropped && slot->reset_generation == expected_reset_gen) {
         slot->dirty_for_persist.store(true, std::memory_order_release);
@@ -879,7 +893,9 @@ void StatsManager::OnTableDropped(uint32_t table_id) {
   if (engine_ != nullptr && table_id != 0) {
     StorageWriteBatch batch = engine_->NewWriteBatch();
     StageDeleteStats(table_id, &batch);
-    (void)engine_->WriteBatch(&batch, /*sync_wal=*/false);
+    LogIfError(LogComp::GOVERNANCE, LogLevel::WARN, "stats_sys_persist_failed",
+               engine_->WriteBatch(&batch, /*sync_wal=*/false),
+               KV("op", "drop_delete"), KV("table_id", table_id));
   }
 }
 
@@ -913,7 +929,9 @@ void StatsManager::OnStatsCleared(uint32_t table_id, bool reset_mutations) {
   if (engine_ != nullptr && table_id != 0) {
     StorageWriteBatch batch = engine_->NewWriteBatch();
     StageDeleteStats(table_id, &batch);
-    (void)engine_->WriteBatch(&batch, /*sync_wal=*/false);
+    LogIfError(LogComp::GOVERNANCE, LogLevel::WARN, "stats_sys_persist_failed",
+               engine_->WriteBatch(&batch, /*sync_wal=*/false),
+               KV("op", "clear_delete"), KV("table_id", table_id));
   }
 }
 

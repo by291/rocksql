@@ -253,13 +253,27 @@ Status DecompressBlockPayload(uint8_t flags, const uint8_t* stored_data,
 
 namespace io_detail {
 
+// Best-effort POSIX unlink helper for spill cleanup: ignores benign `ENOENT`
+// (idempotent cleanup of already-deleted files) while emitting a rate-limited
+// `WARN` on real filesystem errors (`EACCES`, `EBUSY`, `EIO`, etc.).
+void UnlinkSpillPath(const std::string& path) noexcept {
+  if (::unlink(path.c_str()) != 0) {
+    const int err = errno;
+    if (err != ENOENT) {
+      RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000, "spill_unlink_failed",
+                          KV("path", path), KV("errno", err),
+                          KV("msg", std::strerror(err)));
+    }
+  }
+}
+
 void CloseAndUnlink(int* fd, std::string* file_path) noexcept {
   if (*fd >= 0) {
     ::close(*fd);
     *fd = -1;
   }
   if (!file_path->empty()) {
-    ::unlink(file_path->c_str());
+    UnlinkSpillPath(*file_path);
     file_path->clear();
   }
 }
@@ -769,7 +783,7 @@ SpillEngine::~SpillEngine() noexcept {
     assert(entry->pin_count == 0 &&
            "SpillEngine destroyed while blocks are still pinned");
     if (!entry->disk_path.empty()) {
-      ::unlink(entry->disk_path.c_str());
+      io_detail::UnlinkSpillPath(entry->disk_path);
     }
     if (entry->has_disk_reservation && entry->disk_bytes > 0) {
       ReleaseDiskBytes(entry->disk_bytes);
@@ -1479,7 +1493,7 @@ void SpillEngine::DestroyBlock(SpillBlockId id) noexcept {
     victim->pool->Release(victim->tracked_bytes);
   }
   if (!victim->disk_path.empty()) {
-    ::unlink(victim->disk_path.c_str());
+    io_detail::UnlinkSpillPath(victim->disk_path);
   }
   if (victim->has_disk_reservation && victim->disk_bytes > 0u) {
     ReleaseDiskBytes(victim->disk_bytes);
@@ -1674,7 +1688,9 @@ Status SpillStream::WritePreframedBlock(uint8_t* raw_with_9b_prefix,
   if (const Status st =
           io_detail::PwriteAll(fd_, framed_ptr, frame_disk_bytes, start_offset);
       !st.ok()) {
-    (void)io_detail::FtruncateAll(fd_, start_offset);
+    LogIfError(LogComp::STORAGE, LogLevel::WARN, "spill_rollback_truncate_failed",
+               io_detail::FtruncateAll(fd_, start_offset),
+               KV("offset", start_offset));
     if (engine_ != nullptr) {
       engine_->ReleaseDiskBytes(frame_disk_bytes);
     }
@@ -2110,7 +2126,10 @@ Status SpillBackingFile::AppendPreframedBlock(const uint8_t* framed_data,
     if (Status write_st = io_detail::PwriteAll(local_fd, framed_data,
                                                frame_disk_bytes, start_offset);
         !write_st.ok()) {
-      (void)io_detail::FtruncateAll(local_fd, start_offset);
+      LogIfError(LogComp::STORAGE, LogLevel::WARN,
+                 "spill_rollback_truncate_failed",
+                 io_detail::FtruncateAll(local_fd, start_offset),
+                 KV("offset", start_offset));
       if (engine_ != nullptr) {
         engine_->ReleaseDiskBytes(frame_disk_bytes);
       }

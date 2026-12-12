@@ -2387,5 +2387,92 @@ TEST(LoggingV2Test, RootMemoryPoolElasticCacheExceptionRollsBackAndLogsError) {
       << logs;
 }
 
+// -----------------------------------------------------------------------------
+// Milestone 2: Columnar PAX Corruption vs. Self-Healing Rebuild Diagnostics
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, ColumnarRecoverOnOpenLogsCorruptPaxErrorBeforeFullRebuild) {
+  ScopedTempDir tmp("m2_pax_corrupt");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  // Phase 1: Create a columnar-replicated table, insert rows, flush a durable
+  // `.pax` segment to disk, and close the database cleanly.
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+
+    auto sess = db->CreateSession(/*conn_id=*/401);
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE pax_corrupt_t (id INT PRIMARY KEY, v TEXT) "
+                      "WITH (columnar_replica = on)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO pax_corrupt_t VALUES "
+                      "(1, 'alpha'), (2, 'beta'), (3, 'gamma')")
+            .ok());
+    ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  }
+
+  // Phase 2: Locate the persisted `.pax` file under `<data_dir>/columnar/` and
+  // corrupt a byte near the footer to break XXH3 checksum validation.
+  fs::path pax_file;
+  const fs::path col_root = fs::path(cfg.data_dir) / "columnar";
+  ASSERT_TRUE(fs::exists(col_root)) << col_root;
+  for (const auto& entry : fs::recursive_directory_iterator(col_root)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".pax") {
+      pax_file = entry.path();
+      break;
+    }
+  }
+  ASSERT_FALSE(pax_file.empty()) << "expected at least one flushed .pax file";
+
+  {
+    std::fstream fs_io(pax_file,
+                       std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(fs_io.is_open()) << pax_file;
+    fs_io.seekg(0, std::ios::end);
+    const std::streamoff sz = fs_io.tellg();
+    ASSERT_GT(sz, 16);
+    const std::streamoff target_pos = sz - 12;
+    fs_io.seekg(target_pos, std::ios::beg);
+    char byte = 0;
+    fs_io.read(&byte, 1);
+    byte ^= static_cast<char>(0xFF);
+    fs_io.seekp(target_pos, std::ios::beg);
+    fs_io.write(&byte, 1);
+    fs_io.flush();
+    ASSERT_TRUE(fs_io.good());
+  }
+
+  // Phase 3: Reopen database at default INFO. `RecoverOnOpen` must emit
+  // `ERROR columnar_recovery_corrupt_replica_dir` strictly BEFORE self-healing
+  // via `INFO columnar_recovery_full_rebuild`, and all 3 rows remain readable.
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+  auto reopen_res = Database::Open(cfg);
+  ASSERT_TRUE(reopen_res.ok()) << reopen_res.status().message();
+  auto reopened = std::move(reopen_res).value();
+
+  auto sess2 = reopened->CreateSession(/*conn_id=*/402);
+  auto cnt_res = sess2->Execute("SELECT COUNT(*) FROM pax_corrupt_t");
+  ASSERT_TRUE(cnt_res.ok()) << cnt_res.status().message();
+  ASSERT_EQ(cnt_res.value().size(), 1u);
+  ASSERT_EQ(cnt_res.value()[0].rows.size(), 1u);
+  EXPECT_EQ(cnt_res.value()[0].rows[0][0].GetInt8(), 3);
+
+  const std::string logs = capture.Joined();
+  const size_t err_pos =
+      logs.find("[error] [columnar] columnar_recovery_corrupt_replica_dir");
+  const size_t rebuild_pos =
+      logs.find("[info] [columnar] columnar_recovery_full_rebuild");
+  ASSERT_NE(err_pos, std::string::npos) << logs;
+  ASSERT_NE(rebuild_pos, std::string::npos) << logs;
+  EXPECT_LT(err_pos, rebuild_pos) << logs;
+}
+
 }  // namespace
 }  // namespace rocksql

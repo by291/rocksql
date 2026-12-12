@@ -227,10 +227,30 @@ Status ColumnarManager::RecoverOnOpen() {
 
     auto loaded_res = TryLoadAndValidateReplicaDir(replica_dir, table);
     bool valid_manifest = loaded_res.ok();
-    if (valid_manifest) {
+    bool logged_rebuild_cause = false;
+    if (!loaded_res.ok()) {
+      // Missing or corrupted manifest / PAX XXH3 checksum failure: log at
+      // ERROR before falling through to Branch 3 full snapshot rebuild so disk
+      // corruption is never masked by automatic self-healing.
+      RSQL_LOG(COLUMNAR, ERROR, "columnar_recovery_corrupt_replica_dir",
+               KV("table_id", table->table_id),
+               KV("replica_id", spec.replica_id), KV("dir", replica_dir),
+               KV("sqlstate", loaded_res.status().sql_state()),
+               KV("msg", loaded_res.status().message()));
+      logged_rebuild_cause = true;
+    } else {
       const ColumnarManifest& m = loaded_res.value().manifest;
       if (m.storage_id != sid || m.applied_ts > recovered_ts) {
+        const char* reason =
+            (m.storage_id != sid) ? "storage_id_mismatch" : "applied_ts_ahead";
+        RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_rebuild_required",
+                 KV("table_id", table->table_id),
+                 KV("replica_id", spec.replica_id), KV("reason", reason),
+                 KV("manifest_storage_id", m.storage_id),
+                 KV("expected_storage_id", sid), KV("applied_ts", m.applied_ts),
+                 KV("recovered_ts", recovered_ts));
         valid_manifest = false;
+        logged_rebuild_cause = true;
       }
     }
 
@@ -286,11 +306,25 @@ Status ColumnarManager::RecoverOnOpen() {
                KV("replica_id", spec.replica_id),
                KV("reason", tail_st.message()),
                KV("falling_back_to_rebuild", true));
+      logged_rebuild_cause = true;
       // Re-subscribe cleanly since `sub` was moved into `replica`.
       replica->StopAndDetach();
       if (change_stream != nullptr) {
         sub = change_stream->Subscribe({table->table_id});
       }
+    }
+
+    // If the manifest was valid on disk but RocksDB MVCC GC already pruned
+    // versions past `applied_ts + 1`, record the GC-gap cause at WARN before
+    // running a full snapshot rebuild.
+    if (!logged_rebuild_cause && valid_manifest) {
+      const ColumnarManifest& m = loaded_res.value().manifest;
+      RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_rebuild_required",
+               KV("table_id", table->table_id),
+               KV("replica_id", spec.replica_id), KV("reason", "gc_history_gap"),
+               KV("applied_ts", m.applied_ts),
+               KV("full_history_ts_low", full_history_ts_low),
+               KV("recovered_ts", recovered_ts));
     }
 
     // Branch 3: Missing/corrupt manifest, segment checksum failure, storage_id
@@ -303,6 +337,11 @@ Status ColumnarManager::RecoverOnOpen() {
         table, storage_, replica_dir, spec.replica_id, rebuild_ts, &next_seg_id,
         /*generation=*/1, memory_pool_, &stopped_);
     if (!segs_res.ok()) {
+      RSQL_LOG(COLUMNAR, ERROR, "columnar_recovery_rebuild_failed",
+               KV("table_id", table->table_id),
+               KV("replica_id", spec.replica_id), KV("rebuild_ts", rebuild_ts),
+               KV("sqlstate", segs_res.status().sql_state()),
+               KV("msg", segs_res.status().message()));
       return segs_res.status();
     }
 
@@ -684,6 +723,11 @@ Result<bool> ColumnarManager::WaitForVisibleTs(
   if (timeout_ms == 0) {
     // Attempt one fast non-blocking sync inline when zero timeout requested.
     if (Status st = SyncOneReplica(rep); !st.ok()) {
+      RSQL_LOG_EVERY_N_MS(COLUMNAR, WARN, 5000, "columnar_wait_sync_failed",
+                          KV("table_id", table_id),
+                          KV("replica_id", rep->replica_id()),
+                          KV("sqlstate", st.sql_state()),
+                          KV("msg", st.message()));
       return false;
     }
     return rep->IsReadyForScan() && rep->visible_ts() >= target_ts;
@@ -735,6 +779,11 @@ Result<bool> ColumnarManager::WaitForVisibleTs(
       }
     } else {
       if (Status st = SyncOneReplica(rep); !st.ok()) {
+        RSQL_LOG_EVERY_N_MS(COLUMNAR, WARN, 5000, "columnar_wait_sync_failed",
+                            KV("table_id", table_id),
+                            KV("replica_id", rep->replica_id()),
+                            KV("sqlstate", st.sql_state()),
+                            KV("msg", st.message()));
         return false;
       }
       if (rep->IsReadyForScan() && rep->visible_ts() >= target_ts) {
@@ -759,7 +808,9 @@ Status ColumnarManager::FlushAllReplicas() {
     if (rep == nullptr) {
       continue;
     }
-    (void)SyncOneReplica(rep);
+    LogIfError(LogComp::COLUMNAR, LogLevel::WARN, "columnar_flush_sync_failed",
+               SyncOneReplica(rep), KV("table_id", rep->table_id()),
+               KV("replica_id", rep->replica_id()));
 
     std::shared_ptr<const TableCatalogEntry> table;
     if (catalog_ != nullptr) {
@@ -771,8 +822,14 @@ Status ColumnarManager::FlushAllReplicas() {
     if (table == nullptr) {
       continue;
     }
-    if (Status st = rep->FlushDelta(table); !st.ok() && first_err.ok()) {
-      first_err = st;
+    if (Status st = rep->FlushDelta(table); !st.ok()) {
+      LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
+                 "columnar_flush_delta_failed", st,
+                 KV("table_id", rep->table_id()),
+                 KV("replica_id", rep->replica_id()));
+      if (first_err.ok()) {
+        first_err = st;
+      }
     }
   }
 
