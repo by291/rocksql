@@ -199,6 +199,12 @@ struct DbConfig {
   // disable slow-query logging.
   uint64_t slow_query_ms = 200;
 
+  // Periodic active-only operational health summary log interval in
+  // milliseconds (`OPS INFO health_summary`). Defaults to `0` (disabled) in
+  // embedded `DbConfig{}` so C++ unit tests spawn zero extra background
+  // threads; standalone `ParseServerConfig()` sets `60000` (60 seconds).
+  uint64_t health_log_interval_ms = 0;
+
   // Number of compute/storage worker threads executing SQL queries offloaded
   // from the Asio network I/O reactor. Set to 0 to auto-select
   // `max(4, hardware_concurrency)`.

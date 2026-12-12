@@ -622,7 +622,16 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
            KV("interactive_max_cores",
               concurrency_policy.interactive_max_cores),
            KV("auto_analyze_interval_ms", normalized.auto_analyze_interval_ms),
+           KV("health_log_interval_ms", normalized.health_log_interval_ms),
            KV("elapsed_ms", LogFixed2{elapsed_ms}));
+
+  // Seed health heartbeat baseline from recovered state so an idle node skips
+  // its first tick silently when no connections, writes, or backlogs exist.
+  {
+    std::lock_guard<std::mutex> h_lk(db->health_mu_);
+    db->last_health_state_.current_ts = recovered_ts;
+    db->last_health_state_.dropped_logs = GetLogStats().dropped_async_messages;
+  }
 
   // Launch background workers only after all owned subsystems are constructed.
   Database* raw_db = db.get();
@@ -640,7 +649,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
                      "background_auto_analyze_failed", res.status());
         }
-      });
+      },
+      [raw_db]() { (void)raw_db->EmitHealthSummaryNow(/*force=*/false); });
 
   return db;
 }
@@ -806,6 +816,75 @@ std::vector<ColumnarReplicaTelemetryRow> Database::GetColumnarReplicaStats()
     return {};
   }
   return columnar_manager_->GetTelemetryRows();
+}
+
+bool Database::EmitHealthSummaryNow(bool force) {
+  const size_t active_conns =
+      (session_registry_ != nullptr) ? session_registry_->Count() : 0u;
+  const DatabaseMemorySnapshot mem = GetMemorySnapshot();
+  const uint64_t mem_used_bytes = mem.olap_spillable_bytes +
+                                  mem.oltp_shielded_bytes +
+                                  mem.non_spillable_bytes + mem.txn_write_bytes;
+  const StorageStatsSnapshot storage = SnapshotStorageStats();
+  const SpillStatsSnapshot spill = SnapshotSpillStats();
+  const SchedulerStatsSnapshot sched = SnapshotSchedulerStats();
+  const std::vector<ColumnarReplicaTelemetryRow> col_rows =
+      GetColumnarReplicaStats();
+  const LogStatsSnapshot log_stats = GetLogStats();
+
+  const uint64_t gc_ts_lag =
+      (storage.current_ts > storage.oldest_active_read_ts)
+          ? (storage.current_ts - storage.oldest_active_read_ts)
+          : 0u;
+  const uint64_t sched_queued = sched.l0_control_queued + sched.l0_oltp_queued +
+                                sched.l1_queued + sched.l2_queued;
+  uint64_t columnar_max_lag_ts = 0;
+  for (const ColumnarReplicaTelemetryRow& row : col_rows) {
+    columnar_max_lag_ts = std::max(columnar_max_lag_ts, row.lag_ts);
+  }
+  const uint64_t dropped_logs = log_stats.dropped_async_messages;
+
+  bool should_emit = force;
+  {
+    std::lock_guard<std::mutex> lock(health_mu_);
+    const bool has_activity =
+        active_conns > 0 || storage.current_ts != last_health_state_.current_ts ||
+        spill.total_spilled_bytes_raw != last_health_state_.spilled_bytes_raw ||
+        dropped_logs != last_health_state_.dropped_logs ||
+        sched.cooperative_yields != last_health_state_.cooperative_yields ||
+        sched.rejected_submissions != last_health_state_.rejected_submissions;
+    const bool has_backlog =
+        storage.is_write_stopped || storage.pending_compaction_bytes > 0 ||
+        gc_ts_lag > 0 || storage.pending_deferred_drops > 0 ||
+        spill.live_disk_bytes > 0 || sched_queued > 0 ||
+        columnar_max_lag_ts > 0;
+
+    last_health_state_.current_ts = storage.current_ts;
+    last_health_state_.spilled_bytes_raw = spill.total_spilled_bytes_raw;
+    last_health_state_.dropped_logs = dropped_logs;
+    last_health_state_.cooperative_yields = sched.cooperative_yields;
+    last_health_state_.rejected_submissions = sched.rejected_submissions;
+
+    should_emit = force || has_activity || has_backlog;
+  }
+
+  if (!should_emit) {
+    return false;
+  }
+
+  RSQL_LOG(OPS, INFO, "health_summary", KV("active_conns", active_conns),
+           KV("mem_used_bytes", mem_used_bytes),
+           KV("block_cache_bytes", storage.block_cache_usage_bytes),
+           KV("l0_files", storage.l0_file_count),
+           KV("pending_compaction_bytes", storage.pending_compaction_bytes),
+           KV("write_stopped", storage.is_write_stopped),
+           KV("gc_ts_lag", gc_ts_lag),
+           KV("pending_drops", storage.pending_deferred_drops),
+           KV("spill_disk_bytes", spill.live_disk_bytes),
+           KV("sched_queued", sched_queued),
+           KV("columnar_max_lag_ts", columnar_max_lag_ts),
+           KV("dropped_logs", dropped_logs));
+  return true;
 }
 
 Status Database::FlushColumnarReplicas() {

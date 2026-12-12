@@ -24,6 +24,7 @@
 //  13. `rocksql_spill_stats`        — live spill block, disk quota, & rate-limit telemetry
 //  14. `rocksql_scheduler_stats`    — live MLFQ scheduler cores, queues, demotions & yields
 //  15. `rocksql_columnar_replicas`  — live per-table native PAX columnar replica stats
+//  16. `rocksql_log_stats`          — live structured logging configuration & counters
 //
 // Each relation keeps its column schema, row-count estimator, and row
 // synthesizer immediately adjacent so column alignment can be verified at a
@@ -43,6 +44,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/logging.hpp"
 #include "common/engine_telemetry.hpp"
 #include "common/session_activity.hpp"
 #include "txn/lock_manager.hpp"
@@ -1866,6 +1868,53 @@ std::vector<std::vector<Value>> MaterializeRocksqlColumnarReplicas(
   return rows;
 }
 
+// =============================================================================
+// 16. rocksql_log_stats
+// =============================================================================
+
+const VirtualColumnDef kRocksqlLogStatsCols[] = {
+    {"global_level", LogicalType{TypeId::TEXT}},
+    {"format", LogicalType{TypeId::TEXT}},
+    {"component_levels", LogicalType{TypeId::TEXT}},
+    {"async_mode", LogicalType{TypeId::BOOLEAN}},
+    {"async_queue_size", LogicalType{TypeId::INT8}},
+    {"dropped_messages", LogicalType{TypeId::INT8}},
+    {"emitted_trace", LogicalType{TypeId::INT8}},
+    {"emitted_debug", LogicalType{TypeId::INT8}},
+    {"emitted_info", LogicalType{TypeId::INT8}},
+    {"emitted_warn", LogicalType{TypeId::INT8}},
+    {"emitted_error", LogicalType{TypeId::INT8}},
+    {"emitted_critical", LogicalType{TypeId::INT8}},
+};
+
+std::vector<std::vector<Value>> MaterializeRocksqlLogStats(
+    const CatalogView& /*catalog*/,
+    std::span<const uint32_t> projected_col_indices) {
+  const LogStatsSnapshot stats = GetLogStats();
+  const std::vector<Value> full_row = {
+      Value::MakeText(LogLevelName(GetGlobalLogLevel())),
+      Value::MakeText(LogFormatName(GetLogFormat())),
+      Value::MakeText(FormatComponentLogLevels()),
+      Value::MakeBool(stats.async_mode),
+      Value::MakeInt8(ClampUint64ToInt8(stats.async_queue_size)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.dropped_async_messages)),
+      Value::MakeInt8(ClampUint64ToInt8(
+          stats.emitted_by_level[static_cast<size_t>(LogLevel::TRACE)])),
+      Value::MakeInt8(ClampUint64ToInt8(
+          stats.emitted_by_level[static_cast<size_t>(LogLevel::DEBUG)])),
+      Value::MakeInt8(ClampUint64ToInt8(
+          stats.emitted_by_level[static_cast<size_t>(LogLevel::INFO)])),
+      Value::MakeInt8(ClampUint64ToInt8(
+          stats.emitted_by_level[static_cast<size_t>(LogLevel::WARN)])),
+      Value::MakeInt8(ClampUint64ToInt8(
+          stats.emitted_by_level[static_cast<size_t>(LogLevel::ERROR)])),
+      Value::MakeInt8(ClampUint64ToInt8(
+          stats.emitted_by_level[static_cast<size_t>(LogLevel::CRITICAL)])),
+  };
+
+  return {ProjectVirtualRow(full_row, projected_col_indices)};
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1990,6 +2039,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlColumnarReplicasCols,
       .estimate_rows = &EstimateRocksqlColumnarReplicasRows,
       .materialize = &MaterializeRocksqlColumnarReplicas,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_log_stats",
+      .columns = kRocksqlLogStatsCols,
+      .estimate_rows = &EstimateRocksqlSingleRow,
+      .materialize = &MaterializeRocksqlLogStats,
   });
 }
 

@@ -122,6 +122,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   cfg.auto_analyze_interval_ms = 5000;
   cfg.unix_socket_dir = "/tmp";
   cfg.log_async = true;
+  cfg.health_log_interval_ms = 60000;
 
   CLI::App app{
       "RockSQL — Single-node PostgreSQL-compatible SQL database on RocksDB",
@@ -204,6 +205,16 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                  "Slow-query warning threshold in ms (0 disables)")
       ->envname("ROCKSQL_SLOW_QUERY_MS")
       ->capture_default_str();
+
+  constexpr uint64_t kMaxHealthLogIntervalMs = 86'400'000ULL;
+  CLI::Option* opt_health_log_interval =
+      app.add_option("--health-log-interval-ms", cfg.health_log_interval_ms,
+                     "Active-only health_summary log interval in ms "
+                     "(0 disables, max 86400000)")
+          ->envname("ROCKSQL_HEALTH_LOG_INTERVAL_MS")
+          ->check(CLI::Range(uint64_t{0}, kMaxHealthLogIntervalMs))
+          ->capture_default_str();
+  (void)opt_health_log_interval;
 
   app.add_option("--worker-threads", cfg.worker_threads,
                  "Query execution worker pool threads (0 = auto)")

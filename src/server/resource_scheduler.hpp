@@ -77,11 +77,12 @@ class ResourceScheduler {
   ResourceScheduler& operator=(ResourceScheduler&&) = delete;
 
   // Registers periodic maintenance callbacks and spawns `gc_thread_` (when
-  // `policy_.gc_interval_ms > 0`) and `auto_analyze_thread_` (when
-  // `policy_.auto_analyze_interval_ms > 0`). No-op if already started or
-  // stopped.
+  // `policy_.gc_interval_ms > 0`), `auto_analyze_thread_` (when
+  // `policy_.auto_analyze_interval_ms > 0`), and `health_thread_` (when
+  // `config_.health_log_interval_ms > 0`). No-op if already started or stopped.
   void StartMaintenance(std::function<void()> gc_tick_fn,
-                        std::function<void()> auto_analyze_tick_fn);
+                        std::function<void()> auto_analyze_tick_fn,
+                        std::function<void()> health_tick_fn = {});
 
   // Executes `fn` serialized against periodic background GC sweeps under
   // `gc_run_mu_`.
@@ -133,9 +134,11 @@ class ResourceScheduler {
  private:
   void GcLoop();
   void AutoAnalyzeLoop();
+  void HealthLoop();
 
   void StopGcThread();
   void StopAutoAnalyzeThread();
+  void StopHealthThread();
 
   DbConfig config_;
 
@@ -169,6 +172,13 @@ class ResourceScheduler {
   std::function<void()> auto_analyze_tick_fn_;
   std::thread auto_analyze_thread_;
   std::atomic<bool> auto_analyze_thread_running_{false};
+
+  // Background active-only `health_summary` timer loop synchronization.
+  std::mutex health_cv_mu_;
+  std::condition_variable health_cv_;
+  bool health_stop_ = false;
+  std::function<void()> health_tick_fn_;
+  std::thread health_thread_;
 };
 
 }  // namespace rocksql

@@ -32,9 +32,11 @@ sigset_t BlockShutdownSignals() {
   sigemptyset(&wait_set);
   sigaddset(&wait_set, SIGINT);
   sigaddset(&wait_set, SIGTERM);
-  // Block shutdown signals before spawning any database or server threads so
-  // every worker/IO thread inherits this mask and the main thread receives the
-  // signal synchronously via sigwait().
+  sigaddset(&wait_set, SIGHUP);
+  // Block shutdown and log-reopen signals strictly BEFORE initializing
+  // `spdlog` or spawning any database/server threads so every async logger,
+  // periodic flusher, worker, and IO thread inherits this blocked mask and the
+  // main thread receives signals synchronously via `sigwait()`.
   (void)pthread_sigmask(SIG_BLOCK, &wait_set, nullptr);
   return wait_set;
 }
@@ -58,6 +60,8 @@ const char* SignalName(int signum) {
       return "SIGINT";
     case SIGTERM:
       return "SIGTERM";
+    case SIGHUP:
+      return "SIGHUP";
     default:
       return "UNKNOWN";
   }
@@ -80,7 +84,12 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  // 2. Initialize structured logging before opening RocksDB or sockets, and
+  // 2. Block SIGINT / SIGTERM / SIGHUP strictly BEFORE `InitLogging()` so
+  //    `spdlog`'s async worker and periodic flush threads inherit the blocked
+  //    mask (otherwise `kill -HUP` from logrotate would terminate the server).
+  const sigset_t shutdown_signals = BlockShutdownSignals();
+
+  // 3. Initialize structured logging before opening RocksDB or sockets, and
   //    ensure async queues flush and join cleanly on every exit path.
   if (rocksql::Status log_st =
           rocksql::InitLogging(rocksql::LogConfig::FromDbConfig(config));
@@ -91,9 +100,7 @@ int main(int argc, char* argv[]) {
   rocksql::ScopeExit shutdown_logging_guard(
       []() noexcept { rocksql::ShutdownLogging(); });
 
-  const sigset_t shutdown_signals = BlockShutdownSignals();
-
-  // 3. Open persistent RocksDB storage, MVCC manager, and catalog.
+  // 4. Open persistent RocksDB storage, MVCC manager, and catalog.
   auto db_res = rocksql::Database::Open(config);
   if (!db_res.ok()) {
     RSQL_LOG(OPS, ERROR, "database_open_failed",
@@ -128,12 +135,27 @@ int main(int argc, char* argv[]) {
            rocksql::KV("log_format", config.log_format),
            rocksql::KV("log_async", config.log_async),
            rocksql::KV("slow_query_ms", config.slow_query_ms),
+           rocksql::KV("health_log_interval_ms", config.health_log_interval_ms),
            rocksql::KV("worker_threads", server.worker_threads()),
            rocksql::KV("max_worker_threads", server.max_worker_threads()),
            rocksql::KV("max_connections", config.max_connections));
 
-  // 5. Wait for SIGINT / SIGTERM and tear down connections before storage.
-  const int sig = WaitForShutdownSignal(shutdown_signals);
+  // 5. Handle SIGHUP (logrotate file reopen) inline and exit cleanly on
+  //    SIGINT / SIGTERM, tearing down client connections before storage.
+  int sig = 0;
+  for (;;) {
+    sig = WaitForShutdownSignal(shutdown_signals);
+    if (sig == SIGHUP) {
+      if (rocksql::Status reopen_st = rocksql::ReopenLogFile();
+          !reopen_st.ok()) {
+        RSQL_LOG(OPS, WARN, "log_reopen_failed",
+                 rocksql::KV("sqlstate", reopen_st.sql_state()),
+                 rocksql::KV("msg", reopen_st.message()));
+      }
+      continue;
+    }
+    break;
+  }
 
   RSQL_LOG(OPS, INFO, "server_stopping", rocksql::KV("reason", "signal"),
            rocksql::KV("signal", SignalName(sig)));

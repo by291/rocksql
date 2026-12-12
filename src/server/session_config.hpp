@@ -17,6 +17,7 @@
 //     `RELEASE SAVEPOINT` preserves them.
 // =============================================================================
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -28,6 +29,7 @@
 
 #include "common/config.hpp"
 #include "common/io/spill_engine.hpp"
+#include "common/session_activity.hpp"
 #include "common/timezone.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "txn/txn_types.hpp"
@@ -50,6 +52,9 @@ struct SessionGucs {
   uint64_t statement_timeout_ms = 0;
   uint64_t idle_in_txn_timeout_ms = 0;
   uint64_t lock_timeout_ms = 0;
+  // PostgreSQL-compatible slow-statement threshold in milliseconds (`-1` =
+  // disabled, `0` = log every statement, `> 0` = log statements >= N ms).
+  int64_t log_min_duration_statement_ms = -1;
   OptimizerConfig optimizer;
   std::string application_name;
   std::vector<std::string> search_path = {"$user", "public"};
@@ -69,7 +74,9 @@ struct SessionGucs {
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
-           lock_timeout_ms == o.lock_timeout_ms && optimizer == o.optimizer &&
+           lock_timeout_ms == o.lock_timeout_ms &&
+           log_min_duration_statement_ms == o.log_min_duration_statement_ms &&
+           optimizer == o.optimizer &&
            application_name == o.application_name &&
            search_path == o.search_path &&
            plan_cache_mode == o.plan_cache_mode &&
@@ -103,6 +110,11 @@ class SessionConfig {
       base.statement_timeout_ms = db_cfg->statement_timeout_ms;
       base.idle_in_txn_timeout_ms = db_cfg->idle_in_transaction_timeout_ms;
       base.lock_timeout_ms = db_cfg->lock_timeout_ms;
+      base.log_min_duration_statement_ms =
+          (db_cfg->slow_query_ms > 0)
+              ? static_cast<int64_t>(
+                    std::min<uint64_t>(db_cfg->slow_query_ms, kMaxPgTimeoutMs))
+              : -1;
       base.optimizer.work_mem_bytes = db_cfg->work_mem_bytes;
       base.optimizer.max_parallel_workers =
           db_cfg->max_parallel_workers_per_gather;

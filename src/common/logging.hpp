@@ -347,8 +347,16 @@ void FlushLogging() noexcept;
 // Safe to invoke multiple times (idempotent).
 void ShutdownLogging() noexcept;
 
+// Reopens the active rotating log file sink in place (for `SIGHUP` logrotate
+// integration) without reverting live runtime-tuned global or per-component log
+// levels. No-op returning `Ok()` when logging only to stderr.
+[[nodiscard]] Status ReopenLogFile();
+
 // Returns cumulative emitted log counts by severity and async overrun drops.
 [[nodiscard]] LogStatsSnapshot GetLogStats() noexcept;
+
+// Returns the active logging output format (`TEXT` or `JSON`).
+[[nodiscard]] LogFormat GetLogFormat() noexcept;
 
 // Runtime verbosity control (thread-safe; designed for M3 GUC integration and
 // targeted diagnostics without restarting the server).
@@ -356,6 +364,8 @@ void SetGlobalLogLevel(LogLevel level) noexcept;
 void SetComponentLogLevel(LogComp comp, LogLevel level) noexcept;
 void ResetComponentLogLevel(LogComp comp) noexcept;
 void ResetAllComponentLogLevels() noexcept;
+[[nodiscard]] Status ApplyComponentLogLevels(std::string_view spec);
+[[nodiscard]] std::string FormatComponentLogLevels();
 [[nodiscard]] LogLevel GetGlobalLogLevel() noexcept;
 [[nodiscard]] LogLevel GetEffectiveLogLevel(LogComp comp) noexcept;
 

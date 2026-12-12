@@ -69,6 +69,11 @@ std::atomic<uint64_t> g_next_query_id{1};
 // Cumulative emitted structured log counts indexed by `LogLevel` (`0..5`).
 std::array<std::atomic<uint64_t>, kLogEmittedLevelCount> g_emitted_counts{};
 
+// Monotonic cumulative async overrun drops preserved across `ReopenLogFile()`
+// (`SIGHUP`) and runtime swaps so `pg_catalog.rocksql_log_stats` never resets
+// its drop counter when a new `thread_pool` replaces an old one.
+std::atomic<uint64_t> g_retired_dropped_async_messages{0};
+
 // Protects `g_global_level`, `g_comp_overrides`, and updates to
 // `detail::g_effective_comp_levels`.
 std::mutex g_config_mu;
@@ -79,13 +84,28 @@ std::array<uint8_t, kLogCompCount> g_comp_overrides = {
     kInheritGlobalLevel, kInheritGlobalLevel, kInheritGlobalLevel,
 };
 
+// Sink and pipeline parameters remembered on the active `LoggingRuntime` so
+// `ReopenLogFile()` can rebuild the rotating file sink on `SIGHUP` while
+// leaving live runtime-tuned verbosity levels untouched.
+struct ActiveSinkConfig {
+  std::string file_path;
+  size_t max_file_bytes = 50u * 1024u * 1024u;
+  size_t max_files = 5;
+  LogFormat format = LogFormat::TEXT;
+  bool async_mode = false;
+  size_t async_queue_size = 8192;
+  uint32_t flush_interval_sec = 2;
+};
+
 // Active logging runtime replaced atomically under `g_runtime_mu` by
-// `InitLogging()` / `ShutdownLogging()`. Readers copy the `shared_ptr` under
-// `g_runtime_mu` and immediately unlock before formatting or invoking sinks.
+// `InitLogging()` / `ReopenLogFile()` / `ShutdownLogging()`. Readers copy the
+// `shared_ptr` under `g_runtime_mu` and immediately unlock before formatting
+// or invoking sinks.
 struct LoggingRuntime {
   std::shared_ptr<spdlog::details::thread_pool> thread_pool;
   std::shared_ptr<spdlog::logger> normal_logger;
   std::shared_ptr<spdlog::logger> emergency_logger;
+  ActiveSinkConfig sink_cfg;
   LogFormat format = LogFormat::TEXT;
   size_t async_queue_size = 0;
   bool async_mode = false;
@@ -305,10 +325,92 @@ void TeardownRuntimeOutsideLock(std::shared_ptr<LoggingRuntime> old_rt) noexcept
   }
   // Drop loggers before the thread_pool so the thread_pool destructor joins
   // deterministically once no logger retains a weak/shared reference to it.
+  // Accumulate overrun drops before releasing `thread_pool` so `GetLogStats()`
+  // remains strictly monotonic across `SIGHUP` log reopens.
   old_rt->normal_logger.reset();
   old_rt->emergency_logger.reset();
+  if (old_rt->thread_pool) {
+    const uint64_t dropped =
+        static_cast<uint64_t>(old_rt->thread_pool->overrun_counter());
+    if (dropped > 0) {
+      g_retired_dropped_async_messages.fetch_add(dropped,
+                                                 std::memory_order_relaxed);
+    }
+  }
   old_rt->thread_pool.reset();
   old_rt.reset();
+}
+
+// Constructs a complete `LoggingRuntime` from `sink_cfg` strictly outside
+// `g_runtime_mu` so filesystem or sink creation errors leave any currently
+// active runtime untouched.
+Result<std::shared_ptr<LoggingRuntime>> BuildLoggingRuntime(
+    const ActiveSinkConfig& sink_cfg) {
+  std::shared_ptr<LoggingRuntime> new_rt;
+  try {
+    new_rt = std::make_shared<LoggingRuntime>();
+    new_rt->sink_cfg = sink_cfg;
+    new_rt->format = sink_cfg.format;
+    new_rt->async_mode = sink_cfg.async_mode;
+    new_rt->async_queue_size =
+        sink_cfg.async_mode ? std::max<size_t>(sink_cfg.async_queue_size, 64u)
+                            : 0u;
+
+    std::vector<spdlog::sink_ptr> sinks;
+    if (sink_cfg.format == LogFormat::JSON) {
+      // Plain stderr sink guarantees zero ANSI escape sequences in NDJSON.
+      sinks.push_back(std::make_shared<spdlog::sinks::stderr_sink_mt>());
+    } else {
+      sinks.push_back(std::make_shared<spdlog::sinks::stderr_color_sink_mt>());
+    }
+
+    if (!sink_cfg.file_path.empty()) {
+      const size_t max_bytes = (sink_cfg.max_file_bytes > 0)
+                                   ? sink_cfg.max_file_bytes
+                                   : (1024u * 1024u);
+      const size_t max_files = std::max<size_t>(sink_cfg.max_files, 1u);
+
+      sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+          sink_cfg.file_path, max_bytes, max_files));
+    }
+
+    auto apply_formatter = [fmt_mode = sink_cfg.format](spdlog::logger& lg) {
+      if (fmt_mode == LogFormat::JSON) {
+        lg.set_formatter(std::make_unique<JsonEnvelopeFormatter>());
+      } else {
+        lg.set_pattern(kTextLogPattern);
+      }
+    };
+
+    if (sink_cfg.async_mode) {
+      new_rt->thread_pool = std::make_shared<spdlog::details::thread_pool>(
+          new_rt->async_queue_size, /*thread_count=*/1u);
+      new_rt->normal_logger = std::make_shared<spdlog::async_logger>(
+          "rocksql", sinks.begin(), sinks.end(), new_rt->thread_pool,
+          spdlog::async_overflow_policy::overrun_oldest);
+    } else {
+      new_rt->normal_logger = std::make_shared<spdlog::logger>(
+          "rocksql", sinks.begin(), sinks.end());
+    }
+
+    apply_formatter(*new_rt->normal_logger);
+    new_rt->normal_logger->set_level(spdlog::level::trace);
+    new_rt->normal_logger->flush_on(spdlog::level::warn);
+
+    // Emergency logger is always synchronous and flushes immediately on every
+    // `ERROR` / `CRITICAL` record so fatal diagnostics survive abrupt exit.
+    new_rt->emergency_logger = std::make_shared<spdlog::logger>(
+        "rocksql_emergency", sinks.begin(), sinks.end());
+    apply_formatter(*new_rt->emergency_logger);
+    new_rt->emergency_logger->set_level(spdlog::level::trace);
+    new_rt->emergency_logger->flush_on(spdlog::level::trace);
+  } catch (const std::exception& ex) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "failed to initialize logging (file='{}'): {}",
+                          sink_cfg.file_path, ex.what());
+  }
+
+  return new_rt;
 }
 
 }  // namespace
@@ -579,9 +681,57 @@ void ResetAllComponentLogLevels() noexcept {
   RefreshEffectiveLevelsLocked();
 }
 
+Status ApplyComponentLogLevels(std::string_view spec) {
+  auto parsed_res = ParseComponentLogLevels(spec);
+  if (!parsed_res.ok()) {
+    return parsed_res.status();
+  }
+
+  std::lock_guard<std::mutex> lk(g_config_mu);
+  g_comp_overrides.fill(kInheritGlobalLevel);
+  for (const ComponentLevelOverride& ov : parsed_res.value()) {
+    const size_t idx = static_cast<size_t>(ov.comp);
+    g_comp_overrides[idx] = ov.level.has_value()
+                                ? static_cast<uint8_t>(*ov.level)
+                                : kInheritGlobalLevel;
+  }
+  RefreshEffectiveLevelsLocked();
+  return Status::Ok();
+}
+
+std::string FormatComponentLogLevels() {
+  std::array<uint8_t, kLogCompCount> snapshot{};
+  {
+    std::lock_guard<std::mutex> lk(g_config_mu);
+    snapshot = g_comp_overrides;
+  }
+
+  std::string out;
+  for (size_t i = 0; i < kLogCompCount; ++i) {
+    if (snapshot[i] == kInheritGlobalLevel) {
+      continue;
+    }
+    if (!out.empty()) {
+      out.push_back(',');
+    }
+    out.append(LogCompName(static_cast<LogComp>(i)));
+    out.push_back('=');
+    out.append(LogLevelName(static_cast<LogLevel>(snapshot[i])));
+  }
+  return out;
+}
+
 LogLevel GetGlobalLogLevel() noexcept {
   std::lock_guard<std::mutex> lk(g_config_mu);
   return g_global_level;
+}
+
+LogFormat GetLogFormat() noexcept {
+  std::lock_guard<std::mutex> lk(g_runtime_mu);
+  if (g_runtime != nullptr) {
+    return g_runtime->format;
+  }
+  return LogFormat::TEXT;
 }
 
 LogLevel GetEffectiveLogLevel(LogComp comp) noexcept {
@@ -707,68 +857,20 @@ Status InitLogging(const LogConfig& config) {
     return overrides_res.status();
   }
 
-  // Construct the new runtime completely outside `g_runtime_mu` so filesystem
-  // errors leave the existing runtime untouched.
-  std::shared_ptr<LoggingRuntime> new_rt;
-  try {
-    new_rt = std::make_shared<LoggingRuntime>();
-    new_rt->format = config.format;
-    new_rt->async_mode = config.async_mode;
-    new_rt->async_queue_size =
-        config.async_mode ? std::max<size_t>(config.async_queue_size, 64u) : 0u;
+  ActiveSinkConfig sink_cfg;
+  sink_cfg.file_path = config.file_path;
+  sink_cfg.max_file_bytes = config.max_file_bytes;
+  sink_cfg.max_files = config.max_files;
+  sink_cfg.format = config.format;
+  sink_cfg.async_mode = config.async_mode;
+  sink_cfg.async_queue_size = config.async_queue_size;
+  sink_cfg.flush_interval_sec = config.flush_interval_sec;
 
-    std::vector<spdlog::sink_ptr> sinks;
-    if (config.format == LogFormat::JSON) {
-      // Plain stderr sink guarantees zero ANSI escape sequences in NDJSON.
-      sinks.push_back(std::make_shared<spdlog::sinks::stderr_sink_mt>());
-    } else {
-      sinks.push_back(std::make_shared<spdlog::sinks::stderr_color_sink_mt>());
-    }
-
-    if (!config.file_path.empty()) {
-      const size_t max_bytes =
-          (config.max_file_bytes > 0) ? config.max_file_bytes : (1024u * 1024u);
-      const size_t max_files = std::max<size_t>(config.max_files, 1u);
-
-      sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-          config.file_path, max_bytes, max_files));
-    }
-
-    auto apply_formatter = [fmt_mode = config.format](spdlog::logger& lg) {
-      if (fmt_mode == LogFormat::JSON) {
-        lg.set_formatter(std::make_unique<JsonEnvelopeFormatter>());
-      } else {
-        lg.set_pattern(kTextLogPattern);
-      }
-    };
-
-    if (config.async_mode) {
-      new_rt->thread_pool = std::make_shared<spdlog::details::thread_pool>(
-          new_rt->async_queue_size, /*thread_count=*/1u);
-      new_rt->normal_logger = std::make_shared<spdlog::async_logger>(
-          "rocksql", sinks.begin(), sinks.end(), new_rt->thread_pool,
-          spdlog::async_overflow_policy::overrun_oldest);
-    } else {
-      new_rt->normal_logger = std::make_shared<spdlog::logger>(
-          "rocksql", sinks.begin(), sinks.end());
-    }
-
-    apply_formatter(*new_rt->normal_logger);
-    new_rt->normal_logger->set_level(spdlog::level::trace);
-    new_rt->normal_logger->flush_on(spdlog::level::warn);
-
-    // Emergency logger is always synchronous and flushes immediately on every
-    // `ERROR` / `CRITICAL` record so fatal diagnostics survive abrupt exit.
-    new_rt->emergency_logger = std::make_shared<spdlog::logger>(
-        "rocksql_emergency", sinks.begin(), sinks.end());
-    apply_formatter(*new_rt->emergency_logger);
-    new_rt->emergency_logger->set_level(spdlog::level::trace);
-    new_rt->emergency_logger->flush_on(spdlog::level::trace);
-  } catch (const std::exception& ex) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "failed to initialize logging (file='{}'): {}",
-                          config.file_path, ex.what());
+  auto rt_res = BuildLoggingRuntime(sink_cfg);
+  if (!rt_res.ok()) {
+    return rt_res.status();
   }
+  std::shared_ptr<LoggingRuntime> new_rt = std::move(rt_res).value();
 
   // Stop any previous periodic flusher before swapping loggers so `spdlog`'s
   // periodic worker thread never races teardown of the previous runtime.
@@ -804,6 +906,46 @@ Status InitLogging(const LogConfig& config) {
   }
 
   TeardownRuntimeOutsideLock(std::move(old_rt));
+  return Status::Ok();
+}
+
+Status ReopenLogFile() {
+  ActiveSinkConfig sink_cfg;
+  {
+    std::lock_guard<std::mutex> lk(g_runtime_mu);
+    if (!g_runtime || g_runtime->sink_cfg.file_path.empty()) {
+      return Status::Ok();
+    }
+    sink_cfg = g_runtime->sink_cfg;
+  }
+
+  auto rt_res = BuildLoggingRuntime(sink_cfg);
+  if (!rt_res.ok()) {
+    return rt_res.status();
+  }
+  std::shared_ptr<LoggingRuntime> new_rt = std::move(rt_res).value();
+
+  // Stop periodic flushing before swapping so the flusher never races old
+  // runtime teardown, while leaving live `g_global_level` and
+  // `g_comp_overrides` completely intact.
+  spdlog::flush_every(std::chrono::seconds(0));
+
+  std::shared_ptr<LoggingRuntime> old_rt;
+  {
+    std::lock_guard<std::mutex> lk(g_runtime_mu);
+    old_rt = std::move(g_runtime);
+    g_runtime = new_rt;
+  }
+
+  spdlog::set_default_logger(new_rt->normal_logger);
+
+  if (new_rt->async_mode && sink_cfg.flush_interval_sec > 0) {
+    spdlog::flush_every(std::chrono::seconds(sink_cfg.flush_interval_sec));
+  }
+
+  TeardownRuntimeOutsideLock(std::move(old_rt));
+
+  RSQL_LOG(OPS, INFO, "log_reopened", KV("file_path", sink_cfg.file_path));
   return Status::Ok();
 }
 
@@ -864,11 +1006,13 @@ LogStatsSnapshot GetLogStats() noexcept {
     rt = g_runtime;
   }
 
+  snap.dropped_async_messages =
+      g_retired_dropped_async_messages.load(std::memory_order_relaxed);
   if (rt) {
     snap.async_mode = rt->async_mode;
     snap.async_queue_size = rt->async_queue_size;
     if (rt->thread_pool) {
-      snap.dropped_async_messages =
+      snap.dropped_async_messages +=
           static_cast<uint64_t>(rt->thread_pool->overrun_counter());
     }
   }

@@ -36,6 +36,7 @@
 #include "common/io/spill_engine.hpp"
 #include "common/jsonb_utils.hpp"
 #include "common/logging.hpp"
+#include "common/scope_exit.hpp"
 #include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "server/cli_config.hpp"
@@ -2870,6 +2871,239 @@ TEST(LoggingV2Test, DdlAlterTableViewsSchemasTruncateAndAdminBackendAuditLogs) {
   EXPECT_NE(logs.find("admin_terminate_backend target_pid=999999 found=false"),
             std::string::npos)
       << logs;
+}
+
+// -----------------------------------------------------------------------------
+// Milestone 3: Runtime Log GUCs, ReopenLogFile, rocksql_log_stats & Heartbeat
+// -----------------------------------------------------------------------------
+
+TEST(LoggingCliTest, HealthLogIntervalDefaultsCliEnvAndBounds) {
+  // Embedded DbConfig default disables the background health timer thread.
+  DbConfig embedded;
+  EXPECT_EQ(embedded.health_log_interval_ms, 0u);
+
+  // Standalone CLI defaults to 60s.
+  {
+    const char* argv[] = {"rocksql-server"};
+    DbConfig cfg;
+    const CliParseResult res = ParseServerConfig(1, argv, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.health_log_interval_ms, 60000u);
+  }
+
+  // CLI override and env fallback.
+  {
+    const char* argv[] = {"rocksql-server", "--health-log-interval-ms", "15000"};
+    DbConfig cfg;
+    const CliParseResult res = ParseServerConfig(3, argv, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.health_log_interval_ms, 15000u);
+  }
+
+  // Out-of-range value (> 86400000 ms) rejected cleanly.
+  {
+    const char* argv[] = {"rocksql-server", "--health-log-interval-ms",
+                          "86400001"};
+    DbConfig cfg;
+    const CliParseResult res = ParseServerConfig(3, argv, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR);
+  }
+}
+
+TEST(LoggingV2Test, RuntimeLogGucsLogMinDurationGlobalAdminAndLogStatsView) {
+  ScopedTempDir tmp("m3_log_gucs");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.slow_query_ms = 0;
+  cfg.log_level = "info";
+  cfg.log_components = "";
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession(/*conn_id=*/801);
+
+  // Ensure process-global log levels restore cleanly after the test.
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  auto show_single = [&](const std::string& guc) -> std::string {
+    auto r = sess->Execute("SHOW " + guc);
+    EXPECT_TRUE(r.ok()) << guc << ": " << r.status().message();
+    if (!r.ok() || r.value().empty() || r.value()[0].rows.empty()) {
+      return {};
+    }
+    return r.value()[0].rows[0][0].GetText();
+  };
+
+  // 1. `log_min_duration_statement`: starts at -1 when slow_query_ms == 0.
+  EXPECT_EQ(show_single("log_min_duration_statement"), "-1");
+  ASSERT_TRUE(sess->Execute("SET log_min_duration_statement = 0").ok());
+  EXPECT_EQ(show_single("log_min_duration_statement"), "0");
+
+  capture.Clear();
+  ASSERT_TRUE(sess->Execute("SELECT 1").ok());
+  EXPECT_NE(capture.Joined().find("slow_query"), std::string::npos)
+      << capture.Joined();
+
+  // `SET LOCAL` inside BEGIN ... ROLLBACK reverts cleanly.
+  ASSERT_TRUE(sess->Execute("BEGIN").ok());
+  ASSERT_TRUE(sess->Execute("SET LOCAL log_min_duration_statement = -1").ok());
+  EXPECT_EQ(show_single("log_min_duration_statement"), "-1");
+  ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+  EXPECT_EQ(show_single("log_min_duration_statement"), "0");
+
+  // Invalid negative threshold rejected with 22023.
+  auto bad_dur = sess->Execute("SET log_min_duration_statement = -5");
+  ASSERT_FALSE(bad_dur.ok());
+  EXPECT_EQ(bad_dur.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+  // 2. `rocksql.log_level` & `rocksql.log_components` (`GLOBAL_ADMIN`).
+  ASSERT_TRUE(sess->Execute("SET rocksql.log_level = 'debug'").ok());
+  EXPECT_EQ(show_single("rocksql.log_level"), "debug");
+  EXPECT_EQ(GetGlobalLogLevel(), LogLevel::DEBUG);
+
+  ASSERT_TRUE(
+      sess->Execute("SET rocksql.log_components = 'txn=trace,columnar=warn'")
+          .ok());
+  EXPECT_EQ(show_single("rocksql.log_components"), "txn=trace,columnar=warn");
+  EXPECT_EQ(GetEffectiveLogLevel(LogComp::TXN), LogLevel::TRACE);
+  EXPECT_EQ(GetEffectiveLogLevel(LogComp::COLUMNAR), LogLevel::WARN);
+
+  // `SET LOCAL` on GLOBAL_ADMIN MUST be rejected with 55P02 BOTH outside and
+  // inside a transaction block.
+  auto local_outside = sess->Execute("SET LOCAL rocksql.log_level = 'warn'");
+  ASSERT_FALSE(local_outside.ok());
+  EXPECT_EQ(local_outside.status().sql_state(),
+            SqlState::CANT_CHANGE_RUNTIME_PARAM);
+
+  ASSERT_TRUE(sess->Execute("BEGIN").ok());
+  auto local_inside =
+      sess->Execute("SET LOCAL rocksql.log_components = 'ops=debug'");
+  ASSERT_FALSE(local_inside.ok());
+  EXPECT_EQ(local_inside.status().sql_state(),
+            SqlState::CANT_CHANGE_RUNTIME_PARAM);
+  ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+
+  // `RESET ALL` resets USERSET `log_min_duration_statement` to `-1` while
+  // preserving process-global `rocksql.log_level` and `rocksql.log_components`.
+  ASSERT_TRUE(sess->Execute("RESET ALL").ok());
+  EXPECT_EQ(show_single("log_min_duration_statement"), "-1");
+  EXPECT_EQ(show_single("rocksql.log_level"), "debug");
+  EXPECT_EQ(show_single("rocksql.log_components"), "txn=trace,columnar=warn");
+
+  // 3. `pg_catalog.rocksql_log_stats` live single-row view.
+  auto view_res = sess->Execute(
+      "SELECT global_level, format, component_levels, async_mode, "
+      "async_queue_size, dropped_messages, emitted_info "
+      "FROM pg_catalog.rocksql_log_stats");
+  ASSERT_TRUE(view_res.ok()) << view_res.status().message();
+  ASSERT_EQ(view_res.value().size(), 1u);
+  ASSERT_EQ(view_res.value()[0].rows.size(), 1u);
+  const auto& row = view_res.value()[0].rows[0];
+  EXPECT_EQ(row[0].GetText(), "debug");
+  EXPECT_EQ(row[2].GetText(), "txn=trace,columnar=warn");
+  EXPECT_GT(row[6].GetInt8(), 0);
+
+  // Explicit `RESET` restores startup `DbConfig` defaults.
+  ASSERT_TRUE(sess->Execute("RESET rocksql.log_level").ok());
+  ASSERT_TRUE(sess->Execute("RESET rocksql.log_components").ok());
+  EXPECT_EQ(show_single("rocksql.log_level"), "info");
+  EXPECT_EQ(show_single("rocksql.log_components"), "");
+}
+
+TEST(LoggingV2Test, ReopenLogFilePreservesRuntimeLevelsAfterLogrotateRename) {
+  ScopedTempDir tmp("m3_reopen_log");
+  const std::filesystem::path log_path = tmp.path() / "server.log";
+  const std::filesystem::path rotated_path = tmp.path() / "server.log.1";
+
+  ScopeExit restore_levels([]() noexcept {
+    SetGlobalLogLevel(LogLevel::INFO);
+    ResetAllComponentLogLevels();
+  });
+
+  LogConfig cfg;
+  cfg.level = "info";
+  cfg.file_path = log_path.string();
+  cfg.format = LogFormat::JSON;
+  cfg.async_mode = true;
+  cfg.async_queue_size = 1024;
+  cfg.flush_interval_sec = 0;
+
+  ASSERT_TRUE(InitLogging(cfg).ok());
+
+  // Live-tune global & component levels after startup, then write before rotate.
+  SetGlobalLogLevel(LogLevel::DEBUG);
+  ASSERT_TRUE(ApplyComponentLogLevels("txn=trace").ok());
+  RSQL_LOG(OPS, INFO, "before_rotate_marker");
+  FlushLogging();
+
+  // Simulate external `logrotate` renaming the active log file.
+  std::filesystem::rename(log_path, rotated_path);
+  ASSERT_FALSE(std::filesystem::exists(log_path));
+
+  ASSERT_TRUE(ReopenLogFile().ok());
+  EXPECT_EQ(GetGlobalLogLevel(), LogLevel::DEBUG);
+  EXPECT_EQ(FormatComponentLogLevels(), "txn=trace");
+
+  RSQL_LOG(OPS, DEBUG, "after_rotate_debug_marker");
+  FlushLogging();
+  ShutdownLogging();
+
+  // Verify the newly opened file exists and contains both `log_reopened` and
+  // the post-rotate DEBUG event (proving runtime level survived reopen).
+  ASSERT_TRUE(std::filesystem::exists(log_path));
+  std::ifstream ifs(log_path);
+  std::string content((std::istreambuf_iterator<char>(ifs)),
+                      std::istreambuf_iterator<char>());
+  EXPECT_NE(content.find("\"event\":\"log_reopened\""), std::string::npos)
+      << content;
+  EXPECT_NE(content.find("\"event\":\"after_rotate_debug_marker\""),
+            std::string::npos)
+      << content;
+}
+
+TEST(LoggingV2Test, HealthSummarySkipsIdleAndEmitsWhenActiveOrForced) {
+  ScopedTempDir tmp("m3_health_summary");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.health_log_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  // 1. Completely idle database (0 sessions, 0 new commits, 0 backlog) skips.
+  EXPECT_FALSE(db->EmitHealthSummaryNow(/*force=*/false));
+  EXPECT_TRUE(capture.Lines().empty()) << capture.Joined();
+
+  // 2. Forced tick emits complete health_summary snapshot.
+  EXPECT_TRUE(db->EmitHealthSummaryNow(/*force=*/true));
+  const std::string forced_logs = capture.Joined();
+  EXPECT_NE(forced_logs.find("[info] [ops] health_summary"), std::string::npos)
+      << forced_logs;
+  EXPECT_NE(forced_logs.find("active_conns=0"), std::string::npos)
+      << forced_logs;
+  EXPECT_NE(forced_logs.find("mem_used_bytes="), std::string::npos)
+      << forced_logs;
+  EXPECT_NE(forced_logs.find("l0_files="), std::string::npos) << forced_logs;
+  EXPECT_NE(forced_logs.find("gc_ts_lag="), std::string::npos) << forced_logs;
+  EXPECT_NE(forced_logs.find("dropped_logs="), std::string::npos)
+      << forced_logs;
+
+  // 3. Opening a session makes `EmitHealthSummaryNow(false)` emit actively.
+  capture.Clear();
+  auto sess = db->CreateSession(/*conn_id=*/802);
+  EXPECT_TRUE(db->EmitHealthSummaryNow(/*force=*/false));
+  EXPECT_NE(capture.Joined().find("active_conns=1"), std::string::npos)
+      << capture.Joined();
 }
 
 }  // namespace

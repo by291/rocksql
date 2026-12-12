@@ -162,6 +162,14 @@ class Database final : public EngineTelemetryProvider {
   // RocksDB's `BlockCache` + `WriteBufferManager`.
   [[nodiscard]] DatabaseMemorySnapshot GetMemorySnapshot() const noexcept;
 
+  // Emits a single-line `OPS INFO health_summary` snapshot aggregating active
+  // connections, memory, RocksDB compaction/L0 pressure, MVCC GC lag, spill
+  // usage, scheduler queue depth, columnar replica lag, and dropped async logs.
+  // When `force == false` (periodic background timer), skips silently if the
+  // instance had zero activity delta and zero backlog since the previous tick.
+  // Returns `true` iff a `health_summary` event was emitted.
+  bool EmitHealthSummaryNow(bool force = false);
+
   // `EngineTelemetryProvider` implementation backing live
   // `pg_catalog.rocksql_{memory_pools,storage_stats,spill_stats,scheduler_stats}`
   // views.
@@ -222,6 +230,19 @@ class Database final : public EngineTelemetryProvider {
   uint64_t last_gc_global_ts_ = 0;
   uint64_t last_gc_safe_ts_ = 0;
   uint64_t last_gc_ddl_gen_ = 0;
+
+  // Previous health-summary watermark state (guarded by `health_mu_`) enabling
+  // active-only periodic `health_summary` heartbeats that stay silent when idle
+  // and healthy.
+  struct HealthSampleState {
+    uint64_t current_ts = 0;
+    uint64_t spilled_bytes_raw = 0;
+    uint64_t dropped_logs = 0;
+    uint64_t cooperative_yields = 0;
+    uint64_t rejected_submissions = 0;
+  };
+  mutable std::mutex health_mu_;
+  HealthSampleState last_health_state_;
 
   std::unique_ptr<ResourceScheduler> resource_scheduler_;
 };

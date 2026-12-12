@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/logging.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "common/timezone.hpp"
@@ -488,6 +489,41 @@ GucDescriptor MakeTimeoutGuc(std::string_view name,
   };
 }
 
+Result<int64_t> ParseLogMinDurationStatementMs(std::string_view raw) {
+  const std::string_view sv = TrimAsciiWs(raw);
+  if (sv.empty()) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "invalid value for parameter \"log_min_duration_statement\": \"{}\"",
+        raw);
+  }
+
+  const std::string lowered = ToLowerAscii(sv);
+  if (lowered == "-1" || lowered == "-1ms") {
+    return int64_t{-1};
+  }
+  if (sv.front() == '-') {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "\"{}\" is outside the valid range for parameter "
+        "\"log_min_duration_statement\" (-1 .. {}ms)",
+        raw, kMaxPgTimeoutMs);
+  }
+
+  auto ms_res = ParsePgTimeoutMs(raw);
+  if (!ms_res.ok()) {
+    return ms_res.status();
+  }
+  return static_cast<int64_t>(ms_res.value());
+}
+
+std::string FormatLogMinDurationStatementMs(int64_t ms) {
+  if (ms < 0) {
+    return "-1";
+  }
+  return FormatPgTimeoutMs(static_cast<uint64_t>(ms));
+}
+
 GucDescriptor MakeOptToggleBoolGuc(std::string_view name,
                                    bool OptimizerToggles::* field) {
   return GucDescriptor{
@@ -620,14 +656,102 @@ struct GucRegistry::Impl {
 
 GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   std::vector<GucDescriptor>& d = impl_->descriptors;
-  d.reserve(50);
+  d.reserve(54);
 
-  // --- 1. Session Timeouts (3) ---------------------------------------------
+  // --- 1. Session Timeouts & Logging (4 writable + 2 process-global) -------
   d.push_back(
       MakeTimeoutGuc("statement_timeout", &SessionGucs::statement_timeout_ms));
   d.push_back(MakeTimeoutGuc("idle_in_transaction_session_timeout",
                              &SessionGucs::idle_in_txn_timeout_ms));
   d.push_back(MakeTimeoutGuc("lock_timeout", &SessionGucs::lock_timeout_ms));
+
+  d.push_back(GucDescriptor{
+      "log_min_duration_statement",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        int64_t new_val =
+            ctx.config->reset_baseline().log_min_duration_statement_ms;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseLogMinDurationStatementMs(stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().log_min_duration_statement_ms = new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().log_min_duration_statement_ms =
+              new_val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return FormatLogMinDurationStatementMs(
+            ctx.config->effective().log_min_duration_statement_ms);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "rocksql.log_level",
+      GucMutability::GLOBAL_ADMIN,
+      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
+         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
+        const std::string_view target =
+            (stmt.is_default || stmt.is_reset)
+                ? (ctx.db_config != nullptr
+                       ? std::string_view(ctx.db_config->log_level)
+                       : std::string_view("info"))
+                : std::string_view(stmt.value_text);
+        auto parsed = ParseLogLevel(target);
+        if (!parsed.ok()) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value for parameter \"rocksql.log_level\": \"{}\"",
+              target);
+        }
+        const LogLevel old_level = GetGlobalLogLevel();
+        const LogLevel new_level = ToLogLevel(parsed.value());
+        SetGlobalLogLevel(new_level);
+        RSQL_LOG(AUDIT, INFO, "guc_log_level_changed",
+                 KV("old_level", LogLevelName(old_level)),
+                 KV("new_level", LogLevelName(new_level)),
+                 KV("is_reset", stmt.is_default || stmt.is_reset));
+        return Status::Ok();
+      },
+      [](const GucShowContext& /*ctx*/) -> std::string {
+        return std::string(LogLevelName(GetGlobalLogLevel()));
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "rocksql.log_components",
+      GucMutability::GLOBAL_ADMIN,
+      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
+         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
+        const std::string_view target =
+            (stmt.is_default || stmt.is_reset)
+                ? (ctx.db_config != nullptr
+                       ? std::string_view(ctx.db_config->log_components)
+                       : std::string_view(""))
+                : std::string_view(stmt.value_text);
+        const std::string old_spec = FormatComponentLogLevels();
+        if (Status st = ApplyComponentLogLevels(target); !st.ok()) {
+          return st;
+        }
+        const std::string new_spec = FormatComponentLogLevels();
+        RSQL_LOG(AUDIT, INFO, "guc_log_components_changed",
+                 KV("old_components", old_spec),
+                 KV("new_components", new_spec),
+                 KV("is_reset", stmt.is_default || stmt.is_reset));
+        return Status::Ok();
+      },
+      [](const GucShowContext& /*ctx*/) -> std::string {
+        return FormatComponentLogLevels();
+      },
+  });
 
   // --- 2. Memory & Concurrency (2 writable + 12 startup-RO) ----------------
   d.push_back(GucDescriptor{
@@ -1202,6 +1326,17 @@ Result<std::string> GucRegistry::ExecuteSet(const ast::SetGucStmt& stmt,
     return Status::Errorf(
         SqlState::CANT_CHANGE_RUNTIME_PARAM,
         "parameter \"{}\" cannot be changed without restarting the server",
+        stmt.name);
+  }
+  // Reject `SET LOCAL` on process-global runtime knobs strictly BEFORE the
+  // outside-transaction no-op logic so operators get an immediate, unambiguous
+  // SQLSTATE 55P02 instead of silently thinking a global log change was scoped
+  // to one transaction.
+  if (desc.mutability == GucMutability::GLOBAL_ADMIN && stmt.is_local) {
+    return Status::Errorf(
+        SqlState::CANT_CHANGE_RUNTIME_PARAM,
+        "parameter \"{}\" is a process-global runtime setting and cannot be "
+        "changed with SET LOCAL",
         stmt.name);
   }
 

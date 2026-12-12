@@ -677,6 +677,7 @@ QueryResult Session::ApplySessionCharacteristics(
 Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   GucSetContext ctx;
   ctx.config = &config_;
+  ctx.db_config = (db_ != nullptr) ? &db_->config() : nullptr;
   ctx.in_active_txn = (txn_state_ == TxnState::IN_TXN);
   ctx.on_application_name_changed = [this](std::string_view app_name) {
     if (activity_ != nullptr) {
@@ -738,10 +739,10 @@ LogContext Session::MakeLogContext(uint64_t query_id,
 }
 
 bool Session::ShouldLogQueryComplete(double elapsed_ms) const noexcept {
-  const uint64_t threshold_ms =
-      (db_ != nullptr) ? db_->config().slow_query_ms : 0;
+  const int64_t threshold_ms =
+      config_.effective().log_min_duration_statement_ms;
   const bool is_slow =
-      (threshold_ms > 0 && elapsed_ms >= static_cast<double>(threshold_ms));
+      (threshold_ms >= 0 && elapsed_ms >= static_cast<double>(threshold_ms));
   return (is_slow && ShouldLog(LogComp::SQL, LogLevel::WARN)) ||
          ShouldLog(LogComp::SQL, LogLevel::DEBUG);
 }
@@ -749,10 +750,10 @@ bool Session::ShouldLogQueryComplete(double elapsed_ms) const noexcept {
 void Session::LogQueryComplete(std::string_view protocol, std::string_view sql,
                                uint64_t txn_id, std::string_view tag,
                                uint64_t rows, double elapsed_ms) const {
-  const uint64_t threshold_ms =
-      (db_ != nullptr) ? db_->config().slow_query_ms : 0;
+  const int64_t threshold_ms =
+      config_.effective().log_min_duration_statement_ms;
   const bool is_slow =
-      (threshold_ms > 0 && elapsed_ms >= static_cast<double>(threshold_ms));
+      (threshold_ms >= 0 && elapsed_ms >= static_cast<double>(threshold_ms));
   const bool need_debug = ShouldLog(LogComp::SQL, LogLevel::DEBUG);
   const bool need_slow = is_slow && ShouldLog(LogComp::SQL, LogLevel::WARN);
 

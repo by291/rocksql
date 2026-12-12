@@ -49,7 +49,8 @@ ResourceScheduler::~ResourceScheduler() { Stop(); }
 
 void ResourceScheduler::StartMaintenance(
     std::function<void()> gc_tick_fn,
-    std::function<void()> auto_analyze_tick_fn) {
+    std::function<void()> auto_analyze_tick_fn,
+    std::function<void()> health_tick_fn) {
   std::lock_guard<std::mutex> lock(lifecycle_mu_);
   if (stopped_ || maintenance_started_) {
     return;
@@ -57,6 +58,7 @@ void ResourceScheduler::StartMaintenance(
 
   gc_tick_fn_ = std::move(gc_tick_fn);
   auto_analyze_tick_fn_ = std::move(auto_analyze_tick_fn);
+  health_tick_fn_ = std::move(health_tick_fn);
   maintenance_started_ = true;
 
   const ConcurrencyPolicy cur_policy = policy();
@@ -68,6 +70,10 @@ void ResourceScheduler::StartMaintenance(
   if (cur_policy.auto_analyze_interval_ms > 0 && auto_analyze_tick_fn_) {
     auto_analyze_thread_running_.store(true, std::memory_order_release);
     auto_analyze_thread_ = std::thread([this]() { AutoAnalyzeLoop(); });
+  }
+
+  if (config_.health_log_interval_ms > 0 && health_tick_fn_) {
+    health_thread_ = std::thread([this]() { HealthLoop(); });
   }
 }
 
@@ -173,8 +179,9 @@ void ResourceScheduler::Stop() {
   }
   stopped_ = true;
 
-  // Signal both maintenance threads to cancel/stop upfront so an in-flight
-  // RocksDB compaction and `AUTO-ANALYZE` abort concurrently during shutdown.
+  // Signal all maintenance threads to cancel/stop upfront so an in-flight
+  // RocksDB compaction, `AUTO-ANALYZE`, and health heartbeat abort concurrently
+  // during shutdown.
   {
     std::lock_guard<std::mutex> aa_lock(auto_analyze_cv_mu_);
     auto_analyze_stop_.store(true, std::memory_order_release);
@@ -184,13 +191,18 @@ void ResourceScheduler::Stop() {
     gc_stop_ = true;
     gc_cancel_requested_.store(true, std::memory_order_release);
   }
+  {
+    std::lock_guard<std::mutex> h_lock(health_cv_mu_);
+    health_stop_ = true;
+  }
   auto_analyze_cv_.notify_all();
   gc_cv_.notify_all();
+  health_cv_.notify_all();
 
-  // Join `auto_analyze_thread_` and `gc_thread_` strictly BEFORE stopping
-  // `scheduler_` so any active `AUTO-ANALYZE` task running on
-  // `CooperativeScheduler` sees `auto_analyze_stop_`, completes cleanly, and
-  // unblocks `auto_analyze_thread_.join()` before worker threads tear down.
+  // Join `health_thread_`, `auto_analyze_thread_`, and `gc_thread_` strictly
+  // BEFORE stopping `scheduler_` so any active maintenance callback sees its
+  // stop flag and completes cleanly before worker threads tear down.
+  StopHealthThread();
   StopAutoAnalyzeThread();
   StopGcThread();
 
@@ -278,6 +290,34 @@ void ResourceScheduler::AutoAnalyzeLoop() {
   auto_analyze_thread_running_.store(false, std::memory_order_release);
 }
 
+void ResourceScheduler::HealthLoop() {
+  const auto interval = std::chrono::milliseconds(
+      std::min(config_.health_log_interval_ms, kMaxMaintenanceWaitIntervalMs));
+
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lock(health_cv_mu_);
+      if (health_cv_.wait_for(lock, interval,
+                              [this]() { return health_stop_; })) {
+        break;
+      }
+    }
+
+    try {
+      if (health_tick_fn_) {
+        health_tick_fn_();
+      }
+    } catch (const std::exception& ex) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "health"),
+               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
+    } catch (...) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "health"), KV("msg", "unknown exception"));
+    }
+  }
+}
+
 void ResourceScheduler::StopGcThread() {
   {
     std::lock_guard<std::mutex> lock(gc_cv_mu_);
@@ -307,6 +347,19 @@ void ResourceScheduler::StopAutoAnalyzeThread() {
     auto_analyze_thread_.join();
   }
   auto_analyze_thread_running_.store(false, std::memory_order_release);
+}
+
+void ResourceScheduler::StopHealthThread() {
+  {
+    std::lock_guard<std::mutex> lock(health_cv_mu_);
+    health_stop_ = true;
+  }
+
+  health_cv_.notify_all();
+
+  if (health_thread_.joinable()) {
+    health_thread_.join();
+  }
 }
 
 }  // namespace rocksql

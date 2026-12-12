@@ -33,6 +33,9 @@ enum class GucMutability : uint8_t {
   USERSET = 0,        // Mutable via `SET`, `SET LOCAL`, and `RESET`.
   POSTMASTER_RO = 1,  // Startup-only (`55P02 cant_change_runtime_param`).
   INTERNAL_RO = 2,    // Read-only (`0A000 feature_not_supported`).
+  GLOBAL_ADMIN = 3,   // Process-global runtime knob (`SET`/`RESET` apply
+                      // immediately across all sessions; `SET LOCAL` rejected
+                      // with `55P02`; preserved across `RESET ALL`).
 };
 
 // Runtime context passed to `GucRegistry::ExecuteShow` for read-only GUCs
@@ -50,6 +53,7 @@ struct GucShowContext {
 // `RESET` / `RESET ALL`).
 struct GucSetContext {
   SessionConfig* config = nullptr;
+  const DbConfig* db_config = nullptr;
   bool in_active_txn = false;
 
   // Invoked whenever `application_name` changes on `effective()` (including
