@@ -19,6 +19,7 @@
 #include "columnar/pax_segment_writer.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "common/cooperative_scheduler.hpp"
+#include "common/logging.hpp"
 #include "common/session_activity.hpp"
 #include "runtime/data_chunk.hpp"
 #include "storage/key_codec.hpp"
@@ -91,13 +92,24 @@ LiveSegment::~LiveSegment() noexcept {
   delete_map.reset();
 
   if (unlink_on_destroy.load(std::memory_order_acquire)) {
-    std::error_code ec;
-    if (!pax_path.empty()) {
-      fs::remove(pax_path, ec);
-    }
-    if (!del_path.empty()) {
-      fs::remove(del_path, ec);
-    }
+    auto remove_checked = [this](const std::string& path) noexcept {
+      if (path.empty()) {
+        return;
+      }
+      std::error_code ec;
+      fs::remove(path, ec);
+      if (ec && ec != std::errc::no_such_file_or_directory) {
+        try {
+          RSQL_LOG_EVERY_N_MS(COLUMNAR, WARN, 5000,
+                              "columnar_segment_unlink_failed",
+                              KV("segment_id", segment_id), KV("path", path),
+                              KV("msg", ec.message()));
+        } catch (...) {
+        }
+      }
+    };
+    remove_checked(pax_path);
+    remove_checked(del_path);
   }
 }
 
@@ -318,12 +330,26 @@ Status ColumnarReplica::SyncFromChangeStream(
       // Catch-Up Ordering Contract: reset cursor strictly BEFORE reading the
       // live RocksDB snapshot at `resync_ts` so zero deltas are lost across
       // the snapshot-to-stream handoff.
+      const auto resync_t0 = std::chrono::steady_clock::now();
       const uint64_t resync_ts = change_stream->ResetCursorToLatest(&sub_);
       if (Status rebuild_st =
               RebuildFromStorageLocked(table, storage, resync_ts, stop_flag);
           !rebuild_st.ok()) {
         return rebuild_st;
       }
+
+      const double elapsed_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - resync_t0)
+              .count();
+      const size_t seg_count =
+          (current_snapshot_ != nullptr) ? current_snapshot_->segments.size()
+                                         : 0u;
+      RSQL_LOG(COLUMNAR, WARN, "columnar_live_resync_rebuild",
+               KV("table_id", table_id_), KV("replica_id", replica_id_),
+               KV("resync_ts", resync_ts), KV("generation", generation_),
+               KV("segments", seg_count),
+               KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
       // Loop once more to drain any deltas published during the rebuild.
       continue;
@@ -474,6 +500,8 @@ Status ColumnarReplica::Compact(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "ColumnarReplica::Compact: null table");
   }
+
+  const auto compact_t0 = std::chrono::steady_clock::now();
 
   // ---------------------------------------------------------------------------
   // Phase 1 (brief lock under `mutate_mu_`): snapshot base segments, check
@@ -743,7 +771,7 @@ Status ColumnarReplica::Compact(
   // preserve any newer segments flushed after `base_segments`, and commit
   // atomic `manifest.pb`!
   // ---------------------------------------------------------------------------
-  std::lock_guard<std::mutex> lock(mutate_mu_);
+  std::unique_lock<std::mutex> lock(mutate_mu_);
   compacting_ = false;
   compacting_guard.active = false;
 
@@ -759,6 +787,10 @@ Status ColumnarReplica::Compact(
       current_snapshot_ == nullptr ||
       structural_epoch_ != base_structural_epoch) {
     abort_compacted();
+    lock.unlock();
+    RSQL_LOG(COLUMNAR, DEBUG, "columnar_compaction_aborted",
+             KV("table_id", table_id_), KV("replica_id", replica_id_),
+             KV("reason", "epoch_changed"));
     return Status::Ok();
   }
 
@@ -771,6 +803,10 @@ Status ColumnarReplica::Compact(
         latest_table->columnar_replica->replica_id != replica_id_ ||
         latest_table->schema_version != base_schema_version) {
       abort_compacted();
+      lock.unlock();
+      RSQL_LOG(COLUMNAR, DEBUG, "columnar_compaction_aborted",
+               KV("table_id", table_id_), KV("replica_id", replica_id_),
+               KV("reason", "schema_changed"));
       return Status::Ok();
     }
   }
@@ -858,12 +894,32 @@ Status ColumnarReplica::Compact(
     }
   }
 
+  const size_t input_segments = base_segments.size();
+  const size_t output_segments = merged_segments.size();
+  const uint64_t out_rows =
+      (created_seg != nullptr) ? created_seg->row_count : 0u;
+  const uint64_t out_bytes =
+      (created_seg != nullptr) ? created_seg->file_size_bytes : 0u;
+
   generation_ = new_gen;
   PublishSnapshotLocked(std::move(merged_segments),
                         current_snapshot_->delta_store,
                         visible_ts_.load(std::memory_order_acquire),
                         cur_applied, new_gen);
   compaction_count_.fetch_add(1, std::memory_order_release);
+  lock.unlock();
+
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - compact_t0)
+          .count();
+  RSQL_LOG(COLUMNAR, INFO, "columnar_compaction_complete",
+           KV("table_id", table_id_), KV("replica_id", replica_id_),
+           KV("input_segments", input_segments),
+           KV("output_segments", output_segments),
+           KV("new_segment_id", new_seg_id), KV("rows", out_rows),
+           KV("file_bytes", out_bytes), KV("safe_gc_ts", safe_gc_ts),
+           KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
   return Status::Ok();
 }
@@ -1143,6 +1199,7 @@ Status ColumnarReplica::ApplyEventLocked(const ChangeEvent& ev) {
       }
     }
 
+    const size_t dropped_segments = old_segments.size();
     generation_ = new_gen;
     ++structural_epoch_;
     min_visible_snapshot_ts_ =
@@ -1152,6 +1209,12 @@ Status ColumnarReplica::ApplyEventLocked(const ChangeEvent& ev) {
         std::max(visible_ts_.load(std::memory_order_acquire), ev.commit_ts);
     PublishSnapshotLocked({}, std::move(fresh_delta), new_vis, new_applied,
                           new_gen);
+
+    RSQL_LOG(COLUMNAR, INFO, "columnar_replica_truncated",
+             KV("table_id", table_id_), KV("replica_id", replica_id_),
+             KV("commit_ts", ev.commit_ts),
+             KV("dropped_segments", dropped_segments),
+             KV("generation", new_gen));
     return Status::Ok();
   }
 
@@ -1325,6 +1388,14 @@ Status ColumnarReplica::FlushDeltaLocked(
     seg->delete_map->ClearDirty();
   }
 
+  const size_t total_segments = new_segments.size();
+  const uint64_t created_seg_id =
+      (created_seg != nullptr) ? created_seg->segment_id : 0u;
+  const uint64_t created_rows =
+      (created_seg != nullptr) ? created_seg->row_count : 0u;
+  const uint64_t created_bytes =
+      (created_seg != nullptr) ? created_seg->file_size_bytes : 0u;
+
   generation_ = new_gen;
   // Swap in a fresh `DeltaStore` rather than calling `Clear()` on the previous
   // instance so active readers holding older `ReplicaSnapshot`s never observe
@@ -1335,6 +1406,12 @@ Status ColumnarReplica::FlushDeltaLocked(
       std::max(visible_ts_.load(std::memory_order_acquire), new_applied);
   PublishSnapshotLocked(std::move(new_segments), std::move(next_delta), new_vis,
                         new_applied, new_gen);
+
+  RSQL_LOG(COLUMNAR, DEBUG, "columnar_delta_flushed",
+           KV("table_id", table_id_), KV("replica_id", replica_id_),
+           KV("segment_id", created_seg_id), KV("rows", created_rows),
+           KV("file_bytes", created_bytes), KV("applied_ts", new_applied),
+           KV("segments", total_segments));
 
   return Status::Ok();
 }

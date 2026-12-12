@@ -12,6 +12,7 @@
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "columnar/pax_codec.hpp"
+#include "common/logging.hpp"
 #include "common/scope_exit.hpp"
 #include "common/session_activity.hpp"
 #include "runtime/type_traits.hpp"
@@ -231,6 +232,15 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
       return wait_res.status();
     }
     if (!wait_res.value()) {
+      RSQL_LOG_EVERY_N_MS(COLUMNAR, WARN, 5000, "columnar_scan_fallback",
+                          KV("reason", "catchup_timeout"),
+                          KV("table_id", table_->table_id),
+                          KV("table", table_->table_name),
+                          KV("replica_id", expected_replica_id),
+                          KV("read_ts", read_ts_),
+                          KV("visible_ts", replica->visible_ts()),
+                          KV("timeout_ms", req.catchup_timeout_ms),
+                          KV("fallback", "row_store"));
       needs_row_store_fallback_ = true;
       closed_telemetry_.fell_back_to_row_store = true;
       opened_ = true;

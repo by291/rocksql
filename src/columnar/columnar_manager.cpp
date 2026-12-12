@@ -417,6 +417,7 @@ Status ColumnarManager::OnReplicaCommitted(
     return segs_res.status();
   }
 
+  const size_t seg_count = segs_res.value().size();
   auto replica = std::make_shared<ColumnarReplica>(
       spec.replica_id, table->table_id, sid, table->schema_name,
       table->table_name, replica_dir, spec, std::move(segs_res).value(),
@@ -425,6 +426,11 @@ Status ColumnarManager::OnReplicaCommitted(
 
   RegisterReplica(std::move(replica));
   WakeSync();
+
+  RSQL_LOG(COLUMNAR, INFO, "columnar_replica_activated",
+           KV("table_id", table->table_id),
+           KV("replica_id", spec.replica_id), KV("prebuilt", false),
+           KV("visible_ts", build_ts), KV("segments", seg_count));
   return Status::Ok();
 }
 
@@ -454,6 +460,11 @@ Status ColumnarManager::PrebuildReplicaSnapshotToDir(
         "ColumnarManager::PrebuildReplicaSnapshotToDir: empty data_dir");
   }
 
+  const auto start_tp = std::chrono::steady_clock::now();
+  RSQL_LOG(COLUMNAR, INFO, "columnar_backfill_started",
+           KV("table_id", table_with_spec->table_id),
+           KV("replica_id", replica_id), KV("snapshot_ts", snapshot_ts));
+
   uint64_t next_seg_id = 1;
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
       table_with_spec, storage_, replica_dir, replica_id, snapshot_ts,
@@ -464,6 +475,26 @@ Status ColumnarManager::PrebuildReplicaSnapshotToDir(
     fs::remove_all(replica_dir, ec);
     return segs_res.status();
   }
+
+  uint64_t total_rows = 0;
+  uint64_t total_file_bytes = 0;
+  const auto& built_segs = segs_res.value();
+  for (const auto& seg : built_segs) {
+    if (seg != nullptr) {
+      total_rows += seg->row_count;
+      total_file_bytes += seg->file_size_bytes;
+    }
+  }
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start_tp)
+          .count();
+
+  RSQL_LOG(COLUMNAR, INFO, "columnar_backfill_complete",
+           KV("table_id", table_with_spec->table_id),
+           KV("replica_id", replica_id), KV("segments", built_segs.size()),
+           KV("rows", total_rows), KV("file_bytes", total_file_bytes),
+           KV("elapsed_ms", elapsed_ms));
 
   // Release temporary readers cleanly; `ActivatePrebuiltReplica` opens and
   // pins the segments strictly after the DDL transaction commits.
@@ -587,8 +618,20 @@ Status ColumnarManager::ActivatePrebuiltReplica(
   // preserved verbatim!
   replica->AttachChangeSubscription(std::move(pre_backfill_sub));
 
+  const auto activated_snap = replica->PinSnapshot();
+  const uint64_t activated_vis =
+      activated_snap != nullptr ? activated_snap->visible_ts
+                                : replica->visible_ts();
+  const size_t activated_segs =
+      activated_snap != nullptr ? activated_snap->segments.size() : 0;
+
   RegisterReplica(std::move(replica));
   WakeSync();
+
+  RSQL_LOG(COLUMNAR, INFO, "columnar_replica_activated",
+           KV("table_id", table->table_id),
+           KV("replica_id", spec.replica_id), KV("prebuilt", true),
+           KV("visible_ts", activated_vis), KV("segments", activated_segs));
   return Status::Ok();
 }
 
@@ -616,9 +659,16 @@ void ColumnarManager::OnReplicaDisabledOrDropped(uint32_t table_id,
     }
   }
 
+  const bool was_registered = (removed != nullptr);
   if (removed != nullptr) {
     removed->StopAndDetach();
   }
+
+  // Emit strictly outside `registry_mu_` so log formatting / sink IO never
+  // stalls concurrent replica lookups.
+  RSQL_LOG(COLUMNAR, INFO, "columnar_replica_disabled",
+           KV("table_id", table_id), KV("replica_id", old_replica_id),
+           KV("was_registered", was_registered));
 }
 
 void ColumnarManager::ReclaimRetiredReplicaDir(uint64_t replica_id) noexcept {

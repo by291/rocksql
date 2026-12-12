@@ -2724,5 +2724,58 @@ TEST(LoggingV2Test, GovernanceLogsElasticResizeSpillQuotaAndSchedulerQueueFull) 
       << logs;
 }
 
+// -----------------------------------------------------------------------------
+// Milestone 3: Columnar Replica Lifecycle Logs
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, ColumnarLifecycleLogsBackfillActivateFlushAndDisable) {
+  ScopedTempDir tmp("m3_col_lifecycle");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession(/*conn_id=*/601);
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE col_lc (id INT PRIMARY KEY, v TEXT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO col_lc VALUES (1, 'a'), (2, 'b')").ok());
+
+  ScopedLogCapture capture(LogLevel::DEBUG, LogFormat::TEXT);
+
+  // Enable columnar replica via online backfill -> backfill_started/complete +
+  // replica_activated (prebuilt=true).
+  ASSERT_TRUE(
+      sess->Execute("ALTER TABLE col_lc SET (columnar_replica = on)").ok());
+
+  // Insert post-activation row and force flush -> columnar_delta_flushed.
+  ASSERT_TRUE(sess->Execute("INSERT INTO col_lc VALUES (3, 'c')").ok());
+  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+
+  // TRUNCATE -> retires old replica and activates fresh replacement replica
+  // (prebuilt=false).
+  ASSERT_TRUE(sess->Execute("TRUNCATE TABLE col_lc").ok());
+  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+
+  // Disable columnar replica -> columnar_replica_disabled.
+  ASSERT_TRUE(
+      sess->Execute("ALTER TABLE col_lc SET (columnar_replica = off)").ok());
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[info] [columnar]"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("columnar_backfill_started"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("columnar_backfill_complete"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("columnar_replica_activated"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("prebuilt=true"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("prebuilt=false"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("columnar_delta_flushed"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("columnar_replica_disabled"), std::string::npos) << logs;
+}
+
 }  // namespace
 }  // namespace rocksql
