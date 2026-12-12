@@ -67,12 +67,15 @@ CooperativeScheduler* Database::scheduler() const noexcept {
 }
 
 Database::~Database() {
+  const auto t0 = std::chrono::steady_clock::now();
+
   // 1. Explicitly stop the cooperative scheduler and join background
   //    maintenance workers BEFORE detaching callbacks or tearing down owned
   //    subsystems.
   if (resource_scheduler_ != nullptr) {
     resource_scheduler_->Stop();
   }
+  const auto t1 = std::chrono::steady_clock::now();
 
   // 2. Detach all cross-subsystem callbacks before flushing and stopping
   //    `columnar_manager_` and `change_stream`.
@@ -89,6 +92,7 @@ Database::~Database() {
     catalog_->SetOldestActiveReadTsCallback(nullptr);
     catalog_->SetTelemetryProvider(nullptr);
   }
+  const auto t2 = std::chrono::steady_clock::now();
 
   // 3. Durably flush buffered columnar deltas and unsubscribe all live
   //    replicas strictly BEFORE closing `ChangeStream` and tearing down
@@ -99,8 +103,11 @@ Database::~Database() {
                columnar_manager_->FlushAllReplicas());
     columnar_manager_->Stop();
   }
+  const auto t3 = std::chrono::steady_clock::now();
 
   // 4. Close `ChangeStream` cleanly and clear the elastic BlockCache hook.
+  //    C++ member destruction then tears down `columnar_manager_`, `catalog_`,
+  //    `txn_manager_`, and finally `engine_` in strict dependency order.
   if (txn_manager_ != nullptr) {
     if (ChangeStream* cs = txn_manager_->change_stream(); cs != nullptr) {
       cs->Close();
@@ -109,6 +116,16 @@ Database::~Database() {
   if (memory_pool_ != nullptr) {
     memory_pool_->ClearElasticCacheHook();
   }
+
+  const auto t4 = std::chrono::steady_clock::now();
+  const auto ms = [](auto a, auto b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  RSQL_LOG(OPS, INFO, "database_closed", KV("data_dir", config_.data_dir),
+           KV("scheduler_ms", LogFixed2{ms(t0, t1)}),
+           KV("catalog_flush_ms", LogFixed2{ms(t1, t2)}),
+           KV("columnar_flush_ms", LogFixed2{ms(t2, t3)}),
+           KV("total_ms", LogFixed2{ms(t0, t4)}));
 }
 
 Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {

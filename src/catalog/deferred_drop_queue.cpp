@@ -12,6 +12,7 @@
 #include <string_view>
 
 #include "catalog/catalog_codec.hpp"
+#include "common/logging.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -86,10 +87,17 @@ Status DeferredDropQueue::LoadFromDisk() {
       break;
     }
   }
+  const size_t loaded_count = loaded.size();
   {
     std::unique_lock<std::shared_mutex> lock(mu_);
     pending_drops_ = std::move(loaded);
     next_drop_id_.store(max_drop_id + 1, std::memory_order_release);
+  }
+
+  if (loaded_count > 0) {
+    RSQL_LOG(OPS, INFO, "deferred_drops_recovered", KV("count", loaded_count),
+             KV("max_drop_id", max_drop_id),
+             KV("has_range_drops", has_range_drops));
   }
 
   if (has_range_drops) {
@@ -213,6 +221,10 @@ Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
       for (uint64_t rid : reclaimed_columnar_ids) {
         cb(rid);
       }
+    } else {
+      RSQL_LOG(COLUMNAR, WARN, "deferred_drop_columnar_callback_unset",
+               KV("count", reclaimed_columnar_ids.size()),
+               KV("safe_gc_ts", safe_gc_ts));
     }
   }
 

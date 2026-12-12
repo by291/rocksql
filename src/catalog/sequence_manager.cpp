@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "catalog/catalog_codec.hpp"
+#include "common/logging.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"
 
@@ -435,6 +436,8 @@ Status SequenceManager::LoadFromDisk(
       }
       if (!committed_table_ids.contains(tid)) {
         // Orphaned _rowid counter for a dropped table: ignore safely.
+        RSQL_LOG(OPS, DEBUG, "sequence_orphan_sys_key_skipped",
+                 KV("kind", "rowid"), KV("id", tid));
         continue;
       }
       const bool exhausted = (hwm == std::numeric_limits<int64_t>::max());
@@ -483,6 +486,8 @@ Status SequenceManager::LoadFromDisk(
       const auto def_it = committed_sequences.find(sid);
       if (def_it == committed_sequences.end()) {
         // Orphaned seq_val for a dropped sequence: ignore safely.
+        RSQL_LOG(OPS, DEBUG, "sequence_orphan_sys_key_skipped",
+                 KV("kind", "sequence"), KV("id", sid));
         continue;
       }
 
@@ -532,8 +537,11 @@ Status SequenceManager::LoadFromDisk(
 
 Result<uint32_t> SequenceManager::AllocateFromCounter(
     ChunkedIdCounter* counter) {
-  std::lock_guard<std::mutex> lock(id_mu_);
+  std::unique_lock<std::mutex> lock(id_mu_);
   if (counter->next_id == std::numeric_limits<uint32_t>::max()) {
+    const std::string_view key_sv = counter->sys_key;
+    lock.unlock();
+    RSQL_LOG(TXN, ERROR, "oid_exhausted", KV("key", key_sv));
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         std::string("SequenceManager exhausted uint32_t counter '") +
@@ -788,7 +796,7 @@ Result<int64_t> SequenceManager::AllocateFromCommittedRowIdSlot(
     return fast_val;
   }
 
-  std::lock_guard<std::mutex> slot_lock(slot->refill_mu);
+  std::unique_lock<std::mutex> slot_lock(slot->refill_mu);
   if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
@@ -802,6 +810,8 @@ Result<int64_t> SequenceManager::AllocateFromCommittedRowIdSlot(
   InvalidateAndSyncRowIdSlotLocked(slot.get());
 
   if (slot->exhausted) {
+    slot_lock.unlock();
+    RSQL_LOG(TXN, ERROR, "rowid_exhausted", KV("table_id", table_id));
     return Status::Error(SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
                          "internal _rowid generator reached INT64_MAX");
   }

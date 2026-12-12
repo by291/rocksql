@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cassert>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -1128,6 +1129,8 @@ RocksEngine::~RocksEngine() = default;
 
 Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     const std::string& data_dir, const RocksEngineOptions& opts) {
+  const auto open_start = std::chrono::steady_clock::now();
+
   std::error_code ec;
   std::filesystem::create_directories(data_dir, ec);
   if (ec) {
@@ -1448,6 +1451,9 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
           std::string("RocksEngine::Open: failed to harmonize ") + cf_name +
               " ts_low: " + st.ToString());
     }
+
+    RSQL_LOG(STORAGE, WARN, "rocksdb_udt_ts_low_harmonized", KV("cf", cf_name),
+             KV("old_ts_low", cur_low), KV("new_ts_low", recovered_ts_low));
     return Status::Ok();
   };
 
@@ -1475,6 +1481,16 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   impl->cf_data = cf_data;
   impl->cf_index = cf_index;
   impl->cf_sys = cf_sys;
+
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - open_start)
+          .count();
+  RSQL_LOG(STORAGE, INFO, "rocksdb_opened", KV("data_dir", data_dir),
+           KV("full_history_ts_low", recovered_ts_low),
+           KV("block_cache_bytes", eff_block_cache_bytes),
+           KV("write_buffer_bytes", eff_write_buffer_bytes),
+           KV("bg_jobs", eff_bg_jobs), KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
   return std::unique_ptr<RocksEngine>(
       new RocksEngine(data_dir, std::move(impl), recovered_ts_low));

@@ -2196,6 +2196,7 @@ Status TxnManager::RollbackPendingLargeTxn(uint64_t pending_ts,
 Status TxnManager::RecoverPendingLargeTxns(uint64_t* recovered_ts) {
   assert(recovered_ts != nullptr);
 
+  const auto t0 = std::chrono::steady_clock::now();
   std::set<uint64_t> active_pending_ts;
   std::vector<std::string> stale_manifest_keys;
 
@@ -2251,7 +2252,22 @@ Status TxnManager::RecoverPendingLargeTxns(uint64_t* recovered_ts) {
     if (Status st = RollbackPendingLargeTxn(pending_ts, restore_ts); !st.ok()) {
       return st;
     }
+
+    RSQL_LOG(TXN, WARN, "large_txn_recovery_rollback",
+             KV("pending_ts", pending_ts), KV("restore_ts", restore_ts));
     *recovered_ts = restore_ts;
+  }
+
+  if (!stale_manifest_keys.empty() || !active_pending_ts.empty()) {
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    RSQL_LOG(TXN, INFO, "large_txn_recovery_complete",
+             KV("rolled_back", active_pending_ts.size()),
+             KV("stale_cleaned", stale_manifest_keys.size()),
+             KV("final_ts", *recovered_ts),
+             KV("elapsed_ms", LogFixed2{elapsed_ms}));
   }
 
   return Status::Ok();
@@ -2390,6 +2406,7 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
     assert(restore_alloc.ok() && restore_alloc.value() == commit_ts + 1);
     const uint64_t restore_ts = restore_alloc.value();
 
+    const auto rb_t0 = std::chrono::steady_clock::now();
     Status rb_st = RollbackPendingLargeTxn(commit_ts, restore_ts);
     if (track_ssi) {
       ssi_manager_->OnAbort(txn->txn_id_);
@@ -2417,6 +2434,18 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
         publish_cv_.notify_all();
       }
       ReleaseOrHandoffLeader();
+
+      const double rb_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - rb_t0)
+              .count();
+      RSQL_LOG(TXN, WARN, "chunked_commit_emergency_rollback",
+               KV("source", "large_txn"), KV("txn_id", txn->txn_id_),
+               KV("commit_ts", commit_ts), KV("restore_ts", restore_ts),
+               KV("chunks_flushed", flushed_intermediate_chunks),
+               KV("sqlstate", stream_st.sql_state()),
+               KV("msg", stream_st.message()),
+               KV("elapsed_ms", LogFixed2{rb_ms}));
       return stream_st;
     }
 
@@ -2809,6 +2838,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
         assert(restore_alloc.ok() && restore_alloc.value() == commit_ts + 1);
         const uint64_t restore_ts = restore_alloc.value();
 
+        const auto rb_t0 = std::chrono::steady_clock::now();
         Status rb_st = RollbackPendingLargeTxn(commit_ts, restore_ts);
         if (track_ssi) {
           ssi_manager_->OnAbort(txn->txn_id_);
@@ -2835,6 +2865,18 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
             next_publish_ts_ = restore_ts + 1;
             publish_cv_.notify_all();
           }
+
+          const double rb_ms =
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - rb_t0)
+                  .count();
+          RSQL_LOG(TXN, WARN, "chunked_commit_emergency_rollback",
+                   KV("source", "barrier_ddl"), KV("txn_id", txn->txn_id_),
+                   KV("commit_ts", commit_ts), KV("restore_ts", restore_ts),
+                   KV("chunks_flushed", flushed_intermediate_chunks),
+                   KV("sqlstate", stream_st.sql_state()),
+                   KV("msg", stream_st.message()),
+                   KV("elapsed_ms", LogFixed2{rb_ms}));
           return stream_st;
         }
 

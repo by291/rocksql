@@ -2474,5 +2474,40 @@ TEST(LoggingV2Test, ColumnarRecoverOnOpenLogsCorruptPaxErrorBeforeFullRebuild) {
   EXPECT_LT(err_pos, rebuild_pos) << logs;
 }
 
+// -----------------------------------------------------------------------------
+// Milestone 3: Startup Recovery & Phased Shutdown Visibility
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, EmitsStartupRecoveryAndPhasedShutdownLogs) {
+  ScopedTempDir tmp("m3_lifecycle");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession(/*conn_id=*/501);
+    ASSERT_TRUE(sess->Execute("CREATE TABLE lc_t (id INT PRIMARY KEY)").ok());
+  }
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[info] [storage] rocksdb_opened"), std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[info] [ops] catalog_recovered"), std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[info] [ops] database_opened"), std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[info] [ops] database_closed"), std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("scheduler_ms="), std::string::npos) << logs;
+  EXPECT_NE(logs.find("columnar_flush_ms="), std::string::npos) << logs;
+  EXPECT_NE(logs.find("total_ms="), std::string::npos) << logs;
+}
+
 }  // namespace
 }  // namespace rocksql
