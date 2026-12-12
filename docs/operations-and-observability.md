@@ -1,6 +1,6 @@
 # Operations, Configuration, GUCs & Observability
 
-This guide is the operational specification for running and tuning `rocksql-server`. It documents standalone vs. embedded startup defaults, every CLI flag / environment variable / config-file option, all 49 runtime GUCs, all 29 `pg_catalog` virtual relations (including the 5 `rocksql_*` live HTAP telemetry views), and production runbooks for memory sizing, columnar replicas, write stalls, lock contention, graceful shutdown, and crash recovery.
+This guide is the operational specification for running and tuning `rocksql-server`. It documents standalone vs. embedded startup defaults, every CLI flag / environment variable / config-file option, all 52 runtime GUCs, all 30 `pg_catalog` virtual relations (including the 6 `rocksql_*` live HTAP & logging telemetry views), structured logging / `SIGHUP` log rotation, and production runbooks for memory sizing, columnar replicas, write stalls, lock contention, graceful shutdown, and crash recovery.
 
 Related documentation:
 - [Architecture Overview](./architecture.md)
@@ -26,6 +26,8 @@ Standalone `rocksql-server` (`ParseServerConfig` in `src/server/cli_config.cpp`)
 | `--temp-file-limit` | `4294967296` (`4 GiB`) | `0` (unlimited) | Caps cumulative spill files under `<data_dir>/tmp` across queries and large transactions (`53100`). |
 | `--auto-analyze-interval-ms` | `5000` ms | `0` (disabled) | Keeps CBO table/column/extended statistics fresh automatically in production servers. |
 | `--unix-socket-dir` | `"/tmp"` (disable with `""`) | `""` (disabled) | Enables PostgreSQL-compatible local `AF_UNIX` (`.s.PGSQL.<port>`, `0700`) access out of the box while keeping embedded C++ tests isolated. |
+| `--health-log-interval-ms` | `60000` ms (60 s) | `0` (disabled) | Emits active-only `OPS INFO health_summary` snapshots every 60 s in standalone servers while spawning zero extra threads in embedded tests. |
+| `log_async` *(internal)* | `true` (bounded 8192-msg async queue + sync emergency bypass) | `false` (synchronous) | Keeps `TRACE..WARN` file/stderr I/O off OLTP commit threads in standalone servers while keeping embedded tests deterministic. |
 
 ### Unified Memory Budget Partitioning & Suppression Rule
 
@@ -61,9 +63,12 @@ Byte-size flags use `CLI::AsSizeValue(false)` (binary IEC suffixes `KiB`/`MiB`/`
 | `--unix-socket-dir` | `ROCKSQL_UNIX_SOCKET_DIR` | `/tmp` | Directory path (`""` disables) | Directory for PostgreSQL-compatible Unix domain socket (`.s.PGSQL.<port>`, `0700` owner-only permissions, stale-vs-live probe on startup); empty string disables UDS. |
 | `--data-dir` | `ROCKSQL_DATA_DIR` | `./rocksql_data` | Path | Root directory holding RocksDB (`cf_meta`/`cf_data`/`cf_index`/`cf_sys`), `tmp/` spills, and `columnar/` PAX segments. |
 | `--sync-wal` | `ROCKSQL_SYNC_WAL` | `true` | `true \| false` | Enables RocksDB `WriteOptions::sync` (`fsync` per commit/group-commit batch). |
-| `--log-level` | `ROCKSQL_LOG_LEVEL` | `info` | `trace\|debug\|info\|warn\|warning\|error\|err\|off` | Case-insensitive `spdlog` verbosity. |
-| `--log-file` | `ROCKSQL_LOG_FILE` | *(empty)* | Path | Optional rotating log file (`50 MiB × 5` files) written in addition to stderr. |
-| `--slow-query-ms` | `ROCKSQL_SLOW_QUERY_MS` | `200` | `>= 0` (`0` disables) | Emits a structured `WARN` log entry when query execution duration reaches this threshold. |
+| `--log-level` | `ROCKSQL_LOG_LEVEL` | `info` | `trace\|debug\|info\|warn\|warning\|error\|err\|critical\|crit\|off` | Case-insensitive global log verbosity. |
+| `--log-file` | `ROCKSQL_LOG_FILE` | *(empty)* | Path | Optional rotating log file (`50 MiB × 5` files) written in addition to stderr. Supports live reopen on `SIGHUP`. |
+| `--log-format` | `ROCKSQL_LOG_FORMAT` | `text` | `text\|json` | Structured encoding: `text` (single-line logfmt) or `json` (RFC 8259 NDJSON with zero ANSI escapes). |
+| `--log-components` | `ROCKSQL_LOG_COMPONENTS` | *(empty)* | `comp=level[,...]` | Comma-separated per-component verbosity overrides across `ops\|audit\|sql\|storage\|txn\|columnar\|governance\|exec\|optimizer` (e.g. `columnar=debug,txn=trace`). |
+| `--slow-query-ms` | `ROCKSQL_SLOW_QUERY_MS` | `200` | `>= 0` (`0` disables) | Initial session `log_min_duration_statement` threshold in ms (`0` initializes session GUC to `-1` disabled). |
+| `--health-log-interval-ms` | `ROCKSQL_HEALTH_LOG_INTERVAL_MS` | `60000` | `0..86400000` (`0` disables) | Active-only periodic `OPS INFO health_summary` interval in ms (skips silently when idle with zero backlog). |
 
 ### 2.2 Concurrency, Scheduling, Timeouts & Locking
 
@@ -137,23 +142,25 @@ log-file = "/var/log/rocksql/server.log"
 
 ---
 
-## 3. Complete GUC Reference (All 49 Parameters)
+## 3. Complete GUC Reference (All 52 Parameters)
 
-`GucRegistry` (`src/server/guc_registry.cpp`) registers **49 configuration parameters** (50 lookup keys including PostgreSQL's `"time zone"` alias) via `SET [SESSION | LOCAL] <name> {= | TO} <val | DEFAULT>`, `RESET <name | ALL>`, and `SHOW <name>`. (`SHOW ALL` is rejected with `0A000`.)
+`GucRegistry` (`src/server/guc_registry.cpp`) registers **52 configuration parameters** (53 lookup keys including PostgreSQL's `"time zone"` alias) via `SET [SESSION | LOCAL] <name> {= | TO} <val | DEFAULT>`, `RESET <name | ALL>`, and `SHOW <name>`. (`SHOW ALL` is rejected with `0A000`.)
 
 **Transactional GUC semantics**:
 - `SET` updates both `session` and `effective` values (persisting past `COMMIT`).
 - `SET LOCAL` updates only `effective` inside an active transaction (reverted on `COMMIT`; outside a transaction it validates and acts as a no-op).
 - `ROLLBACK` restores pre-`BEGIN` values for both `SET` and `SET LOCAL`; `ROLLBACK TO SAVEPOINT` unwinds post-savepoint changes.
+- `GLOBAL_ADMIN` parameters (`rocksql.log_level`, `rocksql.log_components`) apply process-wide immediately on `SET`/`RESET`, reject `SET LOCAL` with `55P02`, and are preserved across `RESET ALL` so connection pooler resets never clobber live operator debug verbosity.
 - Unknown GUC names return `42704`; `SET` on `POSTMASTER_RO` returns `55P02`; `SET` on `INTERNAL_RO` returns `0A000`.
 
-### 3.1 Writable `USERSET` Parameters (30 + `"time zone"` alias)
+### 3.1 Writable `USERSET` Parameters (31 + `"time zone"` alias)
 
 | Parameter | Default | Accepted Values / Range | Description |
 | :--- | :--- | :--- | :--- |
 | `statement_timeout` | `0` (from CLI) | `0..2147483647ms` (`ms`, `s`, `min`, `h`, `d`) | Per-statement execution timeout (`0` disables; `57014` on expiry). |
 | `idle_in_transaction_session_timeout` | `5min` (CLI) / `0` (embedded) | `0..2147483647ms` | Max idle time inside an open transaction (`25P03` on expiry). |
 | `lock_timeout` | `0` (from CLI) | `0..2147483647ms` | Max wait time for row locks and table MDL (`55P03` on expiry). |
+| `log_min_duration_statement` | `200ms` (from `--slow-query-ms`, `-1` if `0`) | `-1`, `0`, or `1..2147483647ms` | Per-session slow-statement logging threshold (`-1` disables, `0` logs every statement, `> 0` logs statements `>= N ms`). |
 | `work_mem` | `4MB` (or auto `4MB..64MB` from budget) | `64kB..1GB` (bare integer = `kB`; units `B`, `kB`, `MB`, `GB`) | Per-operator memory threshold before spilling to `SpillEngine`. |
 | `max_parallel_workers_per_gather` | `2` (from CLI) | `0..64` | Max intra-query parallel workers (`0` disables parallelism; further capped by `olap_max_cores`). |
 | `enable_seqscan` | `on` | PG bool (`on/off`, `true/false`, `t/f`, `yes/no`, `y/n`, `1/0`) | Soft-disables (`+1e10` cost) row-store `SeqScan`. |
@@ -183,7 +190,16 @@ log-file = "/var/log/rocksql/server.log"
 | `plan_cache_mode` | `auto` | `auto \| force_generic_plan \| force_custom_plan` | Controls prepared-statement Generic vs. Custom plan selection. |
 | `timezone` (alias `time zone`) | `UTC` (or startup) | IANA name (`America/New_York`), `UTC`, or fixed offset (`+08:00`) | Active session timezone for `TIMESTAMPTZ` formatting, casts, `current_date`, and `date_trunc`. |
 
-### 3.2 Startup Read-Only `POSTMASTER_RO` Parameters (12)
+### 3.2 Process-Global Runtime `GLOBAL_ADMIN` Parameters (2)
+
+Mutable via `SET` / `RESET` / `= DEFAULT` (takes effect immediately across all threads via lock-free atomics, audited via `AUDIT INFO`, preserved across `RESET ALL`, and preserved across `SIGHUP` log reopen); `SET LOCAL` returns `55P02`:
+
+| Parameter | Default | Accepted Values | Description |
+| :--- | :--- | :--- | :--- |
+| `rocksql.log_level` | `info` (from `--log-level`) | `trace\|debug\|info\|warn\|warning\|error\|err\|critical\|crit\|off` | Live process-global minimum log level. `RESET` restores startup `--log-level`. |
+| `rocksql.log_components` | `""` (from `--log-components`) | Comma-separated `comp=level` pairs (or `""` / `comp=default`) | Live per-component verbosity overrides (`ops`, `audit`, `sql`, `storage`, `txn`, `columnar`, `governance`, `exec`, `optimizer`). `RESET` restores startup `--log-components`. |
+
+### 3.3 Startup Read-Only `POSTMASTER_RO` Parameters (12)
 
 Inspectable via `SHOW <name>`; `SET` returns `55P02` (`cant_change_runtime_param`):
 
@@ -202,7 +218,7 @@ Inspectable via `SHOW <name>`; `SET` returns `55P02` (`cant_change_runtime_param
 | `worker_threads` | Integer | Resolved `ConcurrencyPolicy::compute_cores` |
 | `olap_max_cores` | Integer | Resolved `ConcurrencyPolicy::olap_max_cores` |
 
-### 3.3 Internal Read-Only `INTERNAL_RO` Parameters (7)
+### 3.4 Internal Read-Only `INTERNAL_RO` Parameters (7)
 
 Inspectable via `SHOW <name>`; `SET` returns `0A000` (`feature_not_supported`):
 - `server_version` -> `"16.0 (RockSQL)"`
@@ -213,15 +229,15 @@ Inspectable via `SHOW <name>`; `SET` returns `0A000` (`feature_not_supported`):
 
 ## 4. `pg_catalog` Virtual Tables & Live Telemetry Views
 
-`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **29 virtual relations** under `pg_catalog`: **17 live** relations, **3 static** relations, and **9 empty** compatibility views for `psql` introspection.
+`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **30 virtual relations** under `pg_catalog`: **18 live** relations, **3 static** relations, and **9 empty** compatibility views for `psql` introspection.
 
-### 4.1 Complete Inventory of All 29 Virtual Relations
+### 4.1 Complete Inventory of All 30 Virtual Relations
 
 | Category | Count | Relations |
 | :--- | :---: | :--- |
 | **Live Metadata** | 10 | `pg_namespace`, `pg_type` (31 built-in + user composite types), `pg_class` (tables `'r'`, indexes `'i'`, sequences `'S'`, views `'v'`), `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint` (`'p'`, `'u'`, `'c'`, `'f'`), `pg_views`, `pg_statistic_ext`, `pg_stats_ext` |
 | **Live Activity & Locks** | 2 | `pg_stat_activity`, `pg_locks` |
-| **Live RockSQL Telemetry** | 5 | `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas` |
+| **Live RockSQL Telemetry** | 6 | `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`, `rocksql_log_stats` |
 | **Static Built-Ins** | 3 | `pg_am` (`heap`=2, `btree`=403), `pg_collation` (`default`=100), `pg_roles` (`rocksql`=10 superuser) |
 | **Empty Compatibility Views** | 9 | `pg_inherits`, `pg_tablespace`, `pg_publication`, `pg_publication_namespace`, `pg_publication_rel`, `pg_policy`, `pg_rewrite`, `pg_trigger`, `pg_rules` |
 
@@ -323,6 +339,18 @@ Emits one row per pool tier (`root`, `oltp_shielded`, `olap_spillable`, `non_spi
 | `live_rows` / `deleted_rows` / `delta_rows` | `INT8` | Live rows in `.pax` segments, soft-deleted rows in `.del` bitmaps, and unflushed rows in `DeltaStore`. |
 | `compressed_bytes` / `uncompressed_bytes` | `INT8` | On-disk compressed `.pax` payload vs. uncompressed logical size. |
 | `compaction_count` | `INT8` | Cumulative PAX background compactions completed for this replica. |
+
+### 4.9 `pg_catalog.rocksql_log_stats` (12 Columns, 1 Row)
+
+| Column | Type | Meaning |
+| :--- | :--- | :--- |
+| `global_level` | `TEXT` | Active process-global minimum log level (`trace`..`off`). |
+| `format` | `TEXT` | Active structured encoding (`text` or `json`). |
+| `component_levels` | `TEXT` | Active per-component verbosity overrides sorted by component (empty string if none). |
+| `async_mode` | `BOOLEAN` | `true` when `TRACE..WARN` records use the bounded async queue (standalone default). |
+| `async_queue_size` | `INT8` | Configured async ring capacity (`8192` in standalone mode, `0` when synchronous). |
+| `dropped_messages` | `INT8` | Monotonic cumulative async overrun drops (preserved across `SIGHUP` log reopens). |
+| `emitted_trace`, `emitted_debug`, `emitted_info`, `emitted_warn`, `emitted_error`, `emitted_critical` | `INT8` | Cumulative emitted log records per severity level since startup. |
 
 ---
 
@@ -427,3 +455,39 @@ On `Database::Open()`, recovery runs deterministically with zero manual interven
 3. **Large-transaction rollback**: `TxnManager` recovers `meta:last_commit_ts` (harmonized with `FullHistoryTsLow()`) and idempotently rolls back any uncommitted `cf_sys["pending_large_txn:<ts>:*"]` streaming chunks back to exact `pending_ts - 1` state (safe across repeated crashes mid-recovery).
 4. **Catalog & sequence recovery**: `Catalog::Load()` reloads UDT `cf_meta` definitions and restores durable sequence leases (advancing past any pre-crash lease boundary so `nextval()` / `_rowid` never collide).
 5. **Zero-WAL columnar recovery**: `ColumnarManager::RecoverOnOpen()` cleans up stray `.tmp*` files and unowned `r_<id>` directories, validates `manifest.pb` and `.pax`/`.del` checksums, and replays `(applied_ts, recovered_ts]` directly from RocksDB UDT `cf_data` (`ForEachRawDataDeltaInRange`) when `applied_ts + 1 >= FullHistoryTsLow()` — or rebuilds cleanly from a live snapshot otherwise.
+
+### 5.5 Structured Logging, Runtime Verbosity Tuning & `SIGHUP` Log Rotation
+
+RockSQL emits all diagnostics through a single unified structured pipeline (`RSQL_LOG`, `src/common/logging.hpp`) across 9 components (`ops`, `audit`, `sql`, `storage`, `txn`, `columnar`, `governance`, `exec`, `optimizer`) with automatic thread-local correlation (`conn_id`, `txn_id`, `qid`, `tier`) propagated across `CooperativeScheduler` parallel workers:
+
+- **Dual-track pipeline**: In standalone mode (`log_async = true`), `TRACE..WARN` records dispatch through a bounded 8192-message `overrun_oldest` async queue so disk/stderr stalls never block OLTP commits, while `ERROR` and `CRITICAL` bypass synchronously with immediate flush so fatal diagnostics survive abrupt crashes.
+- **SQLSTATE severity classification**: Internal invariants (`XX000`) emit `ERROR`; operational contention, timeouts, and resource pressure (`40001`, `40P01`, `53100`, `53200`, `53300`, `53400`, `55P03`, `57014`, `57P01`, `25P03`, `08P01`, `2200H`) emit `WARN` at default `INFO`; routine application/syntax errors remain at `DEBUG`.
+- **Live runtime verbosity tuning without restart**:
+  ```sql
+  -- Temporarily trace transactions and debug columnar sync across the node
+  SET rocksql.log_components = 'txn=trace,columnar=debug';
+
+  -- Log every statement in the current session only (transactional)
+  SET log_min_duration_statement = 0;
+
+  -- Inspect live log configuration, emitted counts, and async drops
+  SELECT * FROM pg_catalog.rocksql_log_stats;
+
+  -- Restore startup logging defaults
+  RESET rocksql.log_components;
+  RESET log_min_duration_statement;
+  ```
+- **External `logrotate` integration (`SIGHUP`)**: `rocksql-server` blocks `SIGHUP` before spawning logger/worker threads and handles it synchronously via `sigwait()` by reopening `--log-file` in place (`OPS INFO log_reopened`) while preserving live GUC log levels and monotonic `dropped_messages` counters:
+  ```text
+  /var/log/rocksql/server.log {
+      daily
+      rotate 14
+      compress
+      missingok
+      notifempty
+      postrotate
+          kill -HUP $(cat /run/rocksql-server.pid) 2>/dev/null || true
+      endscript
+  }
+  ```
+- **Active-only 60s `health_summary` heartbeat**: Standalone servers emit one `OPS INFO health_summary` line every `--health-log-interval-ms` (`60000` ms) summarizing `active_conns`, `mem_used_bytes`, `block_cache_bytes`, `l0_files`, `pending_compaction_bytes`, `write_stopped`, `gc_ts_lag`, `pending_drops`, `spill_disk_bytes`, `sched_queued`, `columnar_max_lag_ts`, and `dropped_logs` whenever activity or any backlog exists, and stay completely silent when idle and healthy.
