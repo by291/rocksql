@@ -29,6 +29,31 @@
 #include "common/logging.hpp"
 
 namespace rocksql {
+namespace {
+
+[[nodiscard]] const char* MemoryPoolKindName(MemoryPoolKind kind) noexcept {
+  switch (kind) {
+    case MemoryPoolKind::ROOT:
+      return "root";
+    case MemoryPoolKind::OLTP_SHIELDED:
+      return "oltp_shielded";
+    case MemoryPoolKind::OLAP_SPILLABLE:
+      return "olap_spillable";
+    case MemoryPoolKind::NON_SPILLABLE:
+      return "non_spillable";
+    case MemoryPoolKind::TXN_WRITE:
+      return "txn_write";
+    case MemoryPoolKind::COLUMNAR_CACHE:
+      return "columnar_cache";
+    case MemoryPoolKind::QUERY:
+      return "query";
+    case MemoryPoolKind::OPERATOR:
+      return "operator";
+  }
+  return "unknown";
+}
+
+}  // namespace
 
 // =============================================================================
 // SpillableStageGroup
@@ -262,9 +287,12 @@ void RootMemoryPool::MaybeAdjustElasticCache() noexcept {
   }
   last_adjust_ns_.store(locked_now_ns, std::memory_order_relaxed);
 
+  bool resize_succeeded = false;
   bool resize_failed = false;
-  uint64_t failed_old_bytes = 0;
-  uint64_t failed_target_bytes = 0;
+  uint64_t resized_old_bytes = 0;
+  uint64_t resized_new_bytes = 0;
+  uint64_t resized_query_used = 0;
+  uint64_t resized_shared_budget = 0;
   char failed_msg_buf[256] = {};
 
   {
@@ -290,36 +318,44 @@ void RootMemoryPool::MaybeAdjustElasticCache() noexcept {
     if (diff >= hysteresis) {
       current_elastic_cache_bytes_.store(target_cache,
                                          std::memory_order_relaxed);
+      resized_old_bytes = cur_cache;
+      resized_new_bytes = target_cache;
+      resized_query_used = query_used;
+      resized_shared_budget = shared;
+
       // Guard the user/storage resize callback inside `noexcept`
       // `MaybeAdjustElasticCache()`: on exception, roll back the tracked cache
       // target and copy the diagnostic into a stack buffer (zero heap alloc)
       // so we can log strictly AFTER releasing `elastic_mu_`.
       try {
         elastic_cfg_.resize_fn(static_cast<size_t>(target_cache));
+        resize_succeeded = true;
       } catch (const std::exception& ex) {
         current_elastic_cache_bytes_.store(cur_cache,
                                            std::memory_order_relaxed);
         resize_failed = true;
-        failed_old_bytes = cur_cache;
-        failed_target_bytes = target_cache;
         const char* what = ex.what() != nullptr ? ex.what() : "std::exception";
         std::snprintf(failed_msg_buf, sizeof(failed_msg_buf), "%s", what);
       } catch (...) {
         current_elastic_cache_bytes_.store(cur_cache,
                                            std::memory_order_relaxed);
         resize_failed = true;
-        failed_old_bytes = cur_cache;
-        failed_target_bytes = target_cache;
         std::snprintf(failed_msg_buf, sizeof(failed_msg_buf), "%s",
                       "unknown exception");
       }
     }
   }
 
-  if (resize_failed) {
+  if (resize_succeeded) {
+    RSQL_LOG(GOVERNANCE, INFO, "elastic_cache_resized",
+             KV("old_bytes", resized_old_bytes),
+             KV("new_bytes", resized_new_bytes),
+             KV("query_used_bytes", resized_query_used),
+             KV("shared_budget_bytes", resized_shared_budget));
+  } else if (resize_failed) {
     RSQL_LOG(GOVERNANCE, ERROR, "elastic_cache_resize_exception",
-             KV("old_bytes", failed_old_bytes),
-             KV("target_bytes", failed_target_bytes),
+             KV("old_bytes", resized_old_bytes),
+             KV("target_bytes", resized_new_bytes),
              KV("msg", static_cast<const char*>(failed_msg_buf)));
   }
 }
@@ -359,6 +395,16 @@ bool RootMemoryPool::TryReserve(uint64_t bytes, MemoryClass cls,
     uint64_t cur_total = total_tracked_bytes_.load(std::memory_order_relaxed);
     for (;;) {
       if (bytes > olap_cap || cur_total > olap_cap - bytes) {
+        // Spillable `STANDARD` probes routinely return `false` to drive normal
+        // `SpillEngine` LRU eviction loops; only emit `WARN` when a
+        // non-spillable reservation is exhausted.
+        if (!is_spillable) {
+          RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "memory_pool_exhausted",
+                              KV("tier", MemoryPoolKindName(tier)),
+                              KV("requested_bytes", bytes),
+                              KV("total_bytes", cur_total),
+                              KV("global_limit_bytes", global_limit_));
+        }
         return false;
       }
       const uint64_t next_total = cur_total + bytes;
@@ -376,6 +422,9 @@ bool RootMemoryPool::TryReserve(uint64_t bytes, MemoryClass cls,
   // `oltp_reserve_mu_` so concurrent OLTP callers cannot both observe an
   // un-updated `oltp_bytes_` and overshoot `oltp_shield_bytes_`.
   bool reserved = false;
+  bool used_shield_bypass = false;
+  uint64_t snap_oltp = 0;
+  uint64_t snap_total = 0;
   {
     std::lock_guard<std::mutex> lk(oltp_reserve_mu_);
 
@@ -395,6 +444,8 @@ bool RootMemoryPool::TryReserve(uint64_t bytes, MemoryClass cls,
       // Shield bypass: allowed strictly within `oltp_shield_bytes_` even if
       // `TXN_WRITE` or forward-progress `ForceReserve` pushed total above cap.
       const uint64_t cur_oltp = oltp_bytes_.load(std::memory_order_acquire);
+      snap_oltp = cur_oltp;
+      snap_total = total_tracked_bytes_.load(std::memory_order_relaxed);
       if (oltp_shield_bytes_ > 0u && bytes <= oltp_shield_bytes_ &&
           cur_oltp <= oltp_shield_bytes_ - bytes) {
         // Always increment `total_tracked_bytes_` BEFORE `oltp_bytes_` so
@@ -402,8 +453,25 @@ bool RootMemoryPool::TryReserve(uint64_t bytes, MemoryClass cls,
         const uint64_t next_total = SaturatingAdd(&total_tracked_bytes_, bytes);
         RecordTierAddition(bytes, MemoryPoolKind::OLTP_SHIELDED, next_total);
         reserved = true;
+        used_shield_bypass = true;
+        snap_total = next_total;
       }
     }
+  }
+
+  if (used_shield_bypass) {
+    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "oltp_shield_activated",
+                        KV("requested_bytes", bytes),
+                        KV("oltp_used_bytes", snap_oltp),
+                        KV("oltp_shield_bytes", oltp_shield_bytes_),
+                        KV("total_bytes", snap_total),
+                        KV("global_limit_bytes", global_limit_));
+  } else if (!reserved) {
+    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "memory_pool_exhausted",
+                        KV("tier", MemoryPoolKindName(tier)),
+                        KV("requested_bytes", bytes),
+                        KV("total_bytes", snap_total),
+                        KV("global_limit_bytes", global_limit_));
   }
 
   if (reserved) {
@@ -418,18 +486,25 @@ void RootMemoryPool::ForceReserve(uint64_t bytes,
     return;
   }
 
+  uint64_t next_total = 0;
   if (tier == MemoryPoolKind::OLTP_SHIELDED) {
     {
       std::lock_guard<std::mutex> lk(oltp_reserve_mu_);
-      const uint64_t next_total = SaturatingAdd(&total_tracked_bytes_, bytes);
+      next_total = SaturatingAdd(&total_tracked_bytes_, bytes);
       RecordTierAddition(bytes, tier, next_total);
     }
-    MaybeAdjustElasticCache();
-    return;
+  } else {
+    next_total = SaturatingAdd(&total_tracked_bytes_, bytes);
+    RecordTierAddition(bytes, tier, next_total);
   }
 
-  const uint64_t next_total = SaturatingAdd(&total_tracked_bytes_, bytes);
-  RecordTierAddition(bytes, tier, next_total);
+  if (global_limit_ > 0u && next_total > global_limit_) {
+    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "memory_pool_force_overshoot",
+                        KV("tier", MemoryPoolKindName(tier)),
+                        KV("bytes", bytes), KV("total_bytes", next_total),
+                        KV("global_limit_bytes", global_limit_));
+  }
+
   MaybeAdjustElasticCache();
 }
 

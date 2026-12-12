@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <utility>
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/logging.hpp"
 
 namespace rocksql {
 namespace {
@@ -77,7 +79,7 @@ void ResourceScheduler::RunGcNow() {
 }
 
 void ResourceScheduler::RunAutoAnalyzeNow() {
-  std::lock_guard<std::mutex> lock(auto_analyze_run_mu_);
+  std::unique_lock<std::mutex> lock(auto_analyze_run_mu_);
   if (!auto_analyze_tick_fn_ ||
       auto_analyze_stop_.load(std::memory_order_acquire)) {
     return;
@@ -118,6 +120,17 @@ void ResourceScheduler::RunAutoAnalyzeNow() {
       fair_key, /*bypass_queue_cap=*/true);
 
   if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+    const bool stopping = auto_analyze_stop_.load(std::memory_order_acquire) ||
+                          submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
+    lock.unlock();
+    if (!stopping) {
+      RSQL_LOG_EVERY_N_MS(
+          GOVERNANCE, WARN, 5000, "auto_analyze_submit_dropped",
+          KV("reason",
+             submit_st == CooperativeScheduler::SubmitStatus::QUEUE_FULL
+                 ? "queue_full"
+                 : "rejected"));
+    }
     return;
   }
 
@@ -219,7 +232,16 @@ void ResourceScheduler::GcLoop() {
 
     // Release `gc_cv_mu_` strictly before acquiring `gc_run_mu_` so
     // `StopGcThread()` can never deadlock waiting on an active sweep.
-    RunGcNow();
+    try {
+      RunGcNow();
+    } catch (const std::exception& ex) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "gc"),
+               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
+    } catch (...) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "gc"), KV("msg", "unknown exception"));
+    }
   }
 
   gc_thread_running_.store(false, std::memory_order_release);
@@ -241,7 +263,16 @@ void ResourceScheduler::AutoAnalyzeLoop() {
 
     // Release `auto_analyze_cv_mu_` strictly before acquiring
     // `auto_analyze_run_mu_` so `StopAutoAnalyzeThread()` never deadlocks.
-    RunAutoAnalyzeNow();
+    try {
+      RunAutoAnalyzeNow();
+    } catch (const std::exception& ex) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "auto_analyze"),
+               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
+    } catch (...) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "auto_analyze"), KV("msg", "unknown exception"));
+    }
   }
 
   auto_analyze_thread_running_.store(false, std::memory_order_release);

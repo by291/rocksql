@@ -517,6 +517,13 @@ void CooperativeScheduler::ReconfigureLimits(
   general_cv_.notify_all();
   control_cv_.notify_all();
   resume_cv_.notify_all();
+
+  RSQL_LOG(GOVERNANCE, INFO, "scheduler_limits_reconfigured",
+           KV("compute_cores", lim.compute_cores),
+           KV("olap_max_cores", lim.olap_max_cores),
+           KV("interactive_max_cores", lim.interactive_max_cores),
+           KV("max_threads", lim.max_threads),
+           KV("max_queued_tasks", lim.max_queued_tasks));
 }
 
 // -----------------------------------------------------------------------------
@@ -663,6 +670,12 @@ CooperativeScheduler::SubmitStatus CooperativeScheduler::TrySubmit(
   bool notify_general = false;
   bool notify_control = false;
   SpawnTicket elastic_ticket;
+  bool queue_full = false;
+  size_t queued_snap = 0;
+  size_t max_queued_snap = 0;
+  bool saturated_general = false;
+  uint32_t gen_threads_snap = 0;
+  uint32_t max_threads_snap = 0;
 
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -674,41 +687,64 @@ CooperativeScheduler::SubmitStatus CooperativeScheduler::TrySubmit(
 
     const bool bypass =
         bypass_queue_cap || (tier == WorkloadTier::L0_TXN_CONTROL);
-    if (!bypass && TotalQueuedLocked() >= max_queued_tasks_) {
+    const size_t cur_queued = TotalQueuedLocked();
+    if (!bypass && cur_queued >= max_queued_tasks_) {
       ++rejected_submissions_;
-      return SubmitStatus::QUEUE_FULL;
-    }
+      queue_full = true;
+      queued_snap = cur_queued;
+      max_queued_snap = max_queued_tasks_;
+    } else {
+      if (!started_) {
+        ReserveInitialCoreThreadsLocked(&core_tickets);
+      }
 
-    if (!started_) {
-      ReserveInitialCoreThreadsLocked(&core_tickets);
-    }
+      switch (tier) {
+        case WorkloadTier::L0_TXN_CONTROL:
+          l0_control_queue_.push_back(std::move(task));
+          break;
+        case WorkloadTier::L0_OLTP:
+          l0_oltp_queue_.push_back(std::move(task));
+          break;
+        case WorkloadTier::L1_INTERACTIVE:
+          l1_ring_.Push(fair_key, std::move(task));
+          break;
+        case WorkloadTier::L2_OLAP:
+          l2_ring_.Push(fair_key, std::move(task));
+          break;
+      }
 
-    switch (tier) {
-      case WorkloadTier::L0_TXN_CONTROL:
-        l0_control_queue_.push_back(std::move(task));
-        break;
-      case WorkloadTier::L0_OLTP:
-        l0_oltp_queue_.push_back(std::move(task));
-        break;
-      case WorkloadTier::L1_INTERACTIVE:
-        l1_ring_.Push(fair_key, std::move(task));
-        break;
-      case WorkloadTier::L2_OLAP:
-        l2_ring_.Push(fair_key, std::move(task));
-        break;
-    }
+      SyncSlowPathHintsLocked();
 
-    SyncSlowPathHintsLocked();
-
-    if (core_tickets.empty()) {
-      const bool general_saturated = PlanGeneralWakeOrSpawnLocked(
-          /*allow_spawn=*/true, &notify_general, &elastic_ticket);
-      if (tier == WorkloadTier::L0_TXN_CONTROL && general_saturated &&
-          !elastic_ticket.active) {
-        PlanControlWakeOrSpawnLocked(/*allow_spawn=*/true, &notify_control,
-                                     &elastic_ticket);
+      if (core_tickets.empty()) {
+        const bool general_saturated = PlanGeneralWakeOrSpawnLocked(
+            /*allow_spawn=*/true, &notify_general, &elastic_ticket);
+        if (general_saturated && !elastic_ticket.active && !notify_general &&
+            general_threads_ >= max_threads_) {
+          saturated_general = true;
+          gen_threads_snap = general_threads_;
+          max_threads_snap = max_threads_;
+        }
+        if (tier == WorkloadTier::L0_TXN_CONTROL && general_saturated &&
+            !elastic_ticket.active) {
+          PlanControlWakeOrSpawnLocked(/*allow_spawn=*/true, &notify_control,
+                                       &elastic_ticket);
+        }
       }
     }
+  }
+
+  if (queue_full) {
+    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "scheduler_queue_full",
+                        KV("tier", WorkloadTierName(tier)),
+                        KV("queued", queued_snap),
+                        KV("max_queued", max_queued_snap));
+    return SubmitStatus::QUEUE_FULL;
+  }
+
+  if (saturated_general) {
+    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "scheduler_max_threads_saturated",
+                        KV("lane", "general"), KV("threads", gen_threads_snap),
+                        KV("max_threads", max_threads_snap));
   }
 
   // Strictly outside `mu_`: construct any reserved core/elastic OS threads and
@@ -1089,6 +1125,10 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
       return CanResumeLocked(effective_tier);
     };
 
+    bool stranding_wake = false;
+    uint32_t wake_gen_threads = 0;
+    uint32_t wake_max_threads = 0;
+
     for (;;) {
       if (cancel_flag != nullptr || activity != nullptr) {
         while (!can_wake()) {
@@ -1100,8 +1140,14 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
 
       const uint32_t general_running =
           handoff_hot_.general_running.load(std::memory_order_acquire);
-      if (stopping_ || is_cancelled() ||
-          IsStrandingPreventionTriggeredLocked(is_control, general_running)) {
+      if (stopping_ || is_cancelled()) {
+        handoff_hot_.active_compute.fetch_add(1, std::memory_order_acq_rel);
+        break;
+      }
+      if (IsStrandingPreventionTriggeredLocked(is_control, general_running)) {
+        stranding_wake = true;
+        wake_gen_threads = general_threads_;
+        wake_max_threads = max_threads_;
         handoff_hot_.active_compute.fetch_add(1, std::memory_order_acq_rel);
         break;
       }
@@ -1135,6 +1181,14 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
     IncrementTierCounterLocked(effective_tier);
     g_tls_state.holding_token = true;
     SyncSlowPathHintsLocked();
+    lk.unlock();
+
+    if (stranding_wake) {
+      RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "scheduler_stranding_wake",
+                          KV("tier", WorkloadTierName(effective_tier)),
+                          KV("general_threads", wake_gen_threads),
+                          KV("max_threads", wake_max_threads));
+    }
   }
 }
 

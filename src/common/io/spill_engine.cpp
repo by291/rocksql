@@ -97,6 +97,13 @@ Status CompressBlockBestEffort(const uint8_t* raw_data, size_t raw_len,
       *out_flag = SpillStream::kFrameFlagZstd;
       *out_payload = comp_buf->data();
       *out_stored_len = comp_bytes;
+    } else if (ZSTD_isError(comp_bytes)) {
+      const std::string_view err_name(ZSTD_getErrorName(comp_bytes));
+      if (err_name.find("Destination buffer is too small") ==
+          std::string_view::npos) {
+        RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000, "spill_zstd_compress_fallback",
+                            KV("raw_len", raw_len), KV("msg", err_name));
+      }
     }
   }
   return Status::Ok();
@@ -159,6 +166,14 @@ Status EncodePreframedBlock(uint8_t* raw_with_9b_prefix, size_t raw_len,
         flag = SpillStream::kFrameFlagZstd;
         stored_len = comp_bytes;
         frame_base = comp_buf->data();
+      } else if (ZSTD_isError(comp_bytes)) {
+        const std::string_view err_name(ZSTD_getErrorName(comp_bytes));
+        if (err_name.find("Destination buffer is too small") ==
+            std::string_view::npos) {
+          RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000,
+                              "spill_zstd_compress_fallback",
+                              KV("raw_len", raw_len), KV("msg", err_name));
+        }
       }
     }
   }
@@ -218,6 +233,9 @@ Status DecompressBlockPayload(uint8_t flags, const uint8_t* stored_data,
         reinterpret_cast<char*>(out_raw), static_cast<int>(stored_len),
         static_cast<int>(raw_len));
     if (decoded != static_cast<int>(raw_len)) {
+      RSQL_LOG(STORAGE, ERROR, "spill_decompress_failed", KV("codec", "lz4"),
+               KV("stored_len", stored_len), KV("expected_raw_len", raw_len),
+               KV("decoded", decoded));
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
           "corrupted lz4 spill frame: decompression failed (got {}, expected "
@@ -231,11 +249,14 @@ Status DecompressBlockPayload(uint8_t flags, const uint8_t* stored_data,
     const size_t decoded =
         ZSTD_decompress(out_raw, raw_len, stored_data, stored_len);
     if (ZSTD_isError(decoded) || decoded != raw_len) {
+      const char* err_msg = ZSTD_isError(decoded) ? ZSTD_getErrorName(decoded)
+                                                  : "decoded length mismatch";
+      RSQL_LOG(STORAGE, ERROR, "spill_decompress_failed", KV("codec", "zstd"),
+               KV("stored_len", stored_len), KV("expected_raw_len", raw_len),
+               KV("msg", err_msg));
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "corrupted zstd spill frame: decompression failed ({})",
-          ZSTD_isError(decoded) ? ZSTD_getErrorName(decoded)
-                                : "decoded length mismatch");
+          "corrupted zstd spill frame: decompression failed ({})", err_msg);
     }
     return Status::Ok();
   }
@@ -829,6 +850,10 @@ Status SpillEngine::TryReserveDiskBytes(uint64_t bytes) noexcept {
     if (cfg_.max_disk_bytes > 0u) {
       if (bytes > cfg_.max_disk_bytes ||
           cur > cfg_.max_disk_bytes - bytes) {
+        RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000, "spill_quota_exceeded",
+                            KV("requested_bytes", bytes),
+                            KV("live_disk_bytes", cur),
+                            KV("max_disk_bytes", cfg_.max_disk_bytes));
         return Status::Errorf(
             SqlState::DISK_FULL,
             "temporary spill file limit exceeded (requested {} bytes, live {} "
@@ -918,16 +943,26 @@ void SpillEngine::ThrottleWrite(
   for (;;) {
     if (cancel_flag != nullptr &&
         cancel_flag->load(std::memory_order_relaxed)) {
-      return;
+      break;
     }
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
-      return;
+      break;
     }
     const auto remaining = deadline - now;
     const auto slice =
         std::min(remaining, std::chrono::nanoseconds(10'000'000));
     std::this_thread::sleep_for(slice);
+  }
+
+  const double waited_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - ref_time)
+          .count();
+  if (waited_ms >= 50.0) {
+    RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000, "spill_io_throttled",
+                        KV("bytes", bytes), KV("wait_ms", LogFixed2{waited_ms}),
+                        KV("rate_limit_bps", cfg_.max_write_bytes_per_sec));
   }
 }
 
@@ -1078,6 +1113,11 @@ Status SpillEngine::EvictUnlinkedEntryLocked(std::unique_lock<std::mutex>& lk,
     LruPushBackLocked(settled);
     state_cv_.notify_all();
     lk.unlock();
+
+    RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000, "spill_evict_failed",
+                        KV("block_id", id), KV("raw_len", raw_len),
+                        KV("sqlstate", spill_st.sql_state()),
+                        KV("msg", spill_st.message()));
     return spill_st;
   }
 

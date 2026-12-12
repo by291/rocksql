@@ -33,6 +33,7 @@
 
 #include "common/config.hpp"
 #include "common/cooperative_scheduler.hpp"
+#include "common/io/spill_engine.hpp"
 #include "common/jsonb_utils.hpp"
 #include "common/logging.hpp"
 #include "common/memory_pool.hpp"
@@ -2160,24 +2161,30 @@ TEST(LoggingV2Test, SessionLogsOperationalErrorsAtWarnUnderDefaultInfo) {
       << lock_res.status().message();
   ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
 
-  const std::vector<std::string> lines = capture.Lines();
-  ASSERT_EQ(lines.size(), 2u) << capture.Joined();
+  std::vector<std::string> sql_lines;
+  for (const std::string& line : capture.Lines()) {
+    if (line.find("[sql]") != std::string::npos) {
+      sql_lines.push_back(line);
+    }
+  }
+  ASSERT_EQ(sql_lines.size(), 2u) << capture.Joined();
 
   // Both operational errors must appear at WARN under default INFO, while the
   // client syntax error (42601) is completely filtered out.
-  EXPECT_EQ(lines[0].find("[warn] [sql] "), 0u) << lines[0];
-  EXPECT_NE(lines[0].find("query_error protocol=\"simple\" conn_id=101"),
+  EXPECT_EQ(capture.Joined().find("sqlstate=\"42601\""), std::string::npos);
+  EXPECT_EQ(sql_lines[0].find("[warn] [sql] "), 0u) << sql_lines[0];
+  EXPECT_NE(sql_lines[0].find("query_error protocol=\"simple\" conn_id=101"),
             std::string::npos)
-      << lines[0];
-  EXPECT_NE(lines[0].find("sqlstate=\"53200\""), std::string::npos)
-      << lines[0];
+      << sql_lines[0];
+  EXPECT_NE(sql_lines[0].find("sqlstate=\"53200\""), std::string::npos)
+      << sql_lines[0];
 
-  EXPECT_EQ(lines[1].find("[warn] [sql] "), 0u) << lines[1];
-  EXPECT_NE(lines[1].find("query_error protocol=\"simple\" conn_id=102"),
+  EXPECT_EQ(sql_lines[1].find("[warn] [sql] "), 0u) << sql_lines[1];
+  EXPECT_NE(sql_lines[1].find("query_error protocol=\"simple\" conn_id=102"),
             std::string::npos)
-      << lines[1];
-  EXPECT_NE(lines[1].find("sqlstate=\"55P03\""), std::string::npos)
-      << lines[1];
+      << sql_lines[1];
+  EXPECT_NE(sql_lines[1].find("sqlstate=\"55P03\""), std::string::npos)
+      << sql_lines[1];
 }
 
 // -----------------------------------------------------------------------------
@@ -2612,6 +2619,107 @@ TEST(LoggingV2Test, ChangeStreamLogsOversizedResetAndResyncRequired) {
             std::string::npos)
       << logs;
   EXPECT_NE(logs.find("[warn] [txn] change_stream_resync_required"),
+            std::string::npos)
+      << logs;
+}
+
+// -----------------------------------------------------------------------------
+// Milestone 3: MemoryPool, SpillEngine & CooperativeScheduler Governance Logs
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, GovernanceLogsElasticResizeSpillQuotaAndSchedulerQueueFull) {
+  constexpr uint64_t kMiB = 1ULL << 20;
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  // 1. RootMemoryPool: normal elastic cache resize emits INFO; spillable
+  //    STANDARD probe returns false silently (no WARN spam); non-spillable
+  //    exhaustion emits WARN.
+  {
+    RootMemoryPool pool(/*global_limit_bytes=*/64u * kMiB);
+    pool.SetElasticCacheThrottleForTest(std::chrono::milliseconds(0));
+    ElasticCacheConfig ecfg;
+    ecfg.min_cache_bytes = 16u * kMiB;
+    ecfg.max_cache_bytes = 64u * kMiB;
+    ecfg.shared_budget_bytes = 64u * kMiB;
+    ecfg.resize_fn = [](size_t) {};
+    pool.SetElasticCacheHook(std::move(ecfg));
+
+    ASSERT_TRUE(pool.TryReserve(32u * kMiB, MemoryClass::STANDARD,
+                                /*is_spillable=*/true));
+    // Spillable probe exceeding remaining cap must NOT spam WARN.
+    EXPECT_FALSE(pool.TryReserve(64u * kMiB, MemoryClass::STANDARD,
+                                 /*is_spillable=*/true));
+    EXPECT_EQ(capture.Joined().find("memory_pool_exhausted"),
+              std::string::npos);
+
+    // Non-spillable exhaustion emits WARN.
+    EXPECT_FALSE(pool.TryReserve(64u * kMiB, MemoryClass::STANDARD,
+                                 /*is_spillable=*/false));
+    pool.Release(32u * kMiB, MemoryPoolKind::OLAP_SPILLABLE);
+    pool.ClearElasticCacheHook();
+  }
+
+  // 2. SpillEngine quota breach emits WARN `spill_quota_exceeded`.
+  {
+    ScopedTempDir tmp("m3_spill_quota");
+    SpillEngineConfig scfg;
+    scfg.spill_dir = tmp.path().string();
+    scfg.max_disk_bytes = 64u;
+    SpillEngine spill(scfg);
+    Status qst = spill.TryReserveDiskBytes(128u);
+    ASSERT_FALSE(qst.ok());
+    EXPECT_EQ(qst.sql_state(), SqlState::DISK_FULL);
+  }
+
+  // 3. CooperativeScheduler QUEUE_FULL & ReconfigureLimits logs.
+  {
+    CooperativeSchedulerConfig ccfg;
+    ccfg.compute_cores = 1;
+    ccfg.olap_max_cores = 1;
+    ccfg.max_threads = 1;
+    ccfg.max_queued_tasks = 1;
+    ccfg.lazy_start = false;
+    CooperativeScheduler sched(ccfg);
+
+    std::promise<void> running;
+    std::promise<void> release;
+    auto release_fut = release.get_future();
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L1_INTERACTIVE,
+                              [&running, &release_fut]() {
+                                running.set_value();
+                                release_fut.wait();
+                              },
+                              sched.NextFairKey()),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    running.get_future().wait();
+
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L1_INTERACTIVE, []() {},
+                              sched.NextFairKey()),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    EXPECT_EQ(sched.TrySubmit(WorkloadTier::L1_INTERACTIVE, []() {},
+                              sched.NextFairKey()),
+              CooperativeScheduler::SubmitStatus::QUEUE_FULL);
+
+    ccfg.max_queued_tasks = 8;
+    sched.ReconfigureLimits(ccfg);
+    release.set_value();
+    sched.Stop();
+  }
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[info] [governance] elastic_cache_resized"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[warn] [governance] memory_pool_exhausted"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[warn] [storage] spill_quota_exceeded"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[warn] [governance] scheduler_queue_full"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[info] [governance] scheduler_limits_reconfigured"),
             std::string::npos)
       << logs;
 }
