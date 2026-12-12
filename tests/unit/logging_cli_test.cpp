@@ -2175,5 +2175,48 @@ TEST(LoggingV2Test, SessionLogsOperationalErrorsAtWarnUnderDefaultInfo) {
       << lines[1];
 }
 
+// -----------------------------------------------------------------------------
+// Milestone 2: RocksDB Tee Logger & EventListener Bridge
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, RocksDbTeeLoggerPreservesNativeLogAndEventListenerEmitsFlushLogs) {
+  ScopedTempDir tmp("m2_rocksdb_bridge");
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT, "storage=debug");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto sess = db->CreateSession(/*conn_id=*/201);
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE rdb_ev (id INT PRIMARY KEY, v TEXT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO rdb_ev VALUES (1, 'alpha'), (2, 'beta')")
+          .ok());
+
+  // VACUUM invokes `RocksEngine::CompactData()`, flushing dirty memtables into
+  // L0 SSTs and triggering `RocksEventListener::OnFlushCompleted`.
+  ASSERT_TRUE(sess->Execute("VACUUM").ok());
+
+  // Native `<data_dir>/LOG` must be preserved by `TeeRocksLogger` and contain
+  // RocksDB's startup header/options dump.
+  const fs::path native_log = fs::path(cfg.data_dir) / "LOG";
+  ASSERT_TRUE(fs::exists(native_log)) << native_log;
+  EXPECT_GT(fs::file_size(native_log), 0u);
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[debug] [storage] rocksdb_flush_completed"),
+            std::string::npos)
+      << logs;
+  // RocksDB `InfoLogLevel::HEADER_LEVEL` (value 5) must NEVER be misclassified
+  // as `CRITICAL` during startup header emission.
+  EXPECT_EQ(logs.find("[critical]"), std::string::npos) << logs;
+}
+
 }  // namespace
 }  // namespace rocksql

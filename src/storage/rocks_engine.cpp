@@ -13,6 +13,8 @@
 #include <cassert>
 #include <charconv>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <limits>
@@ -27,8 +29,10 @@
 #include <rocksdb/comparator.h>
 #include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
+#include <rocksdb/env.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/iterator.h>
+#include <rocksdb/listener.h>
 #include <rocksdb/metadata.h>
 #include <rocksdb/options.h>
 #include <rocksdb/rate_limiter.h>
@@ -41,10 +45,249 @@
 #include <rocksdb/write_buffer_manager.h>
 
 #include "common/config.hpp"
+#include "common/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 
 namespace rocksql {
+namespace {
+
+// -----------------------------------------------------------------------------
+// RocksDB Diagnostics Bridge: TeeRocksLogger & RocksEventListener
+// -----------------------------------------------------------------------------
+//
+// Strictly confined to `src/storage/rocks_engine.cpp` so zero `<rocksdb/...>`
+// symbols leak across the storage compile firewall.
+
+// Tee wrapper around RocksDB's native rotating `<data_dir>/LOG` file logger.
+// Preserves full native RocksDB diagnostics on disk (bounded to 10 MiB x 5
+// files) while mirroring `WARN_LEVEL`, `ERROR_LEVEL`, and `FATAL_LEVEL` entries
+// into RockSQL's structured `STORAGE` log pipeline.
+//
+// Critical detail: in RocksDB, `InfoLogLevel::HEADER_LEVEL` has numeric value
+// `5` (> `FATAL_LEVEL == 4`). We MUST match `WARN_LEVEL` / `ERROR_LEVEL` /
+// `FATAL_LEVEL` explicitly rather than using `>= WARN_LEVEL`, otherwise every
+// RocksDB startup options banner would be misclassified as `CRITICAL`.
+class TeeRocksLogger final : public rocksdb::Logger {
+ public:
+  explicit TeeRocksLogger(std::shared_ptr<rocksdb::Logger> inner) noexcept
+      : rocksdb::Logger(inner != nullptr ? inner->GetInfoLogLevel()
+                                         : rocksdb::InfoLogLevel::INFO_LEVEL),
+        inner_(std::move(inner)) {}
+
+  rocksdb::Status Close() override {
+    closed_ = true;
+    return inner_ != nullptr ? inner_->Close() : rocksdb::Status::OK();
+  }
+
+  void LogHeader(const char* format, va_list ap) override {
+    if (inner_ != nullptr) {
+      inner_->LogHeader(format, ap);
+    }
+  }
+
+  void Logv(const char* format, va_list ap) override {
+    if (inner_ != nullptr) {
+      inner_->Logv(format, ap);
+    }
+  }
+
+  void Logv(const rocksdb::InfoLogLevel log_level, const char* format,
+            va_list ap) override {
+    // Mirror strictly WARN / ERROR / FATAL into RockSQL's structured log
+    // pipeline before consuming `ap` in the native rotating logger.
+    LogLevel mapped = LogLevel::OFF;
+    bool mirror = false;
+    switch (log_level) {
+      case rocksdb::InfoLogLevel::WARN_LEVEL:
+        mapped = LogLevel::WARN;
+        mirror = true;
+        break;
+      case rocksdb::InfoLogLevel::ERROR_LEVEL:
+        mapped = LogLevel::ERROR;
+        mirror = true;
+        break;
+      case rocksdb::InfoLogLevel::FATAL_LEVEL:
+        mapped = LogLevel::CRITICAL;
+        mirror = true;
+        break;
+      case rocksdb::InfoLogLevel::DEBUG_LEVEL:
+      case rocksdb::InfoLogLevel::INFO_LEVEL:
+      case rocksdb::InfoLogLevel::HEADER_LEVEL:
+      case rocksdb::InfoLogLevel::NUM_INFO_LOG_LEVELS:
+      default:
+        break;
+    }
+
+    if (mirror && format != nullptr && ShouldLog(LogComp::STORAGE, mapped)) {
+      // Never allow exceptions to escape into RocksDB internals.
+      try {
+        char stack_buf[1024];
+        va_list ap_copy;
+        va_copy(ap_copy, ap);
+        const int written =
+            std::vsnprintf(stack_buf, sizeof(stack_buf), format, ap_copy);
+        va_end(ap_copy);
+
+        if (written > 0) {
+          size_t len = std::min<size_t>(static_cast<size_t>(written),
+                                        sizeof(stack_buf) - 1u);
+          while (len > 0 &&
+                 (stack_buf[len - 1] == '\n' || stack_buf[len - 1] == '\r')) {
+            --len;
+          }
+          RSQL_LOG_LEVEL(STORAGE, mapped, "rocksdb_log",
+                         KV("msg", std::string_view(stack_buf, len)));
+        }
+      } catch (...) {
+      }
+    }
+
+    if (inner_ != nullptr) {
+      inner_->Logv(log_level, format, ap);
+    }
+  }
+
+  size_t GetLogFileSize() const override {
+    return inner_ != nullptr ? inner_->GetLogFileSize()
+                             : rocksdb::Logger::kDoNotSupportGetLogFileSize;
+  }
+
+  void Flush() override {
+    if (inner_ != nullptr) {
+      inner_->Flush();
+    }
+  }
+
+  rocksdb::InfoLogLevel GetInfoLogLevel() const override {
+    return inner_ != nullptr ? inner_->GetInfoLogLevel()
+                             : rocksdb::Logger::GetInfoLogLevel();
+  }
+
+  void SetInfoLogLevel(const rocksdb::InfoLogLevel log_level) override {
+    rocksdb::Logger::SetInfoLogLevel(log_level);
+    if (inner_ != nullptr) {
+      inner_->SetInfoLogLevel(log_level);
+    }
+  }
+
+ protected:
+  rocksdb::Status CloseImpl() override {
+    return inner_ != nullptr ? inner_->Close() : rocksdb::Status::OK();
+  }
+
+ private:
+  std::shared_ptr<rocksdb::Logger> inner_;
+};
+
+[[nodiscard]] const char* WriteStallConditionName(
+    rocksdb::WriteStallCondition cond) noexcept {
+  switch (cond) {
+    case rocksdb::WriteStallCondition::kNormal:
+      return "normal";
+    case rocksdb::WriteStallCondition::kDelayed:
+      return "delayed";
+    case rocksdb::WriteStallCondition::kStopped:
+      return "stopped";
+  }
+  return "unknown";
+}
+
+[[nodiscard]] const char* BackgroundErrorReasonName(
+    rocksdb::BackgroundErrorReason reason) noexcept {
+  switch (reason) {
+    case rocksdb::BackgroundErrorReason::kFlush:
+      return "flush";
+    case rocksdb::BackgroundErrorReason::kCompaction:
+      return "compaction";
+    case rocksdb::BackgroundErrorReason::kWriteCallback:
+      return "write_callback";
+    case rocksdb::BackgroundErrorReason::kMemTable:
+      return "memtable";
+    case rocksdb::BackgroundErrorReason::kManifestWrite:
+      return "manifest_write";
+    case rocksdb::BackgroundErrorReason::kFlushNoWAL:
+      return "flush_no_wal";
+    case rocksdb::BackgroundErrorReason::kManifestWriteNoWAL:
+      return "manifest_write_no_wal";
+    case rocksdb::BackgroundErrorReason::kAsyncFileOpen:
+      return "async_file_open";
+  }
+  return "unknown";
+}
+
+// Bridges RocksDB LSM lifecycle, write-stall, and background-error callbacks
+// into RockSQL's structured `STORAGE` log channel. Callbacks acquire zero
+// RockSQL engine mutexes so they never risk lock inversion on RocksDB threads.
+class RocksEventListener final : public rocksdb::EventListener {
+ public:
+  const char* Name() const override { return "RockSqlEventListener"; }
+
+  void OnStallConditionsChanged(
+      const rocksdb::WriteStallInfo& info) override {
+    const char* prev_str = WriteStallConditionName(info.condition.prev);
+    const char* cur_str = WriteStallConditionName(info.condition.cur);
+
+    if (info.condition.cur == rocksdb::WriteStallCondition::kNormal) {
+      RSQL_LOG(STORAGE, INFO, "rocksdb_write_stall_cleared",
+               KV("cf", info.cf_name), KV("prev", prev_str));
+    } else {
+      RSQL_LOG(STORAGE, WARN, "rocksdb_write_stall", KV("cf", info.cf_name),
+               KV("prev", prev_str), KV("cur", cur_str));
+    }
+  }
+
+  void OnBackgroundError(rocksdb::BackgroundErrorReason reason,
+                         rocksdb::Status* bg_error) override {
+    const std::string err_str =
+        bg_error != nullptr ? bg_error->ToString() : std::string{};
+    RSQL_LOG(STORAGE, ERROR, "rocksdb_background_error",
+             KV("reason", BackgroundErrorReasonName(reason)),
+             KV("msg", err_str));
+  }
+
+  void OnErrorRecoveryEnd(
+      const rocksdb::BackgroundErrorRecoveryInfo& info) override {
+    if (info.new_bg_error.ok()) {
+      RSQL_LOG(STORAGE, INFO, "rocksdb_error_recovered",
+               KV("old_err", info.old_bg_error.ToString()));
+    } else {
+      RSQL_LOG(STORAGE, ERROR, "rocksdb_error_recovery_failed",
+               KV("old_err", info.old_bg_error.ToString()),
+               KV("new_err", info.new_bg_error.ToString()));
+    }
+  }
+
+  void OnFlushCompleted(rocksdb::DB* /*db*/,
+                        const rocksdb::FlushJobInfo& info) override {
+    RSQL_LOG(STORAGE, DEBUG, "rocksdb_flush_completed", KV("cf", info.cf_name),
+             KV("file_number", info.file_number),
+             KV("triggered_slowdown", info.triggered_writes_slowdown),
+             KV("triggered_stop", info.triggered_writes_stop));
+  }
+
+  void OnCompactionCompleted(rocksdb::DB* /*db*/,
+                             const rocksdb::CompactionJobInfo& info) override {
+    if (!info.status.ok()) {
+      RSQL_LOG(STORAGE, WARN, "rocksdb_compaction_failed",
+               KV("cf", info.cf_name), KV("base_level", info.base_input_level),
+               KV("output_level", info.output_level),
+               KV("msg", info.status.ToString()));
+      return;
+    }
+
+    const double elapsed_ms =
+        static_cast<double>(info.stats.elapsed_micros) / 1000.0;
+    RSQL_LOG(STORAGE, DEBUG, "rocksdb_compaction_completed",
+             KV("cf", info.cf_name), KV("base_level", info.base_input_level),
+             KV("output_level", info.output_level),
+             KV("input_bytes", info.stats.total_input_bytes),
+             KV("output_bytes", info.stats.total_output_bytes),
+             KV("elapsed_ms", LogFixed2{elapsed_ms}));
+  }
+};
+
+}  // namespace
 
 // =============================================================================
 // RocksEngine::Impl — Owned RocksDB Instance & Column Family Handles
@@ -96,7 +339,11 @@ struct RocksEngine::Impl {
       cf_default = nullptr;
     }
 
-    (void)db->Close();
+    const rocksdb::Status close_st = db->Close();
+    if (!close_st.ok()) {
+      RSQL_LOG(STORAGE, ERROR, "rocksdb_close_failed",
+               KV("msg", close_st.ToString()));
+    }
     db.reset();
   }
 
@@ -566,6 +813,10 @@ class RocksStorageIterator final : public StorageIterator {
     uint64_t ts = 0;
     const rocksdb::Slice raw_ts = iter_->timestamp();
     if (!rocksdb::DecodeU64Ts(raw_ts, &ts).ok()) {
+      // Rate-limit corruption diagnostics so a damaged SST block cannot flood
+      // the emergency log sink during a large range scan.
+      RSQL_LOG_EVERY_N_MS(STORAGE, ERROR, 5000, "rocksdb_udt_decode_failed",
+                          KV("raw_len", raw_ts.size()));
       return 0;
     }
     return ts;
@@ -951,6 +1202,30 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   db_options.statistics = statistics;
   db_options.max_background_jobs = static_cast<int>(eff_bg_jobs);
 
+  // Bound native `<data_dir>/LOG` rotation (10 MiB x 5 files) and wrap it in
+  // `TeeRocksLogger` so RocksDB WARN/ERROR/FATAL messages also appear in
+  // RockSQL's structured `STORAGE` log stream. Ensure `data_dir` exists first
+  // because `CreateLoggerFromOptions` expects an existing directory on fresh
+  // openings.
+  db_options.max_log_file_size = 10u * 1024u * 1024u;
+  db_options.keep_log_file_num = 5u;
+  {
+    std::error_code mkdir_ec;
+    std::filesystem::create_directories(data_dir, mkdir_ec);
+
+    std::shared_ptr<rocksdb::Logger> native_logger;
+    const rocksdb::Status logger_st =
+        rocksdb::CreateLoggerFromOptions(data_dir, db_options, &native_logger);
+    if (logger_st.ok() && native_logger != nullptr) {
+      db_options.info_log =
+          std::make_shared<TeeRocksLogger>(std::move(native_logger));
+    } else {
+      RSQL_LOG(STORAGE, WARN, "rocksdb_logger_create_failed",
+               KV("data_dir", data_dir), KV("msg", logger_st.ToString()));
+    }
+  }
+  db_options.listeners.push_back(std::make_shared<RocksEventListener>());
+
   // Native RocksDB UDT handles version ordering and `full_history_ts_low`
   // pruning internally without a stateful single-threaded CompactionFilter,
   // unlocking parallel subcompactions across large LSM ranges.
@@ -1096,7 +1371,11 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
           db->DestroyColumnFamilyHandle(handle);
         }
       }
-      (void)db->Close();
+      const rocksdb::Status close_st = db->Close();
+      if (!close_st.ok()) {
+        RSQL_LOG(STORAGE, ERROR, "rocksdb_close_failed",
+                 KV("msg", close_st.ToString()));
+      }
     }
   };
 
