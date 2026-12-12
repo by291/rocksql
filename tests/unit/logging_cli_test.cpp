@@ -99,6 +99,8 @@ class ScopedClearRocksqlEnv {
         gc_("ROCKSQL_GC_INTERVAL_MS", nullptr),
         level_("ROCKSQL_LOG_LEVEL", nullptr),
         file_("ROCKSQL_LOG_FILE", nullptr),
+        log_format_("ROCKSQL_LOG_FORMAT", nullptr),
+        log_components_("ROCKSQL_LOG_COMPONENTS", nullptr),
         slow_("ROCKSQL_SLOW_QUERY_MS", nullptr),
         workers_("ROCKSQL_WORKER_THREADS", nullptr),
         max_workers_("ROCKSQL_MAX_WORKER_THREADS", nullptr),
@@ -141,6 +143,8 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar gc_;
   ScopedEnvVar level_;
   ScopedEnvVar file_;
+  ScopedEnvVar log_format_;
+  ScopedEnvVar log_components_;
   ScopedEnvVar slow_;
   ScopedEnvVar workers_;
   ScopedEnvVar max_workers_;
@@ -1854,6 +1858,87 @@ TEST(LoggingV2Test, DualTrackAsyncJsonPipelineEmergencyFlushAndShutdown) {
   EXPECT_NE(joined.find("\"event\":\"async_col_debug_probe\""),
             std::string::npos);
   EXPECT_EQ(joined.find("filtered_out_debug"), std::string::npos);
+}
+
+TEST(LoggingCliTest, LogFormatLogComponentsAndStandaloneAsyncDefaults) {
+  ScopedClearRocksqlEnv clear_env;
+
+  // Embedded `DbConfig{}` defaults to synchronous TEXT logging with no
+  // component overrides so unit tests stay deterministic.
+  const DbConfig embedded_defaults;
+  EXPECT_EQ(embedded_defaults.log_format, "text");
+  EXPECT_TRUE(embedded_defaults.log_components.empty());
+  EXPECT_FALSE(embedded_defaults.log_async);
+
+  // Standalone CLI defaults to `log_async = true` and `log_format = "text"`.
+  {
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_TRUE(cfg.log_async);
+    EXPECT_EQ(cfg.log_format, "text");
+    EXPECT_TRUE(cfg.log_components.empty());
+  }
+
+  // CLI flags parse and normalize `--log-format`, `--log-components`, and
+  // `--log-level=critical`.
+  {
+    DbConfig cfg;
+    const CliParseResult res = RunCli(
+        {"rocksql-server", "--log-level", "CRITICAL", "--log-format", "JSON",
+         "--log-components", "columnar=debug,txn=trace"},
+        &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.log_level, "critical");
+    EXPECT_EQ(cfg.log_format, "json");
+    EXPECT_EQ(cfg.log_components, "columnar=debug,txn=trace");
+
+    const LogConfig lc = LogConfig::FromDbConfig(cfg);
+    EXPECT_EQ(lc.format, LogFormat::JSON);
+    EXPECT_EQ(lc.component_levels, "columnar=debug,txn=trace");
+    EXPECT_TRUE(lc.async_mode);
+  }
+
+  // Env fallbacks and CLI precedence.
+  {
+    ScopedEnvVar env_fmt("ROCKSQL_LOG_FORMAT", "json");
+    ScopedEnvVar env_comps("ROCKSQL_LOG_COMPONENTS", "ops=warn,sql=debug");
+
+    DbConfig from_env;
+    ASSERT_EQ(RunCli({"rocksql-server"}, &from_env).status, CliParseStatus::OK);
+    EXPECT_EQ(from_env.log_format, "json");
+    EXPECT_EQ(from_env.log_components, "ops=warn,sql=debug");
+
+    DbConfig overridden;
+    ASSERT_EQ(RunCli({"rocksql-server", "--log-format", "text",
+                      "--log-components", "txn=warn"},
+                     &overridden)
+                  .status,
+              CliParseStatus::OK);
+    EXPECT_EQ(overridden.log_format, "text");
+    EXPECT_EQ(overridden.log_components, "txn=warn");
+  }
+
+  // Invalid format or component specs fail fast (both CLI and env).
+  {
+    DbConfig cfg;
+    EXPECT_EQ(RunCli({"rocksql-server", "--log-format", "xml"}, &cfg).status,
+              CliParseStatus::ERROR);
+    EXPECT_EQ(
+        RunCli({"rocksql-server", "--log-components", "bogus=debug"}, &cfg)
+            .status,
+        CliParseStatus::ERROR);
+  }
+  {
+    ScopedEnvVar bad_fmt("ROCKSQL_LOG_FORMAT", "yaml");
+    DbConfig cfg;
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+  {
+    ScopedEnvVar bad_comps("ROCKSQL_LOG_COMPONENTS", "columnar=loud");
+    DbConfig cfg;
+    EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
 }
 
 }  // namespace

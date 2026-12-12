@@ -23,6 +23,7 @@
 #include <string>
 
 #include "common/io/spill_engine.hpp"
+#include "common/logging.hpp"
 #include "common/session_activity.hpp"
 #include "common/text_utils.hpp"
 
@@ -120,6 +121,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   cfg.temp_file_limit_bytes = kCliDefaultTempFileLimitBytes;
   cfg.auto_analyze_interval_ms = 5000;
   cfg.unix_socket_dir = "/tmp";
+  cfg.log_async = true;
 
   CLI::App app{
       "RockSQL — Single-node PostgreSQL-compatible SQL database on RocksDB",
@@ -173,17 +175,30 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
 
   CLI::Option* opt_log_level =
       app.add_option("--log-level", cfg.log_level,
-                     "Log verbosity: trace|debug|info|warn|error|off")
+                     "Log verbosity: trace|debug|info|warn|error|critical|off")
           ->envname("ROCKSQL_LOG_LEVEL")
           ->check(CLI::IsMember(
               {"trace", "debug", "info", "warn", "warning", "error", "err",
-               "off"},
+               "critical", "crit", "off"},
               CLI::ignore_case))
           ->capture_default_str();
 
   app.add_option("--log-file", cfg.log_file,
                  "Optional rotating log file path (stderr only when empty)")
       ->envname("ROCKSQL_LOG_FILE");
+
+  CLI::Option* opt_log_format =
+      app.add_option("--log-format", cfg.log_format,
+                     "Structured log output format: text|json")
+          ->envname("ROCKSQL_LOG_FORMAT")
+          ->check(CLI::IsMember({"text", "json"}, CLI::ignore_case))
+          ->capture_default_str();
+
+  app.add_option(
+         "--log-components", cfg.log_components,
+         "Comma-separated per-component log level overrides "
+         "(e.g. columnar=debug,txn=trace)")
+      ->envname("ROCKSQL_LOG_COMPONENTS");
 
   app.add_option("--slow-query-ms", cfg.slow_query_ms,
                  "Slow-query warning threshold in ms (0 disables)")
@@ -492,7 +507,8 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   }
 
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
-      {opt_port, opt_io_threads, opt_log_level, opt_max_worker_threads,
+      {opt_port, opt_io_threads, opt_log_level, opt_log_format,
+       opt_max_worker_threads,
        opt_statement_timeout, opt_idle_in_txn_timeout, opt_lock_timeout,
        opt_lock_escalation_threshold, opt_gc_delay, opt_gc_batch_size,
        opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes,
@@ -599,9 +615,22 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
 
   cfg.port = static_cast<uint16_t>(port_value);
 
-  // Normalize log level string to canonical lowercase for downstream display.
+  // Normalize log level and format strings to canonical lowercase, and validate
+  // any per-component override specification upfront so typos fail fast.
   for (char& ch : cfg.log_level) {
     ch = text_utils::ToLowerAscii(ch);
+  }
+  for (char& ch : cfg.log_format) {
+    ch = text_utils::ToLowerAscii(ch);
+  }
+
+  if (auto comp_res = ParseComponentLogLevels(cfg.log_components);
+      !comp_res.ok()) {
+    return CliParseResult{
+        .status = CliParseStatus::ERROR,
+        .message = fmt::format("{}\nRun with --help for usage.",
+                               comp_res.status().message()),
+    };
   }
 
   *out_config = std::move(cfg);
