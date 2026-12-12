@@ -9,14 +9,13 @@
 // storage shutdown.
 // =============================================================================
 
+#include <errno.h>
 #include <signal.h>
 
 #include <spdlog/spdlog.h>
 
-#include <chrono>
 #include <csignal>
 #include <iostream>
-#include <thread>
 
 #include "common/config.hpp"
 #include "common/logging.hpp"
@@ -26,22 +25,43 @@
 
 namespace {
 
-volatile std::sig_atomic_t g_shutdown_requested = 0;
-
-extern "C" void HandleShutdownSignal(int /*signum*/) {
-  g_shutdown_requested = 1;
-}
-
-void InstallSignalHandlers() {
+sigset_t BlockShutdownSignals() {
   // Broken client pipes must never crash the server process.
   std::signal(SIGPIPE, SIG_IGN);
 
-  struct sigaction sa {};
-  sa.sa_handler = HandleShutdownSignal;
-  sigemptyset(&sa.sa_mask);
-  sa.sa_flags = 0;
-  (void)sigaction(SIGINT, &sa, nullptr);
-  (void)sigaction(SIGTERM, &sa, nullptr);
+  sigset_t wait_set;
+  sigemptyset(&wait_set);
+  sigaddset(&wait_set, SIGINT);
+  sigaddset(&wait_set, SIGTERM);
+  // Block shutdown signals before spawning any database or server threads so
+  // every worker/IO thread inherits this mask and the main thread receives the
+  // signal synchronously via sigwait().
+  (void)pthread_sigmask(SIG_BLOCK, &wait_set, nullptr);
+  return wait_set;
+}
+
+int WaitForShutdownSignal(const sigset_t& wait_set) {
+  int sig = 0;
+  for (;;) {
+    const int rc = sigwait(&wait_set, &sig);
+    if (rc == 0) {
+      return sig;
+    }
+    if (rc != EINTR) {
+      return 0;
+    }
+  }
+}
+
+const char* SignalName(int signum) {
+  switch (signum) {
+    case SIGINT:
+      return "SIGINT";
+    case SIGTERM:
+      return "SIGTERM";
+    default:
+      return "UNKNOWN";
+  }
 }
 
 }  // namespace
@@ -69,7 +89,7 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  InstallSignalHandlers();
+  const sigset_t shutdown_signals = BlockShutdownSignals();
 
   // 3. Open persistent RocksDB storage, MVCC manager, and catalog.
   auto db_res = rocksql::Database::Open(config);
@@ -106,11 +126,9 @@ int main(int argc, char* argv[]) {
       config.max_connections);
 
   // 5. Wait for SIGINT / SIGTERM and tear down connections before storage.
-  while (!g_shutdown_requested) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const int sig = WaitForShutdownSignal(shutdown_signals);
 
-  spdlog::info("server_stopping reason=signal");
+  spdlog::info("server_stopping reason=signal signal={}", SignalName(sig));
   server.Stop();
   db.reset();
   spdlog::info("server_stopped");
