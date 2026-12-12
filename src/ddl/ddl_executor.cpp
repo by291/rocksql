@@ -13,7 +13,7 @@
 #include "ddl/ddl_executor.hpp"
 
 #include <fmt/format.h>
-#include <spdlog/spdlog.h>
+#include "common/logging.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -173,11 +173,12 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return tbl_res.status();
     }
 
-    spdlog::info(
-        "ddl_create_table conn_id={} txn_id={} in_txn={} schema={} table={} "
-        "cols={} elapsed_ms={:.2f}",
-        ctx.conn_id, txn_id, ctx.in_explicit_txn, create.request.schema_name,
-        create.request.table_name, create.request.columns.size(), elapsed_ms());
+    RSQL_LOG(AUDIT, INFO, "ddl_create_table", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", create.request.schema_name),
+             KV("table", create.request.table_name),
+             KV("cols", create.request.columns.size()),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "CREATE TABLE"};
   }
 
@@ -197,13 +198,13 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return idx_res.status();
     }
 
-    spdlog::info(
-        "ddl_create_index conn_id={} txn_id={} in_txn={} schema={} index={} "
-        "table={} unique={} elapsed_ms={:.2f}",
-        ctx.conn_id, txn_id, ctx.in_explicit_txn,
-        create_idx.request.schema_name, create_idx.request.index_name,
-        create_idx.request.table_name, create_idx.request.is_unique,
-        elapsed_ms());
+    RSQL_LOG(AUDIT, INFO, "ddl_create_index", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", create_idx.request.schema_name),
+             KV("index", create_idx.request.index_name),
+             KV("table", create_idx.request.table_name),
+             KV("unique", create_idx.request.is_unique),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "CREATE INDEX"};
   }
 
@@ -222,12 +223,11 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return seq_res.status();
     }
 
-    spdlog::info(
-        "ddl_create_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
-        "elapsed_ms={:.2f}",
-        ctx.conn_id, txn_id, ctx.in_explicit_txn,
-        create_seq.request.schema_name, create_seq.request.seq_name,
-        elapsed_ms());
+    RSQL_LOG(AUDIT, INFO, "ddl_create_sequence", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", create_seq.request.schema_name),
+             KV("seq", create_seq.request.seq_name),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "CREATE SEQUENCE"};
   }
 
@@ -246,11 +246,11 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return st;
     }
 
-    spdlog::info(
-        "ddl_alter_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
-        "elapsed_ms={:.2f}",
-        ctx.conn_id, txn_id, ctx.in_explicit_txn, alter_seq.request.schema_name,
-        alter_seq.request.seq_name, elapsed_ms());
+    RSQL_LOG(AUDIT, INFO, "ddl_alter_sequence", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", alter_seq.request.schema_name),
+             KV("seq", alter_seq.request.seq_name),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "ALTER SEQUENCE"};
   }
 
@@ -270,11 +270,11 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return st;
     }
 
-    spdlog::info(
-        "ddl_drop_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
-        "if_exists={} elapsed_ms={:.2f}",
-        ctx.conn_id, txn_id, ctx.in_explicit_txn, drop_seq.schema_name,
-        drop_seq.seq_name, drop_seq.if_exists, elapsed_ms());
+    RSQL_LOG(AUDIT, INFO, "ddl_drop_sequence", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", drop_seq.schema_name), KV("seq", drop_seq.seq_name),
+             KV("if_exists", drop_seq.if_exists),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP SEQUENCE"};
   }
 
@@ -963,11 +963,11 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
     }
 
-    spdlog::info(
-        "ddl_drop_table conn_id={} txn_id={} in_txn={} targets={} if_exists={} "
-        "elapsed_ms={:.2f}",
-        ctx.conn_id, txn_id, ctx.in_explicit_txn, drop_tables.size(),
-        drop.if_exists, elapsed_ms());
+    RSQL_LOG(AUDIT, INFO, "ddl_drop_table", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("targets", drop_tables.size()),
+             KV("if_exists", drop.if_exists),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP TABLE"};
   }
 
@@ -1029,11 +1029,12 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return st;
     }
 
-    spdlog::info(
-        "ddl_drop_index conn_id={} txn_id={} in_txn={} schema={} index={} "
-        "if_exists={} elapsed_ms={:.2f}",
-        ctx.conn_id, txn_id, ctx.in_explicit_txn, drop_idx.schema_name,
-        drop_idx.index_name, drop_idx.if_exists, elapsed_ms());
+    RSQL_LOG(AUDIT, INFO, "ddl_drop_index", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", drop_idx.schema_name),
+             KV("index", drop_idx.index_name),
+             KV("if_exists", drop_idx.if_exists),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP INDEX"};
   }
 

@@ -4,7 +4,6 @@
 
 #include "columnar/columnar_replica.hpp"
 
-#include <spdlog/spdlog.h>
 #include <unistd.h>
 
 #include <algorithm>

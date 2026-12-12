@@ -4,7 +4,7 @@
 
 #include "catalog/stats_manager.hpp"
 
-#include <spdlog/spdlog.h>
+#include "common/logging.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -246,7 +246,8 @@ Status StatsManager::LoadFromDisk(
       uint32_t tid = 0;
       if (!ParseUnsignedDecimalU32(key.substr(prefix.size()), &tid) ||
           tid == 0) {
-        spdlog::warn("StatsManager: skipping malformed cf_sys key '{}'", key);
+        RSQL_LOG(GOVERNANCE, WARN, "stats_malformed_sys_key",
+                 KV("prefix", "stats"), KV("key", key));
         continue;
       }
 
@@ -261,10 +262,8 @@ Status StatsManager::LoadFromDisk(
       if (!dec_res.ok()) {
         // Corrupt statistics payload must never brick startup; warn and skip so
         // `ANALYZE` can rebuild cleanly.
-        spdlog::warn(
-            "StatsManager: skipping corrupt persisted stats for table_id={}: "
-            "{}",
-            tid, dec_res.status().message());
+        RSQL_LOG(GOVERNANCE, WARN, "stats_corrupt_record_skipped",
+                 KV("table_id", tid), KV("msg", dec_res.status().message()));
         continue;
       }
 
@@ -302,7 +301,8 @@ Status StatsManager::LoadFromDisk(
       uint32_t tid = 0;
       if (!ParseUnsignedDecimalU32(key.substr(mut_prefix.size()), &tid) ||
           tid == 0) {
-        spdlog::warn("StatsManager: skipping malformed cf_sys key '{}'", key);
+        RSQL_LOG(GOVERNANCE, WARN, "stats_malformed_sys_key",
+                 KV("prefix", "stats_mut"), KV("key", key));
         continue;
       }
 
@@ -316,10 +316,8 @@ Status StatsManager::LoadFromDisk(
       int64_t live_delta = 0;
       if (!DecodeMutationRecord(iter->Value(), &total_mods, &analyzed_at,
                                 &live_delta)) {
-        spdlog::warn(
-            "StatsManager: skipping corrupt stats_mut record for table_id={} "
-            "(size={})",
-            tid, iter->Value().size());
+        RSQL_LOG(GOVERNANCE, WARN, "stats_mut_corrupt_record_skipped",
+                 KV("table_id", tid), KV("size", iter->Value().size()));
         continue;
       }
 

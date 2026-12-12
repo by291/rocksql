@@ -10,7 +10,7 @@
 
 #include "catalog/pg_catalog_virtual.hpp"
 
-#include <spdlog/spdlog.h>
+#include "common/logging.hpp"
 
 #include <cstdlib>
 #include <memory>
@@ -88,10 +88,8 @@ Status VirtualCatalogRegistry::TryRegisterTable(VirtualTable table) {
 void VirtualCatalogRegistry::RegisterTable(VirtualTable table) {
   Status st = TryRegisterTable(table);
   if (!st.ok()) {
-    spdlog::error("virtual_catalog_registry_fatal msg=\"{}\"", st.message());
-    if (auto logger = spdlog::default_logger()) {
-      logger->flush();
-    }
+    RSQL_LOG(OPS, CRITICAL, "virtual_catalog_registry_fatal",
+             KV("msg", st.message()));
     std::abort();
   }
 }

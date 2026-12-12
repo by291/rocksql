@@ -10,7 +10,7 @@
 
 #include "function/function_registry.hpp"
 
-#include <spdlog/spdlog.h>
+#include "common/logging.hpp"
 
 #include <cstdlib>
 #include <memory>
@@ -25,10 +25,7 @@ namespace {
 bool IsPowerOfTwo(size_t n) noexcept { return n > 0 && (n & (n - 1)) == 0; }
 
 [[noreturn]] void AbortOnRegistryError(const Status& st) {
-  spdlog::error("function_registry_fatal msg=\"{}\"", st.message());
-  if (auto logger = spdlog::default_logger()) {
-    logger->flush();
-  }
+  RSQL_LOG(OPS, CRITICAL, "function_registry_fatal", KV("msg", st.message()));
   std::abort();
 }
 

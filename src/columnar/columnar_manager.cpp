@@ -4,7 +4,7 @@
 
 #include "columnar/columnar_manager.hpp"
 
-#include <spdlog/spdlog.h>
+#include "common/logging.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -272,19 +272,20 @@ Status ColumnarManager::RecoverOnOpen() {
 
       if (tail_st.ok()) {
         RegisterReplica(std::move(replica));
-        spdlog::info(
-            "columnar_recovery_tail_replay table_id={} replica_id={} "
-            "from_ts={} to_ts={}",
-            table->table_id, spec.replica_id, old_applied_ts, recovered_ts);
+        RSQL_LOG(COLUMNAR, INFO, "columnar_recovery_tail_replay",
+                 KV("table_id", table->table_id),
+                 KV("replica_id", spec.replica_id),
+                 KV("from_ts", old_applied_ts), KV("to_ts", recovered_ts));
         continue;
       }
 
       // If incremental replay encountered any error, fall through to a clean
       // full snapshot rebuild rather than leaving a partial replica.
-      spdlog::warn(
-          "columnar_recovery_tail_replay_failed table_id={} replica_id={} "
-          "reason=\"{}\" falling_back_to_rebuild=true",
-          table->table_id, spec.replica_id, tail_st.message());
+      RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_tail_replay_failed",
+               KV("table_id", table->table_id),
+               KV("replica_id", spec.replica_id),
+               KV("reason", tail_st.message()),
+               KV("falling_back_to_rebuild", true));
       // Re-subscribe cleanly since `sub` was moved into `replica`.
       replica->StopAndDetach();
       if (change_stream != nullptr) {
@@ -311,10 +312,10 @@ Status ColumnarManager::RecoverOnOpen() {
         std::make_shared<DeltaStore>(memory_pool_), rebuild_ts, rebuild_ts,
         next_seg_id, /*generation=*/1, std::move(sub), memory_pool_);
     RegisterReplica(std::move(replica));
-    spdlog::info(
-        "columnar_recovery_full_rebuild table_id={} replica_id={} "
-        "recovered_ts={}",
-        table->table_id, spec.replica_id, rebuild_ts);
+    RSQL_LOG(COLUMNAR, INFO, "columnar_recovery_full_rebuild",
+             KV("table_id", table->table_id),
+             KV("replica_id", spec.replica_id),
+             KV("recovered_ts", rebuild_ts));
   }
 
   if (ActiveReplicaCount() > 0) {
@@ -493,10 +494,11 @@ Status ColumnarManager::ActivatePrebuiltReplica(
             // Concurrent GC may have advanced `FullHistoryTsLow()` past
             // `backfill_read_ts + 1` mid-replay; fall back cleanly in-place to
             // a full storage snapshot rebuild at `ceiling_ts`.
-            spdlog::warn(
-                "columnar_prebuilt_tail_replay_failed table_id={} "
-                "replica_id={} reason=\"{}\" falling_back_to_rebuild=true",
-                table->table_id, spec.replica_id, tail_st.message());
+            RSQL_LOG(COLUMNAR, WARN, "columnar_prebuilt_tail_replay_failed",
+                     KV("table_id", table->table_id),
+                     KV("replica_id", spec.replica_id),
+                     KV("reason", tail_st.message()),
+                     KV("falling_back_to_rebuild", true));
           }
         }
         if (!tail_ok) {
@@ -592,8 +594,9 @@ void ColumnarManager::ReclaimRetiredReplicaDir(uint64_t replica_id) noexcept {
   std::error_code ec;
   fs::remove_all(dir, ec);
   if (ec) {
-    spdlog::warn("columnar_reclaim_dir_failed replica_id={} dir=\"{}\" err=\"{}\"",
-                 replica_id, dir, ec.message());
+    RSQL_LOG(COLUMNAR, WARN, "columnar_reclaim_dir_failed",
+             KV("replica_id", replica_id), KV("dir", dir),
+             KV("err", ec.message()));
   }
 }
 
@@ -1030,8 +1033,8 @@ void ColumnarManager::RunCooperativeSyncPass() {
          sync_wake_requested_.exchange(false, std::memory_order_seq_cst)) {
     if (Status st = SyncAllNow(); !st.ok()) {
       if (st.sql_state() != SqlState::QUERY_CANCELED) {
-        spdlog::warn("columnar_sync_pass_error sqlstate={} msg=\"{}\"",
-                     SqlStateCode(st.sql_state()), st.message());
+        RSQL_LOG(COLUMNAR, WARN, "columnar_sync_pass_error",
+                 KV("sqlstate", st.sql_state()), KV("msg", st.message()));
       }
       break;
     }
@@ -1062,8 +1065,8 @@ void ColumnarManager::RunCooperativeCompactionPass(uint64_t safe_gc_ts) {
 
   if (Status st = CompactEligibleReplicas(safe_gc_ts, /*schedule_async=*/false);
       !st.ok() && st.sql_state() != SqlState::QUERY_CANCELED) {
-    spdlog::warn("columnar_compaction_error safe_gc_ts={} msg=\"{}\"",
-                 safe_gc_ts, st.message());
+    RSQL_LOG(COLUMNAR, WARN, "columnar_compaction_error",
+             KV("safe_gc_ts", safe_gc_ts), KV("msg", st.message()));
   }
 }
 

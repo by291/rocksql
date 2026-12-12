@@ -20,7 +20,7 @@
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <lz4.h>
-#include <spdlog/spdlog.h>
+#include "common/logging.hpp"
 #include <unistd.h>
 #include <zstd.h>
 
@@ -589,8 +589,8 @@ Result<size_t> CleanupStaleSpillFiles(const std::string& spill_dir) {
   }
 
   if (removed_count > 0) {
-    spdlog::info("spill_cleanup_complete dir=\"{}\" removed_files={}",
-                 spill_dir, removed_count);
+    RSQL_LOG(STORAGE, INFO, "spill_cleanup_complete", KV("dir", spill_dir),
+             KV("removed_files", removed_count));
   }
 
   return removed_count;
