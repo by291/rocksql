@@ -2777,5 +2777,100 @@ TEST(LoggingV2Test, ColumnarLifecycleLogsBackfillActivateFlushAndDisable) {
   EXPECT_NE(logs.find("columnar_replica_disabled"), std::string::npos) << logs;
 }
 
+// -----------------------------------------------------------------------------
+// Milestone 3: DDL, MDL & Admin Audit Trail Logs
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, DdlAlterTableViewsSchemasTruncateAndAdminBackendAuditLogs) {
+  ScopedTempDir tmp("m3_ddl_admin_audit");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession(/*conn_id=*/701);
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  ASSERT_TRUE(sess->Execute("CREATE SCHEMA audit_s1").ok());
+  ASSERT_TRUE(sess->Execute("ALTER SCHEMA audit_s1 RENAME TO audit_s2").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TYPE audit_s2.pair_t AS (a INT, b TEXT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE audit_s2.t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO audit_s2.t VALUES (1, 10), (2, 20)").ok());
+
+  // Instant metadata-only ALTER TABLE ADD COLUMN.
+  ASSERT_TRUE(
+      sess->Execute("ALTER TABLE audit_s2.t ADD COLUMN tag TEXT DEFAULT 'ok'")
+          .ok());
+
+  // Full-rewrite ALTER TABLE ALTER COLUMN TYPE.
+  ASSERT_TRUE(
+      sess->Execute("ALTER TABLE audit_s2.t ALTER COLUMN v TYPE BIGINT").ok());
+
+  // Columnar replica toggle audit.
+  ASSERT_TRUE(
+      sess->Execute("ALTER TABLE audit_s2.t SET (columnar_replica = on)").ok());
+  ASSERT_TRUE(
+      sess->Execute("ALTER TABLE audit_s2.t SET (columnar_replica = off)")
+          .ok());
+
+  // Views, extended stats, CTAS, TRUNCATE, DROP TABLE, DROP SCHEMA CASCADE.
+  ASSERT_TRUE(
+      sess->Execute("CREATE VIEW audit_s2.v1 AS SELECT id, v FROM audit_s2.t")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("ALTER VIEW audit_s2.v1 RENAME TO v2").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE STATISTICS audit_s2.st1 ON id, v FROM audit_s2.t")
+          .ok());
+  ASSERT_TRUE(sess->Execute("DROP STATISTICS audit_s2.st1").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE audit_s2.ctas_t AS SELECT id FROM audit_s2.t")
+          .ok());
+  ASSERT_TRUE(sess->Execute("TRUNCATE TABLE audit_s2.ctas_t").ok());
+  ASSERT_TRUE(sess->Execute("DROP VIEW audit_s2.v2").ok());
+  ASSERT_TRUE(sess->Execute("DROP TABLE audit_s2.ctas_t").ok());
+  ASSERT_TRUE(sess->Execute("DROP SCHEMA audit_s2 CASCADE").ok());
+
+  // Admin backend cancel/terminate audit (targeting nonexistent PID is safe and
+  // still logged with found=false).
+  ASSERT_TRUE(sess->Execute("SELECT pg_cancel_backend(999999)").ok());
+  ASSERT_TRUE(sess->Execute("SELECT pg_terminate_backend(999999)").ok());
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("ddl_create_schema"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_alter_schema"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_create_type"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_alter_table"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("mode=\"instant\""), std::string::npos) << logs;
+  EXPECT_NE(logs.find("mode=\"full_rewrite\""), std::string::npos) << logs;
+  EXPECT_NE(logs.find("rows_rewritten=2"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_alter_columnar_replica"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_create_view"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_alter_view"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_create_statistics"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_drop_statistics"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_create_table_as"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_truncate"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_drop_view"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_drop_table"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("tables=\"audit_s2.ctas_t\""), std::string::npos) << logs;
+  EXPECT_NE(logs.find("ddl_drop_schema"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("dropped_tables=1"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("admin_cancel_backend target_pid=999999 found=false"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("admin_terminate_backend target_pid=999999 found=false"),
+            std::string::npos)
+      << logs;
+}
+
 }  // namespace
 }  // namespace rocksql

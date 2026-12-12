@@ -168,6 +168,17 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         .count();
   };
 
+  auto join_names = [](const auto& items, auto get_name) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      out.append(get_name(items[i]));
+    }
+    return out;
+  };
+
   // ---------------------------------------------------------------------------
   // `CREATE TABLE [IF NOT EXISTS] [schema.]table_name (...)`
   // ---------------------------------------------------------------------------
@@ -301,6 +312,12 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!sch_res.ok()) {
       return sch_res.status();
     }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_create_schema", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", create.schema_name),
+             KV("if_not_exists", create.if_not_exists),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "CREATE SCHEMA"};
   }
 
@@ -383,6 +400,15 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
           return st;
         }
       }
+
+      const std::string joined_schemas =
+          join_names(schemas_to_drop, [](const std::string& s) { return s; });
+      RSQL_LOG(AUDIT, INFO, "ddl_drop_schema", KV("conn_id", ctx.conn_id),
+               KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+               KV("schemas", joined_schemas), KV("cascade", false),
+               KV("dropped_tables", 0), KV("dropped_views", 0),
+               KV("dropped_seqs", 0), KV("dropped_types", 0),
+               KV("elapsed_ms", LogFixed2{elapsed_ms()}));
       return DdlResult{.command_tag = "DROP SCHEMA"};
     }
 
@@ -528,6 +554,16 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
     }
 
+    const std::string joined_schemas =
+        join_names(schemas_to_drop, [](const std::string& s) { return s; });
+    RSQL_LOG(AUDIT, INFO, "ddl_drop_schema", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schemas", joined_schemas), KV("cascade", true),
+             KV("dropped_tables", in_tables.size()),
+             KV("dropped_views", views_to_drop.size()),
+             KV("dropped_seqs", in_seqs.size()),
+             KV("dropped_types", in_types.size()),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP SCHEMA"};
   }
 
@@ -544,6 +580,13 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!res.ok()) {
       return res.status();
     }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_create_type", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", create.request.schema_name),
+             KV("type", create.request.type_name),
+             KV("fields", create.request.fields.size()),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "CREATE TYPE"};
   }
 
@@ -563,6 +606,15 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return st;
       }
     }
+
+    const std::string joined_types = join_names(
+        drop.targets,
+        [](const auto& t) { return t.schema_name + "." + t.type_name; });
+    RSQL_LOG(AUDIT, INFO, "ddl_drop_type", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("types", joined_types), KV("cascade", drop.cascade),
+             KV("if_exists", drop.if_exists),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP TYPE"};
   }
 
@@ -579,6 +631,11 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         !st.ok()) {
       return st;
     }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_alter_schema", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("old_schema", alt.old_name), KV("new_schema", alt.new_name),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "ALTER SCHEMA"};
   }
 
@@ -595,6 +652,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!view_res.ok()) {
       return view_res.status();
     }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_create_view", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", create.request.schema_name),
+             KV("view", create.request.view_name),
+             KV("or_replace", create.request.or_replace),
+             KV("cols", create.request.columns.size()),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "CREATE VIEW"};
   }
 
@@ -612,6 +677,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!id_res.ok()) {
       return id_res.status();
     }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_create_statistics", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", create.request.schema_name),
+             KV("stat", create.request.stat_name),
+             KV("table_id", create.request.table_id),
+             KV("cols", create.request.col_ids.size()),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "CREATE STATISTICS"};
   }
 
@@ -632,6 +705,13 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return st;
       }
     }
+
+    const std::string joined_stats = join_names(
+        drop.targets, [](const auto& p) { return p.first + "." + p.second; });
+    RSQL_LOG(AUDIT, INFO, "ddl_drop_statistics", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("stats", joined_stats), KV("if_exists", drop.if_exists),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP STATISTICS"};
   }
 
@@ -684,6 +764,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     // transitive dependents) and multi-view `DROP VIEW v1, v2`.
     const auto ordered_drops =
         cat_view.CollectTransitiveDependentViewsReverseTopo(drop_views);
+    size_t dropped_count = 0;
     for (const auto& v : ordered_drops) {
       if (!drop.cascade && !drop_vids.contains(v->view_id)) {
         continue;
@@ -693,8 +774,17 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
           !st.ok()) {
         return st;
       }
+      ++dropped_count;
     }
 
+    const std::string joined_views = join_names(
+        drop_views,
+        [](const auto& v) { return v->schema_name + "." + v->view_name; });
+    RSQL_LOG(AUDIT, INFO, "ddl_drop_view", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("views", joined_views), KV("dropped", dropped_count),
+             KV("cascade", drop.cascade), KV("if_exists", drop.if_exists),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP VIEW"};
   }
 
@@ -716,6 +806,12 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         !st.ok()) {
       return st;
     }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_alter_view", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", alt.schema_name), KV("old_view", alt.view_name),
+             KV("new_view", alt.new_name),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "ALTER VIEW"};
   }
 
@@ -814,6 +910,12 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     }
 
     if (ctas.skip_data) {
+      RSQL_LOG(AUDIT, INFO, "ddl_create_table_as", KV("conn_id", ctx.conn_id),
+               KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+               KV("schema", schema), KV("table", ctas.table_name),
+               KV("cols", create_req.columns.size()), KV("rows", 0),
+               KV("skip_data", true),
+               KV("elapsed_ms", LogFixed2{elapsed_ms()}));
       return DdlResult{.command_tag = "SELECT 0"};
     }
 
@@ -833,6 +935,12 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     }
 
     const uint64_t rows = rows_res.value();
+    RSQL_LOG(AUDIT, INFO, "ddl_create_table_as", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", schema), KV("table", ctas.table_name),
+             KV("cols", create_req.columns.size()), KV("rows", rows),
+             KV("skip_data", false),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{
         .command_tag = fmt::format("SELECT {}", rows),
         .rows_affected = rows,
@@ -904,9 +1012,11 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
 
     // Under `CASCADE`, drop all transitively dependent views in reverse
     // topological order before stripping FKs and dropping base tables.
+    size_t cascaded_views = 0;
     if (!direct_dep_views.empty()) {
       const auto ordered_views =
           cat_view.CollectTransitiveDependentViewsReverseTopo(direct_dep_views);
+      cascaded_views = ordered_views.size();
       for (const auto& v : ordered_views) {
         if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                                /*if_exists=*/false, txn);
@@ -918,15 +1028,17 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
 
     // Under `CASCADE`, remove referencing FKs from surviving child tables first
     // (PostgreSQL drops the FK constraint on child, NOT the child table itself).
+    size_t stripped_fks = 0;
     for (uint32_t child_tid : surviving_children_to_strip) {
       auto c_res = cat_view.GetTableById(child_tid);
       if (!c_res.ok()) {
         continue;
       }
       TableCatalogEntry updated = *c_res.value();
-      std::erase_if(updated.foreign_keys, [&](const ForeignKeyConstraintDef& f) {
-        return drop_tids.contains(f.ref_table_id);
-      });
+      stripped_fks += std::erase_if(
+          updated.foreign_keys, [&](const ForeignKeyConstraintDef& f) {
+            return drop_tids.contains(f.ref_table_id);
+          });
       if (Status st = catalog->StageTableMutationInTxn(
               txn,
               std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
@@ -972,10 +1084,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
     }
 
+    const std::string joined_tables = join_names(
+        drop_tables,
+        [](const auto& t) { return t->schema_name + "." + t->table_name; });
     RSQL_LOG(AUDIT, INFO, "ddl_drop_table", KV("conn_id", ctx.conn_id),
              KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
-             KV("targets", drop_tables.size()),
-             KV("if_exists", drop.if_exists),
+             KV("tables", joined_tables), KV("targets", drop_tables.size()),
+             KV("cascade", drop.cascade), KV("cascaded_views", cascaded_views),
+             KV("stripped_fks", stripped_fks), KV("if_exists", drop.if_exists),
              KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP TABLE"};
   }
@@ -991,6 +1107,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     const auto& drop_idx =
         static_cast<const BoundDropIndex&>(*bound_res.value());
 
+    size_t cascaded_fks = 0;
     if (drop_idx.cascade) {
       if (auto idx_res =
               cat_view.GetIndex(drop_idx.schema_name, drop_idx.index_name);
@@ -1015,10 +1132,10 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
               continue;
             }
             TableCatalogEntry updated = *c_res.value();
-            std::erase_if(updated.foreign_keys,
-                          [&](const ForeignKeyConstraintDef& f) {
-                            return fk_ids.contains(f.fk_id);
-                          });
+            cascaded_fks += std::erase_if(
+                updated.foreign_keys, [&](const ForeignKeyConstraintDef& f) {
+                  return fk_ids.contains(f.fk_id);
+                });
             if (Status st = catalog->StageTableMutationInTxn(
                     txn,
                     std::make_shared<const TableCatalogEntry>(
@@ -1041,7 +1158,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     RSQL_LOG(AUDIT, INFO, "ddl_drop_index", KV("conn_id", ctx.conn_id),
              KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
              KV("schema", drop_idx.schema_name),
-             KV("index", drop_idx.index_name),
+             KV("index", drop_idx.index_name), KV("cascade", drop_idx.cascade),
+             KV("cascaded_fks", cascaded_fks),
              KV("if_exists", drop_idx.if_exists),
              KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "DROP INDEX"};
@@ -1112,6 +1230,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     // 1 `cf_meta` put + deferred-drop range entry instead of O(N) row/index
     // tombstones), invalidate optimizer stats, and transactionally restart
     // owned sequences when `RESTART IDENTITY` is requested.
+    std::vector<std::string> truncated_names;
+    truncated_names.reserve(target_order.size());
     for (uint32_t tid : target_order) {
       if (ctx.activity != nullptr) {
         if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
@@ -1131,6 +1251,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return st;
       }
 
+      truncated_names.push_back(tbl.schema_name + "." + tbl.table_name);
       if (Status st = catalog->TruncateTableInTxn(tid, txn); !st.ok()) {
         return st;
       }
@@ -1148,6 +1269,15 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
     }
 
+    const std::string joined_trunc =
+        join_names(truncated_names, [](const std::string& s) { return s; });
+    RSQL_LOG(AUDIT, INFO, "ddl_truncate", KV("conn_id", ctx.conn_id),
+             KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+             KV("tables", joined_trunc),
+             KV("total_tables", target_order.size()),
+             KV("cascade", trunc.cascade),
+             KV("restart_identity", trunc.restart_identity),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     return DdlResult{.command_tag = "TRUNCATE TABLE"};
   }
 

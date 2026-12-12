@@ -25,6 +25,7 @@
 
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/logging.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "parser/ast.hpp"
@@ -356,6 +357,14 @@ Status MetadataLockPlanner::AcquireMdlTargets(
         LockWaitPolicy::BLOCK, ctx.activity, ctx.lock_timeout_ms, target.kind);
     if (!acq_res.ok()) {
       lock_manager_->RollbackToUndoMark(owner_id, undo_mark);
+      // Kept at DEBUG for target-name forensics: `LockManager::AcquireInternal`
+      // and `Session::LogQueryError` already emit WARN on 40P01/55P03, and
+      // client 57014 cancels are routine.
+      RSQL_LOG(TXN, DEBUG, "mdl_acquire_failed", KV("owner_id", owner_id),
+               KV("table_id", table_id), KV("target", target.name),
+               KV("mode", RowLockModeName(target.mode)),
+               KV("timeout_ms", ctx.lock_timeout_ms),
+               KV("sqlstate", acq_res.status().sql_state()));
       return acq_res.status();
     }
   }
@@ -411,8 +420,13 @@ Status MetadataLockPlanner::AcquireClosureMdl(
     }
 
     lock_manager_->RollbackToUndoMark(owner_id, undo_mark);
+    RSQL_LOG(TXN, DEBUG, "mdl_closure_retry", KV("op", op_name),
+             KV("attempt", attempt + 1), KV("max_retries", kMaxClosureRetries),
+             KV("targets", targets.size()));
   }
 
+  RSQL_LOG(TXN, WARN, "mdl_closure_retry_exhausted", KV("op", op_name),
+           KV("owner_id", owner_id), KV("retries", kMaxClosureRetries));
   return Status::Errorf(
       SqlState::SERIALIZATION_FAILURE,
       "could not serialize access due to concurrent DDL during {}", op_name);

@@ -43,6 +43,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -68,6 +69,7 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
+#include "common/logging.hpp"
 #include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -660,6 +662,12 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
   }
 
   // Defensive fallback scan if no exact PK/UNIQUE lookup matched.
+  RSQL_LOG_EVERY_N_MS(AUDIT, WARN, 5000,
+                      "alter_table_fk_verify_full_scan_fallback",
+                      KV("child_table", child.table_name),
+                      KV("parent_table", parent.table_name),
+                      KV("fk", fk.name));
+
   std::vector<LogicalType> p_full_types;
   std::vector<uint32_t> p_full_indices;
   std::vector<LogicalType> p_user_types;
@@ -1018,6 +1026,9 @@ class SpillableRowStream {
                       &spill_scratch_pool_);
     spilled_ = true;
 
+    RSQL_LOG(AUDIT, WARN, "alter_table_pk_rewrite_spilled",
+             KV("mem_rows", mem_rows_.size()), KV("mem_bytes", mem_bytes_));
+
     for (const auto& [pk, row] : mem_rows_) {
       if (Status st = WriteRecordToStream(pk, row); !st.ok()) {
         return st;
@@ -1153,11 +1164,20 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
 // `ScanPrefix` observes only the snapshot + prior committed statements, so
 // overwriting each `old_pk_key` via `BufferPut(..., WriteIntent::UPDATE)` and
 // writing new index keys into fresh `index_id`s completes in 1 streaming pass.
+// Lightweight per-statement telemetry accumulated across all actions of a
+// single `ALTER TABLE` statement for the final `ddl_alter_table` audit record.
+struct AlterTableExecStats {
+  bool full_rewrite = false;
+  uint64_t rows_rewritten = 0;
+  bool spilled = false;
+};
+
 Status StreamRewriteNonPkTable(
     const TableCatalogEntry& old_tbl, TableCatalogEntry new_tbl,
     const std::function<Result<std::vector<Value>>(std::span<const Value>)>&
         transform_row,
-    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx) {
+    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx,
+    AlterTableExecStats* stats = nullptr) {
   TableOverlayMutationFlags flags;
   if (Status st =
           PrepareFullRewriteCatalogAndFlags(old_tbl, &new_tbl, &flags, catalog);
@@ -1181,6 +1201,7 @@ Status StreamRewriteNonPkTable(
   txn->RecordStorageTableMapping(read_sid, old_tbl.table_id);
   txn->RecordStorageTableMapping(write_sid, new_tbl.table_id);
 
+  uint64_t rows_rewritten = 0;
   {
     auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(read_sid),
                                 kOlapScanReadOptions);
@@ -1190,15 +1211,15 @@ Status StreamRewriteNonPkTable(
     }
 
     std::vector<Value> pk_vals;
-    uint64_t rows_scanned = 0;
 
     for (; iter->Valid(); iter->Next()) {
       if (exec_ctx != nullptr &&
-          (rows_scanned++ % ddl::kDdlCancelCheckStride) == 0) {
+          (rows_rewritten % ddl::kDdlCancelCheckStride) == 0) {
         if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
           return st;
         }
       }
+      ++rows_rewritten;
 
       auto dec =
           DecodeTableRow(old_tbl, iter->Value(), old_full_types, old_full_indices);
@@ -1259,7 +1280,14 @@ Status StreamRewriteNonPkTable(
     return st;
   }
 
-  return txn->CommitStatement();
+  if (Status st = txn->CommitStatement(); !st.ok()) {
+    return st;
+  }
+  if (stats != nullptr) {
+    stats->full_rewrite = true;
+    stats->rows_rewritten += rows_rewritten;
+  }
+  return Status::Ok();
 }
 
 // Two-stage spill-backed streaming rewrite used when PK logical key bytes
@@ -1276,7 +1304,8 @@ Status StreamRewritePkChangingTable(
     const TableCatalogEntry& old_tbl, TableCatalogEntry new_tbl,
     const std::function<Result<std::vector<Value>>(std::span<const Value>)>&
         transform_row,
-    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx) {
+    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx,
+    AlterTableExecStats* stats = nullptr) {
   TableOverlayMutationFlags flags;
   if (Status st =
           PrepareFullRewriteCatalogAndFlags(old_tbl, &new_tbl, &flags, catalog);
@@ -1381,7 +1410,7 @@ Status StreamRewritePkChangingTable(
 
   for (;;) {
     if (exec_ctx != nullptr &&
-        (rows_written++ % ddl::kDdlCancelCheckStride) == 0) {
+        (rows_written % ddl::kDdlCancelCheckStride) == 0) {
       if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
         return st;
       }
@@ -1394,6 +1423,7 @@ Status StreamRewritePkChangingTable(
     if (!next_res.value()) {
       break;
     }
+    ++rows_written;
 
     auto pk_dup_res = txn->HasPendingStatementWrite(new_pk_key);
     if (!pk_dup_res.ok()) {
@@ -1453,7 +1483,17 @@ Status StreamRewritePkChangingTable(
     return st;
   }
 
-  return txn->CommitStatement();
+  if (Status st = txn->CommitStatement(); !st.ok()) {
+    return st;
+  }
+  if (stats != nullptr) {
+    stats->full_rewrite = true;
+    stats->rows_rewritten += rows_written;
+    if (row_stream.spilled()) {
+      stats->spilled = true;
+    }
+  }
+  return Status::Ok();
 }
 
 // =============================================================================
@@ -1988,7 +2028,8 @@ Status HandleAddForeignKey(const TableCatalogEntry& cur,
 // 8. `ALTER TABLE t ADD [CONSTRAINT name] PRIMARY KEY (cols...)`
 Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                            const ast::AlterTableAction& act, Catalog* catalog,
-                           Transaction* txn, const ExecContext* exec_ctx) {
+                           Transaction* txn, const ExecContext* exec_ctx,
+                           AlterTableExecStats* stats) {
   if (!cur.has_hidden_rowid && !cur.pk_col_indices.empty()) {
     return Status::Errorf(SqlState::INVALID_TABLE_DEFINITION,
                           "multiple primary keys for table \"{}\" are not "
@@ -2073,7 +2114,7 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
   };
 
   return StreamRewritePkChangingTable(cur, std::move(updated), transform,
-                                      catalog, txn, exec_ctx);
+                                      catalog, txn, exec_ctx, stats);
 }
 
 // Appends a hidden `_rowid INT8 NOT NULL` column to `updated`'s metadata
@@ -2145,7 +2186,8 @@ Status AuditOrCascadeIncomingFks(
 // 9. `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name [RESTRICT | CASCADE]`
 Status HandleDropConstraint(const TableCatalogEntry& cur,
                             const ast::AlterTableAction& act, Catalog* catalog,
-                            Transaction* txn, const ExecContext* exec_ctx) {
+                            Transaction* txn, const ExecContext* exec_ctx,
+                            AlterTableExecStats* stats) {
   const std::string& target = act.constraint_name;
 
   // (a) CHECK constraint
@@ -2242,7 +2284,7 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
     };
 
     return StreamRewritePkChangingTable(cur, std::move(updated), transform,
-                                        catalog, txn, exec_ctx);
+                                        catalog, txn, exec_ctx, stats);
   }
 
   if (act.if_exists) {
@@ -2257,7 +2299,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
 // 10. `ALTER TABLE t ADD COLUMN [IF NOT EXISTS] <col_spec>`
 Status HandleAddColumn(const TableCatalogEntry& cur,
                        const ast::AlterTableAction& act, Catalog* catalog,
-                       Transaction* txn, const ExecContext* exec_ctx) {
+                       Transaction* txn, const ExecContext* exec_ctx,
+                       AlterTableExecStats* stats) {
   const ast::ColumnSpec& spec = act.column_spec;
   if (spec.name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
@@ -2550,12 +2593,22 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   // =========================================================================
   // Fast Path: O(1) Metadata-Only `ADD COLUMN` (Zero `cf_data` Row Writes)
   // =========================================================================
-  const bool can_evolve_metadata_only =
+  const bool instant_eligible_semantics =
       !spec.is_primary_key && !spec.is_serial &&
       spec.identity == IdentityKind::NONE &&
-      cur.schema_version < std::numeric_limits<uint16_t>::max() &&
-      cur.schema_history.size() < kMaxSchemaHistoryVersions &&
       (bound_default == nullptr || !ContainsVolatileExpr(bound_default.get()));
+  const bool history_within_bounds =
+      cur.schema_version < std::numeric_limits<uint16_t>::max() &&
+      cur.schema_history.size() < kMaxSchemaHistoryVersions;
+  const bool can_evolve_metadata_only =
+      instant_eligible_semantics && history_within_bounds;
+
+  if (instant_eligible_semantics && !history_within_bounds) {
+    RSQL_LOG(AUDIT, WARN, "alter_table_schema_history_rewrite_fallback",
+             KV("table_id", cur.table_id), KV("table", cur.table_name),
+             KV("schema_version", cur.schema_version),
+             KV("history_len", cur.schema_history.size()));
+  }
 
   if (can_evolve_metadata_only) {
     // Evaluate `missing_default_value` ONCE at `ALTER TABLE` time (supports
@@ -2894,9 +2947,9 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   Status rewrite_st =
       spec.is_primary_key
           ? StreamRewritePkChangingTable(cur, std::move(updated), transform,
-                                         catalog, txn, exec_ctx)
+                                         catalog, txn, exec_ctx, stats)
           : StreamRewriteNonPkTable(cur, std::move(updated), transform, catalog,
-                                    txn, exec_ctx);
+                                    txn, exec_ctx, stats);
   if (!rewrite_st.ok()) {
     return rewrite_st;
   }
@@ -2955,7 +3008,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
 // 11. `ALTER TABLE t DROP COLUMN [IF EXISTS] col [RESTRICT | CASCADE]`
 Status HandleDropColumn(const TableCatalogEntry& cur,
                         const ast::AlterTableAction& act, Catalog* catalog,
-                        Transaction* txn, const ExecContext* exec_ctx) {
+                        Transaction* txn, const ExecContext* exec_ctx,
+                        AlterTableExecStats* stats) {
   if (act.col_name == Catalog::kHiddenRowIdColumnName) {
     return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
                          "cannot drop system column \"_rowid\"");
@@ -3237,8 +3291,13 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     };
 
     return StreamRewritePkChangingTable(cur, std::move(updated), transform,
-                                        catalog, txn, exec_ctx);
+                                        catalog, txn, exec_ctx, stats);
   }
+
+  RSQL_LOG(AUDIT, WARN, "alter_table_schema_history_rewrite_fallback",
+           KV("table_id", cur.table_id), KV("table", cur.table_name),
+           KV("schema_version", cur.schema_version),
+           KV("history_len", cur.schema_history.size()));
 
   for (uint32_t& pk_idx : updated.pk_col_indices) {
     if (pk_idx > drop_idx) {
@@ -3259,13 +3318,14 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   };
 
   return StreamRewriteNonPkTable(cur, std::move(updated), transform, catalog,
-                                 txn, exec_ctx);
+                                 txn, exec_ctx, stats);
 }
 
 // 12. `ALTER TABLE t ALTER COLUMN col [SET DATA] TYPE <new_type> [USING expr]`
 Status HandleAlterColumnType(const TableCatalogEntry& cur,
                              const ast::AlterTableAction& act, Catalog* catalog,
-                             Transaction* txn, const ExecContext* exec_ctx) {
+                             Transaction* txn, const ExecContext* exec_ctx,
+                             AlterTableExecStats* stats) {
   if (act.col_name == Catalog::kHiddenRowIdColumnName) {
     return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
                          "cannot alter type of system column \"_rowid\"");
@@ -3502,9 +3562,9 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   Status rewrite_st =
       alters_pk
           ? StreamRewritePkChangingTable(cur, std::move(updated), transform,
-                                         catalog, txn, exec_ctx)
+                                         catalog, txn, exec_ctx, stats)
           : StreamRewriteNonPkTable(cur, std::move(updated), transform, catalog,
-                                    txn, exec_ctx);
+                                    txn, exec_ctx, stats);
   if (!rewrite_st.ok()) {
     return rewrite_st;
   }
@@ -3677,7 +3737,15 @@ Status HandleSetOrResetRelOptions(
         !st.ok()) {
       return st;
     }
-    return txn->CommitStatement();
+    if (Status st = txn->CommitStatement(); !st.ok()) {
+      return st;
+    }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_alter_columnar_replica",
+             KV("table_id", cur.table_id), KV("table", cur.table_name),
+             KV("enabled", false), KV("replica_id", old_rid),
+             KV("online_backfill", false));
+    return Status::Ok();
   }
 
   // Case 2: Enable or Re-Configure.
@@ -3798,6 +3866,10 @@ Status HandleSetOrResetRelOptions(
     }
 
     *out_prebuilt = std::move(prebuilt);
+    RSQL_LOG(AUDIT, INFO, "ddl_alter_columnar_replica",
+             KV("table_id", cur.table_id), KV("table", cur.table_name),
+             KV("enabled", true), KV("replica_id", new_rid),
+             KV("online_backfill", true));
     return Status::Ok();
   }
 
@@ -3824,7 +3896,15 @@ Status HandleSetOrResetRelOptions(
       !st.ok()) {
     return st;
   }
-  return txn->CommitStatement();
+  if (Status st = txn->CommitStatement(); !st.ok()) {
+    return st;
+  }
+
+  RSQL_LOG(AUDIT, INFO, "ddl_alter_columnar_replica",
+           KV("table_id", cur.table_id), KV("table", cur.table_name),
+           KV("enabled", true), KV("replica_id", new_rid),
+           KV("online_backfill", false));
+  return Status::Ok();
 }
 
 }  // namespace
@@ -3896,8 +3976,10 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
   effective_ctx.config.txn = txn;
   effective_ctx.services.catalog = catalog;
 
+  const auto start_tp = std::chrono::steady_clock::now();
   const uint32_t target_tid = initial_tbl->table_id;
   std::string current_table_name = initial_tbl->table_name;
+  AlterTableExecStats stats;
 
   bool pure_reloptions_stmt = !stmt.actions.empty();
   for (const ast::AlterTableAction& act : stmt.actions) {
@@ -3958,23 +4040,28 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         break;
 
       case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
-        act_st = HandleAddPrimaryKey(cur, act, catalog, txn, &effective_ctx);
+        act_st = HandleAddPrimaryKey(cur, act, catalog, txn, &effective_ctx,
+                                     &stats);
         break;
 
       case ast::AlterTableActionKind::DROP_CONSTRAINT:
-        act_st = HandleDropConstraint(cur, act, catalog, txn, &effective_ctx);
+        act_st = HandleDropConstraint(cur, act, catalog, txn, &effective_ctx,
+                                      &stats);
         break;
 
       case ast::AlterTableActionKind::ADD_COLUMN:
-        act_st = HandleAddColumn(cur, act, catalog, txn, &effective_ctx);
+        act_st = HandleAddColumn(cur, act, catalog, txn, &effective_ctx,
+                                 &stats);
         break;
 
       case ast::AlterTableActionKind::DROP_COLUMN:
-        act_st = HandleDropColumn(cur, act, catalog, txn, &effective_ctx);
+        act_st = HandleDropColumn(cur, act, catalog, txn, &effective_ctx,
+                                  &stats);
         break;
 
       case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
-        act_st = HandleAlterColumnType(cur, act, catalog, txn, &effective_ctx);
+        act_st = HandleAlterColumnType(cur, act, catalog, txn, &effective_ctx,
+                                       &stats);
         break;
 
       case ast::AlterTableActionKind::SET_RELOPTIONS:
@@ -3989,6 +4076,20 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
       return act_st;
     }
   }
+
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start_tp)
+          .count();
+  RSQL_LOG(AUDIT, INFO, "ddl_alter_table", KV("conn_id", ctx.conn_id),
+           KV("txn_id", txn->txn_id()), KV("in_txn", ctx.in_explicit_txn),
+           KV("table_id", initial_tbl->table_id),
+           KV("schema", initial_tbl->schema_name),
+           KV("table", current_table_name), KV("actions", stmt.actions.size()),
+           KV("mode", stats.full_rewrite ? "full_rewrite" : "instant"),
+           KV("rows_rewritten", stats.rows_rewritten),
+           KV("spilled", stats.spilled),
+           KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
   DdlResult res;
   res.command_tag = "ALTER TABLE";

@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/logging.hpp"
 #include "common/text_utils.hpp"
 
 namespace rocksql {
@@ -563,14 +564,20 @@ bool SessionRegistry::CancelByPid(uint32_t pid) {
   {
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = sessions_.find(pid);
-    if (it == sessions_.end()) {
-      return false;
+    if (it != sessions_.end()) {
+      target = it->second;
     }
-    target = it->second;
   }
 
-  target->RequestCancel();
-  return true;
+  // Emit audit event strictly outside `mu_` so registry lookups never stall on
+  // log formatting or sink IO.
+  const bool found = (target != nullptr);
+  if (found) {
+    target->RequestCancel();
+  }
+  RSQL_LOG(AUDIT, INFO, "admin_cancel_backend", KV("target_pid", pid),
+           KV("found", found));
+  return found;
 }
 
 bool SessionRegistry::TerminateByPid(uint32_t pid) {
@@ -578,14 +585,19 @@ bool SessionRegistry::TerminateByPid(uint32_t pid) {
   {
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = sessions_.find(pid);
-    if (it == sessions_.end()) {
-      return false;
+    if (it != sessions_.end()) {
+      target = it->second;
     }
-    target = it->second;
   }
 
-  target->RequestTerminate();
-  return true;
+  // Emit audit event strictly outside `mu_`.
+  const bool found = (target != nullptr);
+  if (found) {
+    target->RequestTerminate();
+  }
+  RSQL_LOG(AUDIT, INFO, "admin_terminate_backend", KV("target_pid", pid),
+           KV("found", found));
+  return found;
 }
 
 void SessionRegistry::CancelAllForShutdown() {
