@@ -19,15 +19,19 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/jsonb_utils.hpp"
 #include "common/logging.hpp"
 #include "common/status.hpp"
 #include "server/cli_config.hpp"
@@ -1493,6 +1497,363 @@ TEST(LoggingCliTest, WireIoThreadsAndUnixSocketDirParsing) {
     ASSERT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::OK);
     EXPECT_TRUE(cfg.unix_socket_dir.empty());
   }
+}
+
+// -----------------------------------------------------------------------------
+// Structured Logging v2 Core Tests
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, ParsesLogCompFormatAndComponentOverrides) {
+  EXPECT_EQ(ParseLogLevel("CRITICAL").value(), spdlog::level::critical);
+  EXPECT_EQ(ParseLogLevel("crit").value(), spdlog::level::critical);
+
+  EXPECT_EQ(ParseLogComp("OPS").value(), LogComp::OPS);
+  EXPECT_EQ(ParseLogComp("audit").value(), LogComp::AUDIT);
+  EXPECT_EQ(ParseLogComp("sql").value(), LogComp::SQL);
+  EXPECT_EQ(ParseLogComp("storage").value(), LogComp::STORAGE);
+  EXPECT_EQ(ParseLogComp("txn").value(), LogComp::TXN);
+  EXPECT_EQ(ParseLogComp("columnar").value(), LogComp::COLUMNAR);
+  EXPECT_EQ(ParseLogComp("governance").value(), LogComp::GOVERNANCE);
+  EXPECT_EQ(ParseLogComp("exec").value(), LogComp::EXEC);
+  EXPECT_EQ(ParseLogComp("optimizer").value(), LogComp::OPTIMIZER);
+  EXPECT_FALSE(ParseLogComp("unknown_comp").ok());
+
+  EXPECT_EQ(ParseLogFormat("TEXT").value(), LogFormat::TEXT);
+  EXPECT_EQ(ParseLogFormat(" json ").value(), LogFormat::JSON);
+  EXPECT_FALSE(ParseLogFormat("yaml").ok());
+
+  // Empty spec yields empty override list cleanly.
+  auto empty_res = ParseComponentLogLevels("   ");
+  ASSERT_TRUE(empty_res.ok());
+  EXPECT_TRUE(empty_res.value().empty());
+
+  // Valid mixed overrides including `default` / `inherit` clear tokens.
+  auto valid_res = ParseComponentLogLevels(
+      "columnar=debug, TXN = trace , ops=default, sql=inherit");
+  ASSERT_TRUE(valid_res.ok()) << valid_res.status().message();
+  ASSERT_EQ(valid_res.value().size(), 4u);
+  EXPECT_EQ(valid_res.value()[0].comp, LogComp::COLUMNAR);
+  EXPECT_EQ(valid_res.value()[0].level, LogLevel::DEBUG);
+  EXPECT_EQ(valid_res.value()[1].comp, LogComp::TXN);
+  EXPECT_EQ(valid_res.value()[1].level, LogLevel::TRACE);
+  EXPECT_EQ(valid_res.value()[2].comp, LogComp::OPS);
+  EXPECT_FALSE(valid_res.value()[2].level.has_value());
+  EXPECT_EQ(valid_res.value()[3].comp, LogComp::SQL);
+  EXPECT_FALSE(valid_res.value()[3].level.has_value());
+
+  // Malformed specs fail with SQLSTATE 22023.
+  for (std::string_view bad :
+       {"columnar", "=debug", "columnar=", "bad=debug", "columnar=verbose",
+        "columnar=debug,", ",columnar=debug"}) {
+    auto res = ParseComponentLogLevels(bad);
+    EXPECT_FALSE(res.ok()) << "expected failure for: " << bad;
+    EXPECT_EQ(res.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+  }
+}
+
+TEST(LoggingV2Test, ComponentLevelFilteringInheritanceAndLazyEvaluation) {
+  ScopedLogCapture cap(LogLevel::INFO, LogFormat::TEXT,
+                       "columnar=debug,txn=warn");
+
+  EXPECT_EQ(GetGlobalLogLevel(), LogLevel::INFO);
+  EXPECT_EQ(GetEffectiveLogLevel(LogComp::OPS), LogLevel::INFO);
+  EXPECT_EQ(GetEffectiveLogLevel(LogComp::COLUMNAR), LogLevel::DEBUG);
+  EXPECT_EQ(GetEffectiveLogLevel(LogComp::TXN), LogLevel::WARN);
+
+  // Disabled call sites must NOT evaluate argument expressions.
+  int evaluated = 0;
+  auto side_effect = [&]() -> int {
+    ++evaluated;
+    return 7;
+  };
+  RSQL_LOG(OPS, DEBUG, "filtered_ops_debug", KV("v", side_effect()));
+  RSQL_LOG(TXN, INFO, "filtered_txn_info", KV("v", side_effect()));
+  EXPECT_EQ(evaluated, 0);
+
+  // Overridden component emits DEBUG even though global is INFO.
+  RSQL_LOG(COLUMNAR, DEBUG, "columnar_debug_hit", KV("v", side_effect()));
+  EXPECT_EQ(evaluated, 1);
+
+  // Changing global level updates inheriting components without clobbering
+  // explicit per-component overrides.
+  SetGlobalLogLevel(LogLevel::WARN);
+  EXPECT_EQ(GetEffectiveLogLevel(LogComp::OPS), LogLevel::WARN);
+  EXPECT_EQ(GetEffectiveLogLevel(LogComp::COLUMNAR), LogLevel::DEBUG);
+
+  ResetComponentLogLevel(LogComp::COLUMNAR);
+  EXPECT_EQ(GetEffectiveLogLevel(LogComp::COLUMNAR), LogLevel::WARN);
+
+  const std::vector<std::string> lines = cap.Lines();
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_EQ(lines[0], "[debug] [columnar] columnar_debug_hit v=7");
+}
+
+TEST(LoggingV2Test, StructuredTextAndJsonSerializationEscapesAndValidatesJson) {
+  const double nan_val = std::numeric_limits<double>::quiet_NaN();
+  const double inf_val = std::numeric_limits<double>::infinity();
+  const double neg_inf_val = -std::numeric_limits<double>::infinity();
+  const std::optional<int> opt_present = 99;
+  const std::optional<int> opt_empty = std::nullopt;
+  const char* null_cstr = nullptr;
+  const std::string tricky = "line1\n\t\"quoted\"\\slash";
+
+  // 1. Verify logfmt TEXT serialization.
+  {
+    ScopedLogCapture cap(LogLevel::DEBUG, LogFormat::TEXT);
+    RSQL_LOG(STORAGE, WARN, "codec_probe", KV("flag", true), KV("neg", -42),
+             KV("ch", 'P'), KV("ms", LogFixed2{12.345}), KV("nan_v", nan_val),
+             KV("inf_v", inf_val), KV("ninf_v", neg_inf_val),
+             KV("opt_ok", opt_present), KV("opt_nil", opt_empty),
+             KV("nil_str", null_cstr),
+             KV("sqlstate", SqlState::SERIALIZATION_FAILURE),
+             KV("msg", tricky),
+             KV("sql", LogSql{"SELECT '你好世界测试'", 10}));
+
+    const std::vector<std::string> lines = cap.Lines();
+    ASSERT_EQ(lines.size(), 1u);
+    const std::string& line = lines[0];
+    EXPECT_EQ(line.find('\n'), std::string::npos);
+    EXPECT_NE(line.find("[warn] [storage] codec_probe"), std::string::npos);
+    EXPECT_NE(line.find("flag=true"), std::string::npos);
+    EXPECT_NE(line.find("neg=-42"), std::string::npos);
+    EXPECT_NE(line.find("ch=\"P\""), std::string::npos);
+    EXPECT_NE(line.find("ms=12.35"), std::string::npos);
+    EXPECT_NE(line.find("nan_v=nan"), std::string::npos);
+    EXPECT_NE(line.find("inf_v=inf"), std::string::npos);
+    EXPECT_NE(line.find("ninf_v=-inf"), std::string::npos);
+    EXPECT_NE(line.find("opt_ok=99"), std::string::npos);
+    EXPECT_NE(line.find("opt_nil=null"), std::string::npos);
+    EXPECT_NE(line.find("nil_str=\"\""), std::string::npos);
+    EXPECT_NE(line.find("sqlstate=\"40001\""), std::string::npos);
+    EXPECT_NE(line.find("msg=\"line1 \\\"quoted\\\"\\\\slash\""),
+              std::string::npos);
+    EXPECT_NE(line.find("sql=\"SELECT '...\""), std::string::npos);
+  }
+
+  // 2. Verify flat RFC 8259 NDJSON serialization via `simdjson`-backed JSONB.
+  {
+    ScopedLogCapture cap(LogLevel::DEBUG, LogFormat::JSON);
+    RSQL_LOG(TXN, ERROR, "json_probe", KV("ok", false), KV("count", 123u),
+             KV("ms", LogFixed2{3.5}), KV("nan_v", nan_val),
+             KV("inf_v", inf_val), KV("ninf_v", neg_inf_val),
+             KV("opt_nil", opt_empty), KV("msg", tricky),
+             KV("sql", LogSql{"SELECT \"a\"\nFROM t"}));
+
+    const std::vector<std::string> lines = cap.Lines();
+    ASSERT_EQ(lines.size(), 1u);
+    const std::string& json_line = lines[0];
+    EXPECT_EQ(json_line.find('\n'), std::string::npos);
+
+    auto bin_res = jsonb::ParseTextToBinary(json_line);
+    ASSERT_TRUE(bin_res.ok())
+        << "invalid JSON line: " << json_line
+        << " err: " << bin_res.status().message();
+    const std::string& bin = bin_res.value();
+
+    auto get_text = [&](std::string_view key) -> std::string {
+      auto field = jsonb::BinaryGetField(bin, key);
+      EXPECT_TRUE(field.has_value()) << "missing JSON key: " << key;
+      return field.has_value() ? jsonb::FormatBinaryToText(*field) : "";
+    };
+
+    EXPECT_EQ(get_text("level"), "\"error\"");
+    EXPECT_EQ(get_text("comp"), "\"txn\"");
+    EXPECT_EQ(get_text("event"), "\"json_probe\"");
+    EXPECT_EQ(get_text("ok"), "false");
+    EXPECT_EQ(get_text("count"), "123");
+    EXPECT_EQ(get_text("ms"), "3.50");
+    EXPECT_EQ(get_text("nan_v"), "\"NaN\"");
+    EXPECT_EQ(get_text("inf_v"), "\"Infinity\"");
+    EXPECT_EQ(get_text("ninf_v"), "\"-Infinity\"");
+    EXPECT_EQ(get_text("opt_nil"), "null");
+    EXPECT_EQ(get_text("msg"), "\"line1 \\\"quoted\\\"\\\\slash\"");
+    EXPECT_EQ(get_text("sql"), "\"SELECT \\\"a\\\" FROM t\"");
+    EXPECT_TRUE(jsonb::BinaryGetField(bin, "ts").has_value());
+    EXPECT_TRUE(jsonb::BinaryGetField(bin, "tid").has_value());
+  }
+}
+
+TEST(LoggingV2Test, ScopedLogContextAttachesAndDeduplicatesKeys) {
+  ScopedLogCapture cap(LogLevel::DEBUG, LogFormat::JSON);
+
+  {
+    const uint64_t qid = NextQueryId();
+    EXPECT_GT(qid, 0u);
+
+    ScopedLogContext outer(LogContext{
+        .conn_id = 1001,
+        .txn_id = 55,
+        .query_id = qid,
+        .workload_tier = "L0_OLTP",
+    });
+
+    RSQL_LOG(EXEC, INFO, "with_context", KV("rows", 10));
+
+    // In-place updates propagate immediately.
+    ScopedLogContext::SetTxnId(77);
+    ScopedLogContext::SetWorkloadTier("L2_OLAP");
+    RSQL_LOG(EXEC, INFO, "after_demote");
+
+    // Explicit `KV("conn_id", ...)` overrides TLS without emitting duplicate
+    // `"conn_id"` keys in JSON.
+    RSQL_LOG(EXEC, INFO, "explicit_override", KV("conn_id", 2002u));
+  }
+
+  // Outside scope, context is restored cleanly to zero.
+  EXPECT_EQ(CurrentLogContext().conn_id, 0u);
+  EXPECT_EQ(CurrentLogContext().txn_id, 0u);
+  EXPECT_EQ(CurrentLogContext().query_id, 0u);
+  EXPECT_EQ(CurrentLogContext().workload_tier, nullptr);
+
+  const std::vector<std::string> lines = cap.Lines();
+  ASSERT_EQ(lines.size(), 3u);
+
+  // Verify line 0 carries all 4 correlation fields.
+  auto bin0 = jsonb::ParseTextToBinary(lines[0]);
+  ASSERT_TRUE(bin0.ok()) << lines[0];
+  EXPECT_EQ(
+      jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin0.value(), "conn_id")),
+      "1001");
+  EXPECT_EQ(
+      jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin0.value(), "txn_id")),
+      "55");
+  EXPECT_EQ(
+      jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin0.value(), "tier")),
+      "\"L0_OLTP\"");
+
+  // Verify line 1 reflects updated txn_id & tier.
+  auto bin1 = jsonb::ParseTextToBinary(lines[1]);
+  ASSERT_TRUE(bin1.ok()) << lines[1];
+  EXPECT_EQ(
+      jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin1.value(), "txn_id")),
+      "77");
+  EXPECT_EQ(
+      jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin1.value(), "tier")),
+      "\"L2_OLAP\"");
+
+  // Verify line 2 contains `"conn_id"` exactly once with overridden value 2002.
+  const size_t first_pos = lines[2].find("\"conn_id\":");
+  ASSERT_NE(first_pos, std::string::npos);
+  EXPECT_EQ(lines[2].find("\"conn_id\":", first_pos + 1), std::string::npos);
+  auto bin2 = jsonb::ParseTextToBinary(lines[2]);
+  ASSERT_TRUE(bin2.ok()) << lines[2];
+  EXPECT_EQ(
+      jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin2.value(), "conn_id")),
+      "2002");
+}
+
+TEST(LoggingV2Test, RateLimiterLogOnceAndLogIfErrorWorkDeterministically) {
+  // Deterministic `TryAcquireAt` test (zero sleeps).
+  LogRateLimiter rl;
+  uint64_t suppressed = 999;
+  EXPECT_TRUE(rl.TryAcquireAt(1'000'000'000LL, 1000, &suppressed));
+  EXPECT_EQ(suppressed, 0u);
+
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_FALSE(
+        rl.TryAcquireAt(1'000'000'000LL + (i + 1) * 100'000'000LL, 1000,
+                        &suppressed));
+  }
+
+  EXPECT_TRUE(rl.TryAcquireAt(2'100'000'000LL, 1000, &suppressed));
+  EXPECT_EQ(suppressed, 5u);
+
+  // Macro integration: `RSQL_LOG_EVERY_N_MS`, `RSQL_LOG_ONCE`, `LogIfError`.
+  ScopedLogCapture cap(LogLevel::DEBUG, LogFormat::TEXT);
+
+  for (int i = 0; i < 10; ++i) {
+    RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 60000, "storm_warn", KV("i", i));
+    RSQL_LOG_ONCE(OPTIMIZER, WARN, "once_warn", KV("i", i));
+  }
+
+  LogIfError(LogComp::STORAGE, LogLevel::WARN, "ok_ignored", Status::Ok());
+  LogIfError(LogComp::STORAGE, LogLevel::WARN, "cleanup_failed",
+             Status::Error(SqlState::INTERNAL_ERROR, "disk io err"),
+             KV("path", "/tmp/x.spill"));
+
+  const std::vector<std::string> lines = cap.Lines();
+  ASSERT_EQ(lines.size(), 3u);
+  EXPECT_NE(lines[0].find("[warn] [governance] storm_warn i=0"),
+            std::string::npos);
+  EXPECT_NE(lines[1].find("[warn] [optimizer] once_warn i=0"),
+            std::string::npos);
+  EXPECT_NE(lines[2].find("[warn] [storage] cleanup_failed sqlstate=\"XX000\" "
+                          "msg=\"disk io err\" path=\"/tmp/x.spill\""),
+            std::string::npos);
+}
+
+TEST(LoggingV2Test, DualTrackAsyncJsonPipelineEmergencyFlushAndShutdown) {
+  ScopedDefaultLogger default_guard;
+  ScopedTempDir tmp("async_json_logs");
+  const fs::path log_path = tmp.path() / "server.jsonl";
+
+  LogConfig cfg;
+  cfg.level = "info";
+  cfg.file_path = log_path.string();
+  cfg.format = LogFormat::JSON;
+  cfg.component_levels = "columnar=debug";
+  cfg.async_mode = true;
+  cfg.async_queue_size = 256;
+  cfg.flush_interval_sec = 1;
+
+  ASSERT_TRUE(InitLogging(cfg).ok());
+
+  const LogStatsSnapshot before = GetLogStats();
+  EXPECT_TRUE(before.async_mode);
+  EXPECT_EQ(before.async_queue_size, 256u);
+
+  // `ERROR` bypasses the async queue synchronously with immediate flush, so it
+  // must already be readable on disk BEFORE `ShutdownLogging()` or `FlushLogging()`.
+  RSQL_LOG(TXN, ERROR, "wal_sync_poisoned_probe", KV("first_ts", 100u));
+  {
+    std::ifstream ifs(log_path);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    EXPECT_NE(oss.str().find("wal_sync_poisoned_probe"), std::string::npos);
+  }
+
+  // `INFO` and overridden `COLUMNAR` `DEBUG` go through the async pipeline.
+  RSQL_LOG(OPS, INFO, "async_info_probe", KV("step", 1));
+  RSQL_LOG(COLUMNAR, DEBUG, "async_col_debug_probe", KV("rows", 42));
+  RSQL_LOG(OPS, DEBUG, "filtered_out_debug");
+
+  // `ShutdownLogging()` must drain and flush the async queue cleanly and be
+  // safe to invoke repeatedly.
+  ShutdownLogging();
+  ShutdownLogging();
+
+  // Re-initialize in sync mode to verify repeated `InitLogging()` + teardown
+  // stays clean under sanitizers.
+  LogConfig sync_cfg;
+  sync_cfg.level = "info";
+  sync_cfg.async_mode = false;
+  ASSERT_TRUE(InitLogging(sync_cfg).ok());
+
+  std::ifstream ifs(log_path);
+  std::vector<std::string> file_lines;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (!line.empty()) {
+      file_lines.push_back(line);
+    }
+  }
+
+  ASSERT_EQ(file_lines.size(), 3u);
+  for (const std::string& json_line : file_lines) {
+    auto bin_res = jsonb::ParseTextToBinary(json_line);
+    ASSERT_TRUE(bin_res.ok())
+        << "invalid NDJSON in log file: " << json_line
+        << " err: " << bin_res.status().message();
+  }
+
+  const std::string joined =
+      file_lines[0] + "\n" + file_lines[1] + "\n" + file_lines[2];
+  EXPECT_NE(joined.find("\"event\":\"wal_sync_poisoned_probe\""),
+            std::string::npos);
+  EXPECT_NE(joined.find("\"event\":\"async_info_probe\""), std::string::npos);
+  EXPECT_NE(joined.find("\"event\":\"async_col_debug_probe\""),
+            std::string::npos);
+  EXPECT_EQ(joined.find("filtered_out_debug"), std::string::npos);
 }
 
 }  // namespace

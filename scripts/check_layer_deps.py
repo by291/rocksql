@@ -548,6 +548,9 @@ def main() -> int:
         "common/blocking_wait_scope.cpp",
         "common/cooperative_scheduler.cpp",
         "common/jsonb_utils.cpp",
+        # Purely diagnostic correlation metadata (`LogContext`: conn_id/txn_id/
+        # qid/tier); never alters SQL execution semantics or query correctness.
+        "common/logging.cpp",
         "execution/functions/math_kernels.cpp",
         "execution/functions/string_kernels.cpp",
     }

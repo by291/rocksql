@@ -170,13 +170,29 @@ struct DbConfig {
   // for deterministic unit tests invoking `Database::RunVacuum()` manually).
   uint64_t gc_interval_ms = 30000;
 
-  // Global log verbosity (`trace`, `debug`, `info`, `warn`, `error`, `off`).
+  // Global log verbosity (`trace`, `debug`, `info`, `warn`, `error`, `critical`,
+  // `off`).
   std::string log_level = "info";
 
   // Optional rotating log file path. When empty, logs are emitted only to
   // stderr; when non-empty, logs are written to both stderr and a rotating file
   // sink (50 MiB × 5 files).
   std::string log_file{};
+
+  // Structured log output encoding (`text` = human-readable single-line logfmt;
+  // `json` = RFC 8259 NDJSON with zero ANSI escape sequences).
+  std::string log_format = "text";
+
+  // Optional comma-separated per-component verbosity overrides applied on top
+  // of `log_level`, e.g. `"columnar=debug,txn=trace"`.
+  std::string log_components{};
+
+  // Enables the bounded asynchronous logging pipeline (`overrun_oldest` queue +
+  // periodic flush) for `TRACE..WARN` records while keeping `ERROR`/`CRITICAL`
+  // synchronous with immediate flush. Defaults to `false` in embedded
+  // `DbConfig{}` so unit tests, `TSan`, and `SIGKILL` harnesses spawn zero
+  // extra background threads; standalone `ParseServerConfig()` enables `true`.
+  bool log_async = false;
 
   // Slow-query warning threshold in milliseconds. Queries whose execution
   // duration meets or exceeds this value emit a `WARN` log entry. Set to 0 to
