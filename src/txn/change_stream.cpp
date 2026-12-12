@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "common/logging.hpp"
+
 namespace rocksql {
 
 // =============================================================================
@@ -245,7 +247,7 @@ void ChangeStream::Publish(ChangeBatch batch) {
     batch.approx_bytes = ComputeBatchBytes(batch);
   }
 
-  std::lock_guard<std::mutex> lock(state_->mu);
+  std::unique_lock<std::mutex> lock(state_->mu);
   if (state_->closed) {
     return;
   }
@@ -253,7 +255,18 @@ void ChangeStream::Publish(ChangeBatch batch) {
   // Never allow a single batch to breach `max_ring_bytes`; degrade cleanly to
   // `PublishOversized` so consumers resync from RocksDB with bounded RAM.
   if (batch.approx_bytes > state_->config.max_ring_bytes) {
-    state_->PublishOversizedLocked(batch.max_commit_ts);
+    const uint64_t max_ts = batch.max_commit_ts;
+    const size_t batch_bytes = batch.approx_bytes;
+    const size_t max_ring = state_->config.max_ring_bytes;
+    const size_t active_subs = state_->subscribers.size();
+    state_->PublishOversizedLocked(max_ts);
+    lock.unlock();
+
+    RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "change_stream_oversized_reset",
+                        KV("max_commit_ts", max_ts),
+                        KV("batch_bytes", batch_bytes),
+                        KV("max_ring_bytes", max_ring),
+                        KV("active_subscribers", active_subs));
     return;
   }
 
@@ -283,8 +296,19 @@ void ChangeStream::Publish(ChangeBatch batch) {
 void ChangeStream::PublishOversized(uint64_t min_commit_ts,
                                     uint64_t max_commit_ts) {
   (void)min_commit_ts;
-  std::lock_guard<std::mutex> lock(state_->mu);
-  state_->PublishOversizedLocked(max_commit_ts);
+  size_t max_ring = 0;
+  size_t active_subs = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_->mu);
+    max_ring = state_->config.max_ring_bytes;
+    active_subs = state_->subscribers.size();
+    state_->PublishOversizedLocked(max_commit_ts);
+  }
+
+  RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "change_stream_oversized_reset",
+                      KV("max_commit_ts", max_commit_ts),
+                      KV("batch_bytes", 0u), KV("max_ring_bytes", max_ring),
+                      KV("active_subscribers", active_subs));
 }
 
 ChangePollStatus ChangeStream::Poll(Subscription* sub, uint64_t timeout_ms,
@@ -315,9 +339,20 @@ ChangePollStatus ChangeStream::Poll(Subscription* sub, uint64_t timeout_ms,
     // Slow-consumer or oversized-commit eviction check always takes precedence
     // over returning partial post-gap batches.
     if (sub->next_seq_no_ <= state_->evicted_through_seq_no) {
+      const uint64_t sub_id = sub->id();
+      const uint64_t sub_next = sub->next_seq_no_;
+      const uint64_t ev_seq = state_->evicted_through_seq_no;
+      const uint64_t ev_ts = state_->evicted_through_ts;
+      const uint64_t latest_ts = state_->latest_published_ts;
       if (resync_through_ts_out != nullptr) {
-        *resync_through_ts_out = state_->latest_published_ts;
+        *resync_through_ts_out = latest_ts;
       }
+      lock.unlock();
+
+      RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "change_stream_resync_required",
+                          KV("sub_id", sub_id), KV("sub_next_seq", sub_next),
+                          KV("evicted_seq", ev_seq), KV("evicted_ts", ev_ts),
+                          KV("latest_ts", latest_ts));
       return ChangePollStatus::RESYNC_REQUIRED;
     }
 
@@ -394,9 +429,20 @@ ChangePollStatus ChangeStream::Poll(Subscription* sub, uint64_t timeout_ms,
     if (!woke) {
       // Re-check eviction/close before reporting TIMEOUT in case of race.
       if (sub->next_seq_no_ <= state_->evicted_through_seq_no) {
+        const uint64_t sub_id = sub->id();
+        const uint64_t sub_next = sub->next_seq_no_;
+        const uint64_t ev_seq = state_->evicted_through_seq_no;
+        const uint64_t ev_ts = state_->evicted_through_ts;
+        const uint64_t latest_ts = state_->latest_published_ts;
         if (resync_through_ts_out != nullptr) {
-          *resync_through_ts_out = state_->latest_published_ts;
+          *resync_through_ts_out = latest_ts;
         }
+        lock.unlock();
+
+        RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "change_stream_resync_required",
+                            KV("sub_id", sub_id), KV("sub_next_seq", sub_next),
+                            KV("evicted_seq", ev_seq), KV("evicted_ts", ev_ts),
+                            KV("latest_ts", latest_ts));
         return ChangePollStatus::RESYNC_REQUIRED;
       }
       if (state_->closed) {

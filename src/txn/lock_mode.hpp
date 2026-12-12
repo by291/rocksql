@@ -36,6 +36,25 @@ enum class RowLockMode : uint8_t {
   EXCLUSIVE = ACCESS_EXCLUSIVE,
 };
 
+// Returns the canonical PostgreSQL lock mode name for structured diagnostics.
+[[nodiscard]] constexpr const char* RowLockModeName(RowLockMode mode) noexcept {
+  switch (mode) {
+    case RowLockMode::ACCESS_SHARE:
+      return "AccessShareLock";
+    case RowLockMode::ROW_EXCLUSIVE:
+      return "RowExclusiveLock";
+    case RowLockMode::SHARE_UPDATE_EXCLUSIVE:
+      return "ShareUpdateExclusiveLock";
+    case RowLockMode::SHARE_LOCK:
+      return "ShareLock";
+    case RowLockMode::SHARE_ROW_EXCLUSIVE:
+      return "ShareRowExclusiveLock";
+    case RowLockMode::ACCESS_EXCLUSIVE:
+      return "AccessExclusiveLock";
+  }
+  return "UnknownLock";
+}
+
 // Returns the single bitmask bit representing `mode` (bits 1..6 fit in uint8_t).
 [[nodiscard]] constexpr uint8_t LockModeBit(RowLockMode mode) noexcept {
   return static_cast<uint8_t>(1u << static_cast<uint8_t>(mode));

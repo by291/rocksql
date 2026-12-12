@@ -881,6 +881,16 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
               : 0u;
       if (min_applied < safe_gc_ts) {
         safe_gc_ts = std::max(min_applied, min_allowed_gc_ts);
+        if (min_applied < min_allowed_gc_ts) {
+          // Staleness escape valve engaged: RocksDB MVCC GC is advancing past
+          // the lagging columnar replica so row-store tombstones cannot grow
+          // unboundedly; `RecoverOnOpen()` will self-heal via rebuild if needed.
+          RSQL_LOG_EVERY_N_MS(
+              TXN, WARN, 10000, "mvcc_gc_columnar_lag_guard",
+              KV("min_applied_ts", min_applied), KV("safe_gc_ts", safe_gc_ts),
+              KV("oldest_active_read_ts", oldest_active_read_ts),
+              KV("lag_ts", oldest_active_read_ts - min_applied));
+        }
       }
       // `RecoverOnOpen()` performs Zero-WAL incremental tail replay whenever
       // `applied_ts + 1 >= full_history_ts_low`. Cap the final `gc_ts_low`
@@ -917,6 +927,23 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
       (current_ddl_gen > last_gc_ddl_gen_) || has_reclaimable_drops;
 
   if (trigger == "background" && !safe_ts_advanced && !ddl_changed) {
+    const size_t pending_drops =
+        (catalog_ != nullptr) ? catalog_->PendingDeferredDropCount() : 0u;
+    const uint64_t ts_lag = (current_global_ts > oldest_active_read_ts)
+                                ? (current_global_ts - oldest_active_read_ts)
+                                : 0u;
+    constexpr uint64_t kGcPinnedLagWarnThreshold = 10'000u;
+    constexpr size_t kGcPinnedDropsWarnThreshold = 16u;
+    if (ts_lag > 0 &&
+        (ts_lag >= kGcPinnedLagWarnThreshold ||
+         pending_drops >= kGcPinnedDropsWarnThreshold)) {
+      RSQL_LOG_EVERY_N_MS(TXN, WARN, 30000, "mvcc_gc_pinned",
+                          KV("oldest_active_read_ts", oldest_active_read_ts),
+                          KV("current_ts", current_global_ts),
+                          KV("ts_lag", ts_lag),
+                          KV("pending_drops", pending_drops));
+    }
+
     RSQL_LOG(TXN, DEBUG, "mvcc_gc_skipped", KV("trigger", "background"),
              KV("global_ts", current_global_ts), KV("safe_gc_ts", safe_gc_ts),
              KV("ddl_delete_gen", current_ddl_gen));

@@ -1733,6 +1733,19 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                       sync_end - sync_start)
                       .count());
             }
+
+            // Surface severe WAL fsync stalls (>= 50 ms) strictly outside
+            // `wal_sync_mu_` so disk I/O latency spikes are visible in ops logs.
+            constexpr uint64_t kSlowWalSyncThresholdUs = 50'000u;
+            if (sync_status.ok() &&
+                sync_elapsed_us >= kSlowWalSyncThresholdUs) {
+              RSQL_LOG_EVERY_N_MS(
+                  TXN, WARN, 5000, "wal_sync_slow",
+                  KV("elapsed_ms",
+                     LogFixed2{static_cast<double>(sync_elapsed_us) / 1000.0}),
+                  KV("first_ts", first_ts), KV("max_ts", max_ts),
+                  KV("batch_txns", accepted_count));
+            }
           }
         }
 

@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/logging.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -830,9 +831,14 @@ Status SsiManager::RecordReadMatchesAndCheckPatternB(
   }
 
   SsiTxn& reader = *r_it->second;
+  const uint64_t reader_read_ts = reader.read_ts;
   // Re-check `doomed` under `unique_lock(graph_mu)` in case a concurrent
   // `FinalizeCommit` doomed `reader` during the shared -> unique transition.
   if (reader.doomed) {
+    g_write.unlock();
+    RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", reader_id),
+             KV("pattern", "doomed"), KV("peer_txn_id", 0u),
+             KV("read_ts", reader_read_ts));
     return SerializationFailureError();
   }
 
@@ -859,6 +865,10 @@ Status SsiManager::RecordReadMatchesAndCheckPatternB(
     if (tw.min_committed_out_ts != std::numeric_limits<uint64_t>::max()) {
       if (!(IsReadOnly(reader) && reader.read_ts < tw.min_committed_out_ts)) {
         reader.doomed = true;
+        g_write.unlock();
+        RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", reader_id),
+                 KV("pattern", "pattern_b"), KV("peer_txn_id", tw_id),
+                 KV("read_ts", reader_read_ts));
         return SerializationFailureError();
       }
     }
@@ -879,6 +889,7 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key,
   }
 
   std::vector<uint64_t> matched_writers;
+  bool pred_escalated = false;
   {
     std::shared_lock<std::shared_mutex> g_read(state_->graph_mu);
     const auto it = state_->active_txns.find(txn_id);
@@ -888,11 +899,15 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key,
     }
 
     SsiTxn& reader = *it->second;
+    const uint64_t reader_read_ts = reader.read_ts;
     if (reader.doomed) {
+      g_read.unlock();
+      RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+               KV("pattern", "doomed"), KV("peer_txn_id", 0u),
+               KV("read_ts", reader_read_ts));
       return SerializationFailureError();
     }
 
-    const uint64_t reader_read_ts = reader.read_ts;
     TableSsiShard& shard = state_->table_shards[TableShardIndex(table_id)];
 
     std::lock_guard<std::mutex> shard_lock(shard.mu);
@@ -911,6 +926,7 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key,
         tl.table_lock = true;
         tl.point_keys.clear();
         tl.ranges.clear();
+        pred_escalated = true;
       }
     }
 
@@ -962,6 +978,13 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key,
     }
   }
 
+  if (pred_escalated) {
+    RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "ssi_lock_escalated",
+                        KV("kind", "predicate"), KV("txn_id", txn_id),
+                        KV("table_id", table_id),
+                        KV("limit", max_pred_locks_per_table_));
+  }
+
   if (matched_writers.empty()) {
     return Status::Ok();
   }
@@ -1006,6 +1029,7 @@ Status SsiManager::OnReadPoints(
   }
 
   std::vector<uint64_t> matched_writers;
+  std::vector<uint32_t> escalated_tables;
   {
     std::shared_lock<std::shared_mutex> g_read(state_->graph_mu);
     const auto it = state_->active_txns.find(txn_id);
@@ -1015,11 +1039,15 @@ Status SsiManager::OnReadPoints(
     }
 
     SsiTxn& reader = *it->second;
+    const uint64_t reader_read_ts = reader.read_ts;
     if (reader.doomed) {
+      g_read.unlock();
+      RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+               KV("pattern", "doomed"), KV("peer_txn_id", 0u),
+               KV("read_ts", reader_read_ts));
       return SerializationFailureError();
     }
 
-    const uint64_t reader_read_ts = reader.read_ts;
     auto shard_locks = LockTableShards(*state_, std::move(shard_indices));
 
     for (const auto& [table_id, keys] : keys_by_table) {
@@ -1040,6 +1068,7 @@ Status SsiManager::OnReadPoints(
             tl.table_lock = true;
             tl.point_keys.clear();
             tl.ranges.clear();
+            escalated_tables.push_back(table_id);
             break;
           }
         }
@@ -1093,6 +1122,15 @@ Status SsiManager::OnReadPoints(
     }
   }
 
+  if (!escalated_tables.empty()) {
+    for (uint32_t escalated_tid : escalated_tables) {
+      RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "ssi_lock_escalated",
+                          KV("kind", "predicate"), KV("txn_id", txn_id),
+                          KV("table_id", escalated_tid),
+                          KV("limit", max_pred_locks_per_table_));
+    }
+  }
+
   if (matched_writers.empty()) {
     return Status::Ok();
   }
@@ -1122,6 +1160,7 @@ Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
   }
 
   std::vector<uint64_t> matched_writers;
+  bool range_pred_escalated = false;
   {
     std::shared_lock<std::shared_mutex> g_read(state_->graph_mu);
     const auto it = state_->active_txns.find(txn_id);
@@ -1131,11 +1170,15 @@ Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
     }
 
     SsiTxn& reader = *it->second;
+    const uint64_t reader_read_ts = reader.read_ts;
     if (reader.doomed) {
+      g_read.unlock();
+      RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+               KV("pattern", "doomed"), KV("peer_txn_id", 0u),
+               KV("read_ts", reader_read_ts));
       return SerializationFailureError();
     }
 
-    const uint64_t reader_read_ts = reader.read_ts;
     TableSsiShard& shard = state_->table_shards[TableShardIndex(table_id)];
 
     std::lock_guard<std::mutex> shard_lock(shard.mu);
@@ -1168,6 +1211,7 @@ Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
             tl.table_lock = true;
             tl.point_keys.clear();
             tl.ranges.clear();
+            range_pred_escalated = true;
           }
         }
       }
@@ -1206,6 +1250,13 @@ Status SsiManager::OnReadRange(uint64_t txn_id, std::string_view start_key,
     }
   }
 
+  if (range_pred_escalated) {
+    RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "ssi_lock_escalated",
+                        KV("kind", "predicate"), KV("txn_id", txn_id),
+                        KV("table_id", table_id),
+                        KV("limit", max_pred_locks_per_table_));
+  }
+
   if (matched_writers.empty()) {
     return Status::Ok();
   }
@@ -1233,11 +1284,15 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
     return Status::Ok();
   }
 
+  const uint64_t txn_read_ts = txn.read_ts;
   if (txn.doomed) {
     EraseTxnAndCleanEdgesLocked(*state_, txn_id);
     CleanupCommittedLocked(*state_);
     lk.unlock();
     state_->cv.notify_all();
+    RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+             KV("pattern", "doomed"), KV("peer_txn_id", 0u),
+             KV("read_ts", txn_read_ts));
     return SerializationFailureError();
   }
 
@@ -1254,6 +1309,9 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
       CleanupCommittedLocked(*state_);
       lk.unlock();
       state_->cv.notify_all();
+      RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+               KV("pattern", "pattern_b"), KV("peer_txn_id", t2_id),
+               KV("read_ts", txn_read_ts));
       return SerializationFailureError();
     }
   }
@@ -1281,6 +1339,7 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
     }
 
     bool fekete_abort = false;
+    uint64_t fekete_peer_id = 0;
     {
       auto shard_locks = LockTableShards(*state_, std::move(shard_indices));
       for (uint64_t t2_id : state_->committing_txn_ids) {
@@ -1299,6 +1358,7 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
                                              t2.pending_written_by_table,
                                              t2.pending_dropped_table_ids)) {
           fekete_abort = true;
+          fekete_peer_id = t2_id;
           break;
         }
       }
@@ -1309,6 +1369,9 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
       CleanupCommittedLocked(*state_);
       lk.unlock();
       state_->cv.notify_all();
+      RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+               KV("pattern", "pattern_b"), KV("peer_txn_id", fekete_peer_id),
+               KV("read_ts", txn_read_ts));
       return SerializationFailureError();
     }
   }
@@ -1370,6 +1433,14 @@ Status SsiManager::ValidateCommit(
   // never extends critical-section duration.
   ankerl::unordered_dense::map<uint32_t, TableWriteSet> write_sets =
       BuildWriteSets(written_keys_by_table, escalated_write_tables);
+  for (const auto& [tid, ws] : write_sets) {
+    if (ws.table_write_lock) {
+      RSQL_LOG_EVERY_N_MS(TXN, WARN, 5000, "ssi_lock_escalated",
+                          KV("kind", "write"), KV("txn_id", txn_id),
+                          KV("table_id", tid),
+                          KV("limit", max_write_locks_per_table_));
+    }
+  }
 
   std::unique_lock<std::shared_mutex> lk(state_->graph_mu);
   const auto it = state_->active_txns.find(txn_id);
@@ -1383,8 +1454,14 @@ Status SsiManager::ValidateCommit(
     return Status::Ok();
   }
 
+  const uint64_t txn_read_ts = txn.read_ts;
+
   // Step 0 (Pending Doom Check): strictly pure on `40001`.
   if (txn.doomed) {
+    lk.unlock();
+    RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+             KV("pattern", "doomed"), KV("peer_txn_id", 0u),
+             KV("read_ts", txn_read_ts));
     return SerializationFailureError();
   }
   for (uint64_t p_id : state_->committing_txn_ids) {
@@ -1397,6 +1474,10 @@ Status SsiManager::ValidateCommit(
     }
     const auto& to_doom = p_it->second->pending_txns_to_doom;
     if (std::find(to_doom.begin(), to_doom.end(), txn_id) != to_doom.end()) {
+      lk.unlock();
+      RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+               KV("pattern", "doomed"), KV("peer_txn_id", p_id),
+               KV("read_ts", txn_read_ts));
       return SerializationFailureError();
     }
   }
@@ -1499,10 +1580,21 @@ Status SsiManager::ValidateCommit(
     }
   }
 
+  // Lock-free SSI abort helper releasing `shard_locks` and `graph_mu` strictly
+  // before emitting diagnostics.
+  auto abort_ssi_locked = [&](const char* pattern, uint64_t peer_id) {
+    shard_locks.clear();
+    lk.unlock();
+    RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", txn_id),
+             KV("pattern", pattern), KV("peer_txn_id", peer_id),
+             KV("read_ts", txn_read_ts));
+    return SerializationFailureError();
+  };
+
   // Step 2 (Pattern A): `T1 --rw--> T --rw--> T3`.
   if (effective_min_out_ts != std::numeric_limits<uint64_t>::max()) {
     if (txn.has_committed_rw_in_conflict) {
-      return SerializationFailureError();
+      return abort_ssi_locked("pattern_a", 0u);
     }
 
     auto triggers_pattern_a = [&](uint64_t t1_id) -> bool {
@@ -1518,12 +1610,12 @@ Status SsiManager::ValidateCommit(
 
     for (uint64_t t1_id : txn.in_conflicts) {
       if (triggers_pattern_a(t1_id)) {
-        return SerializationFailureError();
+        return abort_ssi_locked("pattern_a", t1_id);
       }
     }
     for (uint64_t t1_id : prepared->new_in_conflicts) {
       if (triggers_pattern_a(t1_id)) {
-        return SerializationFailureError();
+        return abort_ssi_locked("pattern_a", t1_id);
       }
     }
   }
@@ -1536,7 +1628,7 @@ Status SsiManager::ValidateCommit(
     }
     if (EffectiveMinOutTsLocked(*state_, *t2_it->second) !=
         std::numeric_limits<uint64_t>::max()) {
-      return SerializationFailureError();
+      return abort_ssi_locked("pattern_b", t2_id);
     }
   }
 
@@ -1547,7 +1639,7 @@ Status SsiManager::ValidateCommit(
     }
     if (EffectiveMinOutTsLocked(*state_, *t2_it->second) !=
         std::numeric_limits<uint64_t>::max()) {
-      return SerializationFailureError();
+      return abort_ssi_locked("pattern_b", t2_id);
     }
   }
 
@@ -1582,19 +1674,19 @@ Status SsiManager::ValidateCommit(
     }
 
     if (t2->has_committed_rw_in_conflict) {
-      return SerializationFailureError();
+      return abort_ssi_locked("pattern_c", t2_id);
     }
 
     for (uint64_t t1_id : t2->in_conflicts) {
       if (!handle_pattern_c_t1(t1_id)) {
-        return SerializationFailureError();
+        return abort_ssi_locked("pattern_c", t1_id);
       }
     }
 
     if (t2->committing) {
       for (uint64_t t1_id : t2->pending_new_in_conflicts) {
         if (!handle_pattern_c_t1(t1_id)) {
-          return SerializationFailureError();
+          return abort_ssi_locked("pattern_c", t1_id);
         }
       }
 
@@ -1631,12 +1723,12 @@ Status SsiManager::ValidateCommit(
 
       for (const auto& [tid, ws] : t2->pending_written_by_table) {
         if (!probe_t2_pending(tid, &ws, /*is_drop=*/false)) {
-          return SerializationFailureError();
+          return abort_ssi_locked("pattern_c", t2_id);
         }
       }
       for (uint32_t tid : t2->pending_dropped_table_ids) {
         if (tid != 0 && !probe_t2_pending(tid, nullptr, /*is_drop=*/true)) {
-          return SerializationFailureError();
+          return abort_ssi_locked("pattern_c", t2_id);
         }
       }
     }

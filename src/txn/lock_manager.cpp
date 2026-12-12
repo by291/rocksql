@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/logging.hpp"
 
 namespace rocksql {
 namespace {
@@ -890,6 +891,9 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
   };
   std::vector<FreedTupleKey> freed_keys;
   std::vector<ContendedKeyRef> contended_keys;
+  uint64_t freed_count = 0;
+  uint64_t freed_bytes = 0;
+  bool escalated = false;
 
   // Pass (c): Lock `txn_shards[ts]` (L1) -> `key_shards[tbl_ks]` (L2) to check
   // non-blocking availability of `target_mode` and atomically swap held tuple
@@ -949,7 +953,15 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
           std::min<size_t>(threshold, std::numeric_limits<uint32_t>::max() -
                                           static_cast<size_t>(info.count)));
       info.next_retry_at = info.count + stride;
+      const uint32_t cur_count = info.count;
+      const uint32_t next_retry = info.next_retry_at;
       AddShardStatLocked(txn_shard.stat_row_lock_escalation_skips, 1);
+      txn_lock.unlock();
+
+      RSQL_LOG(TXN, DEBUG, "lock_escalation_skipped_contended",
+               KV("txn_id", txn_id), KV("table_id", table_id),
+               KV("mode", RowLockModeName(target_mode)),
+               KV("row_locks", cur_count), KV("next_retry_at", next_retry));
       return;
     }
 
@@ -1021,8 +1033,6 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
     // Collect every held `TUPLE` lock belonging to `table_id` and remove them
     // from `txn.held_locks` before releasing L2 & L1.
     freed_keys.reserve(info.count);
-    uint64_t freed_count = 0;
-    uint64_t freed_bytes = 0;
     for (const auto& [k, entry] : txn.held_locks) {
       if (entry.kind == LockResourceKind::TUPLE && entry.table_id == table_id) {
         freed_bytes += EstimateRowLockBytes(k.size());
@@ -1044,6 +1054,7 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
       SubShardStatLocked(txn_shard.stat_row_lock_memory_bytes, freed_bytes);
     }
     AddShardStatLocked(txn_shard.stat_row_lock_escalations, 1);
+    escalated = true;
   }
 
   // Pass (d): Sweep freed tuple keys grouped by strictly ascending L2 shard
@@ -1079,6 +1090,12 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
   }
 
   RefreshWfgAndNotifyContended(std::move(contended_keys));
+
+  if (escalated) {
+    RSQL_LOG(TXN, INFO, "lock_escalated", KV("txn_id", txn_id),
+             KV("table_id", table_id), KV("mode", RowLockModeName(target_mode)),
+             KV("freed_locks", freed_count), KV("freed_bytes", freed_bytes));
+  }
 }
 
 Result<LockAcquireOutcome> LockManager::Acquire(
@@ -1505,10 +1522,32 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
   recorded_blockers =
       ComputeDirectBlockersLocked(initial_it->second, txn_id, mode);
   if (HasCycleLocked(*state_, txn_id, recorded_blockers)) {
+    const uint64_t first_blocker =
+        recorded_blockers.empty() ? 0u : *recorded_blockers.begin();
+    const size_t blocker_count = recorded_blockers.size();
+    // Release L2 -> L1 -> L0 strictly before logging.
+    key_lock.unlock();
+    txn_lock.unlock();
+    wfg_lock.unlock();
+    RSQL_LOG(TXN, WARN, "deadlock_detected", KV("victim_txn_id", txn_id),
+             KV("victim_pid", session_pid), KV("table_id", table_id),
+             KV("mode", RowLockModeName(mode)),
+             KV("blocker_txn_id", first_blocker),
+             KV("blocker_count", blocker_count));
     return Status::Error(SqlState::DEADLOCK_DETECTED, "deadlock detected");
   }
 
   if (lock_deadline_ns != 0 && NowSteadyNs() >= lock_deadline_ns) {
+    const uint64_t first_blocker =
+        recorded_blockers.empty() ? 0u : *recorded_blockers.begin();
+    key_lock.unlock();
+    txn_lock.unlock();
+    wfg_lock.unlock();
+    RSQL_LOG(TXN, WARN, "lock_timeout", KV("txn_id", txn_id),
+             KV("pid", session_pid), KV("table_id", table_id),
+             KV("mode", RowLockModeName(mode)),
+             KV("timeout_ms", lock_timeout_ms),
+             KV("blocker_txn_id", first_blocker));
     return Status::Error(SqlState::LOCK_NOT_AVAILABLE,
                          "canceling statement due to lock timeout");
   }
@@ -1673,6 +1712,8 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
 
     // Error precedence 2: `lock_timeout` (`55P03`).
     if (lock_deadline_ns != 0 && NowSteadyNs() >= lock_deadline_ns) {
+      const uint64_t first_blocker =
+          recorded_blockers.empty() ? 0u : *recorded_blockers.begin();
       bool notify = false;
       cleanup_waiter_locked(&notify);
       key_lock.unlock();
@@ -1681,6 +1722,11 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
       if (notify) {
         key_shard.cv.notify_all();
       }
+      RSQL_LOG(TXN, WARN, "lock_timeout", KV("txn_id", txn_id),
+               KV("pid", session_pid), KV("table_id", table_id),
+               KV("mode", RowLockModeName(mode)),
+               KV("timeout_ms", lock_timeout_ms),
+               KV("blocker_txn_id", first_blocker));
       return Status::Error(SqlState::LOCK_NOT_AVAILABLE,
                            "canceling statement due to lock timeout");
     }
@@ -1688,6 +1734,9 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
     // Still blocked: recompute direct blockers and check for dynamic cycles.
     recorded_blockers = ComputeDirectBlockersLocked(it->second, txn_id, mode);
     if (HasCycleLocked(*state_, txn_id, recorded_blockers)) {
+      const uint64_t first_blocker =
+          recorded_blockers.empty() ? 0u : *recorded_blockers.begin();
+      const size_t blocker_count = recorded_blockers.size();
       bool notify = false;
       cleanup_waiter_locked(&notify);
       key_lock.unlock();
@@ -1696,6 +1745,11 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
       if (notify) {
         key_shard.cv.notify_all();
       }
+      RSQL_LOG(TXN, WARN, "deadlock_detected", KV("victim_txn_id", txn_id),
+               KV("victim_pid", session_pid), KV("table_id", table_id),
+               KV("mode", RowLockModeName(mode)),
+               KV("blocker_txn_id", first_blocker),
+               KV("blocker_count", blocker_count));
       return Status::Error(SqlState::DEADLOCK_DETECTED, "deadlock detected");
     }
     state_->wait_for[txn_id] = recorded_blockers;

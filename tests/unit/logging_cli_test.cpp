@@ -40,6 +40,8 @@
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/change_stream.hpp"
+#include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -2507,6 +2509,111 @@ TEST(LoggingV2Test, EmitsStartupRecoveryAndPhasedShutdownLogs) {
   EXPECT_NE(logs.find("scheduler_ms="), std::string::npos) << logs;
   EXPECT_NE(logs.find("columnar_flush_ms="), std::string::npos) << logs;
   EXPECT_NE(logs.find("total_ms="), std::string::npos) << logs;
+}
+
+// -----------------------------------------------------------------------------
+// Milestone 3: LockManager, SSI & ChangeStream Concurrency Diagnostics
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, LockManagerLogsDeadlockTimeoutAndEscalationOutsideLocks) {
+  LockManagerConfig lm_cfg;
+  lm_cfg.row_lock_escalation_threshold = 3;
+  LockManager lm(lm_cfg);
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  // 1. Row-to-table escalation (3 row locks on table_id=7).
+  ASSERT_TRUE(lm.Acquire(10, 1001, 7, "k1", RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(10, 1001, 7, "k2", RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK)
+                  .ok());
+  ASSERT_TRUE(lm.Acquire(10, 1001, 7, "k3", RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK)
+                  .ok());
+  lm.ReleaseAll(10);
+
+  // 2. Lock timeout (`55P03`) emits `WARN lock_timeout`.
+  ASSERT_TRUE(lm.Acquire(20, 2001, 8, "row_a", RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK)
+                  .ok());
+  auto to_res = lm.Acquire(21, 2002, 8, "row_a", RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, /*activity=*/nullptr,
+                           /*lock_timeout_ms=*/20);
+  ASSERT_FALSE(to_res.ok());
+  EXPECT_EQ(to_res.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
+
+  // 3. Deadlock (`40P01`) emits `WARN deadlock_detected`.
+  ASSERT_TRUE(lm.Acquire(21, 2002, 8, "row_b", RowLockMode::EXCLUSIVE,
+                         LockWaitPolicy::BLOCK)
+                  .ok());
+  std::promise<void> waiter_started;
+  std::thread t2([&]() {
+    waiter_started.set_value();
+    (void)lm.Acquire(21, 2002, 8, "row_a", RowLockMode::EXCLUSIVE,
+                     LockWaitPolicy::BLOCK, /*activity=*/nullptr,
+                     /*lock_timeout_ms=*/2000);
+  });
+  waiter_started.get_future().wait();
+  // Wait briefly until txn 21 enters the wait queue on `row_a`.
+  for (int i = 0; i < 100 && !lm.HasWaiterForHolder(20); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  auto dl_res = lm.Acquire(20, 2001, 8, "row_b", RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, /*activity=*/nullptr,
+                           /*lock_timeout_ms=*/2000);
+  ASSERT_FALSE(dl_res.ok());
+  EXPECT_EQ(dl_res.status().sql_state(), SqlState::DEADLOCK_DETECTED);
+
+  lm.ReleaseAll(20);
+  t2.join();
+  lm.ReleaseAll(21);
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[info] [txn] lock_escalated txn_id=10 table_id=7"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[warn] [txn] lock_timeout txn_id=21 pid=2002 table_id=8"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[warn] [txn] deadlock_detected victim_txn_id=20"),
+            std::string::npos)
+      << logs;
+}
+
+TEST(LoggingV2Test, ChangeStreamLogsOversizedResetAndResyncRequired) {
+  ChangeStreamConfig cs_cfg;
+  cs_cfg.max_ring_bytes = 256;
+  cs_cfg.max_ring_batches = 4;
+  ChangeStream cs(cs_cfg, []() { return uint64_t{10}; });
+  auto sub = cs.Subscribe({1});
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  ChangeBatch huge;
+  huge.min_commit_ts = 11;
+  huge.max_commit_ts = 11;
+  ChangeEvent ev;
+  ev.table_id = 1;
+  ev.commit_ts = 11;
+  ev.logical_pk = "k";
+  ev.row_payload = std::string(512, 'Z');
+  huge.events.push_back(std::move(ev));
+  cs.Publish(std::move(huge));
+
+  std::vector<ChangeBatch> polled;
+  uint64_t resync_ts = 0;
+  EXPECT_EQ(cs.Poll(&sub, /*timeout_ms=*/0, &polled, &resync_ts),
+            ChangePollStatus::RESYNC_REQUIRED);
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[warn] [txn] change_stream_oversized_reset"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("[warn] [txn] change_stream_resync_required"),
+            std::string::npos)
+      << logs;
 }
 
 }  // namespace
