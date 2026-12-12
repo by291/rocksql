@@ -779,14 +779,12 @@ void Session::LogQueryComplete(std::string_view protocol, std::string_view sql,
 void Session::LogQueryError(std::string_view protocol, std::string_view sql,
                             uint64_t txn_id, const Status& err,
                             double elapsed_ms) const {
+  // Route severity through the single exhaustive `SqlStateLogLevel()` policy so
+  // operational/resource/contention errors surface at `WARN` under default
+  // `INFO`, internal invariants emit `ERROR`, and client syntax/constraint
+  // errors stay at `DEBUG`.
   const SqlState state = err.sql_state();
-  LogLevel level = LogLevel::DEBUG;
-  if (state == SqlState::INTERNAL_ERROR) {
-    level = LogLevel::ERROR;
-  } else if (state == SqlState::SERIALIZATION_FAILURE ||
-             state == SqlState::PROTOCOL_VIOLATION) {
-    level = LogLevel::WARN;
-  }
+  const LogLevel level = SqlStateLogLevel(state);
 
   RSQL_LOG_LEVEL(SQL, level, "query_error", KV("protocol", protocol),
                  KV("conn_id", conn_id_), KV("txn_id", txn_id),

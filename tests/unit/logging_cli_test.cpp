@@ -2057,5 +2057,123 @@ TEST(LoggingV2Test, PropagatesLogContextAcrossSchedulerRunParallelAndSubmitAsync
   }
 }
 
+// -----------------------------------------------------------------------------
+// Milestone 2: Unified SqlStateLogLevel & Operational Query Error Elevation
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, SqlStateLogLevelClassifiesOperationalInternalAndClientErrors) {
+  // Internal invariant failures always map to ERROR.
+  EXPECT_EQ(SqlStateLogLevel(SqlState::INTERNAL_ERROR), LogLevel::ERROR);
+
+  // All 12 operational/resource/contention/timeout/protocol SQLSTATEs map to WARN.
+  constexpr SqlState kWarnStates[] = {
+      SqlState::SERIALIZATION_FAILURE,
+      SqlState::DEADLOCK_DETECTED,
+      SqlState::DISK_FULL,
+      SqlState::OUT_OF_MEMORY,
+      SqlState::TOO_MANY_CONNECTIONS,
+      SqlState::CONFIGURATION_LIMIT_EXCEEDED,
+      SqlState::LOCK_NOT_AVAILABLE,
+      SqlState::QUERY_CANCELED,
+      SqlState::ADMIN_SHUTDOWN,
+      SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+      SqlState::PROTOCOL_VIOLATION,
+      SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
+  };
+  for (const SqlState st : kWarnStates) {
+    EXPECT_EQ(SqlStateLogLevel(st), LogLevel::WARN)
+        << "expected WARN for SQLSTATE " << SqlStateCode(st);
+  }
+
+  // Client syntax, binding, constraint, conversion, and unsupported errors map
+  // to DEBUG so routine application mistakes do not flood production logs.
+  constexpr SqlState kDebugStates[] = {
+      SqlState::OK,
+      SqlState::SYNTAX_ERROR,
+      SqlState::UNDEFINED_TABLE,
+      SqlState::UNDEFINED_COLUMN,
+      SqlState::UNIQUE_VIOLATION,
+      SqlState::FOREIGN_KEY_VIOLATION,
+      SqlState::CHECK_VIOLATION,
+      SqlState::DIVISION_BY_ZERO,
+      SqlState::INVALID_TEXT_REPRESENTATION,
+      SqlState::IN_FAILED_SQL_TRANSACTION,
+      SqlState::FEATURE_NOT_SUPPORTED,
+  };
+  for (const SqlState st : kDebugStates) {
+    EXPECT_EQ(SqlStateLogLevel(st), LogLevel::DEBUG)
+        << "expected DEBUG for SQLSTATE " << SqlStateCode(st);
+  }
+}
+
+TEST(LoggingV2Test, SessionLogsOperationalErrorsAtWarnUnderDefaultInfo) {
+  ScopedTempDir tmp("m2_sqlstate_warn");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.max_query_memory_bytes = 256u * 1024u;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto s1 = db->CreateSession(/*conn_id=*/101);
+  auto s2 = db->CreateSession(/*conn_id=*/102);
+
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE ops_err (id INT PRIMARY KEY, pad TEXT)").ok());
+  ASSERT_TRUE(
+      s1->Execute("INSERT INTO ops_err "
+                  "SELECT g, repeat('X', 2000) || g::TEXT "
+                  "FROM generate_series(1, 250) AS g")
+          .ok());
+
+  // Capture at default production INFO verbosity (DEBUG client errors filtered).
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  // 1. Client syntax error (42601) must stay at DEBUG and NOT appear at INFO.
+  auto syn_res = s1->Execute("SELEC broken_syntax");
+  ASSERT_FALSE(syn_res.ok());
+  EXPECT_EQ(syn_res.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  // 2. Query OOM (53200) must surface at WARN under default INFO.
+  auto oom_res = s1->Execute(
+      "SELECT 1 WHERE (SELECT ARRAY(SELECT pad FROM ops_err)) IS NOT NULL");
+  ASSERT_FALSE(oom_res.ok());
+  EXPECT_EQ(oom_res.status().sql_state(), SqlState::OUT_OF_MEMORY)
+      << oom_res.status().message();
+
+  // 3. Row lock contention NOWAIT (55P03) must surface at WARN under default INFO.
+  ASSERT_TRUE(s1->Execute("BEGIN").ok());
+  ASSERT_TRUE(s1->Execute("SELECT id FROM ops_err WHERE id = 1 FOR UPDATE").ok());
+  auto lock_res =
+      s2->Execute("SELECT id FROM ops_err WHERE id = 1 FOR UPDATE NOWAIT");
+  ASSERT_FALSE(lock_res.ok());
+  EXPECT_EQ(lock_res.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE)
+      << lock_res.status().message();
+  ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
+
+  const std::vector<std::string> lines = capture.Lines();
+  ASSERT_EQ(lines.size(), 2u) << capture.Joined();
+
+  // Both operational errors must appear at WARN under default INFO, while the
+  // client syntax error (42601) is completely filtered out.
+  EXPECT_EQ(lines[0].find("[warn] [sql] "), 0u) << lines[0];
+  EXPECT_NE(lines[0].find("query_error protocol=\"simple\" conn_id=101"),
+            std::string::npos)
+      << lines[0];
+  EXPECT_NE(lines[0].find("sqlstate=\"53200\""), std::string::npos)
+      << lines[0];
+
+  EXPECT_EQ(lines[1].find("[warn] [sql] "), 0u) << lines[1];
+  EXPECT_NE(lines[1].find("query_error protocol=\"simple\" conn_id=102"),
+            std::string::npos)
+      << lines[1];
+  EXPECT_NE(lines[1].find("sqlstate=\"55P03\""), std::string::npos)
+      << lines[1];
+}
+
 }  // namespace
 }  // namespace rocksql

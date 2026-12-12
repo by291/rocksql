@@ -147,6 +147,109 @@ struct ComponentLevelOverride {
   }
 }
 
+// Classifies every PostgreSQL SQLSTATE into its canonical server log severity.
+//
+// Severity policy:
+//   - `ERROR`: Internal engine invariants/bugs (`XX000`).
+//   - `WARN`:  Operational pressure, concurrency contention, cancellations,
+//              timeouts, resource limits, sequence exhaustion, or protocol
+//              violations that operators need visible at default `INFO`.
+//   - `DEBUG`: Normal client/application mistakes (syntax, missing objects,
+//              constraint violations, invalid input) so user typos never
+//              flood production server logs.
+//
+// Exhaustiveness invariant: intentionally omits `default:` so `-Wswitch`
+// forces every future `SqlState` enumerator to be classified deliberately.
+[[nodiscard]] constexpr LogLevel SqlStateLogLevel(SqlState state) noexcept {
+  switch (state) {
+    // Internal engine invariant failures -> ERROR.
+    case SqlState::INTERNAL_ERROR:
+      return LogLevel::ERROR;
+
+    // Operational pressure, resource limits, contention, timeouts, protocol
+    // violations, and sequence exhaustion -> WARN (visible at default INFO).
+    case SqlState::SERIALIZATION_FAILURE:
+    case SqlState::DEADLOCK_DETECTED:
+    case SqlState::DISK_FULL:
+    case SqlState::OUT_OF_MEMORY:
+    case SqlState::TOO_MANY_CONNECTIONS:
+    case SqlState::CONFIGURATION_LIMIT_EXCEEDED:
+    case SqlState::LOCK_NOT_AVAILABLE:
+    case SqlState::QUERY_CANCELED:
+    case SqlState::ADMIN_SHUTDOWN:
+    case SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT:
+    case SqlState::PROTOCOL_VIOLATION:
+    case SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED:
+      return LogLevel::WARN;
+
+    // Normal client/application errors (syntax, schema/binding, constraints,
+    // data conversion, transaction state misuse, unsupported features) -> DEBUG.
+    case SqlState::OK:
+    case SqlState::SYNTAX_ERROR:
+    case SqlState::UNDEFINED_TABLE:
+    case SqlState::DUPLICATE_PREPARED_STATEMENT:
+    case SqlState::DUPLICATE_SCHEMA:
+    case SqlState::DUPLICATE_TABLE:
+    case SqlState::INVALID_COLUMN_REFERENCE:
+    case SqlState::INVALID_TABLE_DEFINITION:
+    case SqlState::WINDOWING_ERROR:
+    case SqlState::DUPLICATE_COLUMN:
+    case SqlState::AMBIGUOUS_COLUMN:
+    case SqlState::UNDEFINED_COLUMN:
+    case SqlState::UNDEFINED_OBJECT:
+    case SqlState::DUPLICATE_OBJECT:
+    case SqlState::DUPLICATE_ALIAS:
+    case SqlState::AMBIGUOUS_FUNCTION:
+    case SqlState::GROUPING_ERROR:
+    case SqlState::DATATYPE_MISMATCH:
+    case SqlState::WRONG_OBJECT_TYPE:
+    case SqlState::INVALID_FOREIGN_KEY:
+    case SqlState::UNDEFINED_FUNCTION:
+    case SqlState::GENERATED_ALWAYS:
+    case SqlState::RESERVED_NAME:
+    case SqlState::INDETERMINATE_DATATYPE:
+    case SqlState::INVALID_RECURSION:
+    case SqlState::INVALID_SCHEMA_NAME:
+    case SqlState::CARDINALITY_VIOLATION:
+    case SqlState::NOT_NULL_VIOLATION:
+    case SqlState::FOREIGN_KEY_VIOLATION:
+    case SqlState::UNIQUE_VIOLATION:
+    case SqlState::CHECK_VIOLATION:
+    case SqlState::NUMERIC_OUT_OF_RANGE:
+    case SqlState::NULL_VALUE_NOT_ALLOWED:
+    case SqlState::INVALID_DATETIME_FORMAT:
+    case SqlState::DATETIME_FIELD_OVERFLOW:
+    case SqlState::SUBSTRING_ERROR:
+    case SqlState::DIVISION_BY_ZERO:
+    case SqlState::INVALID_PRECEDING_OR_FOLLOWING_SIZE:
+    case SqlState::INVALID_ARGUMENT_FOR_NTH_VALUE:
+    case SqlState::INVALID_REGULAR_EXPRESSION:
+    case SqlState::INVALID_ARGUMENT_FOR_LOGARITHM:
+    case SqlState::INVALID_ARGUMENT_FOR_POWER_FUNCTION:
+    case SqlState::INVALID_ARGUMENT_FOR_NTILE:
+    case SqlState::INVALID_PARAMETER_VALUE:
+    case SqlState::ARRAY_SUBSCRIPT_ERROR:
+    case SqlState::INVALID_TEXT_REPRESENTATION:
+    case SqlState::UNTRANSLATABLE_CHARACTER:
+    case SqlState::DEPENDENT_OBJECTS_STILL_EXIST:
+    case SqlState::ACTIVE_SQL_TRANSACTION:
+    case SqlState::READ_ONLY_SQL_TRANSACTION:
+    case SqlState::NO_ACTIVE_SQL_TRANSACTION:
+    case SqlState::IN_FAILED_SQL_TRANSACTION:
+    case SqlState::INVALID_SQL_STATEMENT_NAME:
+    case SqlState::INVALID_CURSOR_NAME:
+    case SqlState::INVALID_SAVEPOINT_SPECIFICATION:
+    case SqlState::PROGRAM_LIMIT_EXCEEDED:
+    case SqlState::STATEMENT_TOO_COMPLEX:
+    case SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE:
+    case SqlState::CANT_CHANGE_RUNTIME_PARAM:
+    case SqlState::FEATURE_NOT_SUPPORTED:
+      return LogLevel::DEBUG;
+  }
+
+  return LogLevel::ERROR;
+}
+
 // Parses a textual severity name (case-insensitive: `trace`, `debug`, `info`,
 // `warn`/`warning`, `error`/`err`, `critical`/`crit`, `off`) into
 // `spdlog::level::level_enum`.
