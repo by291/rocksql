@@ -19,10 +19,14 @@
 #include "common/memory_pool.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <new>
 #include <utility>
+
+#include "common/logging.hpp"
 
 namespace rocksql {
 
@@ -258,28 +262,65 @@ void RootMemoryPool::MaybeAdjustElasticCache() noexcept {
   }
   last_adjust_ns_.store(locked_now_ns, std::memory_order_relaxed);
 
-  std::lock_guard<std::mutex> lk(elastic_mu_);
-  if (!has_elastic_hook_.load(std::memory_order_relaxed) ||
-      !elastic_cfg_.resize_fn) {
-    return;
+  bool resize_failed = false;
+  uint64_t failed_old_bytes = 0;
+  uint64_t failed_target_bytes = 0;
+  char failed_msg_buf[256] = {};
+
+  {
+    std::lock_guard<std::mutex> lk(elastic_mu_);
+    if (!has_elastic_hook_.load(std::memory_order_relaxed) ||
+        !elastic_cfg_.resize_fn) {
+      return;
+    }
+
+    const uint64_t min_c = elastic_cfg_.min_cache_bytes;
+    const uint64_t max_c = std::max(min_c, elastic_cfg_.max_cache_bytes);
+    const uint64_t shared = elastic_cfg_.shared_budget_bytes;
+    const uint64_t query_used =
+        total_tracked_bytes_.load(std::memory_order_relaxed);
+    const uint64_t avail = (shared > query_used) ? (shared - query_used) : 0u;
+    const uint64_t target_cache = std::clamp(avail, min_c, max_c);
+    const uint64_t cur_cache =
+        current_elastic_cache_bytes_.load(std::memory_order_relaxed);
+    const uint64_t hysteresis = std::max<uint64_t>(4ULL << 20, max_c / 32u);
+    const uint64_t diff = (target_cache >= cur_cache)
+                              ? (target_cache - cur_cache)
+                              : (cur_cache - target_cache);
+    if (diff >= hysteresis) {
+      current_elastic_cache_bytes_.store(target_cache,
+                                         std::memory_order_relaxed);
+      // Guard the user/storage resize callback inside `noexcept`
+      // `MaybeAdjustElasticCache()`: on exception, roll back the tracked cache
+      // target and copy the diagnostic into a stack buffer (zero heap alloc)
+      // so we can log strictly AFTER releasing `elastic_mu_`.
+      try {
+        elastic_cfg_.resize_fn(static_cast<size_t>(target_cache));
+      } catch (const std::exception& ex) {
+        current_elastic_cache_bytes_.store(cur_cache,
+                                           std::memory_order_relaxed);
+        resize_failed = true;
+        failed_old_bytes = cur_cache;
+        failed_target_bytes = target_cache;
+        const char* what = ex.what() != nullptr ? ex.what() : "std::exception";
+        std::snprintf(failed_msg_buf, sizeof(failed_msg_buf), "%s", what);
+      } catch (...) {
+        current_elastic_cache_bytes_.store(cur_cache,
+                                           std::memory_order_relaxed);
+        resize_failed = true;
+        failed_old_bytes = cur_cache;
+        failed_target_bytes = target_cache;
+        std::snprintf(failed_msg_buf, sizeof(failed_msg_buf), "%s",
+                      "unknown exception");
+      }
+    }
   }
 
-  const uint64_t min_c = elastic_cfg_.min_cache_bytes;
-  const uint64_t max_c = std::max(min_c, elastic_cfg_.max_cache_bytes);
-  const uint64_t shared = elastic_cfg_.shared_budget_bytes;
-  const uint64_t query_used =
-      total_tracked_bytes_.load(std::memory_order_relaxed);
-  const uint64_t avail = (shared > query_used) ? (shared - query_used) : 0u;
-  const uint64_t target_cache = std::clamp(avail, min_c, max_c);
-  const uint64_t cur_cache =
-      current_elastic_cache_bytes_.load(std::memory_order_relaxed);
-  const uint64_t hysteresis = std::max<uint64_t>(4ULL << 20, max_c / 32u);
-  const uint64_t diff = (target_cache >= cur_cache)
-                            ? (target_cache - cur_cache)
-                            : (cur_cache - target_cache);
-  if (diff >= hysteresis) {
-    current_elastic_cache_bytes_.store(target_cache, std::memory_order_relaxed);
-    elastic_cfg_.resize_fn(static_cast<size_t>(target_cache));
+  if (resize_failed) {
+    RSQL_LOG(GOVERNANCE, ERROR, "elastic_cache_resize_exception",
+             KV("old_bytes", failed_old_bytes),
+             KV("target_bytes", failed_target_bytes),
+             KV("msg", static_cast<const char*>(failed_msg_buf)));
   }
 }
 
@@ -1340,6 +1381,8 @@ Status TrackedByteBuffer::Reserve(size_t n, bool force) {
     if (pool_ != nullptr) {
       pool_->Release(static_cast<uint64_t>(delta));
     }
+    RSQL_LOG(GOVERNANCE, ERROR, "os_heap_alloc_failed",
+             KV("requested_bytes", n));
     return Status::Errorf(SqlState::OUT_OF_MEMORY,
                           "failed to allocate {} bytes for TrackedByteBuffer",
                           n);

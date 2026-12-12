@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -34,10 +35,12 @@
 #include "common/cooperative_scheduler.hpp"
 #include "common/jsonb_utils.hpp"
 #include "common/logging.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -2216,6 +2219,172 @@ TEST(LoggingV2Test, RocksDbTeeLoggerPreservesNativeLogAndEventListenerEmitsFlush
   // RocksDB `InfoLogLevel::HEADER_LEVEL` (value 5) must NEVER be misclassified
   // as `CRITICAL` during startup header emission.
   EXPECT_EQ(logs.find("[critical]"), std::string::npos) << logs;
+}
+
+// -----------------------------------------------------------------------------
+// Milestone 2: WAL Fail-Stop Poisoning, Scheduler & MemoryPool Diagnostics
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, TxnManagerLogsWriteBatchFailureAndWalSyncPoisonedCritical) {
+  ScopedTempDir tmp("m2_wal_poison");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto sess = db->CreateSession(/*conn_id=*/301);
+  ASSERT_TRUE(sess->Execute("CREATE TABLE wal_t (id INT PRIMARY KEY)").ok());
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  // 1. Stage 1 WriteBatch failure must log ERROR without poisoning TxnManager.
+  db->txn_manager()->SetBeforeWriteBatchHookForTest([](size_t) -> Status {
+    return Status::Error(SqlState::DISK_FULL, "injected stage1 write failure");
+  });
+  auto wb_fail = sess->Execute("INSERT INTO wal_t VALUES (1)");
+  db->txn_manager()->SetBeforeWriteBatchHookForTest(nullptr);
+  ASSERT_FALSE(wb_fail.ok());
+  EXPECT_EQ(wb_fail.status().sql_state(), SqlState::DISK_FULL);
+
+  // Subsequent write still succeeds because Stage 1 failure unwound cleanly.
+  ASSERT_TRUE(sess->Execute("INSERT INTO wal_t VALUES (1)").ok());
+
+  // 2. Stage 2 SyncWAL failure must poison TxnManager fail-stop and emit
+  //    CRITICAL `wal_sync_poisoned` outside core commit mutexes (exactly once).
+  db->txn_manager()->SetBeforeWalSyncHookForTest([](uint64_t) -> Status {
+    return Status::Error(SqlState::DISK_FULL, "injected wal sync failure");
+  });
+  auto wal_fail = sess->Execute("INSERT INTO wal_t VALUES (2)");
+  db->txn_manager()->SetBeforeWalSyncHookForTest(nullptr);
+  ASSERT_FALSE(wal_fail.ok());
+  EXPECT_EQ(wal_fail.status().sql_state(), SqlState::DISK_FULL);
+
+  // A subsequent write fails immediately without re-emitting CRITICAL.
+  auto after_poison = sess->Execute("INSERT INTO wal_t VALUES (3)");
+  ASSERT_FALSE(after_poison.ok());
+
+  const std::vector<std::string> lines = capture.Lines();
+  size_t wb_err_count = 0;
+  size_t poison_crit_count = 0;
+  for (const std::string& line : lines) {
+    if (line.find("[error] [txn]") != std::string::npos &&
+        line.find("group_commit_write_batch_failed") != std::string::npos &&
+        line.find("injected stage1 write failure") != std::string::npos) {
+      ++wb_err_count;
+    }
+    if (line.find("[critical] [txn]") != std::string::npos &&
+        line.find("wal_sync_poisoned") != std::string::npos &&
+        line.find("source=\"group_commit\"") != std::string::npos &&
+        line.find("injected wal sync failure") != std::string::npos) {
+      ++poison_crit_count;
+    }
+  }
+  EXPECT_EQ(wb_err_count, 1u) << capture.Joined();
+  EXPECT_EQ(poison_crit_count, 1u) << capture.Joined();
+}
+
+TEST(LoggingV2Test, SchedulerLogsUncaughtTaskExceptionOnGeneralAndControlLanes) {
+  CooperativeSchedulerConfig sched_cfg;
+  sched_cfg.compute_cores = 1;
+  sched_cfg.olap_max_cores = 1;
+  sched_cfg.l0_control_reserved_threads = 1;
+  sched_cfg.lazy_start = false;
+  CooperativeScheduler sched(sched_cfg);
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+
+  // Occupy the single general worker so the `L0_TXN_CONTROL` task must run on
+  // the dedicated control lane, exercising both `GeneralWorkerLoop` and
+  // `ControlWorkerLoop` uncaught-exception handlers deterministically.
+  std::promise<void> general_started;
+  std::promise<void> release_general;
+  std::promise<void> control_started;
+  auto release_fut = release_general.get_future();
+
+  ASSERT_TRUE(sched.SubmitAsync(
+      WorkloadTier::L1_INTERACTIVE, sched.NextFairKey(),
+      [&general_started, &release_fut]() {
+        general_started.set_value();
+        release_fut.wait();
+        throw std::runtime_error("boom general lane");
+      }));
+
+  general_started.get_future().wait();
+
+  ASSERT_TRUE(sched.SubmitAsync(
+      WorkloadTier::L0_TXN_CONTROL, sched.NextFairKey(),
+      [&control_started]() {
+        control_started.set_value();
+        throw std::runtime_error("boom control lane");
+      }));
+
+  control_started.get_future().wait();
+  release_general.set_value();
+
+  // `Stop()` drains all queued tasks and joins worker threads deterministically.
+  sched.Stop();
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[error] [governance] scheduler_task_uncaught_exception"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("lane=\"general\" msg=\"boom general lane\""),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("lane=\"control\" msg=\"boom control lane\""),
+            std::string::npos)
+      << logs;
+}
+
+TEST(LoggingV2Test, RootMemoryPoolElasticCacheExceptionRollsBackAndLogsError) {
+  constexpr uint64_t kMiB = 1ULL << 20;
+  RootMemoryPool pool(/*global_limit_bytes=*/128u * kMiB);
+  pool.SetElasticCacheThrottleForTest(std::chrono::milliseconds(0));
+
+  std::atomic<bool> should_throw{false};
+  ElasticCacheConfig ecfg;
+  ecfg.min_cache_bytes = 16u * kMiB;
+  ecfg.max_cache_bytes = 64u * kMiB;
+  ecfg.shared_budget_bytes = 64u * kMiB;
+  ecfg.resize_fn = [&should_throw](size_t) {
+    if (should_throw.load(std::memory_order_acquire)) {
+      throw std::runtime_error("injected elastic cache resize failure");
+    }
+  };
+  pool.SetElasticCacheHook(std::move(ecfg));
+  ASSERT_EQ(pool.CurrentElasticCacheBytes(), 64u * kMiB);
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT);
+  should_throw.store(true, std::memory_order_release);
+
+  // Reserving 32 MiB drops target cache from 64 MiB -> 32 MiB (>= hysteresis),
+  // invoking `resize_fn`. The exception must be caught inside `noexcept`
+  // `MaybeAdjustElasticCache()`, rolling back `CurrentElasticCacheBytes()` to
+  // 64 MiB and logging ERROR outside `elastic_mu_`.
+  ASSERT_TRUE(pool.TryReserve(32u * kMiB, MemoryClass::STANDARD,
+                              /*is_spillable=*/true));
+  EXPECT_EQ(pool.CurrentElasticCacheBytes(), 64u * kMiB);
+
+  // Release without triggering another throw.
+  should_throw.store(false, std::memory_order_release);
+  pool.Release(32u * kMiB, MemoryPoolKind::OLAP_SPILLABLE);
+  pool.ClearElasticCacheHook();
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[error] [governance] elastic_cache_resize_exception"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("old_bytes=67108864 target_bytes=33554432"),
+            std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("injected elastic cache resize failure"),
+            std::string::npos)
+      << logs;
 }
 
 }  // namespace

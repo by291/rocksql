@@ -36,6 +36,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "common/logging.hpp"
 #include "common/value_compare.hpp"
 #include "execution/expression_executor.hpp"
 #include "runtime/data_chunk.hpp"
@@ -809,6 +810,10 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
         return base_res.status();
       }
       if (!base_res.value().has_value()) {
+        RSQL_LOG(EXEC, ERROR, "point_select_orphan_index_entry",
+                 KV("table_id", plan.table->table_id),
+                 KV("table", plan.table->table_name),
+                 KV("index_id", idx.index_id), KV("storage_id", read_sid));
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "ExecutePointSelect: secondary index entry references missing "

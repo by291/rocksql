@@ -22,6 +22,7 @@
 
 #include "common/binary_codec.hpp"
 #include "common/blocking_wait_scope.hpp"
+#include "common/logging.hpp"
 #include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -1576,6 +1577,11 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     }
 
     ReleaseOrHandoffLeader();
+    RSQL_LOG(TXN, ERROR, "group_commit_write_batch_failed",
+             KV("first_ts", first_ts), KV("max_ts", max_ts),
+             KV("accepted_count", accepted_count),
+             KV("sqlstate", write_status.sql_state()),
+             KV("msg", write_status.message()));
     for (size_t i = 1; i < batch.size(); ++i) {
       NotifyFollowerLocked(batch[i], batch[i]->status, /*commit_ts=*/0,
                            /*bumped_ts=*/false);
@@ -1782,6 +1788,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   // Stage 3: Strictly Ordered Publication (`publish_mu_`)
   // ===========================================================================
   bool published_ok = false;
+  bool became_poisoned = false;
   Status publish_error = Status::Ok();
   {
     std::unique_lock<std::mutex> p_lock(publish_mu_);
@@ -1810,6 +1817,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
         wal_sync_poisoned_ = true;
         wal_sync_error_ = sync_status;
         wal_sync_poisoned_fast_.store(true, std::memory_order_release);
+        became_poisoned = true;
       }
       publish_error = wal_sync_error_;
 
@@ -1896,6 +1904,16 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   }
 
   if (!published_ok) {
+    // Emit synchronous CRITICAL diagnostics strictly outside `publish_mu_` and
+    // `wal_sync_mu_` so emergency log flushing never nests inside commit locks.
+    if (became_poisoned) {
+      RSQL_LOG(TXN, CRITICAL, "wal_sync_poisoned",
+               KV("source", "group_commit"), KV("first_ts", first_ts),
+               KV("max_ts", max_ts), KV("accepted_count", accepted_count),
+               KV("sqlstate", publish_error.sql_state()),
+               KV("msg", publish_error.message()));
+    }
+
     stat_failed_batches_.fetch_add(1, std::memory_order_relaxed);
     for (AcceptedTxn& item : accepted_txns) {
       item.req->status = publish_error;
@@ -2405,6 +2423,7 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
     // Rollback itself failed (storage unrecoverable): poison `TxnManager`
     // fail-stop without advancing `VisibleTs()`, acquiring `wal_sync_mu_`
     // strictly before `publish_mu_`.
+    bool became_poisoned = false;
     {
       std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
       assert(!wal_sync_in_progress_);
@@ -2419,11 +2438,21 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
         wal_sync_poisoned_ = true;
         wal_sync_error_ = rb_st;
         wal_sync_poisoned_fast_.store(true, std::memory_order_release);
+        became_poisoned = true;
       }
       next_publish_ts_ = restore_ts + 1;
       publish_cv_.notify_all();
     }
     ReleaseOrHandoffLeader();
+
+    // Emit synchronous CRITICAL log strictly outside `wal_sync_mu_` and
+    // `publish_mu_`.
+    if (became_poisoned) {
+      RSQL_LOG(TXN, CRITICAL, "wal_sync_poisoned",
+               KV("source", "large_txn_rollback"), KV("first_ts", commit_ts),
+               KV("max_ts", restore_ts), KV("accepted_count", 1u),
+               KV("sqlstate", rb_st.sql_state()), KV("msg", rb_st.message()));
+    }
     return rb_st;
   }
 
@@ -2809,6 +2838,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
           return stream_st;
         }
 
+        bool became_poisoned = false;
         {
           std::lock_guard<std::mutex> sync_lock(wal_sync_mu_);
           assert(!wal_sync_in_progress_);
@@ -2823,9 +2853,20 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
             wal_sync_poisoned_ = true;
             wal_sync_error_ = rb_st;
             wal_sync_poisoned_fast_.store(true, std::memory_order_release);
+            became_poisoned = true;
           }
           next_publish_ts_ = restore_ts + 1;
           publish_cv_.notify_all();
+        }
+
+        // Emit synchronous CRITICAL log strictly outside `wal_sync_mu_` and
+        // `publish_mu_`.
+        if (became_poisoned) {
+          RSQL_LOG(TXN, CRITICAL, "wal_sync_poisoned",
+                   KV("source", "barrier_ddl_rollback"),
+                   KV("first_ts", commit_ts), KV("max_ts", restore_ts),
+                   KV("accepted_count", 1u), KV("sqlstate", rb_st.sql_state()),
+                   KV("msg", rb_st.message()));
         }
         return rb_st;
       }

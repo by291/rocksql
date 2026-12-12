@@ -13,6 +13,7 @@
 #include <bit>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <list>
@@ -2013,6 +2014,7 @@ bool CooperativeScheduler::FinishSpawnWorker(
   }
 
   bool spawn_ok = false;
+  char spawn_err_buf[256] = {};
   try {
     // Pre-allocate the 1-element `std::list<WorkerSlot>` node BEFORE creating
     // `std::thread`, then splice into `workers_` via unconditionally `noexcept`
@@ -2033,12 +2035,22 @@ bool CooperativeScheduler::FinishSpawnWorker(
       workers_.splice(workers_.end(), staged);
     }
     spawn_ok = true;
-  } catch (const std::bad_alloc&) {
+  } catch (const std::bad_alloc& ex) {
     spawn_ok = false;
-  } catch (const std::system_error&) {
+    std::snprintf(spawn_err_buf, sizeof(spawn_err_buf), "%s",
+                  ex.what() != nullptr ? ex.what() : "std::bad_alloc");
+  } catch (const std::system_error& ex) {
     spawn_ok = false;
+    std::snprintf(spawn_err_buf, sizeof(spawn_err_buf), "%s",
+                  ex.what() != nullptr ? ex.what() : "std::system_error");
+  } catch (const std::exception& ex) {
+    spawn_ok = false;
+    std::snprintf(spawn_err_buf, sizeof(spawn_err_buf), "%s",
+                  ex.what() != nullptr ? ex.what() : "std::exception");
   } catch (...) {
     spawn_ok = false;
+    std::snprintf(spawn_err_buf, sizeof(spawn_err_buf), "%s",
+                  "unknown exception");
   }
 
   bool notify_lifecycle = false;
@@ -2083,6 +2095,16 @@ bool CooperativeScheduler::FinishSpawnWorker(
   }
   if (notify_lifecycle) {
     lifecycle_cv_.notify_all();
+  }
+
+  // Emit OS thread creation failure diagnostics strictly outside `mu_` and
+  // `threads_mu_`, rate-limited so transient `EAGAIN`/`ENOMEM` storms cannot
+  // flood the emergency sink.
+  if (!spawn_ok) {
+    RSQL_LOG_EVERY_N_MS(GOVERNANCE, ERROR, 1000, "scheduler_thread_spawn_failed",
+                        KV("is_control", ticket.is_control),
+                        KV("is_core", ticket.is_core),
+                        KV("msg", static_cast<const char*>(spawn_err_buf)));
   }
   return spawn_ok;
 }
@@ -2313,7 +2335,14 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
         if (local_task) {
           local_task();
         }
+      } catch (const std::exception& ex) {
+        RSQL_LOG(GOVERNANCE, ERROR, "scheduler_task_uncaught_exception",
+                 KV("worker_id", worker_id), KV("lane", "general"),
+                 KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
       } catch (...) {
+        RSQL_LOG(GOVERNANCE, ERROR, "scheduler_task_uncaught_exception",
+                 KV("worker_id", worker_id), KV("lane", "general"),
+                 KV("msg", "unknown exception"));
       }
 
       const WorkloadTier finish_tier = g_tls_state.current_tier;
@@ -2445,7 +2474,14 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
       if (local_task) {
         local_task();
       }
+    } catch (const std::exception& ex) {
+      RSQL_LOG(GOVERNANCE, ERROR, "scheduler_task_uncaught_exception",
+               KV("worker_id", worker_id), KV("lane", "control"),
+               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
     } catch (...) {
+      RSQL_LOG(GOVERNANCE, ERROR, "scheduler_task_uncaught_exception",
+               KV("worker_id", worker_id), KV("lane", "control"),
+               KV("msg", "unknown exception"));
     }
 
     lk.lock();

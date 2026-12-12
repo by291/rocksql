@@ -10,6 +10,7 @@
 #include <cassert>
 #include <utility>
 
+#include "common/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn_write_buffer_codec.hpp"
 
@@ -1333,14 +1334,19 @@ Status TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
 
   auto abort_partial_commit = [&](const Status& err) -> Status {
     if (!savepoints_.empty()) {
-      (void)UnwindUndoTo(pre_stmt_undo_pos);
+      const Status unwind_st = UnwindUndoTo(pre_stmt_undo_pos);
+      LogIfError(LogComp::TXN, LogLevel::ERROR,
+                 "txn_write_buffer_unwind_failed", unwind_st,
+                 KV("target_undo_pos", pre_stmt_undo_pos));
       if (live_committed_count_ == 0) {
         committed_mem_.clear();
         committed_mem_bytes_ = 0;
         committed_spill_.Reset();
         SyncGlobalMemoryAccounting();
       } else if (err.sql_state() == SqlState::CONFIGURATION_LIMIT_EXCEEDED) {
-        (void)MaybeSpillBoundary();
+        const Status spill_st = MaybeSpillBoundary();
+        LogIfError(LogComp::TXN, LogLevel::WARN,
+                   "txn_write_buffer_spill_boundary_failed", spill_st);
       }
     }
     min_write_conflict_ts_ = pre_stmt_min_ts;
