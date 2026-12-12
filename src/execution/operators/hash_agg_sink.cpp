@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 
@@ -473,8 +475,20 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   }
 
   auto init_sink_partitions = [&]() {
+    const bool first_spill = !state_->spilled;
     EnsureSinkPartitions(state_.get());
     state_->spilled = true;
+    if (first_spill) {
+      RecordFlightEvent(
+          LogComp::EXEC, FlightEvent::OP_SPILL_START,
+          static_cast<int64_t>(state_->group_keys->RowCount()),
+          static_cast<int64_t>(state_->tracker.UsedBytes()),
+          static_cast<int64_t>(state_->tracker.EffectiveWorkMemBytes()));
+      RSQL_LOG(EXEC, DEBUG, "hash_agg_spill_started",
+               KV("groups", state_->group_keys->RowCount()),
+               KV("used_bytes", state_->tracker.UsedBytes()),
+               KV("work_mem_bytes", state_->tracker.EffectiveWorkMemBytes()));
+    }
   };
 
   const bool has_distinct_agg = HasDistinctAgg();

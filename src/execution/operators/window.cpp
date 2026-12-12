@@ -21,6 +21,7 @@
 // =============================================================================
 
 #include "execution/operators/window_operator.hpp"
+#include "common/logging.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 
 #include <algorithm>
@@ -388,6 +389,12 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
         page_seg_trees_[wi] =
             std::make_unique<WindowPageSegmentTree>(spec, num_pages, &tracker_);
         shared_summary_used += page_seg_trees_[wi]->tracked_bytes();
+      } else {
+        RSQL_LOG_EVERY_N_MS(
+            EXEC, WARN, 5000, "window_segment_tree_budget_fallback",
+            KV("phase", "init"), KV("window_idx", wi),
+            KV("num_pages", num_pages), KV("fixed_bytes", fixed_bytes),
+            KV("budget_bytes", total_summary_budget));
       }
     }
   }
@@ -637,6 +644,11 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
                                   ? (shared_summary_used - freed)
                                   : 0;
         page_seg_trees_[wi].reset();
+        RSQL_LOG_EVERY_N_MS(
+            EXEC, WARN, 5000, "window_segment_tree_budget_fallback",
+            KV("phase", "build"), KV("window_idx", wi),
+            KV("num_pages", num_pages), KV("freed_bytes", freed),
+            KV("budget_bytes", total_summary_budget));
       }
     }
   }

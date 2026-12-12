@@ -21,6 +21,9 @@
 
 #include "execution/operators/hash_join_internal.hpp"
 
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -517,6 +520,22 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
 
             // Single-key skew or max depth reached: pause build reading here
             // and stream `active_probe_part` against this bounded build slice.
+            if (!skew_slice_mode) {
+              const char* reason = (active_pair_depth >= kMaxPartitionDepth)
+                                       ? "max_partition_depth"
+                                       : "single_key_skew";
+              RecordFlightEvent(LogComp::EXEC, FlightEvent::HJ_SKEW_SLICE,
+                                static_cast<int64_t>(active_pair_depth),
+                                static_cast<int64_t>(build_ht.Size()),
+                                static_cast<int64_t>(build_tuples->RowCount()));
+              RSQL_LOG_EVERY_N_MS(
+                  EXEC, WARN, 5000, "hash_join_skew_slice_activated",
+                  KV("reason", reason), KV("depth", active_pair_depth),
+                  KV("max_depth", kMaxPartitionDepth),
+                  KV("distinct_keys", build_ht.Size()),
+                  KV("build_rows", build_tuples->RowCount()),
+                  KV("probe_rows", active_probe_part.RecordCount()));
+            }
             skew_slice_mode = true;
             skew_slice_has_more = true;
             break;

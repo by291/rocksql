@@ -22,6 +22,8 @@
 
 #include "common/blocking_wait_scope.hpp"
 #include "common/cooperative_scheduler.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "execution/operators/dml_operators.hpp"
 
 namespace rocksql {
@@ -192,13 +194,23 @@ Status PipelineExecutor::RunStages(size_t count) {
   bool aborted = false;
   Status first_error = Status::Ok();
 
-  auto finish_stage_locked = [&](size_t u, Status st) {
+  // Returns a non-OK secondary non-cancel error (if any) so the caller can log
+  // it strictly AFTER releasing `dag_mu`.
+  auto finish_stage_locked = [&](size_t u, Status st,
+                                 SqlState* out_first_state) -> Status {
     if (!st.ok()) {
       if (!aborted) {
         aborted = true;
         first_error = std::move(st);
+        return Status::Ok();
       }
-      return;
+      if (st.sql_state() != SqlState::QUERY_CANCELED) {
+        if (out_first_state != nullptr) {
+          *out_first_state = first_error.sql_state();
+        }
+        return st;
+      }
+      return Status::Ok();
     }
 
     ++completed_count;
@@ -211,6 +223,7 @@ Status PipelineExecutor::RunStages(size_t count) {
         }
       }
     }
+    return Status::Ok();
   };
 
   while (true) {
@@ -263,6 +276,24 @@ Status PipelineExecutor::RunStages(size_t count) {
         return Status::Ok();
       }
       if (ready_parallel.empty() && ready_serial.empty()) {
+        std::string stuck_stages;
+        for (size_t i = 0; i < count; ++i) {
+          if (in_degree[i] > 0) {
+            if (!stuck_stages.empty()) {
+              stuck_stages.push_back(',');
+            }
+            stuck_stages.append(std::to_string(i));
+          }
+        }
+        const size_t done_snap = completed_count;
+        lk.unlock();
+
+        RecordFlightEvent(LogComp::EXEC, FlightEvent::DAG_CYCLE_DETECTED,
+                          static_cast<int64_t>(count),
+                          static_cast<int64_t>(done_snap));
+        RSQL_LOG(EXEC, ERROR, "dag_scheduler_cycle_detected",
+                 KV("total_stages", count), KV("completed", done_snap),
+                 KV("stuck_stages", stuck_stages));
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PipelineExecutor DAG scheduler detected unschedulable cycle");
@@ -317,17 +348,29 @@ Status PipelineExecutor::RunStages(size_t count) {
               st = pipelines_[bg_idx]->Execute();
             }
 
+            Status discarded_err = Status::Ok();
+            SqlState first_err_state = SqlState::OK;
             {
               std::lock_guard<std::mutex> lk(dag_mu);
               --active_bg_count;
-              finish_stage_locked(bg_idx, std::move(st));
+              discarded_err = finish_stage_locked(bg_idx, std::move(st),
+                                                  &first_err_state);
               dag_cv.notify_all();
+            }
+            if (!discarded_err.ok()) {
+              RSQL_LOG(EXEC, WARN, "dag_secondary_error_discarded",
+                       KV("stage", bg_idx),
+                       KV("sqlstate", discarded_err.sql_state()),
+                       KV("msg", discarded_err.message()),
+                       KV("first_sqlstate", first_err_state));
             }
           });
 
       if (!submitted) {
-        // Pool is stopping: return `bg_idx` to `ready_parallel` so the
-        // coordinator executes it inline without stalling.
+        // Pool is stopping or saturated: return `bg_idx` to `ready_parallel`
+        // so the coordinator executes it inline without stalling.
+        RSQL_LOG_EVERY_N_MS(EXEC, WARN, 5000, "dag_stage_submit_rejected",
+                            KV("stage", bg_idx), KV("total_stages", count));
         std::lock_guard<std::mutex> lk(dag_mu);
         --active_bg_count;
         ready_parallel.push_front(bg_idx);
@@ -337,10 +380,20 @@ Status PipelineExecutor::RunStages(size_t count) {
 
     pipelines_[coord_stage]->SetWorkerBudgetOverride(coord_budget);
     Status coord_st = pipelines_[coord_stage]->Execute();
+    Status coord_discarded = Status::Ok();
+    SqlState coord_first_state = SqlState::OK;
     {
       std::lock_guard<std::mutex> lk(dag_mu);
-      finish_stage_locked(coord_stage, std::move(coord_st));
+      coord_discarded = finish_stage_locked(coord_stage, std::move(coord_st),
+                                            &coord_first_state);
       dag_cv.notify_all();
+    }
+    if (!coord_discarded.ok()) {
+      RSQL_LOG(EXEC, WARN, "dag_secondary_error_discarded",
+               KV("stage", coord_stage),
+               KV("sqlstate", coord_discarded.sql_state()),
+               KV("msg", coord_discarded.message()),
+               KV("first_sqlstate", coord_first_state));
     }
   }
 }

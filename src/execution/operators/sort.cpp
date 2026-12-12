@@ -43,6 +43,8 @@
 
 #include "execution/expression_executor.hpp"
 #include "common/cooperative_scheduler.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "execution/pipeline.hpp"
 
 namespace rocksql {
@@ -513,6 +515,7 @@ Status SortSink::FlushInMemoryRun() {
     return st;
   }
 
+  const bool first_run = state_->runs.empty();
   const uint64_t end_offset = sf.CurrentWriteOffset();
   const uint64_t end_uncompressed = sf.TotalUncompressedBytes();
   state_->runs.push_back(SortState::SortRun{
@@ -524,6 +527,16 @@ Status SortSink::FlushInMemoryRun() {
   });
   state_->tracker.RecordSpill(end_uncompressed - start_uncompressed,
                               end_offset - start_offset, /*runs=*/1);
+  if (first_run) {
+    RecordFlightEvent(LogComp::EXEC, FlightEvent::OP_SPILL_START,
+                      static_cast<int64_t>(n),
+                      static_cast<int64_t>(state_->tracker.UsedBytes()),
+                      static_cast<int64_t>(state_->tracker.EffectiveWorkMemBytes()));
+    RSQL_LOG(EXEC, DEBUG, "sort_spill_started", KV("rows", n),
+             KV("used_bytes", state_->tracker.UsedBytes()),
+             KV("work_mem_bytes", state_->tracker.EffectiveWorkMemBytes()),
+             KV("run_disk_bytes", end_offset - start_offset));
+  }
 
   // Release all in-memory data and heap blocks immediately after flushing.
   state_->in_mem_tuples->Reset();
@@ -638,6 +651,13 @@ Status SortSink::CompactRunsIfNeeded() {
                                   end_offset - start_offset, /*runs=*/1);
     }
 
+    const size_t input_runs = state_->runs.size();
+    const size_t output_runs = next_runs.size();
+    uint64_t pass_merged_rows = 0;
+    for (const SortState::SortRun& r : next_runs) {
+      pass_merged_rows += r.row_count;
+    }
+
     // All `group_cursors` have exited scope cleanly; safe to replace & unlink
     // all superseded spill files.
     for (SpillStream& sf : state_->spill_files) {
@@ -647,6 +667,16 @@ Status SortSink::CompactRunsIfNeeded() {
     state_->spill_files.push_back(std::move(replacement));
     state_->runs = std::move(next_runs);
     state_->next_run_id = next_id;
+
+    RecordFlightEvent(LogComp::EXEC, FlightEvent::SORT_MULTIPASS_COMPACT,
+                      static_cast<int64_t>(input_runs),
+                      static_cast<int64_t>(output_runs),
+                      static_cast<int64_t>(pass_merged_rows));
+    RSQL_LOG(EXEC, WARN, "sort_multipass_compaction",
+             KV("input_runs", input_runs), KV("output_runs", output_runs),
+             KV("max_fan_in", SortState::kMaxMergeFanIn),
+             KV("merged_rows", pass_merged_rows),
+             KV("disk_bytes", state_->tracker.SpilledBytesDisk()));
   }
 
   return Status::Ok();

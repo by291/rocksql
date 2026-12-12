@@ -28,6 +28,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
+
 #include "common/cooperative_scheduler.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/tuple_utils.hpp"
@@ -1011,6 +1014,13 @@ std::optional<size_t> Pipeline::FindEmptyBuildShortCircuitDrainStart() noexcept 
       if (!max_drain_start.has_value() || drain_start > *max_drain_start) {
         max_drain_start = drain_start;
       }
+      RecordFlightEvent(LogComp::EXEC, FlightEvent::AQE_EMPTY_BUILD_SKIP,
+                        static_cast<int64_t>(guard.guarded_op_idx),
+                        static_cast<int64_t>(drain_start),
+                        static_cast<int64_t>(operators_.size()));
+      RSQL_LOG(EXEC, DEBUG, "aqe_empty_build_skip",
+               KV("guarded_op_idx", guard.guarded_op_idx),
+               KV("drain_start", drain_start), KV("ops", operators_.size()));
     }
   }
   return max_drain_start;
@@ -1099,11 +1109,22 @@ Status Pipeline::Execute() {
           adaptive_workers =
               static_cast<uint32_t>(std::min<uint64_t>(num_workers, desired));
         }
-        if (adaptive_workers != num_workers && telemetry_ != nullptr &&
-            source_plan_node_ != nullptr) {
-          telemetry_->RecordAqeAction(
-              source_plan_node_,
-              static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED));
+        if (adaptive_workers != num_workers) {
+          if (telemetry_ != nullptr && source_plan_node_ != nullptr) {
+            telemetry_->RecordAqeAction(
+                source_plan_node_,
+                static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED));
+          }
+          RecordFlightEvent(LogComp::EXEC, FlightEvent::AQE_DOP_ADJUST,
+                            static_cast<int64_t>(*actual_rows_opt),
+                            static_cast<int64_t>(num_workers),
+                            static_cast<int64_t>(adaptive_workers));
+          RSQL_LOG(EXEC, DEBUG, "aqe_dop_adjusted",
+                   KV("actual_rows", *actual_rows_opt),
+                   KV("threshold", threshold),
+                   KV("planned_workers", num_workers),
+                   KV("adaptive_workers", adaptive_workers),
+                   KV("effective_cap", effective_cap));
         }
         num_workers = adaptive_workers;
       }

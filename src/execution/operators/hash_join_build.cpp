@@ -17,6 +17,9 @@
 
 #include "execution/operators/hash_join_internal.hpp"
 
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -449,6 +452,16 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
                                                  std::string* spill_buf) {
   const ExecContext* ctx = (exec_ctx_ != nullptr) ? exec_ctx_ : state_->exec_ctx;
   EnsureBuildSpillWriters(state_.get(), ctx);
+
+  RecordFlightEvent(LogComp::EXEC, FlightEvent::OP_SPILL_START,
+                    static_cast<int64_t>(state_->total_build_rows),
+                    static_cast<int64_t>(state_->tracker.UsedBytes()),
+                    static_cast<int64_t>(state_->tracker.EffectiveWorkMemBytes()));
+  RSQL_LOG(EXEC, DEBUG, "hash_join_spill_started",
+           KV("build_rows", state_->total_build_rows),
+           KV("used_bytes", state_->tracker.UsedBytes()),
+           KV("work_mem_bytes", state_->tracker.EffectiveWorkMemBytes()),
+           KV("parallel", false));
 
   const RowLayout& build_layout = state_->build_layout;
   const TupleDataCollection& tuples = *state_->build_tuples;

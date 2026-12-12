@@ -3254,5 +3254,95 @@ TEST(LoggingV2Test, FlightRecorderSqlDumpDiagnosticsAndVirtualViewLockFree) {
   EXPECT_EQ(row[10].GetInt8(), 999);
 }
 
+// -----------------------------------------------------------------------------
+// Milestone 4: Execution Engine Diagnostics (AQE, Spill, Skew)
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, ExecutionDiagnosticsLogsAqeEmptyBuildAndOperatorSpills) {
+  ClearFlightRecorderForTest();
+  ScopedTempDir tmp("m4_exec_diag");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession(/*conn_id=*/920);
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE exec_big (k INT, pad TEXT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE exec_empty (k INT)").ok());
+  // Insert ~1200 rows with wide payload so 64kB work_mem triggers spill
+  // deterministically in < 20ms.
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO exec_big "
+                    "SELECT g % 50, repeat('x', 200) "
+                    "FROM generate_series(1, 1200) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE exec_big").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE exec_empty").ok());
+
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 0").ok());
+  ASSERT_TRUE(sess->Execute("SET enable_nestloop = off").ok());
+  ASSERT_TRUE(sess->Execute("SET enable_mergejoin = off").ok());
+  ASSERT_TRUE(sess->Execute("SET enable_inlj = off").ok());
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT, "exec=debug");
+
+  // 1. AQE-1 empty build skip (`INNER JOIN` against 0-row build table).
+  ASSERT_TRUE(
+      sess->Execute("SELECT count(*) FROM exec_big b "
+                    "JOIN exec_empty e ON b.k = e.k")
+          .ok());
+
+  // 2. External sort spill (no LIMIT so planner uses full Sort, not TopN).
+  ASSERT_TRUE(
+      sess->Execute("SELECT k, pad FROM exec_big ORDER BY pad, k").ok());
+
+  // 3. HashAgg spill (wide group keys exceeding 64kB).
+  ASSERT_TRUE(
+      sess->Execute("SELECT pad || CAST(k AS TEXT), count(*) "
+                    "FROM exec_big GROUP BY pad || CAST(k AS TEXT)")
+          .ok());
+
+  // 4. Window spill (carry wide `pad` column into the partition store).
+  ASSERT_TRUE(
+      sess->Execute("SELECT k, pad, count(*) OVER (ORDER BY k) "
+                    "FROM exec_big")
+          .ok());
+
+  // 5. HashJoin spill (build carries wide `pad` exceeding 64kB).
+  ASSERT_TRUE(
+      sess->Execute("SELECT count(*) FROM exec_big a "
+                    "JOIN exec_big b ON a.k = b.k WHERE a.pad <> '' AND b.pad <> ''")
+          .ok());
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("aqe_empty_build_skip"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("sort_spill_started"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("window_spill_started"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("hash_join_spill_started"), std::string::npos) << logs;
+
+  // Verify Flight Recorder captured execution events as well.
+  const auto snap = SnapshotFlightRecorder(128);
+  bool saw_spill = false;
+  bool saw_aqe = false;
+  for (const FlightRecord& r : snap) {
+    if (r.event == FlightEvent::OP_SPILL_START) {
+      saw_spill = true;
+    }
+    if (r.event == FlightEvent::AQE_EMPTY_BUILD_SKIP) {
+      saw_aqe = true;
+    }
+  }
+  EXPECT_TRUE(saw_aqe);
+  EXPECT_TRUE(saw_spill);
+}
+
 }  // namespace
 }  // namespace rocksql

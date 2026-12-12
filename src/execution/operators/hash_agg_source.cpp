@@ -17,6 +17,8 @@
 
 #include "execution/operators/hash_agg_internal.hpp"
 
+#include "common/logging.hpp"
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -99,6 +101,21 @@ Status LoadSingleHashAggPartition(
   std::shared_ptr<SpillBackingFile> child_spill_file;
   PartitionedSpillWriter child_partitions;
   PartitionedSpillWriter child_partial_partitions;
+  bool logged_max_depth_hit = false;
+
+  auto maybe_log_max_depth_hit = [&]() {
+    if (!logged_max_depth_hit &&
+        part.depth >= HashAggState::kMaxPartitionDepth) {
+      logged_max_depth_hit = true;
+      RSQL_LOG_EVERY_N_MS(
+          EXEC, WARN, 5000, "hash_agg_max_partition_depth_hit",
+          KV("depth", part.depth),
+          KV("max_depth", HashAggState::kMaxPartitionDepth),
+          KV("groups", state->group_keys->RowCount()),
+          KV("used_bytes", state->tracker.UsedBytes()),
+          KV("work_mem_bytes", state->tracker.EffectiveWorkMemBytes()));
+    }
+  };
 
   auto freeze_partition = [&]() {
     const SpillCompressionCodec compress =
@@ -166,9 +183,12 @@ Status LoadSingleHashAggPartition(
           group_idx = static_cast<size_t>(*found);
         } else {
           if (!part_frozen && state->group_keys->RowCount() > 0 &&
-              part.depth < HashAggState::kMaxPartitionDepth &&
               state->tracker.ShouldSpill(NextNewGroupGrowthBytes(*state))) {
-            freeze_partition();
+            if (part.depth < HashAggState::kMaxPartitionDepth) {
+              freeze_partition();
+            } else {
+              maybe_log_max_depth_hit();
+            }
           }
 
           if (part_frozen) {
@@ -322,9 +342,12 @@ Status LoadSingleHashAggPartition(
             group_idx = static_cast<size_t>(*found);
           } else {
             if (!part_frozen && state->group_keys->RowCount() > 0 &&
-                part.depth < HashAggState::kMaxPartitionDepth &&
                 state->tracker.ShouldSpill(NextNewGroupGrowthBytes(*state))) {
-              freeze_partition();
+              if (part.depth < HashAggState::kMaxPartitionDepth) {
+                freeze_partition();
+              } else {
+                maybe_log_max_depth_hit();
+              }
             }
 
             if (part_frozen) {
@@ -402,9 +425,12 @@ Status LoadSingleHashAggPartition(
           group_idx = static_cast<size_t>(*found);
         } else {
           if (!part_frozen && state->group_keys->RowCount() > 0 &&
-              part.depth < HashAggState::kMaxPartitionDepth &&
               state->tracker.ShouldSpill(NextNewGroupGrowthBytes(*state))) {
-            freeze_partition();
+            if (part.depth < HashAggState::kMaxPartitionDepth) {
+              freeze_partition();
+            } else {
+              maybe_log_max_depth_hit();
+            }
           }
 
           if (part_frozen) {

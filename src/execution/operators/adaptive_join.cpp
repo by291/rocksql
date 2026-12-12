@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "execution/pipeline.hpp"
 #include "planner/physical_plan.hpp"
 
@@ -194,6 +196,20 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
 
         if (hj_cost < inlj_cost * kAqeInljCostSavingsRatio) {
           should_switch = true;
+          RSQL_LOG(EXEC, INFO, "aqe_inlj_to_hashjoin",
+                   KV("table_id", inner_table_->table_id),
+                   KV("table", inner_table_->table_name),
+                   KV("actual_outer", *actual_outer_opt),
+                   KV("est_outer", LogFixed2{estimated_outer_rows_}),
+                   KV("inner_rows", LogFixed2{inner_rows}),
+                   KV("inlj_cost", LogFixed2{inlj_cost}),
+                   KV("hj_cost", LogFixed2{hj_cost}),
+                   KV("est_build_bytes", static_cast<uint64_t>(est_build_bytes)),
+                   KV("work_mem_bytes", work_mem_bytes));
+          RecordFlightEvent(LogComp::EXEC, FlightEvent::AQE_INLJ_TO_HJ,
+                            static_cast<int64_t>(inner_table_->table_id),
+                            static_cast<int64_t>(*actual_outer_opt),
+                            static_cast<int64_t>(inner_rows));
         }
       }
     }
@@ -334,6 +350,10 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
                       std::move(build_sink), nullptr, std::move(build_op_plans),
                       nullptr, nullptr, active_build_ctx);
   if (Status st = build_pipe.Execute(); !st.ok()) {
+    RSQL_LOG(EXEC, WARN, "aqe_inlj_to_hashjoin_build_failed",
+             KV("table_id", inner_table_->table_id),
+             KV("table", inner_table_->table_name),
+             KV("sqlstate", st.sql_state()), KV("msg", st.message()));
     hj_state_->exec_ctx = exec_ctx_;
     hj_state_->Cleanup();
     hj_state_.reset();

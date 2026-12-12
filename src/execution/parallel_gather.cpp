@@ -28,6 +28,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
+
 #include "common/blocking_wait_scope.hpp"
 #include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
@@ -172,13 +175,29 @@ struct Pipeline::ParallelGatherState {
       // `VectorBuffer`s when `!ops.empty()` before crossing the queue boundary.
       auto res = slot.driver->NextChunkSwap(&recycled);
       if (!res.ok()) {
-        std::lock_guard<std::mutex> lk(g->mu);
-        recycled.Reset();
-        g->free_chunks.push_back(std::move(recycled));
-        if (!g->has_error) {
-          g->has_error = true;
-          g->first_error = res.status();
-          g->cancelled.store(true, std::memory_order_release);
+        bool log_discarded_secondary = false;
+        SqlState first_err_state = SqlState::OK;
+        {
+          std::lock_guard<std::mutex> lk(g->mu);
+          recycled.Reset();
+          g->free_chunks.push_back(std::move(recycled));
+          if (!g->has_error) {
+            g->has_error = true;
+            g->first_error = res.status();
+            g->cancelled.store(true, std::memory_order_release);
+          } else if (res.status().sql_state() != SqlState::QUERY_CANCELED) {
+            log_discarded_secondary = true;
+            first_err_state = g->first_error.sql_state();
+          }
+        }
+        // Emit strictly outside `g->mu` so secondary non-cancel worker errors
+        // are never silently lost while never holding gather locks across log IO.
+        if (log_discarded_secondary) {
+          RSQL_LOG(EXEC, WARN, "parallel_gather_secondary_error_discarded",
+                   KV("worker_id", wid),
+                   KV("sqlstate", res.status().sql_state()),
+                   KV("msg", res.status().message()),
+                   KV("first_sqlstate", first_err_state));
         }
         break;
       }
@@ -268,6 +287,8 @@ struct Pipeline::ParallelGatherState {
           RunWorkerBurst(g, wid, /*on_pool_thread=*/true, exec_ctx);
         });
     if (!submitted) {
+      RSQL_LOG_EVERY_N_MS(EXEC, WARN, 5000, "parallel_gather_submit_rejected",
+                          KV("worker_id", wid), KV("source", "worker_burst"));
       std::lock_guard<std::mutex> lk(g->mu);
       slot.paused_for_backpressure = true;
       slot.in_flight = false;
@@ -310,6 +331,12 @@ struct Pipeline::ParallelGatherState {
       if (!submitted) {
         failed.push_back(wid);
       }
+    }
+    if (!failed.empty()) {
+      RSQL_LOG_EVERY_N_MS(EXEC, WARN, 5000, "parallel_gather_submit_rejected",
+                          KV("source", "dispatch_paused"),
+                          KV("requested", to_launch.size()),
+                          KV("failed", failed.size()));
     }
     lk->lock();
 
@@ -415,11 +442,21 @@ Result<bool> Pipeline::TryInitParallelGather() {
                 primary, static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED));
           }
         }
+        RSQL_LOG(EXEC, DEBUG, "aqe_gather_dop_adjusted",
+                 KV("actual_rows", *actual_rows_opt),
+                 KV("threshold", threshold),
+                 KV("planned_workers", num_workers),
+                 KV("effective_workers", 1));
         return false;
       }
       const uint64_t scaled =
           std::max<uint64_t>(1, *actual_rows_opt / threshold);
       if (scaled < static_cast<uint64_t>(num_workers)) {
+        RSQL_LOG(EXEC, DEBUG, "aqe_gather_dop_adjusted",
+                 KV("actual_rows", *actual_rows_opt),
+                 KV("threshold", threshold),
+                 KV("planned_workers", num_workers),
+                 KV("effective_workers", scaled));
         num_workers = static_cast<uint32_t>(scaled);
       }
     }
@@ -485,6 +522,16 @@ Result<bool> Pipeline::TryInitParallelGather() {
   if (est_ring_bytes > 0u &&
       (est_ring_bytes > budget_ceiling ||
        !g->tracker.TryReserveNonSpillable(est_ring_bytes))) {
+    RecordFlightEvent(LogComp::EXEC, FlightEvent::PARALLEL_GATHER_FALLBACK,
+                      static_cast<int64_t>(num_workers),
+                      static_cast<int64_t>(est_ring_bytes),
+                      static_cast<int64_t>(budget_ceiling));
+    RSQL_LOG_EVERY_N_MS(EXEC, WARN, 5000,
+                        "parallel_gather_memory_serial_fallback",
+                        KV("planned_workers", num_workers),
+                        KV("cur_workers", cur_workers), KV("cur_cap", cur_cap),
+                        KV("est_ring_bytes", est_ring_bytes),
+                        KV("budget_ceiling", budget_ceiling));
     return false;
   }
   g->reserved_ring_bytes = est_ring_bytes;

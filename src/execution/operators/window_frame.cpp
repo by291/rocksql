@@ -44,6 +44,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "common/timezone.hpp"
 #include "execution/spill_telemetry.hpp"
 #include "execution/tuple_utils.hpp"
@@ -339,6 +341,15 @@ Status WindowPartitionStore::TransitionToSpilled() {
           : RootMemoryPool::kMinArbitratedWorkMemBytes;
   target_page_bytes_ =
       std::max<uint64_t>(kMinWindowPageTargetBytes, eff_wm / 8u);
+
+  const uint64_t used_bytes =
+      (tracker_ != nullptr) ? tracker_->UsedBytes() : 0u;
+  RecordFlightEvent(LogComp::EXEC, FlightEvent::OP_SPILL_START,
+                    static_cast<int64_t>(total_rows_),
+                    static_cast<int64_t>(used_bytes),
+                    static_cast<int64_t>(eff_wm));
+  RSQL_LOG(EXEC, DEBUG, "window_spill_started", KV("rows", total_rows_),
+           KV("used_bytes", used_bytes), KV("work_mem_bytes", eff_wm));
 
   // Seal any partially filled active chunk and drop the staging buffer so zero
   // idle `DataChunk` bytes remain allocated during spill mode.
