@@ -25,6 +25,7 @@
 //  14. `rocksql_scheduler_stats`    — live MLFQ scheduler cores, queues, demotions & yields
 //  15. `rocksql_columnar_replicas`  — live per-table native PAX columnar replica stats
 //  16. `rocksql_log_stats`          — live structured logging configuration & counters
+//  17. `rocksql_flight_recorder`    — live lock-free in-memory Flight Recorder events
 //
 // Each relation keeps its column schema, row-count estimator, and row
 // synthesizer immediately adjacent so column alignment can be verified at a
@@ -44,6 +45,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 #include "common/engine_telemetry.hpp"
 #include "common/session_activity.hpp"
@@ -1915,6 +1917,58 @@ std::vector<std::vector<Value>> MaterializeRocksqlLogStats(
   return {ProjectVirtualRow(full_row, projected_col_indices)};
 }
 
+// =============================================================================
+// 17. rocksql_flight_recorder
+// =============================================================================
+
+const VirtualColumnDef kRocksqlFlightRecorderCols[] = {
+    {"seq", LogicalType{TypeId::INT8}},
+    {"ts", LogicalType{TypeId::TIMESTAMP}},
+    {"tid", LogicalType{TypeId::INT8}},
+    {"comp", LogicalType{TypeId::TEXT}},
+    {"event", LogicalType{TypeId::TEXT}},
+    {"conn_id", LogicalType{TypeId::INT4}},
+    {"txn_id", LogicalType{TypeId::INT8}},
+    {"query_id", LogicalType{TypeId::INT8}},
+    {"arg0", LogicalType{TypeId::INT8}},
+    {"arg1", LogicalType{TypeId::INT8}},
+    {"arg2", LogicalType{TypeId::INT8}},
+};
+
+double EstimateRocksqlFlightRecorderRows(
+    const CatalogView& /*catalog*/) noexcept {
+  return 64.0;
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlFlightRecorder(
+    const CatalogView& /*catalog*/,
+    std::span<const uint32_t> projected_col_indices) {
+  constexpr size_t kViewLimit = 4096;
+  const std::vector<FlightRecord> records = SnapshotFlightRecorder(kViewLimit);
+
+  std::vector<std::vector<Value>> rows;
+  rows.reserve(records.size());
+  for (const FlightRecord& r : records) {
+    const int64_t pg_usecs =
+        static_cast<int64_t>(r.ts_ns / 1000ULL) - kPgUnixEpochOffsetUsecs;
+    const std::vector<Value> full_row = {
+        Value::MakeInt8(ClampUint64ToInt8(r.seq)),
+        Value::MakeTimestamp(pg_usecs),
+        Value::MakeInt8(static_cast<int64_t>(r.tid)),
+        Value::MakeText(LogCompName(r.comp)),
+        Value::MakeText(FlightEventName(r.event)),
+        Value::MakeInt4(static_cast<int32_t>(r.conn_id)),
+        Value::MakeInt8(ClampUint64ToInt8(r.txn_id)),
+        Value::MakeInt8(ClampUint64ToInt8(r.query_id)),
+        Value::MakeInt8(r.arg0),
+        Value::MakeInt8(r.arg1),
+        Value::MakeInt8(r.arg2),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -2046,6 +2100,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlLogStatsCols,
       .estimate_rows = &EstimateRocksqlSingleRow,
       .materialize = &MaterializeRocksqlLogStats,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_flight_recorder",
+      .columns = kRocksqlFlightRecorderCols,
+      .estimate_rows = &EstimateRocksqlFlightRecorderRows,
+      .materialize = &MaterializeRocksqlFlightRecorder,
   });
 }
 

@@ -17,6 +17,7 @@
 #include "catalog/catalog.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/io/spill_engine.hpp"
+#include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 #include "common/memory_pool.hpp"
 #include "execution/stats/stats_analyzer.hpp"
@@ -121,6 +122,8 @@ Database::~Database() {
   const auto ms = [](auto a, auto b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
+  RecordFlightEvent(LogComp::OPS, FlightEvent::DB_CLOSE,
+                    static_cast<int64_t>(ms(t0, t4)));
   RSQL_LOG(OPS, INFO, "database_closed", KV("data_dir", config_.data_dir),
            KV("scheduler_ms", LogFixed2{ms(t0, t1)}),
            KV("catalog_flush_ms", LogFixed2{ms(t1, t2)}),
@@ -595,6 +598,10 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   // Emit the startup log strictly BEFORE spawning background worker threads so
   // RockSQL's logging runtime is initialized before `pthread_create` establishes
   // a happens-before edge with GC and auto-analyze threads (clean under TSan).
+  RecordFlightEvent(LogComp::OPS, FlightEvent::DB_OPEN,
+                    static_cast<int64_t>(table_count),
+                    static_cast<int64_t>(recovered_ts),
+                    static_cast<int64_t>(elapsed_ms));
   RSQL_LOG(OPS, INFO, "database_opened", KV("data_dir", normalized.data_dir),
            KV("tables", table_count), KV("global_ts", recovered_ts),
            KV("sync_wal", normalized.sync_wal),

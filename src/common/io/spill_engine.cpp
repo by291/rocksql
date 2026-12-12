@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <lz4.h>
+#include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 #include <unistd.h>
 #include <zstd.h>
@@ -850,6 +851,9 @@ Status SpillEngine::TryReserveDiskBytes(uint64_t bytes) noexcept {
     if (cfg_.max_disk_bytes > 0u) {
       if (bytes > cfg_.max_disk_bytes ||
           cur > cfg_.max_disk_bytes - bytes) {
+        RecordFlightEvent(LogComp::STORAGE, FlightEvent::SPILL_QUOTA_EXCEEDED,
+                          static_cast<int64_t>(bytes), static_cast<int64_t>(cur),
+                          static_cast<int64_t>(cfg_.max_disk_bytes));
         RSQL_LOG_EVERY_N_MS(STORAGE, WARN, 5000, "spill_quota_exceeded",
                             KV("requested_bytes", bytes),
                             KV("live_disk_bytes", cur),

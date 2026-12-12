@@ -96,6 +96,7 @@ add_library(rocksql_common STATIC
   src/common/blocking_wait_scope.cpp
   src/common/composite_codec.cpp
   src/common/cooperative_scheduler.cpp
+  src/common/flight_recorder.cpp
   src/common/io/sorted_spill_file.cpp
   src/common/io/spill_engine.cpp
   src/common/jsonb_utils.cpp

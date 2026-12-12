@@ -57,11 +57,11 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 30 PostgreSQL compatibility and telemetry virtual relations must be
+  // All 31 PostgreSQL compatibility and telemetry virtual relations must be
   // registered (including live `pg_namespace`, `pg_views`, `pg_statistic_ext`,
-  // `pg_stats_ext`, and 6 `rocksql_*` telemetry views including
-  // `rocksql_log_stats`).
-  EXPECT_EQ(all.size(), 30u);
+  // `pg_stats_ext`, and 7 `rocksql_*` telemetry views including
+  // `rocksql_log_stats` and `rocksql_flight_recorder`).
+  EXPECT_EQ(all.size(), 31u);
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {

@@ -51,9 +51,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 120 built-in scalar functions must be registered with valid metadata
+  // All 121 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 120u);
+  EXPECT_EQ(all.size(), 121u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -122,7 +122,8 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
   // constant-folded.
   for (std::string_view name :
        {"pg_backend_pid", "pg_cancel_backend", "pg_terminate_backend",
-        "pg_sleep", "nextval", "currval", "setval", "lastval"}) {
+        "pg_sleep", "rocksql_dump_diagnostics", "nextval", "currval", "setval",
+        "lastval"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::VOLATILE) << name;
@@ -382,7 +383,7 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 111u);
+  EXPECT_EQ(user_facing_count, 112u);
 
   // Unknown functions parse syntactically and fail bind cleanly with 42883.
   auto unknown = Parser::Parse("SELECT stddev(1)");

@@ -205,14 +205,16 @@ bool IsLockFreeTableRef(const ast::TableRef& tr,
     return true;
   }
 
-  // Only explicitly schema-qualified `pg_catalog.pg_stat_activity` and
-  // `pg_catalog.pg_locks` are guaranteed by `BindCatalogOrVirtualTable` to
-  // bypass `public.*` lookup and resolve strictly to thread-safe live virtual
-  // snapshots (`SessionRegistry::Snapshot()` / `LockManager::Snapshot()`)
-  // without touching persistent user-table metadata — letting operators inspect
-  // blocking lock chains immediately without waiting on MDL or `DEFERRABLE`.
+  // Only explicitly schema-qualified lock-free live diagnostic views are
+  // guaranteed by `BindCatalogOrVirtualTable` to bypass `public.*` lookup and
+  // resolve strictly to thread-safe live virtual snapshots without touching
+  // persistent user-table metadata — letting operators inspect blocking lock
+  // chains, logging counters, and Flight Recorder traces immediately without
+  // waiting on MDL or `DEFERRABLE`.
   return tr.schema_name == "pg_catalog" &&
-         (tr.table_name == "pg_stat_activity" || tr.table_name == "pg_locks");
+         (tr.table_name == "pg_stat_activity" || tr.table_name == "pg_locks" ||
+          tr.table_name == "rocksql_log_stats" ||
+          tr.table_name == "rocksql_flight_recorder");
 }
 
 bool IsLockFreeTableExpr(const ast::TableExpr* te,

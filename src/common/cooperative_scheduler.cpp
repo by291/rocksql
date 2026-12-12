@@ -33,6 +33,7 @@
 #endif
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
 
@@ -734,6 +735,10 @@ CooperativeScheduler::SubmitStatus CooperativeScheduler::TrySubmit(
   }
 
   if (queue_full) {
+    RecordFlightEvent(LogComp::GOVERNANCE, FlightEvent::SCHED_QUEUE_FULL,
+                      static_cast<int64_t>(tier),
+                      static_cast<int64_t>(queued_snap),
+                      static_cast<int64_t>(max_queued_snap));
     RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "scheduler_queue_full",
                         KV("tier", WorkloadTierName(tier)),
                         KV("queued", queued_snap),

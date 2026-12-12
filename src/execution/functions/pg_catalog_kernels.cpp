@@ -18,6 +18,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/flight_recorder.hpp"
 #include "common/session_activity.hpp"
 #include "common/text_utils.hpp"
 #include "common/value.hpp"
@@ -483,6 +484,30 @@ Status EvalPgSleepRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
+Status EvalRocksqlDumpDiagnosticsRow(LogicalType /*return_type*/,
+                                     const std::vector<Vector>& arg_vecs,
+                                     size_t in_idx, Vector* dst, size_t out_idx,
+                                     const ExecContext* /*ctx*/) {
+  size_t max_events = 100;
+  if (!arg_vecs.empty()) {
+    if (arg_vecs[0].IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+    const int32_t raw_limit = arg_vecs[0].GetInt4(in_idx);
+    if (raw_limit <= 0) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "rocksql_dump_diagnostics max_events must be positive (got {})",
+          raw_limit);
+    }
+    max_events = static_cast<size_t>(raw_limit);
+  }
+
+  dst->SetText(out_idx, FormatDiagnosticsDump(max_events));
+  return Status::Ok();
+}
+
 }  // namespace
 
 void AttachPgCatalogKernels(FunctionRegistry& registry) {
@@ -524,6 +549,9 @@ void AttachPgCatalogKernels(FunctionRegistry& registry) {
                               &RunVolatileRowLoop<&EvalPgTerminateBackendRow>);
   registry.AttachScalarKernel("pg_sleep",
                               &RunVolatileRowLoop<&EvalPgSleepRow>);
+  registry.AttachScalarKernel(
+      "rocksql_dump_diagnostics",
+      &RunVolatileRowLoop<&EvalRocksqlDumpDiagnosticsRow>);
 }
 
 }  // namespace rocksql::exec_function_detail

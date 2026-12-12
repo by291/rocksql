@@ -46,6 +46,7 @@
 #include <rocksdb/write_buffer_manager.h>
 
 #include "common/config.hpp"
+#include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine_test_access.hpp"
@@ -233,6 +234,9 @@ class RocksEventListener final : public rocksdb::EventListener {
       RSQL_LOG(STORAGE, INFO, "rocksdb_write_stall_cleared",
                KV("cf", info.cf_name), KV("prev", prev_str));
     } else {
+      RecordFlightEvent(LogComp::STORAGE, FlightEvent::ROCKSDB_STALL,
+                        static_cast<int64_t>(info.condition.prev),
+                        static_cast<int64_t>(info.condition.cur));
       RSQL_LOG(STORAGE, WARN, "rocksdb_write_stall", KV("cf", info.cf_name),
                KV("prev", prev_str), KV("cur", cur_str));
     }
@@ -242,6 +246,8 @@ class RocksEventListener final : public rocksdb::EventListener {
                          rocksdb::Status* bg_error) override {
     const std::string err_str =
         bg_error != nullptr ? bg_error->ToString() : std::string{};
+    RecordFlightEvent(LogComp::STORAGE, FlightEvent::ROCKSDB_BG_ERROR,
+                      static_cast<int64_t>(reason));
     RSQL_LOG(STORAGE, ERROR, "rocksdb_background_error",
              KV("reason", BackgroundErrorReasonName(reason)),
              KV("msg", err_str));

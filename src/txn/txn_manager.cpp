@@ -22,6 +22,7 @@
 
 #include "common/binary_codec.hpp"
 #include "common/blocking_wait_scope.hpp"
+#include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
@@ -1739,6 +1740,10 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
             constexpr uint64_t kSlowWalSyncThresholdUs = 50'000u;
             if (sync_status.ok() &&
                 sync_elapsed_us >= kSlowWalSyncThresholdUs) {
+              RecordFlightEvent(LogComp::TXN, FlightEvent::WAL_SYNC_SLOW,
+                                static_cast<int64_t>(sync_elapsed_us),
+                                static_cast<int64_t>(first_ts),
+                                static_cast<int64_t>(accepted_count));
               RSQL_LOG_EVERY_N_MS(
                   TXN, WARN, 5000, "wal_sync_slow",
                   KV("elapsed_ms",
@@ -1920,6 +1925,10 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     // Emit synchronous CRITICAL diagnostics strictly outside `publish_mu_` and
     // `wal_sync_mu_` so emergency log flushing never nests inside commit locks.
     if (became_poisoned) {
+      RecordFlightEvent(LogComp::TXN, FlightEvent::WAL_SYNC_POISONED,
+                        static_cast<int64_t>(first_ts),
+                        static_cast<int64_t>(max_ts),
+                        static_cast<int64_t>(accepted_count));
       RSQL_LOG(TXN, CRITICAL, "wal_sync_poisoned",
                KV("source", "group_commit"), KV("first_ts", first_ts),
                KV("max_ts", max_ts), KV("accepted_count", accepted_count),

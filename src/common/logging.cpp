@@ -4,6 +4,8 @@
 
 #include "common/logging.hpp"
 
+#include "common/flight_recorder.hpp"
+
 #include <spdlog/async.h>
 #include <spdlog/async_logger.h>
 #include <spdlog/details/os.h>
@@ -61,6 +63,10 @@ constexpr uint8_t kInheritGlobalLevel = 0xFFu;
 // `common/logging.cpp` per `scripts/check_layer_deps.py` Rule 2n; never alters
 // SQL query semantics or execution behavior).
 thread_local LogContext g_tls_log_context{};
+
+// Re-entrancy guard preventing `CRITICAL` Flight Recorder auto-dumps from ever
+// recursing back into themselves.
+thread_local bool g_in_critical_dump = false;
 
 // Monotonic process-wide query correlation ID generator (starts at 1 so `0`
 // unambiguously means "no active query").
@@ -945,6 +951,7 @@ Status ReopenLogFile() {
 
   TeardownRuntimeOutsideLock(std::move(old_rt));
 
+  RecordFlightEvent(LogComp::OPS, FlightEvent::LOG_REOPEN);
   RSQL_LOG(OPS, INFO, "log_reopened", KV("file_path", sink_cfg.file_path));
   FlushLogging();
   return Status::Ok();
@@ -1093,6 +1100,45 @@ void AppendEventHeader(fmt::memory_buffer& out, LogComp comp,
   AppendLiteral(out, event);
 }
 
+void DumpFlightRecorderOnCritical() noexcept {
+  if (g_in_critical_dump) {
+    return;
+  }
+
+  struct DumpGuard {
+    DumpGuard() noexcept { g_in_critical_dump = true; }
+    ~DumpGuard() noexcept { g_in_critical_dump = false; }
+  } guard;
+
+  try {
+    constexpr size_t kCriticalDumpLimit = 64;
+    const std::vector<FlightRecord> records =
+        SnapshotFlightRecorder(kCriticalDumpLimit);
+
+    // Emit via `EmitStructuredLog` at `LogLevel::ERROR` (bypassing level
+    // filtering so `--log-level=critical` still preserves crash causality) so
+    // records flush synchronously via `emergency_logger` AND remain visible to
+    // `ScopedLogCapture` in unit tests in both TEXT and JSON formats.
+    detail::EmitStructuredLog(LogComp::OPS, LogLevel::ERROR,
+                              "flight_recorder_dump_begin",
+                              KV("events", records.size()));
+    for (const FlightRecord& r : records) {
+      detail::EmitStructuredLog(
+          LogComp::OPS, LogLevel::ERROR, "flight_recorder_event",
+          KV("shard", static_cast<uint32_t>(r.shard_id)), KV("seq", r.seq),
+          KV("ts_ns", r.ts_ns), KV("ev_tid", r.tid),
+          KV("ev_comp", LogCompName(r.comp)),
+          KV("ev", FlightEventName(r.event)), KV("ev_conn", r.conn_id),
+          KV("ev_txn", r.txn_id), KV("ev_qid", r.query_id),
+          KV("arg0", r.arg0), KV("arg1", r.arg1), KV("arg2", r.arg2));
+    }
+    detail::EmitStructuredLog(LogComp::OPS, LogLevel::ERROR,
+                              "flight_recorder_dump_end",
+                              KV("events", records.size()));
+  } catch (...) {
+  }
+}
+
 void DispatchFormattedLog(LogComp comp, LogLevel level,
                           std::string_view formatted_body,
                           LogFormat formatted_as) noexcept {
@@ -1139,8 +1185,13 @@ void DispatchFormattedLog(LogComp comp, LogLevel level,
         AppendLiteral(line, formatted_body);
       }
 
-      std::lock_guard<std::mutex> cap_lk(cap->mu);
-      cap->lines.emplace_back(line.data(), line.size());
+      {
+        std::lock_guard<std::mutex> cap_lk(cap->mu);
+        cap->lines.emplace_back(line.data(), line.size());
+      }
+      if (level == LogLevel::CRITICAL) {
+        DumpFlightRecorderOnCritical();
+      }
       return;
     }
 
@@ -1166,6 +1217,10 @@ void DispatchFormattedLog(LogComp comp, LogLevel level,
       rt->emergency_logger->log(spd_lvl, payload);
     } else if (rt->normal_logger) {
       rt->normal_logger->log(spd_lvl, payload);
+    }
+
+    if (level == LogLevel::CRITICAL) {
+      DumpFlightRecorderOnCritical();
     }
   } catch (...) {
   }

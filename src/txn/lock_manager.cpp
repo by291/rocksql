@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 
 namespace rocksql {
@@ -1092,6 +1093,10 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
   RefreshWfgAndNotifyContended(std::move(contended_keys));
 
   if (escalated) {
+    RecordFlightEvent(LogComp::TXN, FlightEvent::LOCK_ESCALATED,
+                      static_cast<int64_t>(table_id),
+                      static_cast<int64_t>(freed_count),
+                      static_cast<int64_t>(freed_bytes));
     RSQL_LOG(TXN, INFO, "lock_escalated", KV("txn_id", txn_id),
              KV("table_id", table_id), KV("mode", RowLockModeName(target_mode)),
              KV("freed_locks", freed_count), KV("freed_bytes", freed_bytes));
@@ -1529,6 +1534,10 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
     key_lock.unlock();
     txn_lock.unlock();
     wfg_lock.unlock();
+    RecordFlightEvent(LogComp::TXN, FlightEvent::DEADLOCK_DETECTED,
+                      static_cast<int64_t>(table_id),
+                      static_cast<int64_t>(first_blocker),
+                      static_cast<int64_t>(blocker_count));
     RSQL_LOG(TXN, WARN, "deadlock_detected", KV("victim_txn_id", txn_id),
              KV("victim_pid", session_pid), KV("table_id", table_id),
              KV("mode", RowLockModeName(mode)),
@@ -1543,6 +1552,10 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
     key_lock.unlock();
     txn_lock.unlock();
     wfg_lock.unlock();
+    RecordFlightEvent(LogComp::TXN, FlightEvent::LOCK_TIMEOUT,
+                      static_cast<int64_t>(table_id),
+                      static_cast<int64_t>(lock_timeout_ms),
+                      static_cast<int64_t>(first_blocker));
     RSQL_LOG(TXN, WARN, "lock_timeout", KV("txn_id", txn_id),
              KV("pid", session_pid), KV("table_id", table_id),
              KV("mode", RowLockModeName(mode)),
@@ -1722,6 +1735,10 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
       if (notify) {
         key_shard.cv.notify_all();
       }
+      RecordFlightEvent(LogComp::TXN, FlightEvent::LOCK_TIMEOUT,
+                        static_cast<int64_t>(table_id),
+                        static_cast<int64_t>(lock_timeout_ms),
+                        static_cast<int64_t>(first_blocker));
       RSQL_LOG(TXN, WARN, "lock_timeout", KV("txn_id", txn_id),
                KV("pid", session_pid), KV("table_id", table_id),
                KV("mode", RowLockModeName(mode)),
@@ -1745,6 +1762,10 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
       if (notify) {
         key_shard.cv.notify_all();
       }
+      RecordFlightEvent(LogComp::TXN, FlightEvent::DEADLOCK_DETECTED,
+                        static_cast<int64_t>(table_id),
+                        static_cast<int64_t>(first_blocker),
+                        static_cast<int64_t>(blocker_count));
       RSQL_LOG(TXN, WARN, "deadlock_detected", KV("victim_txn_id", txn_id),
                KV("victim_pid", session_pid), KV("table_id", table_id),
                KV("mode", RowLockModeName(mode)),

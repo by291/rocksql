@@ -33,6 +33,7 @@
 
 #include "common/config.hpp"
 #include "common/cooperative_scheduler.hpp"
+#include "common/flight_recorder.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/jsonb_utils.hpp"
 #include "common/logging.hpp"
@@ -3104,6 +3105,153 @@ TEST(LoggingV2Test, HealthSummarySkipsIdleAndEmitsWhenActiveOrForced) {
   EXPECT_TRUE(db->EmitHealthSummaryNow(/*force=*/false));
   EXPECT_NE(capture.Joined().find("active_conns=1"), std::string::npos)
       << capture.Joined();
+}
+
+// -----------------------------------------------------------------------------
+// Milestone 4: Lock-Free Sharded Flight Recorder, CRITICAL Dump & SQL Export
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test, FlightRecorderConcurrentStressWrapAroundAndCriticalAutoDump) {
+  ClearFlightRecorderForTest();
+
+  constexpr int kWriters = 8;
+  constexpr int kEventsPerWriter = 500;
+  std::atomic<bool> stop_readers{false};
+
+  std::vector<std::thread> readers;
+  readers.reserve(2);
+  for (int r = 0; r < 2; ++r) {
+    readers.emplace_back([&]() {
+      while (!stop_readers.load(std::memory_order_acquire)) {
+        const auto snap = SnapshotFlightRecorder(32);
+        for (const FlightRecord& rec : snap) {
+          EXPECT_NE(rec.seq, 0u);
+        }
+      }
+    });
+  }
+
+  std::vector<std::thread> writers;
+  writers.reserve(kWriters);
+  for (int w = 0; w < kWriters; ++w) {
+    writers.emplace_back([w]() {
+      LogContext ctx;
+      ctx.conn_id = static_cast<uint32_t>(900 + w);
+      ctx.txn_id = static_cast<uint64_t>(1000 + w);
+      ctx.query_id = static_cast<uint64_t>(2000 + w);
+      ScopedLogContext guard(ctx);
+
+      for (int i = 0; i < kEventsPerWriter; ++i) {
+        RecordFlightEvent(LogComp::EXEC, FlightEvent::OP_SPILL_START, w, i,
+                          w * 1000 + i);
+      }
+    });
+  }
+
+  for (auto& t : writers) {
+    t.join();
+  }
+  stop_readers.store(true, std::memory_order_release);
+  for (auto& t : readers) {
+    t.join();
+  }
+
+  const auto snap = SnapshotFlightRecorder(64);
+  ASSERT_EQ(snap.size(), 64u);
+  for (size_t i = 1; i < snap.size(); ++i) {
+    EXPECT_GE(snap[i - 1].ts_ns, snap[i].ts_ns);
+  }
+
+  // Verify `CRITICAL` triggers automatic Flight Recorder dump without recursion
+  // in both TEXT and JSON formats.
+  {
+    ScopedLogCapture capture(LogLevel::CRITICAL, LogFormat::TEXT);
+    RSQL_LOG(TXN, CRITICAL, "flight_recorder_critical_probe", KV("code", 77));
+    const std::string logs = capture.Joined();
+    EXPECT_NE(logs.find("[critical] [txn] flight_recorder_critical_probe"),
+              std::string::npos)
+        << logs;
+    EXPECT_NE(logs.find("[error] [ops] flight_recorder_dump_begin"),
+              std::string::npos)
+        << logs;
+    EXPECT_NE(logs.find("[error] [ops] flight_recorder_event"),
+              std::string::npos)
+        << logs;
+    EXPECT_NE(logs.find("ev=\"op_spill_start\""), std::string::npos) << logs;
+    EXPECT_NE(logs.find("[error] [ops] flight_recorder_dump_end"),
+              std::string::npos)
+        << logs;
+  }
+
+  {
+    ScopedLogCapture capture(LogLevel::CRITICAL, LogFormat::JSON);
+    RSQL_LOG(TXN, CRITICAL, "flight_recorder_critical_json_probe");
+    const std::vector<std::string> lines = capture.Lines();
+    ASSERT_GT(lines.size(), 3u);
+    for (const std::string& ln : lines) {
+      auto parsed = jsonb::ParseTextToBinary(ln);
+      EXPECT_TRUE(parsed.ok()) << ln << " -> " << parsed.status().message();
+    }
+  }
+}
+
+TEST(LoggingV2Test, FlightRecorderSqlDumpDiagnosticsAndVirtualViewLockFree) {
+  ClearFlightRecorderForTest();
+  ScopedTempDir tmp("m4_flight_sql");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession(/*conn_id=*/910);
+
+  // `Database::Open` recorded `db_open`; record one extra known event.
+  RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::JOIN_GOO_FALLBACK, 24, 1,
+                    999);
+
+  // 1. Default 0-arg `rocksql_dump_diagnostics()`.
+  auto dump0 = sess->Execute("SELECT rocksql_dump_diagnostics()");
+  ASSERT_TRUE(dump0.ok()) << dump0.status().message();
+  ASSERT_EQ(dump0.value()[0].rows.size(), 1u);
+  const std::string text0 = dump0.value()[0].rows[0][0].GetText();
+  EXPECT_NE(text0.find("=== RockSQL Diagnostics Dump ==="), std::string::npos)
+      << text0;
+  EXPECT_NE(text0.find("db_open"), std::string::npos) << text0;
+  EXPECT_NE(text0.find("join_goo_fallback"), std::string::npos) << text0;
+
+  // 2. Bounded 1-arg `rocksql_dump_diagnostics(1)`.
+  auto dump1 = sess->Execute("SELECT rocksql_dump_diagnostics(1)");
+  ASSERT_TRUE(dump1.ok()) << dump1.status().message();
+  EXPECT_NE(dump1.value()[0].rows[0][0].GetText().find(
+                "flight_recorder_events=1"),
+            std::string::npos);
+
+  // 3. Explicit NULL returns NULL; non-positive returns 22023.
+  auto dump_null = sess->Execute("SELECT rocksql_dump_diagnostics(NULL)");
+  ASSERT_TRUE(dump_null.ok()) << dump_null.status().message();
+  EXPECT_TRUE(dump_null.value()[0].rows[0][0].IsNull());
+
+  auto dump_bad = sess->Execute("SELECT rocksql_dump_diagnostics(0)");
+  ASSERT_FALSE(dump_bad.ok());
+  EXPECT_EQ(dump_bad.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+  // 4. Structured 11-column virtual view `pg_catalog.rocksql_flight_recorder`.
+  auto view_res = sess->Execute(
+      "SELECT seq, ts, tid, comp, event, conn_id, txn_id, query_id, "
+      "arg0, arg1, arg2 FROM pg_catalog.rocksql_flight_recorder "
+      "WHERE event = 'join_goo_fallback'");
+  ASSERT_TRUE(view_res.ok()) << view_res.status().message();
+  ASSERT_EQ(view_res.value()[0].rows.size(), 1u);
+  const auto& row = view_res.value()[0].rows[0];
+  EXPECT_EQ(row[3].GetText(), "optimizer");
+  EXPECT_EQ(row[4].GetText(), "join_goo_fallback");
+  EXPECT_EQ(row[8].GetInt8(), 24);
+  EXPECT_EQ(row[9].GetInt8(), 1);
+  EXPECT_EQ(row[10].GetInt8(), 999);
 }
 
 }  // namespace

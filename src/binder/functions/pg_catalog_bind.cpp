@@ -285,6 +285,29 @@ Result<std::unique_ptr<BoundExpr>> BindUnaryFloat8ToTextFunc(
   return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
 }
 
+Result<std::unique_ptr<BoundExpr>> BindRocksqlDumpDiagnostics(
+    const ScalarFunction& self, const ast::FuncCallExpr& fc,
+    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
+  if (fc.args.size() > 1) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function " + fc.func_name + " expects 0 or 1 argument, got " +
+            std::to_string(fc.args.size()));
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> args;
+  if (fc.args.size() == 1) {
+    auto limit_res =
+        BindIntArg(fc.func_name, *fc.args[0], ctx, LogicalType{TypeId::INT4});
+    if (!limit_res.ok()) {
+      return limit_res.status();
+    }
+    args.push_back(std::move(limit_res.value()));
+  }
+
+  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
+}
+
 }  // namespace
 
 void AttachPgCatalogBinders(FunctionRegistry& registry) {
@@ -311,6 +334,8 @@ void AttachPgCatalogBinders(FunctionRegistry& registry) {
   registry.AttachScalarBinder("pg_cancel_backend", &BindUnaryInt4ToBoolFunc);
   registry.AttachScalarBinder("pg_terminate_backend", &BindUnaryInt4ToBoolFunc);
   registry.AttachScalarBinder("pg_sleep", &BindUnaryFloat8ToTextFunc);
+  registry.AttachScalarBinder("rocksql_dump_diagnostics",
+                              &BindRocksqlDumpDiagnostics);
 }
 
 }  // namespace rocksql::binder_function_detail

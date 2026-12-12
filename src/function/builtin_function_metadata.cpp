@@ -1129,6 +1129,15 @@ void RegisterPgCatalogMetadata(FunctionRegistry& registry) {
       .max_args = 1,
       .volatility = FunctionVolatility::VOLATILE,
   });
+
+  registry.RegisterScalarMetadata(ScalarFunction{
+      .name = "rocksql_dump_diagnostics",
+      .explain_name = "rocksql_dump_diagnostics",
+      .aliases = {},
+      .min_args = 0,
+      .max_args = 1,
+      .volatility = FunctionVolatility::VOLATILE,
+  });
 }
 
 void RegisterSequenceMetadata(FunctionRegistry& registry) {

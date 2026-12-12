@@ -26,6 +26,7 @@
 #include <new>
 #include <utility>
 
+#include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
 
 namespace rocksql {
@@ -347,6 +348,10 @@ void RootMemoryPool::MaybeAdjustElasticCache() noexcept {
   }
 
   if (resize_succeeded) {
+    RecordFlightEvent(LogComp::GOVERNANCE, FlightEvent::ELASTIC_CACHE_RESIZED,
+                      static_cast<int64_t>(resized_old_bytes),
+                      static_cast<int64_t>(resized_new_bytes),
+                      static_cast<int64_t>(resized_query_used));
     RSQL_LOG(GOVERNANCE, INFO, "elastic_cache_resized",
              KV("old_bytes", resized_old_bytes),
              KV("new_bytes", resized_new_bytes),
