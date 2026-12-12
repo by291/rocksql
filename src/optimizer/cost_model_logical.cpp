@@ -21,6 +21,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/logging.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
@@ -395,6 +396,11 @@ double CostModel::EstimateSeqScanRows(const TableCatalogEntry& table,
       return static_cast<double>(live.EffectiveRowCount());
     }
   }
+
+  RSQL_LOG(OPTIMIZER, DEBUG, "cost_model_missing_stats_fallback",
+           KV("context", "seq_scan"), KV("table_id", table.table_id),
+           KV("table", table.table_name),
+           KV("default_rows", kDefaultTableRows));
   return kDefaultTableRows;
 }
 
@@ -709,10 +715,15 @@ double EstimateIndexSpecSelectivityT(const TableCatalogEntry& table,
     live_stats = catalog.GetLiveTableStats(table.table_id);
   }
   const uint64_t eff_rows = live_stats.EffectiveRowCount();
-  const double base_rows =
-      (live_stats.base != nullptr && eff_rows > 0)
-          ? static_cast<double>(eff_rows)
-          : CostModel::kDefaultTableRows;
+  const bool has_valid_stats = (live_stats.base != nullptr && eff_rows > 0);
+  if (!has_valid_stats) {
+    RSQL_LOG(OPTIMIZER, DEBUG, "cost_model_missing_stats_fallback",
+             KV("context", "index_scan"), KV("table_id", table.table_id),
+             KV("table", table.table_name),
+             KV("default_rows", CostModel::kDefaultTableRows));
+  }
+  const double base_rows = has_valid_stats ? static_cast<double>(eff_rows)
+                                           : CostModel::kDefaultTableRows;
 
   std::vector<uint32_t> key_cols;
   if (spec.index.has_value()) {

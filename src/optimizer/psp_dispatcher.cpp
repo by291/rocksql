@@ -16,6 +16,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/logging.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "storage/key_codec.hpp"
@@ -808,7 +809,13 @@ PspStatementProfile AnalyzePspSensitivity(const BoundStatement& stmt,
       specs.end());
 
   if (specs.size() > PspStatementProfile::kMaxTrackedParams) {
+    const size_t orig_size = specs.size();
     specs.resize(PspStatementProfile::kMaxTrackedParams);
+
+    RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "psp_tracked_params_truncated",
+                        KV("total_params", orig_size),
+                        KV("max_tracked",
+                           PspStatementProfile::kMaxTrackedParams));
   }
 
   profile.is_sensitive = !specs.empty();
@@ -934,6 +941,9 @@ uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
 
     key |= (static_cast<uint32_t>(bucket) << (2u * static_cast<uint32_t>(i)));
   }
+
+  RSQL_LOG(OPTIMIZER, DEBUG, "psp_bucket_classified", KV("specs", n),
+           KV("bucket_key", key));
 
   return key;
 }

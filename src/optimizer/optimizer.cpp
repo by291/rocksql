@@ -48,6 +48,8 @@
 #include <memory>
 #include <utility>
 
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "optimizer/constraint_rewrites.hpp"
 #include "optimizer/equivalence_class.hpp"
 #include "optimizer/expr_properties.hpp"
@@ -222,6 +224,8 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
     bool pass_changed = false;
     plan = SimplifyOuterJoinsInPlan(std::move(plan), &pass_changed);
     if (plan == nullptr) {
+      RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+               KV("pass", "outer_join_simplification"));
       return nullptr;
     }
     if (pass_changed) {
@@ -240,6 +244,8 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
       bool pass_changed = false;
       plan = PushDownPredicatesInPlan(std::move(plan), &pass_changed);
       if (plan == nullptr) {
+        RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+                 KV("pass", "predicate_pushdown"));
         return nullptr;
       }
       if (pass_changed) {
@@ -256,6 +262,8 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
       bool pass_changed = false;
       plan = ApplyEquivalenceClassesInPlan(std::move(plan), &pass_changed);
       if (plan == nullptr) {
+        RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+                 KV("pass", "equivalence_classes"));
         return nullptr;
       }
       if (pass_changed) {
@@ -274,6 +282,8 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
       bool pass_changed = false;
       plan = ApplyConstraintRewritesInPlan(std::move(plan), ctx, &pass_changed);
       if (plan == nullptr) {
+        RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+                 KV("pass", "constraint_rewrites"));
         return nullptr;
       }
       if (pass_changed) {
@@ -290,6 +300,8 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
       bool pass_changed = false;
       plan = RewritePartitionedTopNInPlan(std::move(plan), ctx, &pass_changed);
       if (plan == nullptr) {
+        RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+                 KV("pass", "partitioned_topn"));
         return nullptr;
       }
       if (pass_changed) {
@@ -306,6 +318,8 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
     bool pass_changed = false;
     plan = FoldConstantsAndSimplifyPlan(std::move(plan), &pass_changed);
     if (plan == nullptr) {
+      RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+               KV("pass", "stage2_constant_folding"));
       return nullptr;
     }
     if (pass_changed) {
@@ -333,6 +347,8 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   // before feature gating and subquery decorrelation.
   plan = FoldConstantsAndSimplifyPlan(std::move(plan));
   if (plan == nullptr) {
+    RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+             KV("pass", "stage1a_constant_folding"));
     return nullptr;
   }
 
@@ -360,6 +376,8 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     if (cur.has_subquery_expr || cur.has_dependent_join) {
       plan = Optimizer::DecorrelateSubqueries(std::move(plan));
       if (plan == nullptr) {
+        RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+                 KV("pass", "subquery_decorrelation"));
         return nullptr;
       }
       ran_decorrelate = true;
@@ -393,6 +411,18 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     }
   }
 
+  if (!converged) {
+    // Stage 2 hit its rewrite iteration cap without reaching a fixed point;
+    // keep the last valid tree and alert operators via Flight Recorder + WARN.
+    RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::OPT_NON_CONVERGE,
+                      static_cast<int64_t>(iterations_run),
+                      static_cast<int64_t>(max_iters));
+    RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000,
+                        "optimizer_rewrite_non_converged",
+                        KV("iterations", iterations_run),
+                        KV("max_iters", max_iters));
+  }
+
   if (ctx.stats != nullptr) {
     ctx.stats->rewrite_iterations = iterations_run;
     ctx.stats->rewrite_converged = converged;
@@ -406,6 +436,8 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   if (ensure_feat().has_cte) {
     plan = OptimizeCteDecisionsInPlan(std::move(plan), ctx);
     if (plan == nullptr) {
+      RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+               KV("pass", "cte_cost_optimizer"));
       return nullptr;
     }
     feat_dirty = true;
@@ -416,6 +448,8 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     if (cur.has_aggregate && cur.has_join) {
       plan = ApplyEagerAggregationInPlan(std::move(plan), ctx);
       if (plan == nullptr) {
+        RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+                 KV("pass", "eager_aggregation"));
         return nullptr;
       }
       feat_dirty = true;
@@ -433,6 +467,8 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   if (ensure_feat().has_in_or_neq) {
     plan = RewriteLargeInListsInPlan(std::move(plan), ctx);
     if (plan == nullptr) {
+      RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+               KV("pass", "in_list_rewrite"));
       return nullptr;
     }
     feat_dirty = true;
@@ -446,6 +482,8 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   if (ensure_feat().has_join) {
     plan = ReorderJoinsInPlan(std::move(plan), ctx);
     if (plan == nullptr) {
+      RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+               KV("pass", "join_reordering"));
       return nullptr;
     }
   }

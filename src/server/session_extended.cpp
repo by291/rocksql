@@ -127,6 +127,12 @@ void Session::EvictPlanCacheLruIfNeeded(
     } else {
       plan_cache_lru_.pop_back();
     }
+
+    RSQL_LOG(OPTIMIZER, DEBUG, "session_plan_cache_lru_evicted",
+             KV("stmt", victim_name),
+             KV("cached_plans", plan_cache_lru_.size()),
+             KV("cached_bytes", plan_cache_bytes_),
+             KV("over_count", over_count), KV("over_bytes", over_bytes));
   }
 }
 

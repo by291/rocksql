@@ -34,6 +34,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "common/jsonb_utils.hpp"
+#include "common/logging.hpp"
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/physical_expr_lowering.hpp"
 #include "planner/const_eval.hpp"
@@ -153,6 +154,9 @@ bool ApplyFloat8Comparison(BinaryOp op, double lhs, double rhs) noexcept {
 std::unique_ptr<BoundExpr> TryFoldViaExecutor(const BoundExpr& expr) {
   const ConstEvalFn eval_fn = DefaultConstEvalFn();
   if (eval_fn == nullptr) {
+    // Emit once per process so miswired binaries without a registered constant
+    // evaluator surface immediately instead of silently skipping folding.
+    RSQL_LOG_ONCE(OPTIMIZER, WARN, "const_fold_evaluator_unset");
     return nullptr;
   }
 

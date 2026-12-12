@@ -34,6 +34,8 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/point_planner.hpp"
@@ -1250,6 +1252,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       if (!can_persist_to_cache()) {
         return compile_without_cache();
       }
+      const bool had_generic = plan_cache->generic_plan.has_value();
+      const size_t old_psp_variants = plan_cache->psp_variants.size();
+
       plan_cache->generic_plan.reset();
       plan_cache->warmup_tracked = false;
       plan_cache->tracked_deps = PlanDependencySet{};
@@ -1267,6 +1272,16 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       plan_cache->psp_variants.clear();
       plan_cache->cached_parse_bind.reset();
       ++plan_cache->total_invalidations;
+
+      RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::PLAN_CACHE_INVALIDATE,
+                        static_cast<int64_t>(plan_cache->total_invalidations),
+                        static_cast<int64_t>(cat_view.ddl_epoch()),
+                        static_cast<int64_t>(old_psp_variants));
+      RSQL_LOG(OPTIMIZER, DEBUG, "plan_cache_invalidated",
+               KV("total_invalidations", plan_cache->total_invalidations),
+               KV("ddl_epoch", cat_view.ddl_epoch()),
+               KV("had_generic", had_generic),
+               KV("psp_variants", old_psp_variants));
     }
   }
 
@@ -1780,6 +1795,11 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
         }
         ++plan_cache->total_psp_hits;
         ++plan_cache->total_generic_executions;
+
+        RSQL_LOG(OPTIMIZER, DEBUG, "psp_cache_hit",
+                 KV("bucket_key", bucket_key),
+                 KV("psp_hits", plan_cache->total_psp_hits));
+
         return make_physical(variants.back().plan.physical_plan,
                              variants.back().plan.bound_kind);
       }
@@ -1791,6 +1811,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
         return variant_res.status();
       }
       BuiltGenericPlan built = std::move(variant_res).value();
+      std::optional<uint32_t> evicted_bucket;
       if (can_persist_to_cache() && !built.any_index_hidden_by_snapshot) {
         variants.erase(
             std::remove_if(
@@ -1802,11 +1823,29 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
         variants.push_back(
             PlanCacheState::PspVariantEntry{bucket_key, built.entry});
         if (variants.size() > PlanCacheState::kMaxPspVariants) {
+          evicted_bucket = variants.front().bucket_key;
           variants.erase(variants.begin());
         }
       }
       ++plan_cache->total_psp_misses;
       ++plan_cache->total_generic_executions;
+
+      if (evicted_bucket.has_value()) {
+        RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::PSP_VARIANT_EVICT,
+                          static_cast<int64_t>(bucket_key),
+                          static_cast<int64_t>(*evicted_bucket),
+                          static_cast<int64_t>(PlanCacheState::kMaxPspVariants));
+        RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "psp_variant_evicted",
+                            KV("new_bucket", bucket_key),
+                            KV("evicted_bucket", *evicted_bucket),
+                            KV("max_variants", PlanCacheState::kMaxPspVariants),
+                            KV("psp_hits", plan_cache->total_psp_hits),
+                            KV("psp_misses", plan_cache->total_psp_misses));
+      }
+      RSQL_LOG(OPTIMIZER, DEBUG, "psp_cache_miss",
+               KV("bucket_key", bucket_key),
+               KV("psp_misses", plan_cache->total_psp_misses));
+
       return make_physical(built.entry.physical_plan, built.entry.bound_kind);
     }
   }
@@ -1897,6 +1936,14 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       }
     }
     ++plan_cache->total_generic_executions;
+
+    RSQL_LOG(OPTIMIZER, DEBUG, "plan_cache_mode_decision",
+             KV("chosen", "generic"),
+             KV("avg_custom_cost", LogFixed2{avg_custom_cost}),
+             KV("generic_cost", LogFixed2{candidate->estimated_cost}),
+             KV("same_shape", same_plan_shape),
+             KV("custom_count", plan_cache->custom_plan_count));
+
     return make_physical(candidate->physical_plan, candidate->bound_kind);
   }
 
@@ -1915,6 +1962,14 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     plan_cache->total_custom_cost += custom.estimated_cost;
   }
   ++plan_cache->total_custom_executions;
+
+  RSQL_LOG(OPTIMIZER, DEBUG, "plan_cache_mode_decision",
+           KV("chosen", "custom"),
+           KV("avg_custom_cost", LogFixed2{avg_custom_cost}),
+           KV("generic_cost", LogFixed2{candidate->estimated_cost}),
+           KV("same_shape", same_plan_shape),
+           KV("custom_count", plan_cache->custom_plan_count));
+
   return make_physical(
       std::shared_ptr<const PhysicalPlanNode>(std::move(custom.physical_plan)),
       custom.bound_kind);

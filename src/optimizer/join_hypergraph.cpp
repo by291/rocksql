@@ -15,6 +15,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/logging.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/outer_join_simplify.hpp"
@@ -242,14 +243,22 @@ struct HypergraphBuilder {
         if (raw_l + raw_r <= max_leaves) {
           budget_l = raw_l;
           budget_r = raw_r;
-        } else if (raw_l >= raw_r) {
-          // Fold the larger left child into a single optimized opaque leaf and
-          // give remaining budget to right.
-          budget_l = 1;
-          budget_r = max_leaves - 1;
         } else {
-          budget_r = 1;
-          budget_l = max_leaves - 1;
+          // Hypergraph leaf count exceeded the 64-bit `NodeSet` ceiling; fold
+          // the larger child into an opaque independently optimized leaf.
+          RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "join_hypergraph_folded",
+                              KV("raw_left", raw_l), KV("raw_right", raw_r),
+                              KV("max_leaves", max_leaves));
+
+          if (raw_l >= raw_r) {
+            // Fold the larger left child into a single optimized opaque leaf
+            // and give remaining budget to right.
+            budget_l = 1;
+            budget_r = max_leaves - 1;
+          } else {
+            budget_r = 1;
+            budget_l = max_leaves - 1;
+          }
         }
 
         std::vector<size_t> left_desc_ops;

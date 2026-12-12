@@ -47,6 +47,8 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/join_hypergraph.hpp"
 #include "optimizer/logical_properties.hpp"
@@ -103,7 +105,12 @@ struct InterestingOrderCatalog {
   EquivalenceClassSet pure_inner_ec;
 
   void AddOrder(OrderSpec spec) {
-    if (spec.Empty() || orders.size() >= kMaxInterestingOrders) {
+    if (spec.Empty()) {
+      return;
+    }
+    if (orders.size() >= kMaxInterestingOrders) {
+      RSQL_LOG(OPTIMIZER, DEBUG, "join_order_interesting_orders_capped",
+               KV("max_orders", kMaxInterestingOrders));
       return;
     }
     for (const OrderKey& k : spec.keys) {
@@ -783,7 +790,8 @@ struct HypergraphDpSolver {
   // Inserts `cand` into `dp[cand.mask]` enforcing exact Pareto dominance and
   // cross-order sort pruning (`<= kMaxParetoPlansPerSubset`).
   void InsertParetoPlan(DpPlanEntry cand) {
-    auto& bucket = dp[cand.mask];
+    const NodeSet subset_mask = cand.mask;
+    auto& bucket = dp[subset_mask];
     if (bucket.empty()) {
       const size_t idx = pool.size();
       pool.push_back(std::move(cand));
@@ -867,6 +875,7 @@ struct HypergraphDpSolver {
     // `bucket[0]`, prioritize plans satisfying parent `required_order` (bit 0),
     // then lowest cost.
     if (bucket.size() > kMaxParetoPlansPerSubset) {
+      const size_t orig_size = bucket.size();
       std::sort(bucket.begin() + 1, bucket.end(), [&](size_t a, size_t b) {
         const bool a_req = order_cat.has_parent_required &&
                            ((pool[a].satisfied_order_mask & 1u) != 0);
@@ -878,6 +887,10 @@ struct HypergraphDpSolver {
         return pool[a].est.cost < pool[b].est.cost;
       });
       bucket.resize(kMaxParetoPlansPerSubset);
+
+      RSQL_LOG(OPTIMIZER, DEBUG, "join_order_pareto_truncated",
+               KV("subset_mask", subset_mask), KV("before", orig_size),
+               KV("max_plans", kMaxParetoPlansPerSubset));
     }
   }
 
@@ -1591,13 +1604,33 @@ struct HypergraphDpSolver {
   // Exact DPhyp Enumeration (Moerkotte & Neumann 2008)
   // ---------------------------------------------------------------------------
 
+  // Transitions `budget_exceeded` once per solver invocation and emits a
+  // structured diagnostic + Flight Recorder event explaining why exact DPhyp
+  // aborted early in favor of GOO + Linearized DP.
+  void MarkBudgetExceeded(const char* reason) {
+    if (budget_exceeded) {
+      return;
+    }
+    budget_exceeded = true;
+
+    RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::DPHYP_BUDGET_EXCEEDED,
+                      static_cast<int64_t>(csg_cmp_count),
+                      static_cast<int64_t>(subset_visit_count),
+                      static_cast<int64_t>(hg.leaves.size()));
+    RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "dphyp_budget_exceeded",
+                        KV("reason", reason),
+                        KV("csg_cmp_count", csg_cmp_count),
+                        KV("subset_visits", subset_visit_count),
+                        KV("leaves", hg.leaves.size()));
+  }
+
   void EmitCsgCmp(NodeSet s1, NodeSet s2) {
     if (budget_exceeded) {
       return;
     }
     ++csg_cmp_count;
     if (csg_cmp_count > ctx.config.max_dphyp_csg_cmp_pairs) {
-      budget_exceeded = true;
+      MarkBudgetExceeded("csg_cmp_pairs");
       return;
     }
     TryJoinSubsets(s1, s2);
@@ -1620,7 +1653,7 @@ struct HypergraphDpSolver {
           break;
         }
         if (++subset_visit_count > max_subset_visits) {
-          budget_exceeded = true;
+          MarkBudgetExceeded("subset_visits");
           return;
         }
         const NodeSet s2_ext = s2 | d;
@@ -1645,7 +1678,7 @@ struct HypergraphDpSolver {
           break;
         }
         if (++subset_visit_count > max_subset_visits) {
-          budget_exceeded = true;
+          MarkBudgetExceeded("subset_visits");
           return;
         }
         EnumerateCmpRec(s1, s2 | d, next_excluded);
@@ -1716,7 +1749,7 @@ struct HypergraphDpSolver {
           break;
         }
         if (++subset_visit_count > max_subset_visits) {
-          budget_exceeded = true;
+          MarkBudgetExceeded("subset_visits");
           return;
         }
         const NodeSet s1_ext = s1 | d;
@@ -1739,7 +1772,7 @@ struct HypergraphDpSolver {
           break;
         }
         if (++subset_visit_count > max_subset_visits) {
-          budget_exceeded = true;
+          MarkBudgetExceeded("subset_visits");
           return;
         }
         EnumerateCsgRec(s1 | d, next_excluded, comp_mask, outside_comp);
@@ -2013,12 +2046,28 @@ struct HypergraphDpSolver {
 
     // Fallback: GOO + Linearized DP (`O(n^3)`).
     used_fallback = true;
+    RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::JOIN_GOO_FALLBACK,
+                      static_cast<int64_t>(k), budget_exceeded ? 1 : 0,
+                      static_cast<int64_t>(csg_cmp_count));
+    RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "join_order_goo_fallback",
+                        KV("component_size", k),
+                        KV("max_dphyp_nodes", kMaxDphypNodes),
+                        KV("budget_exceeded", budget_exceeded),
+                        KV("csg_cmp_count", csg_cmp_count));
+
     ClearNonLeafDpForComponent(comp_mask);
     const std::vector<size_t> goo_order = BuildGooLeafOrder(comp_mask);
     RunLinearizedDp(goo_order, comp_mask);
 
     auto it = dp.find(comp_mask);
     if (it == dp.end() || it->second.empty()) {
+      // GOO leaf ordering could not satisfy all CD-C conflict rules; fall back
+      // to the user's original AST leaf order so every legal plan still builds.
+      RecordFlightEvent(LogComp::OPTIMIZER, FlightEvent::JOIN_AST_FALLBACK,
+                        static_cast<int64_t>(k));
+      RSQL_LOG_EVERY_N_MS(OPTIMIZER, WARN, 5000, "join_order_ast_fallback",
+                          KV("component_size", k));
+
       std::vector<size_t> ast_order;
       for (size_t lid : hg.ast_leaf_order) {
         if ((comp_mask & SingleBit(lid)) != 0) {

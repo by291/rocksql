@@ -3344,5 +3344,115 @@ TEST(LoggingV2Test, ExecutionDiagnosticsLogsAqeEmptyBuildAndOperatorSpills) {
   EXPECT_TRUE(saw_spill);
 }
 
+// -----------------------------------------------------------------------------
+// Milestone 4: Optimizer & Plan Cache Diagnostics (GOO, Stats, Plan Cache, PSP)
+// -----------------------------------------------------------------------------
+
+TEST(LoggingV2Test,
+     OptimizerDiagnosticsLogsGooFallbackMissingStatsAndPlanCache) {
+  ClearFlightRecorderForTest();
+  ScopedTempDir tmp("m4_opt_diag");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession(/*conn_id=*/925);
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE opt_nostats (k INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE opt_j (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE opt_pc (k INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO opt_pc "
+                    "SELECT g, g FROM generate_series(1, 20) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE opt_pc").ok());
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE opt_psp (k INT PRIMARY KEY, skew_col INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE INDEX idx_opt_psp_skew ON opt_psp (skew_col)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO opt_psp "
+                    "SELECT g, CASE WHEN g <= 90 THEN 1 ELSE g END "
+                    "FROM generate_series(1, 100) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE opt_psp").ok());
+
+  ScopedLogCapture capture(LogLevel::INFO, LogFormat::TEXT, "optimizer=debug");
+
+  // 1. Missing statistics fallback (`opt_nostats` has never been ANALYZEd).
+  ASSERT_TRUE(
+      sess->Execute("SELECT count(*) FROM opt_nostats WHERE v > 0").ok());
+
+  // 2. 21-way join exceeds `kMaxDphypNodes (20)` -> GOO + Linearized DP.
+  std::string join_sql = "SELECT count(*) FROM opt_j t0";
+  for (int i = 1; i <= 20; ++i) {
+    join_sql += " JOIN opt_j t" + std::to_string(i) + " ON t" +
+                std::to_string(i - 1) + ".id = t" + std::to_string(i) + ".id";
+  }
+  ASSERT_TRUE(sess->Execute(join_sql).ok());
+
+  // 3. Generic vs Custom mode decision (6 executions via Extended Protocol) +
+  //    DDL invalidation.
+  ASSERT_TRUE(
+      sess->Parse("q_pc", "SELECT count(*) FROM opt_pc WHERE v > $1", {}).ok());
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_TRUE(sess->BindText("p_pc", "q_pc", {"5"}).ok());
+    ASSERT_TRUE(sess->ExecutePortal("p_pc", 0).ok());
+    sess->Sync();
+  }
+  ASSERT_TRUE(sess->Execute("ALTER TABLE opt_pc ADD COLUMN extra INT").ok());
+  ASSERT_TRUE(sess->BindText("p_pc", "q_pc", {"5"}).ok());
+  ASSERT_TRUE(sess->ExecutePortal("p_pc", 0).ok());
+  sess->Sync();
+
+  // 4. PSP bucket classification, miss, and hit on skewed indexed column.
+  ASSERT_TRUE(
+      sess->Parse("q_psp", "SELECT count(*) FROM opt_psp WHERE skew_col = $1",
+                  {})
+          .ok());
+  ASSERT_TRUE(sess->BindText("p_psp", "q_psp", {"1"}).ok());
+  ASSERT_TRUE(sess->ExecutePortal("p_psp", 0).ok());
+  sess->Sync();
+  ASSERT_TRUE(sess->BindText("p_psp", "q_psp", {"1"}).ok());
+  ASSERT_TRUE(sess->ExecutePortal("p_psp", 0).ok());
+  sess->Sync();
+
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("cost_model_missing_stats_fallback"), std::string::npos)
+      << logs;
+  EXPECT_NE(logs.find("join_order_goo_fallback"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("plan_cache_mode_decision"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("plan_cache_invalidated"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("psp_bucket_classified"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("psp_cache_miss"), std::string::npos) << logs;
+  EXPECT_NE(logs.find("psp_cache_hit"), std::string::npos) << logs;
+
+  // Verify Flight Recorder captured both `join_goo_fallback` and
+  // `plan_cache_invalidate`.
+  const auto snap = SnapshotFlightRecorder(128);
+  bool saw_goo = false;
+  bool saw_inval = false;
+  for (const FlightRecord& r : snap) {
+    if (r.event == FlightEvent::JOIN_GOO_FALLBACK) {
+      saw_goo = true;
+    }
+    if (r.event == FlightEvent::PLAN_CACHE_INVALIDATE) {
+      saw_inval = true;
+    }
+  }
+  EXPECT_TRUE(saw_goo);
+  EXPECT_TRUE(saw_inval);
+}
+
 }  // namespace
 }  // namespace rocksql
