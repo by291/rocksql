@@ -24,6 +24,13 @@
 
 namespace {
 
+// Non-SIG_IGN dummy handler installed for signals awaited via `sigwait()`.
+// Never invoked asynchronously because all threads inherit the blocked mask,
+// while guaranteeing the kernel queues `SIGINT`/`SIGTERM`/`SIGHUP` even when
+// the parent process (e.g. `nohup` or a daemon supervisor) started
+// `rocksql-server` with `SIGHUP = SIG_IGN`.
+void SigwaitDummyHandler(int) noexcept {}
+
 sigset_t BlockShutdownSignals() {
   // Broken client pipes must never crash the server process.
   std::signal(SIGPIPE, SIG_IGN);
@@ -38,6 +45,18 @@ sigset_t BlockShutdownSignals() {
   // periodic flusher, worker, and IO thread inherits this blocked mask and the
   // main thread receives signals synchronously via `sigwait()`.
   (void)pthread_sigmask(SIG_BLOCK, &wait_set, nullptr);
+
+  // Override any inherited `SIG_IGN` disposition (common under `nohup` /
+  // non-interactive supervisors) so the kernel never drops `SIGHUP`/`SIGINT`/
+  // `SIGTERM` before `sigwait()` can dequeue them.
+  struct sigaction sa{};
+  sa.sa_handler = SigwaitDummyHandler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  (void)sigaction(SIGINT, &sa, nullptr);
+  (void)sigaction(SIGTERM, &sa, nullptr);
+  (void)sigaction(SIGHUP, &sa, nullptr);
+
   return wait_set;
 }
 

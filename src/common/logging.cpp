@@ -946,6 +946,7 @@ Status ReopenLogFile() {
   TeardownRuntimeOutsideLock(std::move(old_rt));
 
   RSQL_LOG(OPS, INFO, "log_reopened", KV("file_path", sink_cfg.file_path));
+  FlushLogging();
   return Status::Ok();
 }
 
