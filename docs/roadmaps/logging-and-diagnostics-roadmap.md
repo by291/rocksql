@@ -1,6 +1,6 @@
 # RockSQL Logging & Diagnostics Long-Term Roadmap
 
-- **Status**: Planned (Baseline audited on 2026-12-12)
+- **Status**: Completed (Milestones 1–4 implemented and verified on 2026-12-13)
 - **Scope**: Engine-wide structured logging, third-party storage diagnostics (RocksDB), correlation context, runtime operability, and in-memory flight recording across all 15 libraries.
 - **Related Reference**: [Operations, Configuration, GUCs & Observability](../operations-and-observability.md), [Development & Engineering Conventions](../development-and-conventions.md)
 
@@ -66,18 +66,18 @@ RockSQL already provides strong **pull-based live telemetry** (`pg_stat_activity
 
 **Goal**: Build the long-term logging foundation before adding new log calls across subsystems.
 
-- [ ] **Component registry & macros** (`src/common/logging.{hpp,cpp}`)
-  - [ ] Define `LogComp` enum (`OPS`, `AUDIT`, `SQL`, `STORAGE`, `TXN`, `COLUMNAR`, `GOVERNANCE`, `EXEC`, `OPTIMIZER`) and atomic per-component level table with `SetComponentLogLevel()` / `ParseComponentLogLevels()`.
-  - [ ] Add `RSQL_LOG(comp, level, fmt, ...)`, `RSQL_LOG_EVERY_N_MS(comp, level, interval_ms, fmt, ...)`, `RSQL_LOG_ONCE(...)`, and `LogIfError(comp, level, event, status)` macros/helpers.
-- [ ] **Correlation context** (`src/common/log_context.hpp` or `src/common/logging.hpp`)
-  - [ ] Implement `thread_local LogContext` (`conn_id`, `txn_id`, `query_id`, `workload_tier`) and RAII `ScopedLogContext`.
-  - [ ] Wire `ScopedLogContext` at `Session` query/extended entry points and `CooperativeScheduler` task execution boundaries (propagating caller context across scheduled worker hops).
-- [ ] **Dual-track pipeline & safe encoding** (`src/common/logging.cpp`, `src/server/cli_config.cpp`)
-  - [ ] Add `QuoteLogValue()` (escapes `\`, `"`, collapses `\r\n\t`/control bytes, UTF-8-safe truncation) and route `FormatSqlForLog()` and all `msg="..."` fields through it.
-  - [ ] Add `--log-format=text|json` (`ROCKSQL_LOG_FORMAT`) and `--log-components` (`ROCKSQL_LOG_COMPONENTS`).
-  - [ ] Enable bounded `spdlog::async_logger` (`overrun_oldest`, drop counter) + sync-bypass for `ERROR`/`CRITICAL` + `flush_every(2s)` in standalone server mode, plus `ShutdownLogging()` in `main.cpp`; keep embedded default synchronous.
-- [ ] **Testability**
-  - [ ] Add `ScopedLogCapture` test helper and unit tests in `tests/unit/logging_cli_test.cpp` verifying component filtering, `ScopedLogContext` propagation, `LogRateLimiter` suppression counts, quote/newline/UTF-8 escaping, JSON validity, and drop accounting.
+- [x] **Component registry & macros** (`src/common/logging.{hpp,cpp}`)
+  - [x] Define `LogComp` enum (`OPS`, `AUDIT`, `SQL`, `STORAGE`, `TXN`, `COLUMNAR`, `GOVERNANCE`, `EXEC`, `OPTIMIZER`) and atomic per-component level table with `SetComponentLogLevel()` / `ParseComponentLogLevels()`.
+  - [x] Add `RSQL_LOG(comp, level, fmt, ...)`, `RSQL_LOG_EVERY_N_MS(comp, level, interval_ms, fmt, ...)`, `RSQL_LOG_ONCE(...)`, and `LogIfError(comp, level, event, status)` macros/helpers.
+- [x] **Correlation context** (`src/common/log_context.hpp` or `src/common/logging.hpp`)
+  - [x] Implement `thread_local LogContext` (`conn_id`, `txn_id`, `query_id`, `workload_tier`) and RAII `ScopedLogContext`.
+  - [x] Wire `ScopedLogContext` at `Session` query/extended entry points and `CooperativeScheduler` task execution boundaries (propagating caller context across scheduled worker hops).
+- [x] **Dual-track pipeline & safe encoding** (`src/common/logging.cpp`, `src/server/cli_config.cpp`)
+  - [x] Add `QuoteLogValue()` (escapes `\`, `"`, collapses `\r\n\t`/control bytes, UTF-8-safe truncation) and route `FormatSqlForLog()` and all `msg="..."` fields through it.
+  - [x] Add `--log-format=text|json` (`ROCKSQL_LOG_FORMAT`) and `--log-components` (`ROCKSQL_LOG_COMPONENTS`).
+  - [x] Enable bounded `spdlog::async_logger` (`overrun_oldest`, drop counter) + sync-bypass for `ERROR`/`CRITICAL` + `flush_every(2s)` in standalone server mode, plus `ShutdownLogging()` in `main.cpp`; keep embedded default synchronous.
+- [x] **Testability**
+  - [x] Add `ScopedLogCapture` test helper and unit tests in `tests/unit/logging_cli_test.cpp` verifying component filtering, `ScopedLogContext` propagation, `LogRateLimiter` suppression counts, quote/newline/UTF-8 escaping, JSON validity, and drop accounting.
 
 **Exit Criteria**: `ctest -L server_wire`, `asan-ubsan`, `tsan`, `check_layer_deps.py` pass; micro/macro OLTP benchmarks show no statistically significant regression at `INFO`.
 
@@ -87,22 +87,22 @@ RockSQL already provides strong **pull-based live telemetry** (`pg_stat_activity
 
 **Goal**: Eliminate total outage blind spots, misclassified system errors, and silent error swallowing.
 
-- [ ] **Unified SQLSTATE severity mapping** (`src/common/status.hpp`, `src/server/session.cpp`)
-  - [ ] Implement exhaustive `SqlStateLogLevel(SqlState)` elevating `OUT_OF_MEMORY (53200)`, `DISK_FULL (53100)`, `DEADLOCK_DETECTED (40P01)`, `LOCK_NOT_AVAILABLE (55P03)`, `QUERY_CANCELED (57014)`, `IDLE_IN_TRANSACTION_SESSION_TIMEOUT (25P03)`, `TOO_MANY_CONNECTIONS (53300)`, `CONFIGURATION_LIMIT_EXCEEDED (53400)`, `ADMIN_SHUTDOWN (57P01)`, and `SEQUENCE_GENERATOR_LIMIT_EXCEEDED (2200H)` to `WARN` (rate-limited where appropriate).
-- [ ] **Fail-stop & data-integrity critical logs**
-  - [ ] `src/txn/txn_manager.cpp`: emit `CRITICAL` on `wal_sync_poisoned_ = true` (Stage 2 `SyncWAL` failure, large-txn/DDL rollback failure) and `ERROR` on Stage 1 `WriteBatch` failure.
-  - [ ] `src/execution/point_executor.cpp`: emit `ERROR` when secondary index points to a missing table row (with `table_id`, `index_id`, `read_sid`).
-  - [ ] `src/storage/rocks_engine.cpp`: emit `ERROR` on UDT timestamp decode failure in `Timestamp()`, and `ERROR`/`WARN` on non-OK `db->Close()`.
-  - [ ] `src/common/memory_pool.cpp`: emit `ERROR` on `new (std::nothrow)` OS heap failure; wrap `elastic_cfg_.resize_fn` in `try/catch` with `ERROR` + rollback instead of `std::terminate()`.
-- [ ] **RocksDB bridge** (`src/storage/rocks_engine.cpp`)
-  - [ ] Attach `RocksSpdlogLogger` (`WARN_LEVEL+` → `STORAGE`) and `RocksEventListener` (`OnStallConditionsChanged`, `OnBackgroundError`, `OnErrorRecoveryCompleted`, `OnFlushCompleted`/`OnCompactionCompleted`).
-- [ ] **Eliminate all P0 silent error swallows**
-  - [ ] `src/common/cooperative_scheduler.cpp`: log `ERROR` in `FinishSpawnWorker` catch blocks and `GeneralWorkerLoop`/`ControlWorkerLoop` uncaught exception catches.
-  - [ ] `src/txn/txn_write_buffer.cpp`: log `ERROR` if `UnwindUndoTo` fails in `abort_partial_commit`; `WARN` if `MaybeSpillBoundary` fails.
-  - [ ] `src/catalog/catalog_store.cpp`: log `ERROR` on `BuildRyowSnapshot` fallback to `base`.
-  - [ ] `src/columnar/columnar_manager.cpp`: log `ERROR` on manifest/PAX/delete-map corruption or XXH3 checksum mismatch before Branch 3 rebuild (distinguishing bitrot from GC-lag rebuild); log `WARN` on `WaitForVisibleTs` `SyncOneReplica` failure and per-replica errors in `FlushAllReplicas()`.
-  - [ ] `src/server/database.cpp`: replace `(void)` swallows in `~Database()`, `RunVacuumBody()`, and `RunAutoAnalyzeBody()` with `LogIfError`.
-  - [ ] `src/common/io/spill_engine.cpp`, `src/common/io/sorted_spill_file.cpp`, `src/ddl/ddl_executor.cpp`, `src/catalog/stats_manager.cpp`: log `WARN`/`ERROR` on rollback `FtruncateAll` failures, non-`ENOENT` `::unlink`/`fs::remove_all` failures, and `cf_sys` stats persistence failures.
+- [x] **Unified SQLSTATE severity mapping** (`src/common/status.hpp`, `src/server/session.cpp`)
+  - [x] Implement exhaustive `SqlStateLogLevel(SqlState)` elevating `OUT_OF_MEMORY (53200)`, `DISK_FULL (53100)`, `DEADLOCK_DETECTED (40P01)`, `LOCK_NOT_AVAILABLE (55P03)`, `QUERY_CANCELED (57014)`, `IDLE_IN_TRANSACTION_SESSION_TIMEOUT (25P03)`, `TOO_MANY_CONNECTIONS (53300)`, `CONFIGURATION_LIMIT_EXCEEDED (53400)`, `ADMIN_SHUTDOWN (57P01)`, and `SEQUENCE_GENERATOR_LIMIT_EXCEEDED (2200H)` to `WARN` (rate-limited where appropriate).
+- [x] **Fail-stop & data-integrity critical logs**
+  - [x] `src/txn/txn_manager.cpp`: emit `CRITICAL` on `wal_sync_poisoned_ = true` (Stage 2 `SyncWAL` failure, large-txn/DDL rollback failure) and `ERROR` on Stage 1 `WriteBatch` failure.
+  - [x] `src/execution/point_executor.cpp`: emit `ERROR` when secondary index points to a missing table row (with `table_id`, `index_id`, `read_sid`).
+  - [x] `src/storage/rocks_engine.cpp`: emit `ERROR` on UDT timestamp decode failure in `Timestamp()`, and `ERROR`/`WARN` on non-OK `db->Close()`.
+  - [x] `src/common/memory_pool.cpp`: emit `ERROR` on `new (std::nothrow)` OS heap failure; wrap `elastic_cfg_.resize_fn` in `try/catch` with `ERROR` + rollback instead of `std::terminate()`.
+- [x] **RocksDB bridge** (`src/storage/rocks_engine.cpp`)
+  - [x] Attach `RocksSpdlogLogger` (`WARN_LEVEL+` → `STORAGE`) and `RocksEventListener` (`OnStallConditionsChanged`, `OnBackgroundError`, `OnErrorRecoveryCompleted`, `OnFlushCompleted`/`OnCompactionCompleted`).
+- [x] **Eliminate all P0 silent error swallows**
+  - [x] `src/common/cooperative_scheduler.cpp`: log `ERROR` in `FinishSpawnWorker` catch blocks and `GeneralWorkerLoop`/`ControlWorkerLoop` uncaught exception catches.
+  - [x] `src/txn/txn_write_buffer.cpp`: log `ERROR` if `UnwindUndoTo` fails in `abort_partial_commit`; `WARN` if `MaybeSpillBoundary` fails.
+  - [x] `src/catalog/catalog_store.cpp`: log `ERROR` on `BuildRyowSnapshot` fallback to `base`.
+  - [x] `src/columnar/columnar_manager.cpp`: log `ERROR` on manifest/PAX/delete-map corruption or XXH3 checksum mismatch before Branch 3 rebuild (distinguishing bitrot from GC-lag rebuild); log `WARN` on `WaitForVisibleTs` `SyncOneReplica` failure and per-replica errors in `FlushAllReplicas()`.
+  - [x] `src/server/database.cpp`: replace `(void)` swallows in `~Database()`, `RunVacuumBody()`, and `RunAutoAnalyzeBody()` with `LogIfError`.
+  - [x] `src/common/io/spill_engine.cpp`, `src/common/io/sorted_spill_file.cpp`, `src/ddl/ddl_executor.cpp`, `src/catalog/stats_manager.cpp`: log `WARN`/`ERROR` on rollback `FtruncateAll` failures, non-`ENOENT` `::unlink`/`fs::remove_all` failures, and `cf_sys` stats persistence failures.
 
 **Exit Criteria**: Automated tests via `ScopedLogCapture` assert logs for `wal_sync_poisoned_`, deadlock/`53200`/`53100` at `INFO`, PAX checksum corruption recovery, and worker spawn/exception logging.
 
@@ -112,31 +112,31 @@ RockSQL already provides strong **pull-based live telemetry** (`pg_stat_activity
 
 **Goal**: Make production incidents (slow restarts, lock contention, GC lag, OOM/spill, columnar staleness, DDL audits) diagnosable directly from server logs and tunable without restart.
 
-- [ ] **Startup recovery & graceful shutdown visibility**
-  - [ ] `src/storage/rocks_engine.cpp`: `INFO` on open/WAL recovery duration & recovered watermark; `WARN` on UDT `full_history_ts_low` cross-CF crash harmonization.
-  - [ ] `src/txn/txn_manager.cpp`: `WARN`/`INFO` on `RecoverPendingLargeTxns` and runtime chunked-commit emergency rollbacks (counts, `pending_ts`, `restore_ts`, elapsed ms).
-  - [ ] `src/catalog/catalog_store.cpp`, `deferred_drop_queue.cpp`, `sequence_manager.cpp`: startup recovery summary (`INFO`), OID/`_rowid` exhaustion (`ERROR`), orphaned `cf_sys` key skips (`DEBUG`), null `columnar_drop_cb_` (`WARN`).
-  - [ ] `src/server/database.cpp`: phased `~Database()` shutdown timing logs (`OPS` `INFO`).
-- [ ] **Concurrency, GC, Group Commit & ChangeStream diagnostics**
-  - [ ] `src/txn/lock_manager.cpp`: `WARN` on deadlock (victim/blocker `txn_id` + `pid`, `table_id`, mode) and `lock_timeout`; `INFO`/`DEBUG` on row-to-table escalation.
-  - [ ] `src/txn/ssi_manager.cpp`: `WARN`/`DEBUG` on predicate & write-set table escalation and SSI abort pattern (`pattern_a/b/c`, `doomed`, peer `txn_id`s).
-  - [ ] `src/txn/txn_manager.cpp`: rate-limited `WARN` on slow `SyncWAL()` stalls (using existing `sync_elapsed_us`).
-  - [ ] `src/server/database.cpp`: rate-limited `WARN` when MVCC GC is pinned beyond lag/deferred-drop thresholds or when `kColumnarGcLagGuardTs` forces GC past `min_applied`.
-  - [ ] `src/txn/change_stream.cpp`: `WARN` on `PublishOversizedLocked` and eviction-triggered `RESYNC_REQUIRED`.
-- [ ] **HTAP Governance (Memory / Spill / Scheduler)**
-  - [ ] `src/common/memory_pool.cpp`: `INFO`/`DEBUG` on elastic BlockCache shrink/grow; rate-limited `WARN` on `OLTP_SHIELDED` bypass/exhaustion, `53200` tier snapshot, and `ForceReserve` overshoot past `global_limit_`.
-  - [ ] `src/common/io/spill_engine.cpp`: rate-limited `WARN` on `53100` quota breach, unexpected Zstd errors, eviction failure, and prolonged `ThrottleWrite` waits; `ERROR` on spill I/O & decompression corruption.
-  - [ ] `src/common/cooperative_scheduler.cpp` & `src/server/resource_scheduler.cpp`: rate-limited `WARN` on `QUEUE_FULL`, elastic `max_threads` saturation, stranding-prevention wakes, `AUTO-ANALYZE` submission drops, and stalled maintenance ticks; `INFO` on `ReconfigureLimits`; `try/catch` guard around `GcLoop`.
-- [ ] **Columnar replica full lifecycle**
-  - [ ] `src/columnar/columnar_replica.cpp`, `columnar_manager.cpp`, `columnar_scan_session.cpp`: `INFO` on backfill start/finish, activation/disable, compaction completion, and `TRUNCATE`; `WARN` on live `RESYNC_REQUIRED` full rebuild, catch-up lag timeout (`fallback=row_store`), and `LiveSegment` unlink failures; `DEBUG` on routine delta flushes and Phase-3 compaction aborts.
-- [ ] **DDL & Admin Audit Trail**
-  - [ ] `src/ddl/alter_table_executor.cpp`: `INFO` on `ALTER TABLE` start/completion (actions, instant vs. full rewrite, rows, `elapsed_ms`), columnar replica enable/disable; `WARN` on unexpected rewrite fallback (`kMaxSchemaHistoryVersions`), PK-rewrite disk spill, and $O(N \times M)$ FK fallback scan (`VerifyChildRowMatchesParentFk`).
-  - [ ] `src/ddl/ddl_executor.cpp`: add `INFO` audit logs for `TRUNCATE [CASCADE]`, `DROP SCHEMA [CASCADE]`, `CTAS`, `CREATE/DROP VIEW/TYPE/SCHEMA/STATISTICS`, and include concrete object names + cascade counts in `DROP TABLE`/`DROP INDEX`.
-  - [ ] `src/server/metadata_lock_planner.cpp`: `WARN` on MDL wait failures and `AcquireClosureMdl` retry exhaustion; `DEBUG` on retries.
-  - [ ] `src/common/session_activity.cpp`: `AUDIT` `INFO` on `pg_cancel_backend` / `pg_terminate_backend` (matching wire `CancelRequest`).
-- [ ] **Health Heartbeat & Runtime GUC Operability**
-  - [ ] Add active-only 60s `health_summary` (`OPS` `INFO`) driven by existing snapshot providers.
-  - [ ] Add `log_min_duration_statement` (session `USERSET`, synchronized with `slow_query_ms`), `rocksql.log_level`, `rocksql.log_components` GUCs, optional `SIGHUP` log reopen in `main.cpp`, and `pg_catalog.rocksql_log_stats`.
+- [x] **Startup recovery & graceful shutdown visibility**
+  - [x] `src/storage/rocks_engine.cpp`: `INFO` on open/WAL recovery duration & recovered watermark; `WARN` on UDT `full_history_ts_low` cross-CF crash harmonization.
+  - [x] `src/txn/txn_manager.cpp`: `WARN`/`INFO` on `RecoverPendingLargeTxns` and runtime chunked-commit emergency rollbacks (counts, `pending_ts`, `restore_ts`, elapsed ms).
+  - [x] `src/catalog/catalog_store.cpp`, `deferred_drop_queue.cpp`, `sequence_manager.cpp`: startup recovery summary (`INFO`), OID/`_rowid` exhaustion (`ERROR`), orphaned `cf_sys` key skips (`DEBUG`), null `columnar_drop_cb_` (`WARN`).
+  - [x] `src/server/database.cpp`: phased `~Database()` shutdown timing logs (`OPS` `INFO`).
+- [x] **Concurrency, GC, Group Commit & ChangeStream diagnostics**
+  - [x] `src/txn/lock_manager.cpp`: `WARN` on deadlock (victim/blocker `txn_id` + `pid`, `table_id`, mode) and `lock_timeout`; `INFO`/`DEBUG` on row-to-table escalation.
+  - [x] `src/txn/ssi_manager.cpp`: `WARN`/`DEBUG` on predicate & write-set table escalation and SSI abort pattern (`pattern_a/b/c`, `doomed`, peer `txn_id`s).
+  - [x] `src/txn/txn_manager.cpp`: rate-limited `WARN` on slow `SyncWAL()` stalls (using existing `sync_elapsed_us`).
+  - [x] `src/server/database.cpp`: rate-limited `WARN` when MVCC GC is pinned beyond lag/deferred-drop thresholds or when `kColumnarGcLagGuardTs` forces GC past `min_applied`.
+  - [x] `src/txn/change_stream.cpp`: `WARN` on `PublishOversizedLocked` and eviction-triggered `RESYNC_REQUIRED`.
+- [x] **HTAP Governance (Memory / Spill / Scheduler)**
+  - [x] `src/common/memory_pool.cpp`: `INFO`/`DEBUG` on elastic BlockCache shrink/grow; rate-limited `WARN` on `OLTP_SHIELDED` bypass/exhaustion, `53200` tier snapshot, and `ForceReserve` overshoot past `global_limit_`.
+  - [x] `src/common/io/spill_engine.cpp`: rate-limited `WARN` on `53100` quota breach, unexpected Zstd errors, eviction failure, and prolonged `ThrottleWrite` waits; `ERROR` on spill I/O & decompression corruption.
+  - [x] `src/common/cooperative_scheduler.cpp` & `src/server/resource_scheduler.cpp`: rate-limited `WARN` on `QUEUE_FULL`, elastic `max_threads` saturation, stranding-prevention wakes, `AUTO-ANALYZE` submission drops, and stalled maintenance ticks; `INFO` on `ReconfigureLimits`; `try/catch` guard around `GcLoop`.
+- [x] **Columnar replica full lifecycle**
+  - [x] `src/columnar/columnar_replica.cpp`, `columnar_manager.cpp`, `columnar_scan_session.cpp`: `INFO` on backfill start/finish, activation/disable, compaction completion, and `TRUNCATE`; `WARN` on live `RESYNC_REQUIRED` full rebuild, catch-up lag timeout (`fallback=row_store`), and `LiveSegment` unlink failures; `DEBUG` on routine delta flushes and Phase-3 compaction aborts.
+- [x] **DDL & Admin Audit Trail**
+  - [x] `src/ddl/alter_table_executor.cpp`: `INFO` on `ALTER TABLE` start/completion (actions, instant vs. full rewrite, rows, `elapsed_ms`), columnar replica enable/disable; `WARN` on unexpected rewrite fallback (`kMaxSchemaHistoryVersions`), PK-rewrite disk spill, and $O(N \times M)$ FK fallback scan (`VerifyChildRowMatchesParentFk`).
+  - [x] `src/ddl/ddl_executor.cpp`: add `INFO` audit logs for `TRUNCATE [CASCADE]`, `DROP SCHEMA [CASCADE]`, `CTAS`, `CREATE/DROP VIEW/TYPE/SCHEMA/STATISTICS`, and include concrete object names + cascade counts in `DROP TABLE`/`DROP INDEX`.
+  - [x] `src/server/metadata_lock_planner.cpp`: `WARN` on MDL wait failures and `AcquireClosureMdl` retry exhaustion; `DEBUG` on retries.
+  - [x] `src/common/session_activity.cpp`: `AUDIT` `INFO` on `pg_cancel_backend` / `pg_terminate_backend` (matching wire `CancelRequest`).
+- [x] **Health Heartbeat & Runtime GUC Operability**
+  - [x] Add active-only 60s `health_summary` (`OPS` `INFO`) driven by existing snapshot providers.
+  - [x] Add `log_min_duration_statement` (session `USERSET`, synchronized with `slow_query_ms`), `rocksql.log_level`, `rocksql.log_components` GUCs, optional `SIGHUP` log reopen in `main.cpp`, and `pg_catalog.rocksql_log_stats`.
 
 **Exit Criteria**: Full E2E (`tests/e2e/`) + `SIGKILL` recovery suite + new GUC & log-format E2E tests pass; `docs/operations-and-observability.md` updated with new CLI flags, GUCs, and log schema.
 
@@ -146,17 +146,17 @@ RockSQL already provides strong **pull-based live telemetry** (`pg_stat_activity
 
 **Goal**: Diagnose sudden plan regressions, runtime execution degradations, and rare multi-threaded bugs without reproducing under `EXPLAIN ANALYZE`.
 
-- [ ] **Execution engine diagnostics** (`EXEC`)
-  - [ ] `src/execution/operators/adaptive_join.cpp`, `pipeline.cpp`, `parallel_gather.cpp`: `DEBUG` on AQE-1/AQE-4; `INFO`/`DEBUG` on AQE-2 (`INLJ -> HashJoin`); `WARN` on memory-budget serial fallback (`TryInitParallelGather`), `SubmitAsync` backpressure, and discarded secondary non-cancel worker errors; `ERROR` on DAG cycle dump (`dag_scheduler.cpp`).
-  - [ ] `src/execution/operators/hash_join_spill.cpp`, `hash_join_build.cpp`, `sort.cpp`, `hash_agg_*.cpp`, `window*.cpp`: `DEBUG` on initial operator spill activation; `WARN` on `skew_slice_mode`, `kMaxPartitionDepth` hit, and multi-pass external sort compaction.
-- [ ] **Optimizer & Plan Cache diagnostics** (`OPTIMIZER`)
-  - [ ] `src/optimizer/join_order.cpp`, `join_hypergraph.cpp`: `WARN` on DPhyp budget exhaustion / GOO fallback / AST-order fallback / `> 64`-leaf hypergraph folding; `DEBUG` on Pareto/interesting-order pruning.
-  - [ ] `src/optimizer/optimizer.cpp`: `WARN` on Stage 2 rewrite non-convergence (`max_iters`); `ERROR` on unexpected null plan from a pass.
-  - [ ] `src/optimizer/psp_dispatcher.cpp`, `src/server/plan_cache_manager.cpp`: `WARN` on `kMaxPspVariants` eviction thrashing and `kMaxTrackedParams` truncation; `DEBUG` on PSP bucket/hit/miss and session plan cache eviction/invalidation.
-  - [ ] `src/optimizer/constant_folding.cpp`, `cost_model_*.cpp`: `WARN` (once) on unset `DefaultConstEvalFn`; `DEBUG` on missing-stats `kDefaultTableRows` fallback.
-- [ ] **In-Memory Flight Recorder** (`src/common/flight_recorder.{hpp,cpp}`)
-  - [ ] Lock-free per-shard/global ring buffer (~2–4 MiB default) recording compact binary/tagged events (`ts`, `tid`, `comp`, `conn_id`, `txn_id`, `qid`, `event_code`, 2–3 numeric args).
-  - [ ] Auto-dump to log/file on `CRITICAL` (`wal_sync_poisoned_`, storage corruption) and expose `SELECT rocksql_dump_diagnostics()` admin function.
+- [x] **Execution engine diagnostics** (`EXEC`)
+  - [x] `src/execution/operators/adaptive_join.cpp`, `pipeline.cpp`, `parallel_gather.cpp`: `DEBUG` on AQE-1/AQE-4; `INFO`/`DEBUG` on AQE-2 (`INLJ -> HashJoin`); `WARN` on memory-budget serial fallback (`TryInitParallelGather`), `SubmitAsync` backpressure, and discarded secondary non-cancel worker errors; `ERROR` on DAG cycle dump (`dag_scheduler.cpp`).
+  - [x] `src/execution/operators/hash_join_spill.cpp`, `hash_join_build.cpp`, `sort.cpp`, `hash_agg_*.cpp`, `window*.cpp`: `DEBUG` on initial operator spill activation; `WARN` on `skew_slice_mode`, `kMaxPartitionDepth` hit, and multi-pass external sort compaction.
+- [x] **Optimizer & Plan Cache diagnostics** (`OPTIMIZER`)
+  - [x] `src/optimizer/join_order.cpp`, `join_hypergraph.cpp`: `WARN` on DPhyp budget exhaustion / GOO fallback / AST-order fallback / `> 64`-leaf hypergraph folding; `DEBUG` on Pareto/interesting-order pruning.
+  - [x] `src/optimizer/optimizer.cpp`: `WARN` on Stage 2 rewrite non-convergence (`max_iters`); `ERROR` on unexpected null plan from a pass.
+  - [x] `src/optimizer/psp_dispatcher.cpp`, `src/server/plan_cache_manager.cpp`: `WARN` on `kMaxPspVariants` eviction thrashing and `kMaxTrackedParams` truncation; `DEBUG` on PSP bucket/hit/miss and session plan cache eviction/invalidation.
+  - [x] `src/optimizer/constant_folding.cpp`, `cost_model_*.cpp`: `WARN` (once) on unset `DefaultConstEvalFn`; `DEBUG` on missing-stats `kDefaultTableRows` fallback.
+- [x] **In-Memory Flight Recorder** (`src/common/flight_recorder.{hpp,cpp}`)
+  - [x] Lock-free per-shard/global ring buffer (~2–4 MiB default) recording compact binary/tagged events (`ts`, `tid`, `comp`, `conn_id`, `txn_id`, `qid`, `event_code`, 2–3 numeric args).
+  - [x] Auto-dump to log/file on `CRITICAL` (`wal_sync_poisoned_`, storage corruption) and expose `SELECT rocksql_dump_diagnostics()` admin function (plus `pg_catalog.rocksql_flight_recorder` virtual view).
 
 **Exit Criteria**: Zero measurable overhead on `benchmarks/` macro suite with Flight Recorder enabled; targeted tests verify DPhyp fallback, skew-slice, AQE-2, and Flight Recorder dump output.
 

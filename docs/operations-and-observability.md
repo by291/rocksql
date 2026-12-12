@@ -1,6 +1,6 @@
 # Operations, Configuration, GUCs & Observability
 
-This guide is the operational specification for running and tuning `rocksql-server`. It documents standalone vs. embedded startup defaults, every CLI flag / environment variable / config-file option, all 52 runtime GUCs, all 30 `pg_catalog` virtual relations (including the 6 `rocksql_*` live HTAP & logging telemetry views), structured logging / `SIGHUP` log rotation, and production runbooks for memory sizing, columnar replicas, write stalls, lock contention, graceful shutdown, and crash recovery.
+This guide is the operational specification for running and tuning `rocksql-server`. It documents standalone vs. embedded startup defaults, every CLI flag / environment variable / config-file option, all 52 runtime GUCs, all 31 `pg_catalog` virtual relations (including the 7 `rocksql_*` live HTAP, logging, and Flight Recorder telemetry views), structured logging / `SIGHUP` log rotation, the lock-free in-memory Flight Recorder (`rocksql_dump_diagnostics()`), and production runbooks for memory sizing, columnar replicas, write stalls, lock contention, graceful shutdown, and crash recovery.
 
 Related documentation:
 - [Architecture Overview](./architecture.md)
@@ -229,15 +229,15 @@ Inspectable via `SHOW <name>`; `SET` returns `0A000` (`feature_not_supported`):
 
 ## 4. `pg_catalog` Virtual Tables & Live Telemetry Views
 
-`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **30 virtual relations** under `pg_catalog`: **18 live** relations, **3 static** relations, and **9 empty** compatibility views for `psql` introspection.
+`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **31 virtual relations** under `pg_catalog`: **19 live** relations, **3 static** relations, and **9 empty** compatibility views for `psql` introspection.
 
-### 4.1 Complete Inventory of All 30 Virtual Relations
+### 4.1 Complete Inventory of All 31 Virtual Relations
 
 | Category | Count | Relations |
 | :--- | :---: | :--- |
 | **Live Metadata** | 10 | `pg_namespace`, `pg_type` (31 built-in + user composite types), `pg_class` (tables `'r'`, indexes `'i'`, sequences `'S'`, views `'v'`), `pg_attribute`, `pg_index`, `pg_attrdef`, `pg_constraint` (`'p'`, `'u'`, `'c'`, `'f'`), `pg_views`, `pg_statistic_ext`, `pg_stats_ext` |
 | **Live Activity & Locks** | 2 | `pg_stat_activity`, `pg_locks` |
-| **Live RockSQL Telemetry** | 6 | `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`, `rocksql_log_stats` |
+| **Live RockSQL Telemetry** | 7 | `rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`, `rocksql_scheduler_stats`, `rocksql_columnar_replicas`, `rocksql_log_stats`, `rocksql_flight_recorder` |
 | **Static Built-Ins** | 3 | `pg_am` (`heap`=2, `btree`=403), `pg_collation` (`default`=100), `pg_roles` (`rocksql`=10 superuser) |
 | **Empty Compatibility Views** | 9 | `pg_inherits`, `pg_tablespace`, `pg_publication`, `pg_publication_namespace`, `pg_publication_rel`, `pg_policy`, `pg_rewrite`, `pg_trigger`, `pg_rules` |
 
@@ -351,6 +351,22 @@ Emits one row per pool tier (`root`, `oltp_shielded`, `olap_spillable`, `non_spi
 | `async_queue_size` | `INT8` | Configured async ring capacity (`8192` in standalone mode, `0` when synchronous). |
 | `dropped_messages` | `INT8` | Monotonic cumulative async overrun drops (preserved across `SIGHUP` log reopens). |
 | `emitted_trace`, `emitted_debug`, `emitted_info`, `emitted_warn`, `emitted_error`, `emitted_critical` | `INT8` | Cumulative emitted log records per severity level since startup. |
+
+### 4.10 `pg_catalog.rocksql_flight_recorder` (11 Columns, Newest-First Snapshot)
+
+Lock-free SQL view over RockSQL's 2 MiB sharded in-memory Flight Recorder ring buffer (`16 × 2048 × 64B` cache-line-aligned atomic slots). Like `pg_stat_activity`, `pg_locks`, and `rocksql_log_stats`, both `rocksql_flight_recorder` and `SELECT rocksql_dump_diagnostics([max_events])` bypass table MDL acquisition (`IsLockFreeTableRef` / `IsLockFreeExpr`), ensuring operators can inspect recent internal engine causality even during severe lock or DDL pile-ups:
+
+| Column | Type | Meaning |
+| :--- | :--- | :--- |
+| `seq` | `INT8` | Per-shard monotonic committed slot sequence number. |
+| `ts` | `TIMESTAMPTZ` | UTC wall-clock timestamp of the recorded transition (microsecond precision). |
+| `tid` | `INT8` | OS thread identifier (`GetCurrentOsTid()`). |
+| `comp` | `TEXT` | Engine logging component (`ops`, `storage`, `txn`, `columnar`, `governance`, `exec`, `optimizer`). |
+| `event` | `TEXT` | Canonical snake_case Flight Recorder event code (e.g., `aqe_inlj_to_hj`, `op_spill_start`, `hj_skew_slice`, `dphyp_budget_exceeded`, `join_goo_fallback`, `psp_variant_evict`, `plan_cache_invalidate`, `wal_sync_slow`, `deadlock_detected`, `mem_pool_exhausted`). |
+| `conn_id` | `INT8` | Active session connection ID from `CurrentLogContext()` (`0` for background threads). |
+| `txn_id` | `INT8` | Active transaction ID (`0` when outside a transaction). |
+| `query_id` | `INT8` | Active query ID (`0` for background tasks). |
+| `arg0`, `arg1`, `arg2` | `INT8` | Event-specific compact numeric telemetry payload (e.g., row counts, elapsed µs, partition depth, join leaf counts, bucket keys). |
 
 ---
 
@@ -491,3 +507,20 @@ RockSQL emits all diagnostics through a single unified structured pipeline (`RSQ
   }
   ```
 - **Active-only 60s `health_summary` heartbeat**: Standalone servers emit one `OPS INFO health_summary` line every `--health-log-interval-ms` (`60000` ms) summarizing `active_conns`, `mem_used_bytes`, `block_cache_bytes`, `l0_files`, `pending_compaction_bytes`, `write_stopped`, `gc_ts_lag`, `pending_drops`, `spill_disk_bytes`, `sched_queued`, `columnar_max_lag_ts`, and `dropped_logs` whenever activity or any backlog exists, and stay completely silent when idle and healthy.
+- **Lock-free in-memory Flight Recorder & on-demand diagnostics dump**: RockSQL maintains an always-on 2 MiB lock-free 16-shard ring buffer (`src/common/flight_recorder.{hpp,cpp}`, ~10–15 ns write cost, zero heap allocations, zero `thread_local` state) capturing recent high-signal internal transitions across storage, transactions, governance, columnar sync, execution (AQE adaptations, spill activations, hash-join skew slicing, sort multi-pass compaction, parallel gather fallbacks, DAG cycles), and optimizer/plan cache (DPhyp budget exhaustion, GOO/AST fallbacks, Stage 2 non-convergence, PSP variant evictions, plan cache invalidations).
+  - **Automatic crash/fail-stop dump**: Any `CRITICAL` log event synchronously flushes up to 64 newest Flight Recorder records (`flight_recorder_dump_begin` / `flight_recorder_event` / `flight_recorder_dump_end`) via the emergency sync track with re-entrancy protection.
+  - **On-demand SQL inspection (lock-free)**:
+    ```sql
+    -- Self-contained text report (live log stats + newest 100 Flight Recorder events; optional max_events 1..4096)
+    SELECT rocksql_dump_diagnostics();
+    SELECT rocksql_dump_diagnostics(50);
+
+    -- Structured SQL filtering over recent internal transitions
+    SELECT ts, comp, event, conn_id, txn_id, query_id, arg0, arg1, arg2
+    FROM pg_catalog.rocksql_flight_recorder
+    WHERE comp IN ('exec', 'optimizer')
+    LIMIT 50;
+
+    -- Enable verbose execution or optimizer tracing on demand without restart
+    SET rocksql.log_components = 'exec=debug,optimizer=debug';
+    ```
