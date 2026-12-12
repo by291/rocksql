@@ -37,7 +37,7 @@
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <pthread.h>
-#include <spdlog/spdlog.h>
+#include "common/logging.hpp"
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -580,10 +580,11 @@ struct PgServer::Impl {
     (void)PgWire::DisableSigpipe(sock.native_handle());
 
     if (!TryReserveConnectionSlot()) {
-      spdlog::warn(
-          "connection_rejected_max_limit peer={} active={} max={}", peer_addr,
-          active_connections_.load(std::memory_order_relaxed),
-          max_connections_);
+      RSQL_LOG(AUDIT, WARN, "connection_rejected_max_limit",
+               KV("peer", peer_addr),
+               KV("active",
+                  active_connections_.load(std::memory_order_relaxed)),
+               KV("max", max_connections_));
       (void)ShutdownAndCloseSocket(sock);
       return;
     }
@@ -650,8 +651,8 @@ struct PgServer::Impl {
                   },
                   asio::detached);
             } catch (const std::exception& ex) {
-              spdlog::error("connection_spawn_failed conn_id={} msg=\"{}\"",
-                            backend_pid, ex.what());
+              RSQL_LOG(OPS, ERROR, "connection_spawn_failed",
+                       KV("conn_id", backend_pid), KV("msg", ex.what()));
               shard.active_sockets_.erase(backend_pid);
               ReleaseConnectionSlot();
               if (stream) {
@@ -661,8 +662,8 @@ struct PgServer::Impl {
             }
           });
     } catch (const std::exception& ex) {
-      spdlog::error("connection_dispatch_failed conn_id={} msg=\"{}\"",
-                    backend_pid, ex.what());
+      RSQL_LOG(OPS, ERROR, "connection_dispatch_failed",
+               KV("conn_id", backend_pid), KV("msg", ex.what()));
       ReleaseConnectionSlot();
       if (stream) {
         (void)ShutdownAndCloseSocket(*stream);
@@ -696,7 +697,7 @@ struct PgServer::Impl {
             ec == asio::error::bad_descriptor) {
           break;
         }
-        spdlog::warn("accept_error msg=\"{}\"", ec.message());
+        RSQL_LOG(OPS, WARN, "accept_error", KV("msg", ec.message()));
         continue;
       }
 
@@ -737,7 +738,7 @@ struct PgServer::Impl {
             ec == asio::error::bad_descriptor) {
           break;
         }
-        spdlog::warn("unix_accept_error msg=\"{}\"", ec.message());
+        RSQL_LOG(OPS, WARN, "unix_accept_error", KV("msg", ec.message()));
         continue;
       }
 
@@ -937,12 +938,14 @@ Status PgServer::Start() {
   }
 
   const CooperativeSchedulerStats stats = sched->GetStats();
-  spdlog::info(
-      "pg_server_listening host={} port={} unix_socket=\"{}\" io_threads={} "
-      "compute_cores={} olap_max_cores={} max_threads={} max_connections={}",
-      impl_->host_, impl_->bound_port_, unix_socket_path(), impl_->io_threads_,
-      stats.compute_cores, stats.olap_max_cores, stats.max_threads,
-      impl_->max_connections_);
+  RSQL_LOG(OPS, INFO, "pg_server_listening", KV("host", impl_->host_),
+           KV("port", impl_->bound_port_),
+           KV("unix_socket", unix_socket_path()),
+           KV("io_threads", impl_->io_threads_),
+           KV("compute_cores", stats.compute_cores),
+           KV("olap_max_cores", stats.olap_max_cores),
+           KV("max_threads", stats.max_threads),
+           KV("max_connections", impl_->max_connections_));
   return Status::Ok();
 }
 
@@ -1043,7 +1046,8 @@ void PgServer::Stop() {
   impl_->active_connections_.store(0, std::memory_order_release);
   impl_->reactors_.clear();
 
-  spdlog::info("pg_server_stopped interrupted_clients={}", total_interrupted);
+  RSQL_LOG(OPS, INFO, "pg_server_stopped",
+           KV("interrupted_clients", total_interrupted));
 }
 
 void PgServer::ServeClientFdForTest(int fd, uint32_t backend_pid) {

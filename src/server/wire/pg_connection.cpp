@@ -38,7 +38,6 @@
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <fmt/format.h>
-#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
@@ -509,11 +508,10 @@ asio::awaitable<void> PgConnection::Serve(
     auto startup_res =
         co_await wire_async::ReadStartupOrCancel(*buffered_stream);
     if (!startup_res.ok()) {
-      spdlog::warn(
-          "client_startup_failed conn_id={} peer={} sqlstate={} msg=\"{}\"",
-          backend_pid, peer_addr,
-          SqlStateCode(startup_res.status().sql_state()),
-          startup_res.status().message());
+      RSQL_LOG(AUDIT, WARN, "client_startup_failed", KV("conn_id", backend_pid),
+               KV("peer", peer_addr),
+               KV("sqlstate", startup_res.status().sql_state()),
+               KV("msg", startup_res.status().message()));
       if (startup_res.status().sql_state() == SqlState::FEATURE_NOT_SUPPORTED) {
         (void)co_await wire_async::SendErrorResponse(*buffered_stream,
                                                      startup_res.status());
@@ -536,9 +534,9 @@ asio::awaitable<void> PgConnection::Serve(
               ? db->session_registry()->CancelBySecret(cancel.backend_pid,
                                                        cancel.secret_key)
               : false;
-      spdlog::info(
-          "cancel_request conn_id={} peer={} target_pid={} matched={}",
-          backend_pid, peer_addr, cancel.backend_pid, matched);
+      RSQL_LOG(AUDIT, INFO, "cancel_request", KV("conn_id", backend_pid),
+               KV("peer", peer_addr), KV("target_pid", cancel.backend_pid),
+               KV("matched", matched));
       co_return;
     }
 
@@ -572,17 +570,15 @@ asio::awaitable<void> PgConnection::Serve(
     if (Status st = co_await wire_async::SendStartupOk(
             *buffered_stream, backend_pid, secret_key, active_tz);
         !st.ok()) {
-      spdlog::warn(
-          "client_startup_write_failed conn_id={} peer={} sqlstate={} "
-          "msg=\"{}\"",
-          backend_pid, peer_addr, SqlStateCode(st.sql_state()), st.message());
+      RSQL_LOG(AUDIT, WARN, "client_startup_write_failed",
+               KV("conn_id", backend_pid), KV("peer", peer_addr),
+               KV("sqlstate", st.sql_state()), KV("msg", st.message()));
       co_return;
     }
 
-    spdlog::info(
-        "client_connected conn_id={} peer={} user=\"{}\" database=\"{}\"",
-        backend_pid, peer_addr, FormatSqlForLog(user, 64),
-        FormatSqlForLog(database, 64));
+    RSQL_LOG(AUDIT, INFO, "client_connected", KV("conn_id", backend_pid),
+             KV("peer", peer_addr), KV("user", FormatSqlForLog(user, 64)),
+             KV("database", FormatSqlForLog(database, 64)));
 
     // 2. Per-connection SQL session loop until 'X', EOF, I/O error,
     //    `idle_in_transaction_session_timeout` (`25P03`), `pg_terminate_backend`
@@ -772,12 +768,12 @@ asio::awaitable<void> PgConnection::Serve(
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - connected_at)
             .count();
-    spdlog::info(
-        "client_disconnected conn_id={} peer={} reason={} duration_ms={:.2f}",
-        conn.conn_id_, conn.peer_addr_, conn.disconnect_reason_, duration_ms);
+    RSQL_LOG(AUDIT, INFO, "client_disconnected", KV("conn_id", conn.conn_id_),
+             KV("peer", conn.peer_addr_), KV("reason", conn.disconnect_reason_),
+             KV("duration_ms", LogFixed2{duration_ms}));
   } catch (const std::exception& ex) {
-    spdlog::error("client_coroutine_error conn_id={} msg=\"{}\"", backend_pid,
-                  ex.what());
+    RSQL_LOG(OPS, ERROR, "client_coroutine_error", KV("conn_id", backend_pid),
+             KV("msg", ex.what()));
   }
 }
 
@@ -972,10 +968,10 @@ asio::awaitable<bool> PgConnection::DispatchMessageResult(
     const std::atomic<bool>& stop_requested) {
   if (!msg_res.ok()) {
     if (msg_res.status().sql_state() == SqlState::PROTOCOL_VIOLATION) {
-      spdlog::warn(
-          "wire_protocol_error conn_id={} peer={} sqlstate={} msg=\"{}\"",
-          conn_id_, peer_addr_, SqlStateCode(msg_res.status().sql_state()),
-          msg_res.status().message());
+      RSQL_LOG(SQL, WARN, "wire_protocol_error", KV("conn_id", conn_id_),
+               KV("peer", peer_addr_),
+               KV("sqlstate", msg_res.status().sql_state()),
+               KV("msg", msg_res.status().message()));
       session_->OnProtocolError();
       if (!in_extended_error_) {
         if (!co_await EmitExtendedError(msg_res.status())) {
@@ -1057,11 +1053,9 @@ asio::awaitable<bool> PgConnection::Handle(const TerminateMsg& /*msg*/) {
 }
 
 asio::awaitable<bool> PgConnection::Handle(const ParseMsg& msg) {
-  if (spdlog::should_log(spdlog::level::trace)) {
-    spdlog::trace("wire_parse conn_id={} stmt=\"{}\" params={} sql=\"{}\"",
-                  conn_id_, msg.stmt_name, msg.param_oids.size(),
-                  FormatSqlForLog(msg.query));
-  }
+  RSQL_LOG(SQL, TRACE, "wire_parse", KV("conn_id", conn_id_),
+           KV("stmt", msg.stmt_name), KV("params", msg.param_oids.size()),
+           KV("sql", LogSql{msg.query}));
 
   Status st = co_await RunOnScheduler(
       scheduler_, inflight_tracker_, io_counters_, CurrentTaskTier(),
@@ -1302,9 +1296,9 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
 }
 
 asio::awaitable<bool> PgConnection::Handle(const BindMsg& msg) {
-  spdlog::trace("wire_bind conn_id={} portal=\"{}\" stmt=\"{}\" params={}",
-                conn_id_, msg.portal_name, msg.stmt_name,
-                msg.param_values.size());
+  RSQL_LOG(SQL, TRACE, "wire_bind", KV("conn_id", conn_id_),
+           KV("portal", msg.portal_name), KV("stmt", msg.stmt_name),
+           KV("params", msg.param_values.size()));
 
   // Non-blockingly inspect up to 3 already-buffered follow-up messages to check
   // for the two canonical pipelined Extended Query sequences:
@@ -1380,8 +1374,8 @@ asio::awaitable<bool> PgConnection::Handle(const BindMsg& msg) {
 }
 
 asio::awaitable<bool> PgConnection::Handle(const DescribeMsg& msg) {
-  spdlog::trace("wire_describe conn_id={} target={} name=\"{}\"", conn_id_,
-                msg.target, msg.name);
+  RSQL_LOG(SQL, TRACE, "wire_describe", KV("conn_id", conn_id_),
+           KV("target", msg.target), KV("name", msg.name));
 
   auto desc_res = co_await RunOnScheduler(
       scheduler_, inflight_tracker_, io_counters_, CurrentTaskTier(),
@@ -1412,8 +1406,8 @@ asio::awaitable<bool> PgConnection::Handle(const DescribeMsg& msg) {
 }
 
 asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
-  spdlog::trace("wire_execute conn_id={} portal=\"{}\" max_rows={}", conn_id_,
-                msg.portal_name, msg.max_rows);
+  RSQL_LOG(SQL, TRACE, "wire_execute", KV("conn_id", conn_id_),
+           KV("portal", msg.portal_name), KV("max_rows", msg.max_rows));
 
   uint64_t rows_fetched = 0;
   bool is_first_batch = true;
@@ -1511,8 +1505,8 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
 }
 
 asio::awaitable<bool> PgConnection::Handle(const CloseMsg& msg) {
-  spdlog::trace("wire_close conn_id={} target={} name=\"{}\"", conn_id_,
-                msg.target, msg.name);
+  RSQL_LOG(SQL, TRACE, "wire_close", KV("conn_id", conn_id_),
+           KV("target", msg.target), KV("name", msg.name));
 
   Status st = co_await RunOnScheduler(
       scheduler_, inflight_tracker_, io_counters_, CurrentTaskTier(),
@@ -1536,7 +1530,8 @@ asio::awaitable<bool> PgConnection::Handle(const FlushMsg& /*msg*/) {
 asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
   session_->Sync();
   const char txn_status = session_->TransactionStatusChar();
-  spdlog::trace("wire_sync conn_id={} txn_state={}", conn_id_, txn_status);
+  RSQL_LOG(SQL, TRACE, "wire_sync", KV("conn_id", conn_id_),
+           KV("txn_state", txn_status));
   co_return (co_await wire_async::SendReadyForQuery(*stream_, txn_status)).ok();
 }
 
@@ -1636,8 +1631,8 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
 
 asio::awaitable<bool> PgConnection::Handle(const UnknownMsg& msg) {
   const std::string formatted = FormatWireMessageType(msg.type);
-  spdlog::warn("wire_unknown_message conn_id={} peer={} type={}", conn_id_,
-               peer_addr_, formatted);
+  RSQL_LOG(SQL, WARN, "wire_unknown_message", KV("conn_id", conn_id_),
+           KV("peer", peer_addr_), KV("type", formatted));
 
   const Status unsupported = Status::Errorf(
       SqlState::FEATURE_NOT_SUPPORTED,

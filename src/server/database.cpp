@@ -7,8 +7,6 @@
 #include "binder/functions/builtin_binders.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 
-#include <spdlog/spdlog.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -19,6 +17,7 @@
 #include "catalog/catalog.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/io/spill_engine.hpp"
+#include "common/logging.hpp"
 #include "common/memory_pool.hpp"
 #include "execution/stats/stats_analyzer.hpp"
 #include "server/concurrency_policy.hpp"
@@ -536,10 +535,10 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
                     cop.final_new_replica_id) {
               if (Status st = raw_col_mgr->OnReplicaCommitted(tbl_res.value());
                   !st.ok()) {
-                spdlog::warn(
-                    "columnar_post_commit_activate_failed table_id={} "
-                    "replica_id={} msg=\"{}\"",
-                    tid, cop.final_new_replica_id, st.message());
+                RSQL_LOG(COLUMNAR, WARN, "columnar_post_commit_activate_failed",
+                         KV("table_id", tid),
+                         KV("replica_id", cop.final_new_replica_id),
+                         KV("msg", st.message()));
               }
             }
           }
@@ -573,32 +572,36 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           std::chrono::steady_clock::now() - t0)
           .count();
   // Emit the startup log strictly BEFORE spawning background worker threads so
-  // `spdlog`'s default logger is initialized before `pthread_create` establishes
+  // RockSQL's logging runtime is initialized before `pthread_create` establishes
   // a happens-before edge with GC and auto-analyze threads (clean under TSan).
-  spdlog::info(
-      "database_opened data_dir=\"{}\" tables={} global_ts={} sync_wal={} "
-      "gc_interval_ms={} group_commit_delay_us={} "
-      "group_commit_max_batch_size={} group_commit_max_batch_bytes={} "
-      "total_memory_budget_bytes={} max_query_memory_bytes={} work_mem_bytes={} "
-      "block_cache_bytes={} block_cache_min_bytes={} block_cache_max_bytes={} "
-      "write_buffer_bytes={} rocksdb_rate_limit_bps={} "
-      "rocksdb_background_jobs={} temp_file_limit_bytes={} "
-      "spill_io_limit_bps={} compute_cores={} olap_max_cores={} "
-      "interactive_max_cores={} auto_analyze_interval_ms={} elapsed_ms={:.2f}",
-      normalized.data_dir, table_count, recovered_ts, normalized.sync_wal,
-      normalized.gc_interval_ms, normalized.group_commit_delay_us,
-      normalized.group_commit_max_batch_size,
-      normalized.group_commit_max_batch_bytes,
-      normalized.total_memory_budget_bytes, normalized.max_query_memory_bytes,
-      normalized.work_mem_bytes,
-      normalized.block_cache_bytes, block_cache_min_bytes,
-      block_cache_max_bytes, normalized.rocksdb_write_buffer_bytes,
-      normalized.rocksdb_rate_limit_bytes_per_sec,
-      normalized.rocksdb_max_background_jobs, normalized.temp_file_limit_bytes,
-      normalized.spill_io_limit_bytes_per_sec,
-      concurrency_policy.compute_cores, concurrency_policy.olap_max_cores,
-      concurrency_policy.interactive_max_cores,
-      normalized.auto_analyze_interval_ms, elapsed_ms);
+  RSQL_LOG(OPS, INFO, "database_opened", KV("data_dir", normalized.data_dir),
+           KV("tables", table_count), KV("global_ts", recovered_ts),
+           KV("sync_wal", normalized.sync_wal),
+           KV("gc_interval_ms", normalized.gc_interval_ms),
+           KV("group_commit_delay_us", normalized.group_commit_delay_us),
+           KV("group_commit_max_batch_size",
+              normalized.group_commit_max_batch_size),
+           KV("group_commit_max_batch_bytes",
+              normalized.group_commit_max_batch_bytes),
+           KV("total_memory_budget_bytes",
+              normalized.total_memory_budget_bytes),
+           KV("max_query_memory_bytes", normalized.max_query_memory_bytes),
+           KV("work_mem_bytes", normalized.work_mem_bytes),
+           KV("block_cache_bytes", normalized.block_cache_bytes),
+           KV("block_cache_min_bytes", block_cache_min_bytes),
+           KV("block_cache_max_bytes", block_cache_max_bytes),
+           KV("write_buffer_bytes", normalized.rocksdb_write_buffer_bytes),
+           KV("rocksdb_rate_limit_bps",
+              normalized.rocksdb_rate_limit_bytes_per_sec),
+           KV("rocksdb_background_jobs", normalized.rocksdb_max_background_jobs),
+           KV("temp_file_limit_bytes", normalized.temp_file_limit_bytes),
+           KV("spill_io_limit_bps", normalized.spill_io_limit_bytes_per_sec),
+           KV("compute_cores", concurrency_policy.compute_cores),
+           KV("olap_max_cores", concurrency_policy.olap_max_cores),
+           KV("interactive_max_cores",
+              concurrency_policy.interactive_max_cores),
+           KV("auto_analyze_interval_ms", normalized.auto_analyze_interval_ms),
+           KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
   // Launch background workers only after all owned subsystems are constructed.
   Database* raw_db = db.get();
@@ -871,10 +874,9 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
       (current_ddl_gen > last_gc_ddl_gen_) || has_reclaimable_drops;
 
   if (trigger == "background" && !safe_ts_advanced && !ddl_changed) {
-    spdlog::debug(
-        "mvcc_gc_skipped trigger=background global_ts={} safe_gc_ts={} "
-        "ddl_delete_gen={}",
-        current_global_ts, safe_gc_ts, current_ddl_gen);
+    RSQL_LOG(TXN, DEBUG, "mvcc_gc_skipped", KV("trigger", "background"),
+             KV("global_ts", current_global_ts), KV("safe_gc_ts", safe_gc_ts),
+             KV("ddl_delete_gen", current_ddl_gen));
     GcStats skipped{};
     skipped.safe_gc_ts = safe_gc_ts;
     return skipped;
@@ -894,12 +896,11 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0)
             .count();
-    spdlog::warn(
-        "deferred_drop_reclaim_failed trigger={} safe_gc_ts={} "
-        "elapsed_ms={:.2f} sqlstate={} msg=\"{}\"",
-        trigger, oldest_active_read_ts, fail_ms,
-        SqlStateCode(drop_reclaim_res.status().sql_state()),
-        drop_reclaim_res.status().message());
+    RSQL_LOG(TXN, WARN, "deferred_drop_reclaim_failed", KV("trigger", trigger),
+             KV("safe_gc_ts", oldest_active_read_ts),
+             KV("elapsed_ms", LogFixed2{fail_ms}),
+             KV("sqlstate", drop_reclaim_res.status().sql_state()),
+             KV("msg", drop_reclaim_res.status().message()));
     return drop_reclaim_res.status();
   }
   const ReclaimedDropResult& reclaim = drop_reclaim_res.value();
@@ -952,16 +953,16 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
     if (trigger == "background" && cancel_flag != nullptr &&
         cancel_flag->load(std::memory_order_acquire) &&
         res.status().sql_state() == SqlState::QUERY_CANCELED) {
-      spdlog::debug(
-          "mvcc_gc_canceled_on_shutdown safe_gc_ts={} elapsed_ms={:.2f}",
-          gc_ts_low, elapsed_ms);
+      RSQL_LOG(TXN, DEBUG, "mvcc_gc_canceled_on_shutdown",
+               KV("safe_gc_ts", gc_ts_low),
+               KV("elapsed_ms", LogFixed2{elapsed_ms}));
       return res.status();
     }
-    spdlog::warn(
-        "mvcc_gc_failed trigger={} safe_gc_ts={} elapsed_ms={:.2f} "
-        "sqlstate={} msg=\"{}\"",
-        trigger, gc_ts_low, elapsed_ms, SqlStateCode(res.status().sql_state()),
-        res.status().message());
+    RSQL_LOG(TXN, WARN, "mvcc_gc_failed", KV("trigger", trigger),
+             KV("safe_gc_ts", gc_ts_low),
+             KV("elapsed_ms", LogFixed2{elapsed_ms}),
+             KV("sqlstate", res.status().sql_state()),
+             KV("msg", res.status().message()));
     return res.status();
   }
 
@@ -982,14 +983,15 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // Explicit VACUUM or background sweeps that advanced the GC watermark or
   // reclaimed deferred drops log at INFO; no-op background ticks stay at DEBUG.
   if (trigger == "vacuum" || reclaimed) {
-    spdlog::info(
-        "mvcc_gc trigger={} safe_gc_ts={} reclaimed_drops={} "
-        "targeted_ranges={} elapsed_ms={:.2f}",
-        trigger, stats.safe_gc_ts, reclaimed_drops, targeted_ranges, elapsed_ms);
+    RSQL_LOG(TXN, INFO, "mvcc_gc", KV("trigger", trigger),
+             KV("safe_gc_ts", stats.safe_gc_ts),
+             KV("reclaimed_drops", reclaimed_drops),
+             KV("targeted_ranges", targeted_ranges),
+             KV("elapsed_ms", LogFixed2{elapsed_ms}));
   } else {
-    spdlog::debug(
-        "mvcc_gc trigger={} safe_gc_ts={} elapsed_ms={:.2f}",
-        trigger, stats.safe_gc_ts, elapsed_ms);
+    RSQL_LOG(TXN, DEBUG, "mvcc_gc", KV("trigger", trigger),
+             KV("safe_gc_ts", stats.safe_gc_ts),
+             KV("elapsed_ms", LogFixed2{elapsed_ms}));
   }
 
   return res;
@@ -1140,8 +1142,9 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
       if (stats_res.status().sql_state() == SqlState::QUERY_CANCELED) {
         break;
       }
-      spdlog::warn("auto_analyze_table_failed table_id={} table={} reason=\"{}\"",
-                   tid, table->table_name, stats_res.status().message());
+      RSQL_LOG(GOVERNANCE, WARN, "auto_analyze_table_failed",
+               KV("table_id", tid), KV("table", table->table_name),
+               KV("reason", stats_res.status().message()));
       continue;
     }
 
@@ -1158,11 +1161,11 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0)
             .count();
-    spdlog::info(
-        "auto_analyze trigger={} checked={} analyzed={} skipped_locked={} "
-        "elapsed_ms={:.2f}",
-        trigger, summary.tables_checked, summary.tables_analyzed,
-        summary.tables_skipped_locked, elapsed_ms);
+    RSQL_LOG(GOVERNANCE, INFO, "auto_analyze", KV("trigger", trigger),
+             KV("checked", summary.tables_checked),
+             KV("analyzed", summary.tables_analyzed),
+             KV("skipped_locked", summary.tables_skipped_locked),
+             KV("elapsed_ms", LogFixed2{elapsed_ms}));
   }
 
   return summary;

@@ -18,7 +18,7 @@
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
 
-#include <spdlog/spdlog.h>
+#include "common/logging.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -162,17 +162,17 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
           db_->columnar_manager()->OnReplicaDisabledOrDropped(
               pb.table_id, pb.old_replica_id);
         }
-        spdlog::warn(
-            "columnar_activate_prebuilt_failed table_id={} replica_id={} "
-            "msg=\"{}\" falling_back_to_post_commit_build=true",
-            pb.table_id, pb.new_replica_id, act_st.message());
+        RSQL_LOG(COLUMNAR, WARN, "columnar_activate_prebuilt_failed",
+                 KV("table_id", pb.table_id),
+                 KV("replica_id", pb.new_replica_id), KV("msg", act_st.message()),
+                 KV("falling_back_to_post_commit_build", true));
         if (Status fb_st =
                 db_->columnar_manager()->OnReplicaCommitted(tbl_res.value());
             !fb_st.ok()) {
-          spdlog::warn(
-              "columnar_fallback_build_failed table_id={} replica_id={} "
-              "msg=\"{}\"",
-              pb.table_id, pb.new_replica_id, fb_st.message());
+          RSQL_LOG(COLUMNAR, WARN, "columnar_fallback_build_failed",
+                   KV("table_id", pb.table_id),
+                   KV("replica_id", pb.new_replica_id),
+                   KV("msg", fb_st.message()));
         }
       }
     }
@@ -393,9 +393,9 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t0)
           .count();
-  spdlog::info(
-      "analyze_complete conn_id={} tables={} total_rows={} elapsed_ms={:.2f}",
-      conn_id_, analyzed_tables, total_rows, elapsed_ms);
+  RSQL_LOG(GOVERNANCE, INFO, "analyze_complete", KV("conn_id", conn_id_),
+           KV("tables", analyzed_tables), KV("total_rows", total_rows),
+           KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
   return QueryResult{.command_tag = "ANALYZE"};
 }

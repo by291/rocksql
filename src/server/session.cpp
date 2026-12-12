@@ -17,7 +17,6 @@
 #include "server/session_internal.hpp"
 
 #include <fmt/format.h>
-#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cassert>
@@ -743,7 +742,8 @@ bool Session::ShouldLogQueryComplete(double elapsed_ms) const noexcept {
       (db_ != nullptr) ? db_->config().slow_query_ms : 0;
   const bool is_slow =
       (threshold_ms > 0 && elapsed_ms >= static_cast<double>(threshold_ms));
-  return is_slow || spdlog::should_log(spdlog::level::debug);
+  return (is_slow && ShouldLog(LogComp::SQL, LogLevel::WARN)) ||
+         ShouldLog(LogComp::SQL, LogLevel::DEBUG);
 }
 
 void Session::LogQueryComplete(std::string_view protocol, std::string_view sql,
@@ -753,27 +753,26 @@ void Session::LogQueryComplete(std::string_view protocol, std::string_view sql,
       (db_ != nullptr) ? db_->config().slow_query_ms : 0;
   const bool is_slow =
       (threshold_ms > 0 && elapsed_ms >= static_cast<double>(threshold_ms));
-  const bool need_debug = spdlog::should_log(spdlog::level::debug);
+  const bool need_debug = ShouldLog(LogComp::SQL, LogLevel::DEBUG);
+  const bool need_slow = is_slow && ShouldLog(LogComp::SQL, LogLevel::WARN);
 
   // Skip SQL string sanitization completely on fast queries in INFO mode.
-  if (!is_slow && !need_debug) {
+  if (!need_slow && !need_debug) {
     return;
   }
 
-  const std::string sql_summary = FormatSqlForLog(sql);
   if (need_debug) {
-    spdlog::debug(
-        "query_complete protocol={} conn_id={} txn_id={} tag=\"{}\" rows={} "
-        "elapsed_ms={:.2f} sql=\"{}\"",
-        protocol, conn_id_, txn_id, tag, rows, elapsed_ms, sql_summary);
+    RSQL_LOG(SQL, DEBUG, "query_complete", KV("protocol", protocol),
+             KV("conn_id", conn_id_), KV("txn_id", txn_id), KV("tag", tag),
+             KV("rows", rows), KV("elapsed_ms", LogFixed2{elapsed_ms}),
+             KV("sql", LogSql{sql}));
   }
 
-  if (is_slow) {
-    spdlog::warn(
-        "slow_query protocol={} conn_id={} txn_id={} tag=\"{}\" rows={} "
-        "elapsed_ms={:.2f} threshold_ms={} sql=\"{}\"",
-        protocol, conn_id_, txn_id, tag, rows, elapsed_ms, threshold_ms,
-        sql_summary);
+  if (need_slow) {
+    RSQL_LOG(SQL, WARN, "slow_query", KV("protocol", protocol),
+             KV("conn_id", conn_id_), KV("txn_id", txn_id), KV("tag", tag),
+             KV("rows", rows), KV("elapsed_ms", LogFixed2{elapsed_ms}),
+             KV("threshold_ms", threshold_ms), KV("sql", LogSql{sql}));
   }
 }
 
@@ -781,24 +780,18 @@ void Session::LogQueryError(std::string_view protocol, std::string_view sql,
                             uint64_t txn_id, const Status& err,
                             double elapsed_ms) const {
   const SqlState state = err.sql_state();
-  spdlog::level::level_enum level = spdlog::level::debug;
+  LogLevel level = LogLevel::DEBUG;
   if (state == SqlState::INTERNAL_ERROR) {
-    level = spdlog::level::err;
+    level = LogLevel::ERROR;
   } else if (state == SqlState::SERIALIZATION_FAILURE ||
              state == SqlState::PROTOCOL_VIOLATION) {
-    level = spdlog::level::warn;
+    level = LogLevel::WARN;
   }
 
-  if (!spdlog::should_log(level)) {
-    return;
-  }
-
-  spdlog::log(
-      level,
-      "query_error protocol={} conn_id={} txn_id={} sqlstate={} "
-      "elapsed_ms={:.2f} msg=\"{}\" sql=\"{}\"",
-      protocol, conn_id_, txn_id, SqlStateCode(state), elapsed_ms,
-      err.message(), FormatSqlForLog(sql));
+  RSQL_LOG_LEVEL(SQL, level, "query_error", KV("protocol", protocol),
+                 KV("conn_id", conn_id_), KV("txn_id", txn_id),
+                 KV("sqlstate", state), KV("elapsed_ms", LogFixed2{elapsed_ms}),
+                 KV("msg", err.message()), KV("sql", LogSql{sql}));
 }
 
 char Session::TransactionStatusChar() const noexcept {
@@ -1111,8 +1104,8 @@ void Session::AbortAndResetExplicitTxn(std::string_view reason) {
     if (db_ != nullptr && db_->txn_manager() != nullptr) {
       db_->txn_manager()->Abort(active_txn_.get());
     }
-    spdlog::debug("txn_rollback conn_id={} txn_id={} reason={}", conn_id_,
-                  txn_id, reason);
+    RSQL_LOG(TXN, DEBUG, "txn_rollback", KV("conn_id", conn_id_),
+             KV("txn_id", txn_id), KV("reason", reason));
     active_txn_.reset();
   }
 
@@ -1149,13 +1142,14 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
   last_txn_id_ = active_txn_->txn_id();
   SyncActivityTxnState();
 
-  spdlog::debug(
-      "txn_begin conn_id={} txn_id={} read_ts={} isolation={} access_mode={} "
-      "deferrable={} chained=true",
-      conn_id_, active_txn_->txn_id(), active_txn_->read_ts(),
-      session_detail::IsolationLevelName(active_txn_->isolation_level()),
-      session_detail::AccessModeName(active_txn_->access_mode()),
-      active_txn_->is_deferrable());
+  RSQL_LOG(
+      TXN, DEBUG, "txn_begin", KV("conn_id", conn_id_),
+      KV("txn_id", active_txn_->txn_id()), KV("read_ts", active_txn_->read_ts()),
+      KV("isolation",
+         session_detail::IsolationLevelName(active_txn_->isolation_level())),
+      KV("access_mode",
+         session_detail::AccessModeName(active_txn_->access_mode())),
+      KV("deferrable", active_txn_->is_deferrable()), KV("chained", true));
   return Status::Ok();
 }
 
@@ -1237,10 +1231,9 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
   // back to active `IN_TXN` (`'T'`) while keeping pre-savepoint MDL/row locks.
   txn_state_ = TxnState::IN_TXN;
 
-  spdlog::debug(
-      "txn_rollback_to_savepoint conn_id={} txn_id={} savepoint=\"{}\" "
-      "depth={}",
-      conn_id_, active_txn_->txn_id(), name, active_txn_->savepoint_depth());
+  RSQL_LOG(TXN, DEBUG, "txn_rollback_to_savepoint", KV("conn_id", conn_id_),
+           KV("txn_id", active_txn_->txn_id()), KV("savepoint", name),
+           KV("depth", active_txn_->savepoint_depth()));
   return QueryResult{.command_tag = "ROLLBACK"};
 }
 
@@ -1480,13 +1473,15 @@ Result<QueryResult> Session::ExecuteInIdleState(
     last_txn_id_ = active_txn_->txn_id();
     SyncActivityTxnState();
 
-    spdlog::debug(
-        "txn_begin conn_id={} txn_id={} read_ts={} isolation={} access_mode={} "
-        "deferrable={}",
-        conn_id_, active_txn_->txn_id(), active_txn_->read_ts(),
-        session_detail::IsolationLevelName(active_txn_->isolation_level()),
-        session_detail::AccessModeName(active_txn_->access_mode()),
-        active_txn_->is_deferrable());
+    RSQL_LOG(
+        TXN, DEBUG, "txn_begin", KV("conn_id", conn_id_),
+        KV("txn_id", active_txn_->txn_id()),
+        KV("read_ts", active_txn_->read_ts()),
+        KV("isolation",
+           session_detail::IsolationLevelName(active_txn_->isolation_level())),
+        KV("access_mode",
+           session_detail::AccessModeName(active_txn_->access_mode())),
+        KV("deferrable", active_txn_->is_deferrable()));
     return QueryResult{.command_tag = "BEGIN"};
   }
 
@@ -1530,10 +1525,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   }
 
   if (stmt.kind == ast::StmtKind::SET_TRANSACTION) {
-    spdlog::warn(
-        "set_transaction_outside_txn conn_id={} "
-        "msg=\"SET TRANSACTION can only be used in transaction blocks\"",
-        conn_id_);
+    RSQL_LOG(TXN, WARN, "set_transaction_outside_txn", KV("conn_id", conn_id_),
+             KV("msg", "SET TRANSACTION can only be used in transaction blocks"));
     return QueryResult{.command_tag = "SET"};
   }
 
@@ -1719,8 +1712,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
       return commit_st;
     }
 
-    spdlog::debug("txn_commit conn_id={} txn_id={} writes={} global_ts={}",
-                  conn_id_, txn_id, write_count, txn_mgr->CurrentTimestamp());
+    RSQL_LOG(TXN, DEBUG, "txn_commit", KV("conn_id", conn_id_),
+             KV("txn_id", txn_id), KV("writes", write_count),
+             KV("global_ts", txn_mgr->CurrentTimestamp()));
 
     active_txn_.reset();
 
@@ -1773,9 +1767,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     active_txn_->Savepoint(sp_stmt.name);
     assert(config_.savepoint_depth() == active_txn_->savepoint_depth());
 
-    spdlog::debug("txn_savepoint conn_id={} txn_id={} savepoint=\"{}\" depth={}",
-                  conn_id_, active_txn_->txn_id(), sp_stmt.name,
-                  active_txn_->savepoint_depth());
+    RSQL_LOG(TXN, DEBUG, "txn_savepoint", KV("conn_id", conn_id_),
+             KV("txn_id", active_txn_->txn_id()), KV("savepoint", sp_stmt.name),
+             KV("depth", active_txn_->savepoint_depth()));
     return QueryResult{.command_tag = "SAVEPOINT"};
   }
 
@@ -1814,10 +1808,9 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
           std::min(portal.created_at_savepoint_depth, *target_idx);
     }
 
-    spdlog::debug(
-        "txn_release_savepoint conn_id={} txn_id={} savepoint=\"{}\" depth={}",
-        conn_id_, active_txn_->txn_id(), rel_sp.name,
-        active_txn_->savepoint_depth());
+    RSQL_LOG(TXN, DEBUG, "txn_release_savepoint", KV("conn_id", conn_id_),
+             KV("txn_id", active_txn_->txn_id()), KV("savepoint", rel_sp.name),
+             KV("depth", active_txn_->savepoint_depth()));
     return QueryResult{.command_tag = "RELEASE"};
   }
 

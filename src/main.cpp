@@ -12,13 +12,12 @@
 #include <errno.h>
 #include <signal.h>
 
-#include <spdlog/spdlog.h>
-
 #include <csignal>
 #include <iostream>
 
 #include "common/config.hpp"
 #include "common/logging.hpp"
+#include "common/scope_exit.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/wire/pg_server.hpp"
@@ -81,23 +80,26 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  // 2. Initialize structured logging before opening RocksDB or sockets.
+  // 2. Initialize structured logging before opening RocksDB or sockets, and
+  //    ensure async queues flush and join cleanly on every exit path.
   if (rocksql::Status log_st =
           rocksql::InitLogging(rocksql::LogConfig::FromDbConfig(config));
       !log_st.ok()) {
     std::cerr << "Error: " << log_st.message() << "\n";
     return 1;
   }
+  rocksql::ScopeExit shutdown_logging_guard(
+      []() noexcept { rocksql::ShutdownLogging(); });
 
   const sigset_t shutdown_signals = BlockShutdownSignals();
 
   // 3. Open persistent RocksDB storage, MVCC manager, and catalog.
   auto db_res = rocksql::Database::Open(config);
   if (!db_res.ok()) {
-    spdlog::error("database_open_failed data_dir=\"{}\" sqlstate={} msg=\"{}\"",
-                  config.data_dir,
-                  rocksql::SqlStateCode(db_res.status().sql_state()),
-                  db_res.status().message());
+    RSQL_LOG(OPS, ERROR, "database_open_failed",
+             rocksql::KV("data_dir", config.data_dir),
+             rocksql::KV("sqlstate", db_res.status().sql_state()),
+             rocksql::KV("msg", db_res.status().message()));
     return 1;
   }
   auto db = std::move(db_res).value();
@@ -108,32 +110,35 @@ int main(int argc, char* argv[]) {
                            config.max_worker_threads, config.io_threads,
                            config.unix_socket_dir);
   if (rocksql::Status st = server.Start(); !st.ok()) {
-    spdlog::error("server_start_failed host={} port={} sqlstate={} msg=\"{}\"",
-                  config.host, config.port,
-                  rocksql::SqlStateCode(st.sql_state()), st.message());
+    RSQL_LOG(OPS, ERROR, "server_start_failed", rocksql::KV("host", config.host),
+             rocksql::KV("port", config.port),
+             rocksql::KV("sqlstate", st.sql_state()),
+             rocksql::KV("msg", st.message()));
     return 1;
   }
 
-  spdlog::info(
-      "server_started host={} port={} unix_socket=\"{}\" io_threads={} "
-      "data_dir=\"{}\" sync_wal={} gc_interval_ms={} log_level={} "
-      "slow_query_ms={} worker_threads={} max_worker_threads={} "
-      "max_connections={}",
-      config.host, server.bound_port(), server.unix_socket_path(),
-      server.io_threads(), config.data_dir, config.sync_wal,
-      config.gc_interval_ms, config.log_level, config.slow_query_ms,
-      server.worker_threads(), server.max_worker_threads(),
-      config.max_connections);
+  RSQL_LOG(OPS, INFO, "server_started", rocksql::KV("host", config.host),
+           rocksql::KV("port", server.bound_port()),
+           rocksql::KV("unix_socket", server.unix_socket_path()),
+           rocksql::KV("io_threads", server.io_threads()),
+           rocksql::KV("data_dir", config.data_dir),
+           rocksql::KV("sync_wal", config.sync_wal),
+           rocksql::KV("gc_interval_ms", config.gc_interval_ms),
+           rocksql::KV("log_level", config.log_level),
+           rocksql::KV("log_format", config.log_format),
+           rocksql::KV("log_async", config.log_async),
+           rocksql::KV("slow_query_ms", config.slow_query_ms),
+           rocksql::KV("worker_threads", server.worker_threads()),
+           rocksql::KV("max_worker_threads", server.max_worker_threads()),
+           rocksql::KV("max_connections", config.max_connections));
 
   // 5. Wait for SIGINT / SIGTERM and tear down connections before storage.
   const int sig = WaitForShutdownSignal(shutdown_signals);
 
-  spdlog::info("server_stopping reason=signal signal={}", SignalName(sig));
+  RSQL_LOG(OPS, INFO, "server_stopping", rocksql::KV("reason", "signal"),
+           rocksql::KV("signal", SignalName(sig)));
   server.Stop();
   db.reset();
-  spdlog::info("server_stopped");
-  if (auto logger = spdlog::default_logger()) {
-    logger->flush();
-  }
+  RSQL_LOG(OPS, INFO, "server_stopped");
   return 0;
 }

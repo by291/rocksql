@@ -1455,6 +1455,48 @@ def main() -> int:
             "SelectIndexesInPlan/FinalizeCoveringFlags/TrySelectInljForJoin)"
         )
 
+    # 2aa. Structured logging v2 firewall (`common/logging.hpp` single gateway):
+    #      - `<spdlog/spdlog.h>` and raw `spdlog::(trace|debug|info|warn|error|
+    #        critical|log|should_log|default_logger|set_default_logger)` calls
+    #        are strictly confined to `src/common/logging.cpp`.
+    #      - All engine modules must emit logs via `RSQL_LOG*` / `LogIfError`.
+    raw_spdlog_call_re = re.compile(
+        r"\bspdlog::(?:trace|debug|info|warn|error|critical|log|should_log|"
+        r"default_logger|set_default_logger)\s*\("
+    )
+    raw_spdlog_includes: list[str] = []
+    raw_spdlog_calls: list[str] = []
+    for path in all_files:
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        if rel == "common/logging.cpp":
+            continue
+        _, sys_incs = parse_includes(path)
+        for inc in sys_incs:
+            if inc == "spdlog/spdlog.h":
+                raw_spdlog_includes.append(f"src/{rel} -> <{inc}>")
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        for lineno, raw_line in enumerate(code.splitlines(), 1):
+            line = re.sub(r"//.*", "", raw_line)
+            if raw_spdlog_call_re.search(line):
+                raw_spdlog_calls.append(f"src/{rel}:{lineno}")
+
+    if raw_spdlog_includes or raw_spdlog_calls:
+        failures.append(
+            f"Raw spdlog firewall violation: includes={raw_spdlog_includes}, "
+            f"calls={raw_spdlog_calls}"
+        )
+        print(
+            f"  [FAIL] Raw spdlog firewall violations: "
+            f"includes={raw_spdlog_includes}, calls={raw_spdlog_calls}"
+        )
+    else:
+        print(
+            "  [OK]   Structured logging v2 firewall (Rule 2aa) enforced "
+            "(zero <spdlog/spdlog.h> includes or raw spdlog::* calls outside "
+            "common/logging.cpp)"
+        )
+
     # 3a. MemoryPool / SpillEngine unification & retired legacy memory/spill
     #     firewall:
     #     - Zero `#include` of retired headers (`common/memory_manager.hpp`,

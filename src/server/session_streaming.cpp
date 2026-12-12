@@ -18,7 +18,6 @@
 #include "server/session_internal.hpp"
 
 #include <fmt/format.h>
-#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>

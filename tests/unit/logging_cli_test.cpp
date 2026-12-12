@@ -16,8 +16,6 @@
 // =============================================================================
 
 #include <gtest/gtest.h>
-#include <spdlog/sinks/ostream_sink.h>
-#include <spdlog/spdlog.h>
 
 #include <atomic>
 #include <cmath>
@@ -46,18 +44,18 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// RAII helper saving & restoring the process-global default `spdlog` logger.
-class ScopedDefaultLogger {
+// RAII helper ensuring logging runtime resets cleanly back to default sync mode
+// after tests that call `InitLogging()` with custom files or async pools.
+class ScopedLoggingReset {
  public:
-  ScopedDefaultLogger() : saved_(spdlog::default_logger()) {}
-  ~ScopedDefaultLogger() {
-    if (saved_) {
-      spdlog::set_default_logger(saved_);
-    }
+  ScopedLoggingReset() = default;
+  ~ScopedLoggingReset() {
+    ShutdownLogging();
+    LogConfig cfg;
+    cfg.level = "info";
+    cfg.async_mode = false;
+    (void)InitLogging(cfg);
   }
-
- private:
-  std::shared_ptr<spdlog::logger> saved_;
 };
 
 // RAII helper temporarily setting an environment variable and cleaning it up.
@@ -472,7 +470,7 @@ TEST(LoggingTest, FormatSqlForLogCollapsesNewlinesAndTruncatesUtf8Safely) {
 }
 
 TEST(LoggingTest, InitLoggingWritesRotatingFileAndHandlesBadPathsCleanly) {
-  ScopedDefaultLogger guard;
+  ScopedLoggingReset reset_guard;
   ScopedTempDir tmp("log_file");
 
   // Unwritable path (file under a regular file -> ENOTDIR) must return a Status
@@ -496,13 +494,13 @@ TEST(LoggingTest, InitLoggingWritesRotatingFileAndHandlesBadPathsCleanly) {
   good_cfg.file_path = (tmp.path() / "rocksql.log").string();
   ASSERT_TRUE(InitLogging(good_cfg).ok());
 
-  spdlog::warn("p0_rotating_sink_probe key=42");
-  spdlog::default_logger()->flush();
+  RSQL_LOG(OPS, WARN, "p0_rotating_sink_probe", KV("key", 42));
+  FlushLogging();
 
   std::ifstream ifs(good_cfg.file_path);
   std::ostringstream contents;
   contents << ifs.rdbuf();
-  EXPECT_NE(contents.str().find("p0_rotating_sink_probe key=42"),
+  EXPECT_NE(contents.str().find("[ops] p0_rotating_sink_probe key=42"),
             std::string::npos);
 }
 
@@ -511,15 +509,8 @@ TEST(LoggingTest, InitLoggingWritesRotatingFileAndHandlesBadPathsCleanly) {
 // -----------------------------------------------------------------------------
 
 TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
-  ScopedDefaultLogger guard;
+  ScopedLogCapture capture(LogLevel::DEBUG, LogFormat::TEXT);
   ScopedTempDir tmp("engine_logs");
-
-  std::ostringstream log_stream;
-  auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log_stream);
-  auto logger = std::make_shared<spdlog::logger>("test_capture", sink);
-  logger->set_pattern("[%l] %v");
-  logger->set_level(spdlog::level::debug);
-  spdlog::set_default_logger(logger);
 
   DbConfig cfg;
   cfg.data_dir = (tmp.path() / "db").string();
@@ -584,28 +575,85 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
                   "CROSS JOIN (SELECT n FROM nums WHERE n <= 40) c")
           .ok());
 
-  const std::string logs = log_stream.str();
-  EXPECT_NE(logs.find("[info] database_opened"), std::string::npos);
+  const std::string logs = capture.Joined();
+  EXPECT_NE(logs.find("[info] [ops] database_opened"), std::string::npos);
   EXPECT_NE(logs.find("work_mem_bytes=4194304"), std::string::npos);
-  EXPECT_NE(logs.find("[info] ddl_create_table conn_id=42"), std::string::npos);
-  EXPECT_NE(logs.find("[info] analyze_complete conn_id=42"), std::string::npos);
-  EXPECT_NE(logs.find("[info] mvcc_gc trigger=vacuum"), std::string::npos);
-  EXPECT_NE(logs.find("[debug] query_complete protocol=simple conn_id=42"),
+  EXPECT_NE(logs.find("[info] [audit]"), std::string::npos);
+  EXPECT_NE(logs.find("ddl_create_table conn_id=42"), std::string::npos);
+  EXPECT_NE(logs.find("analyze_complete conn_id=42"), std::string::npos);
+  EXPECT_NE(logs.find("mvcc_gc trigger=\"vacuum\""), std::string::npos);
+  EXPECT_NE(logs.find("query_complete protocol=\"simple\" conn_id=42"),
             std::string::npos);
-  EXPECT_NE(logs.find("[debug] query_complete protocol=extended conn_id=42"),
+  EXPECT_NE(logs.find("query_complete protocol=\"extended\" conn_id=42"),
             std::string::npos);
-  EXPECT_NE(logs.find("[debug] query_error protocol=simple conn_id=42"),
+  EXPECT_NE(logs.find("query_error protocol=\"simple\" conn_id=42"),
             std::string::npos);
-  EXPECT_NE(logs.find("sqlstate=42601"), std::string::npos);
-  EXPECT_NE(logs.find("[warning] query_error protocol=simple conn_id=43"),
+  EXPECT_NE(logs.find("sqlstate=\"42601\""), std::string::npos);
+  EXPECT_NE(logs.find("[warn] [sql]"), std::string::npos);
+  EXPECT_NE(logs.find("query_error protocol=\"simple\" conn_id=43"),
             std::string::npos);
-  EXPECT_NE(logs.find("sqlstate=40001"), std::string::npos);
-  EXPECT_NE(
-      logs.find("[warning] query_error protocol=extended_bind conn_id=42"),
-      std::string::npos);
-  EXPECT_NE(logs.find("sqlstate=08P01"), std::string::npos);
-  EXPECT_NE(logs.find("[warning] slow_query protocol=simple conn_id=42"),
+  EXPECT_NE(logs.find("sqlstate=\"40001\""), std::string::npos);
+  EXPECT_NE(logs.find("query_error protocol=\"extended_bind\" conn_id=42"),
             std::string::npos);
+  EXPECT_NE(logs.find("sqlstate=\"08P01\""), std::string::npos);
+  EXPECT_NE(logs.find("slow_query protocol=\"simple\" conn_id=42"),
+            std::string::npos);
+}
+
+TEST(LoggingTest, EmitsValidNdjsonAcrossLiveEngineLifecycle) {
+  ScopedLogCapture capture(LogLevel::DEBUG, LogFormat::JSON);
+  ScopedTempDir tmp("engine_json_logs");
+
+  DbConfig cfg;
+  cfg.data_dir = (tmp.path() / "db").string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.slow_query_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto s1 = db->CreateSession(/*conn_id=*/99);
+  ASSERT_TRUE(s1->Execute("CREATE TABLE t (id INT PRIMARY KEY, note TEXT)").ok());
+  ASSERT_TRUE(
+      s1->Execute("INSERT INTO t VALUES (1, 'hello \"quoted\"\nworld')").ok());
+  ASSERT_TRUE(s1->Execute("ANALYZE t").ok());
+  ASSERT_TRUE(s1->Execute("VACUUM").ok());
+
+  const std::vector<std::string> lines = capture.Lines();
+  ASSERT_FALSE(lines.empty());
+
+  bool saw_db_open = false;
+  bool saw_ddl = false;
+  bool saw_analyze = false;
+  bool saw_gc = false;
+
+  for (const std::string& line : lines) {
+    auto bin_res = jsonb::ParseTextToBinary(line);
+    ASSERT_TRUE(bin_res.ok())
+        << "invalid NDJSON emitted by live engine: " << line
+        << " err: " << bin_res.status().message();
+    const std::string& bin = bin_res.value();
+
+    ASSERT_TRUE(jsonb::BinaryGetField(bin, "ts").has_value());
+    ASSERT_TRUE(jsonb::BinaryGetField(bin, "level").has_value());
+    ASSERT_TRUE(jsonb::BinaryGetField(bin, "tid").has_value());
+    ASSERT_TRUE(jsonb::BinaryGetField(bin, "comp").has_value());
+    auto ev_field = jsonb::BinaryGetField(bin, "event");
+    ASSERT_TRUE(ev_field.has_value());
+
+    const std::string ev = jsonb::FormatBinaryToText(*ev_field);
+    if (ev == "\"database_opened\"") saw_db_open = true;
+    if (ev == "\"ddl_create_table\"") saw_ddl = true;
+    if (ev == "\"analyze_complete\"") saw_analyze = true;
+    if (ev == "\"mvcc_gc\"") saw_gc = true;
+  }
+
+  EXPECT_TRUE(saw_db_open);
+  EXPECT_TRUE(saw_ddl);
+  EXPECT_TRUE(saw_analyze);
+  EXPECT_TRUE(saw_gc);
 }
 
 // -----------------------------------------------------------------------------
@@ -1790,7 +1838,7 @@ TEST(LoggingV2Test, RateLimiterLogOnceAndLogIfErrorWorkDeterministically) {
 }
 
 TEST(LoggingV2Test, DualTrackAsyncJsonPipelineEmergencyFlushAndShutdown) {
-  ScopedDefaultLogger default_guard;
+  ScopedLoggingReset reset_guard;
   ScopedTempDir tmp("async_json_logs");
   const fs::path log_path = tmp.path() / "server.jsonl";
 
