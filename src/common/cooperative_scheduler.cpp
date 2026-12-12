@@ -32,6 +32,7 @@
 #endif
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/logging.hpp"
 #include "common/session_activity.hpp"
 
 namespace rocksql {
@@ -95,6 +96,10 @@ struct ParallelTaskGroup {
   const std::function<Status(uint32_t)>* worker_fn = nullptr;
   const std::function<Status()>* check_cancelled = nullptr;
   uint32_t total_workers = 0;
+
+  // Caller diagnostic correlation context propagated to every parallel helper
+  // worker without extra heap allocations.
+  LogContext log_ctx{};
 
   std::atomic<uint32_t> next_worker_id{1};
   std::atomic<bool> failed{false};
@@ -729,8 +734,10 @@ bool CooperativeScheduler::SubmitAsync(WorkloadTier tier, uint64_t fair_key,
     return false;
   }
 
-  auto wrapped = [fn = std::move(task)]() mutable {
+  const LogContext parent_log_ctx = CurrentLogContext();
+  auto wrapped = [fn = std::move(task), parent_log_ctx]() mutable {
     ScopedParallelWorkerGuard guard;
+    ScopedLogContext log_ctx_guard(parent_log_ctx);
     fn();
   };
 
@@ -755,6 +762,7 @@ Status CooperativeScheduler::RunParallel(
   group->worker_fn = &worker_fn;
   group->check_cancelled = &check_cancelled;
   group->total_workers = requested_workers;
+  group->log_ctx = CurrentLogContext();
   const uint32_t helper_count = requested_workers - 1;
 
   const uint64_t fair_key = NextFairKey();
@@ -807,6 +815,7 @@ Status CooperativeScheduler::RunParallel(
         for (uint32_t i = 0; i < effective_helpers; ++i) {
           auto helper = [group]() {
             ScopedParallelWorkerGuard guard;
+            ScopedLogContext log_ctx_guard(group->log_ctx);
             const uint32_t wid =
                 group->next_worker_id.fetch_add(1, std::memory_order_acq_rel);
             if (wid < group->total_workers) {

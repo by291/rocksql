@@ -807,6 +807,10 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
 Status Session::BeginSimpleQueryStream(std::string_view sql) {
   AbortSimpleQueryStream();
 
+  active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(
+      MakeLogContext(active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
+
   if (db_ == nullptr || db_->catalog() == nullptr ||
       db_->txn_manager() == nullptr) {
     return Status::Error(
@@ -855,6 +859,9 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
 Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
     ResultBatchSink* direct_point_sink,
     StreamBatchStatus* direct_point_status) {
+  ScopedLogContext log_ctx_guard(MakeLogContext(
+      active_query_id_, WorkloadTierName(ActiveStreamWorkloadTier())));
+
   if (simple_stream_ == nullptr) {
     return SimpleStatementStart{.done = true};
   }
@@ -1010,6 +1017,9 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatementInternal(
 }
 
 Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
+  ScopedLogContext log_ctx_guard(MakeLogContext(
+      active_query_id_, WorkloadTierName(ActiveStreamWorkloadTier())));
+
   if (simple_stream_ == nullptr || simple_stream_->active_stmt == nullptr) {
     return StreamBatchStatus{.finished = true};
   }

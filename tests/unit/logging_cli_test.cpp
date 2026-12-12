@@ -19,10 +19,12 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -31,6 +33,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "common/jsonb_utils.hpp"
 #include "common/logging.hpp"
 #include "common/status.hpp"
@@ -1938,6 +1941,71 @@ TEST(LoggingCliTest, LogFormatLogComponentsAndStandaloneAsyncDefaults) {
     ScopedEnvVar bad_comps("ROCKSQL_LOG_COMPONENTS", "columnar=loud");
     DbConfig cfg;
     EXPECT_EQ(RunCli({"rocksql-server"}, &cfg).status, CliParseStatus::ERROR);
+  }
+}
+
+TEST(LoggingV2Test, PropagatesLogContextAcrossSchedulerRunParallelAndSubmitAsync) {
+  CooperativeSchedulerConfig sched_cfg;
+  sched_cfg.compute_cores = 4;
+  sched_cfg.olap_max_cores = 4;
+  sched_cfg.lazy_start = false;
+  CooperativeScheduler sched(sched_cfg);
+
+  ScopedLogCapture cap(LogLevel::DEBUG, LogFormat::JSON);
+
+  const uint64_t qid = NextQueryId();
+  {
+    ScopedLogContext parent_guard(LogContext{
+        .conn_id = 707,
+        .txn_id = 888,
+        .query_id = qid,
+        .workload_tier = "L2_OLAP",
+    });
+
+    // 1. `RunParallel` propagates parent `LogContext` to all 4 workers.
+    Status par_st = sched.RunParallel(
+        4, WorkloadTier::L2_OLAP, []() { return Status::Ok(); },
+        [](uint32_t worker_id) {
+          RSQL_LOG(EXEC, DEBUG, "parallel_worker_tick", KV("wid", worker_id));
+          return Status::Ok();
+        });
+    ASSERT_TRUE(par_st.ok()) << par_st.message();
+
+    // 2. `SubmitAsync` propagates parent `LogContext` to the async helper.
+    std::promise<void> async_done;
+    auto fut = async_done.get_future();
+    ASSERT_TRUE(sched.SubmitAsync(
+        WorkloadTier::L1_INTERACTIVE, sched.NextFairKey(),
+        [&async_done]() {
+          RSQL_LOG(EXEC, DEBUG, "submit_async_tick");
+          async_done.set_value();
+        }));
+    fut.wait();
+  }
+
+  sched.Stop();
+
+  const std::vector<std::string> lines = cap.Lines();
+  ASSERT_EQ(lines.size(), 5u);
+  for (const std::string& line : lines) {
+    auto bin = jsonb::ParseTextToBinary(line);
+    ASSERT_TRUE(bin.ok()) << line;
+    EXPECT_EQ(
+        jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin.value(), "conn_id")),
+        "707")
+        << line;
+    EXPECT_EQ(
+        jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin.value(), "txn_id")),
+        "888")
+        << line;
+    EXPECT_EQ(
+        jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin.value(), "qid")),
+        std::to_string(qid))
+        << line;
+    EXPECT_EQ(
+        jsonb::FormatBinaryToText(*jsonb::BinaryGetField(bin.value(), "tier")),
+        "\"L2_OLAP\"")
+        << line;
   }
 }
 

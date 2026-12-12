@@ -42,6 +42,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/logging.hpp"
 #include "common/scope_exit.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/tuple_utils.hpp"
@@ -164,6 +165,9 @@ void Session::SyncPreparedPlanCacheLru(const std::string& stmt_name,
 
 Status Session::Parse(const std::string& stmt_name, std::string_view sql,
                       const std::vector<uint32_t>& param_oids) {
+  active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+
   const auto started_at = std::chrono::steady_clock::now();
   const uint64_t txn_id = active_txn_ ? active_txn_->txn_id() : 0;
 
@@ -411,6 +415,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 Status Session::BindWithDecoder(const std::string& portal_name,
                                 const std::string& stmt_name,
                                 const BindParamDecoder& decode_fn) {
+  active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+
   const uint64_t txn_id = active_txn_ ? active_txn_->txn_id() : 0;
 
   auto fail = [&](std::string_view sql_ctx, Status st) {
@@ -588,6 +595,9 @@ Status Session::BindText(
 
 Result<StatementDescription> Session::DescribeStatement(
     const std::string& stmt_name) {
+  active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+
   if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
     LogQueryError("extended_describe", stmt_name,
                   active_txn_ ? active_txn_->txn_id() : 0, alive_st, 0.0);
@@ -615,6 +625,9 @@ Result<StatementDescription> Session::DescribeStatement(
 
 Result<StatementDescription> Session::DescribePortal(
     const std::string& portal_name) {
+  active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(MakeLogContext(active_query_id_));
+
   if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
     LogQueryError("extended_describe", portal_name,
                   active_txn_ ? active_txn_->txn_id() : 0, alive_st, 0.0);
@@ -739,6 +752,12 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
     uint64_t* rows_fetched_this_execute, ResultBatchSink& sink,
     std::vector<ColumnSchema>* out_columns) {
+  if (is_first_batch || active_query_id_ == 0) {
+    active_query_id_ = NextQueryId();
+  }
+  ScopedLogContext log_ctx_guard(MakeLogContext(
+      active_query_id_, WorkloadTierName(PortalWorkloadTier(portal_name))));
+
   const uint64_t current_txn_id = active_txn_ ? active_txn_->txn_id() : 0;
 
   auto elapsed_ms = [this]() {

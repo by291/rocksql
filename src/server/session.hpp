@@ -96,6 +96,7 @@
 
 namespace rocksql {
 
+struct LogContext;
 class Database;
 struct BoundStatement;
 struct ExecContext;
@@ -695,6 +696,9 @@ class Session {
 
   void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
 
+  [[nodiscard]] LogContext MakeLogContext(
+      uint64_t query_id, const char* tier = nullptr) const noexcept;
+
   [[nodiscard]] bool ShouldLogQueryComplete(double elapsed_ms) const noexcept;
   void LogQueryComplete(std::string_view protocol, std::string_view sql,
                         uint64_t txn_id, std::string_view tag, uint64_t rows,
@@ -706,6 +710,7 @@ class Session {
   Database* db_ = nullptr;
   uint32_t conn_id_ = 0;
   uint64_t last_txn_id_ = 0;
+  uint64_t active_query_id_ = 0;
 
   // Transactional session GUCs and default transaction characteristics.
   SessionConfig config_;

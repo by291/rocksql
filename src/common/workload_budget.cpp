@@ -10,6 +10,8 @@
 
 #include "common/workload_budget.hpp"
 
+#include "common/logging.hpp"
+
 #include <utility>
 
 namespace rocksql {
@@ -212,6 +214,9 @@ void QueryExecutionBudget::ApplyDemotionSideEffects(
     const WorkloadTier latest = tier_.load(std::memory_order_acquire);
     activity_->SetWorkloadTier(WorkloadTierName(latest));
   }
+
+  const WorkloadTier latest_tier = tier_.load(std::memory_order_acquire);
+  ScopedLogContext::SetWorkloadTier(WorkloadTierName(latest_tier));
 
   if (scheduler_ != nullptr) {
     scheduler_->OnThreadTierDemoted(old_tier, new_tier);

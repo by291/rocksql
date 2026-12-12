@@ -728,6 +728,16 @@ Session::~Session() {
   }
 }
 
+LogContext Session::MakeLogContext(uint64_t query_id,
+                                   const char* tier) const noexcept {
+  return LogContext{
+      .conn_id = conn_id_,
+      .txn_id = active_txn_ ? active_txn_->txn_id() : 0,
+      .query_id = query_id,
+      .workload_tier = tier,
+  };
+}
+
 bool Session::ShouldLogQueryComplete(double elapsed_ms) const noexcept {
   const uint64_t threshold_ms =
       (db_ != nullptr) ? db_->config().slow_query_ms : 0;
@@ -942,6 +952,9 @@ Status Session::EnsureSafeSnapshot(Transaction* txn) {
 }
 
 void Session::SyncActivityTxnState() noexcept {
+  const uint64_t cur_txn_id = active_txn_ ? active_txn_->txn_id() : 0;
+  ScopedLogContext::SetTxnId(cur_txn_id);
+
   if (!activity_) {
     return;
   }
@@ -951,7 +964,6 @@ void Session::SyncActivityTxnState() noexcept {
   // preserve the original `BEGIN` timestamp in `pg_stat_activity.xact_start`.
   // When `active_txn_` is unchanged, still refresh `backend_xmin` in case
   // `READ COMMITTED` or `SET TRANSACTION` updated `read_ts()`.
-  const uint64_t cur_txn_id = active_txn_ ? active_txn_->txn_id() : 0;
   if (cur_txn_id == activity_txn_id_) {
     if (active_txn_) {
       activity_->SetBackendXmin(active_txn_->read_ts());
@@ -1250,6 +1262,10 @@ Result<QueryResult> Session::ExecuteAbortOrRollback(bool chain,
 }
 
 Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
+  active_query_id_ = NextQueryId();
+  ScopedLogContext log_ctx_guard(
+      MakeLogContext(active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
+
   if (db_ == nullptr || db_->catalog() == nullptr ||
       db_->txn_manager() == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
