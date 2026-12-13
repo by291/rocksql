@@ -154,6 +154,7 @@ add_library(rocksql_common STATIC
   src/common/types/value_numeric_cast.cpp
   src/common/types/text_query.cpp
   src/common/types/text_tokenizer.cpp
+  src/common/types/trigram_query.cpp
   src/common/types/vector_codec.cpp
   src/common/types/vector_ops.cpp
   src/common/types/vector_quant.cpp
@@ -744,6 +745,7 @@ if(BUILD_TESTING)
     tests/unit/columnar_pax_test.cpp
     tests/unit/columnar_manager_test.cpp
     tests/unit/copy_codecs_test.cpp
+    tests/unit/trigram_query_test.cpp
   )
   target_link_libraries(rocksql_engine_unit_tests
     PRIVATE

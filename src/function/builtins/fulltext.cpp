@@ -29,6 +29,7 @@
 #include "common/base/status.hpp"
 #include "common/types/text_query.hpp"
 #include "common/types/text_tokenizer.hpp"
+#include "common/types/trigram_query.hpp"
 #include "common/types/type.hpp"
 #include "common/vector/vector.hpp"
 #include "function/eval_helpers.hpp"
@@ -639,6 +640,96 @@ Status EvalRrfScoreWeightedRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+// -----------------------------------------------------------------------------
+// Trigram Similarity & Introspection (`similarity`, `show_trgm`)
+// -----------------------------------------------------------------------------
+
+Result<FunctionBindResult> ResolveSimilarity(const ScalarFunction& /*self*/,
+                                             const FunctionBindInput& input) {
+  if (input.args.size() != 2u) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function similarity expects 2 arguments, got {}",
+                          input.args.size());
+  }
+
+  std::vector<BoundArgAction> actions;
+  actions.reserve(2u);
+  for (const BoundArgInfo& arg : input.args) {
+    auto act = CheckTextArg("similarity", arg);
+    if (!act.ok()) {
+      return act.status();
+    }
+    actions.push_back(std::move(act).value());
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::FLOAT8},
+      .arg_actions = std::move(actions),
+  };
+}
+
+Status EvalSimilarityRow(const LogicalType& /*return_type*/,
+                         const std::vector<Vector>& arg_vecs, size_t in_idx,
+                         Vector* dst, size_t out_idx,
+                         const FunctionContext* /*ctx*/) {
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const double sim = trigram_query::ComputeTrigramSimilarity(
+      arg_vecs[0].GetText(in_idx), arg_vecs[1].GetText(in_idx));
+  dst->SetFloat8(out_idx, sim);
+  return Status::Ok();
+}
+
+Result<FunctionBindResult> ResolveShowTrgm(const ScalarFunction& /*self*/,
+                                           const FunctionBindInput& input) {
+  if (input.args.size() != 1u) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function show_trgm expects 1 argument, got {}",
+                          input.args.size());
+  }
+
+  auto act = CheckTextArg("show_trgm", input.args[0]);
+  if (!act.ok()) {
+    return act.status();
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType::Array(LogicalType{TypeId::TEXT}),
+      .arg_actions = {std::move(act).value()},
+  };
+}
+
+Status EvalShowTrgmRow(const LogicalType& return_type,
+                       const std::vector<Vector>& arg_vecs, size_t in_idx,
+                       Vector* dst, size_t out_idx,
+                       const FunctionContext* /*ctx*/) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const std::vector<std::string> tagged =
+      trigram_query::ExtractCanonicalTrigrams(arg_vecs[0].GetText(in_idx));
+  std::vector<std::string> formatted;
+  formatted.reserve(tagged.size());
+  for (const std::string& g : tagged) {
+    formatted.push_back(trigram_query::FormatTrigramForShow(g));
+  }
+  std::sort(formatted.begin(), formatted.end());
+
+  std::vector<Value> elems;
+  elems.reserve(formatted.size());
+  for (std::string& s : formatted) {
+    elems.push_back(Value::MakeText(std::move(s)));
+  }
+
+  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(elems)));
+  return Status::Ok();
+}
+
 }  // namespace
 
 void RegisterFullTextBuiltins(FunctionRegistry& registry) {
@@ -722,6 +813,32 @@ void RegisterFullTextBuiltins(FunctionRegistry& registry) {
       .resolve = &ResolveRrfScoreWeighted,
       .eval = &RunScalarRowLoop<&EvalRrfScoreWeightedRow>,
       .is_strict = false,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "similarity",
+      .explain_name = "similarity",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintAllText,
+      .resolve = &ResolveSimilarity,
+      .eval = &RunScalarRowLoop<&EvalSimilarityRow>,
+      .is_strict = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "show_trgm",
+      .explain_name = "show_trgm",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintAllText,
+      .resolve = &ResolveShowTrgm,
+      .eval = &RunScalarRowLoop<&EvalShowTrgmRow>,
+      .is_strict = true,
   });
 }
 
