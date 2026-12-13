@@ -922,6 +922,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   // O(1) path!).
   std::vector<IndexCatalogEntry> surviving_indexes;
   std::vector<uint32_t> dropped_index_ids;
+  std::vector<uint64_t> retired_vector_artifact_ids;
   for (IndexCatalogEntry idx : updated.indexes) {
     bool touches = false;
     for (IndexColumnDef& kc : idx.key_columns) {
@@ -934,7 +935,13 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
       }
     }
     if (touches) {
-      dropped_index_ids.push_back(idx.index_id);
+      if (idx.IsHnsw()) {
+        if (idx.hnsw_spec->artifact_id != 0) {
+          retired_vector_artifact_ids.push_back(idx.hnsw_spec->artifact_id);
+        }
+      } else {
+        dropped_index_ids.push_back(idx.index_id);
+      }
     } else {
       surviving_indexes.push_back(std::move(idx));
     }
@@ -996,6 +1003,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     flags.row_layout_rewritten = true;
     flags.clear_stats = true;
     flags.replaced_or_dropped_index_ids = std::move(dropped_index_ids);
+    flags.retired_vector_artifact_ids = std::move(retired_vector_artifact_ids);
 
     if (Status st = catalog->StageTableMutationInTxn(
             txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),

@@ -23,6 +23,22 @@ enum class SpillCompressionCodec : uint8_t {
   ZSTD = 2,
 };
 
+// Filtered HNSW iterative scan policy controlled by session GUC
+// `hnsw.iterative_scan` (matches `pgvector` 0.8+ semantics).
+enum class HnswIterativeScanMode : uint8_t {
+  OFF = 0,
+  RELAXED_ORDER = 1,
+  STRICT_ORDER = 2,
+};
+
+inline constexpr uint32_t kDefaultHnswEfSearch = 40;
+inline constexpr uint32_t kMinHnswEfSearch = 1;
+inline constexpr uint32_t kMaxHnswEfSearch = 1000;
+inline constexpr uint32_t kDefaultHnswMaxScanTuples = 20000;
+inline constexpr uint32_t kMaxHnswMaxScanTuples = 1000000;
+inline constexpr uint64_t kDefaultHnswCatchupTimeoutMs = 200;
+inline constexpr uint64_t kMaxHnswCatchupTimeoutMs = 60000;
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.
@@ -349,6 +365,11 @@ struct DbConfig {
   // `EXECUTE <name>` never fails with SQLSTATE `26000`.
   uint32_t max_cached_plans_per_session = 256;
   uint64_t max_plan_cache_bytes_per_session = 8ULL * 1024ULL * 1024ULL;
+
+  // Optional explicit memory sub-cap for resident HNSW vector indexes
+  // (`MemoryPoolKind::VECTOR_INDEX`, `0` = auto `50%` of `OlapCapBytes()` when
+  // global query memory cap is enabled, or unlimited otherwise).
+  uint64_t vector_index_memory_budget_bytes = 0;
 };
 
 }  // namespace rocksql

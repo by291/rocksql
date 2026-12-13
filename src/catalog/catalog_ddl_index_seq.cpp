@@ -631,6 +631,9 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
         std::move(deferred_ranges), /*dropped_committed_table_id=*/0,
         /*columnar_replica_ids=*/{}, std::move(deferred_vector_ids));
   }
+  if (committed_is_hnsw) {
+    txn->ddl_journal().RecordVectorIndexOp(tid, iid);
+  }
   return Status::Ok();
 }
 

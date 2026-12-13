@@ -43,6 +43,7 @@ class Catalog;
 class ColumnarManager;
 class CooperativeScheduler;
 class Transaction;
+class VectorIndexManager;
 
 struct CteMaterializeState;
 struct RuntimeFilterRegistry;
@@ -107,6 +108,7 @@ struct SubqueryExecCache {
 struct EngineServices {
   Catalog* catalog = nullptr;
   ColumnarManager* columnar_manager = nullptr;
+  VectorIndexManager* vector_index_manager = nullptr;
   RootMemoryPool* memory_pool = nullptr;
   SpillEngine* spill_engine = nullptr;
   CooperativeScheduler* scheduler = nullptr;
@@ -158,6 +160,14 @@ struct QueryConfig {
   uint32_t max_parallel_workers = 0;
   bool enable_runtime_filter = true;
   bool enable_aqe = true;
+
+  // HNSW vector search runtime knobs (populated from `SessionGucs` outside
+  // `OptimizerConfig`).
+  uint32_t hnsw_ef_search = kDefaultHnswEfSearch;
+  HnswIterativeScanMode hnsw_iterative_scan =
+      HnswIterativeScanMode::RELAXED_ORDER;
+  uint32_t hnsw_max_scan_tuples = kDefaultHnswMaxScanTuples;
+  uint64_t hnsw_catchup_timeout_ms = kDefaultHnswCatchupTimeoutMs;
   double min_parallel_rows = 4096.0;
   bool enable_hashjoin = true;
   bool enable_seqscan = true;

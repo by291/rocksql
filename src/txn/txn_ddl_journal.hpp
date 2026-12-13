@@ -113,6 +113,17 @@ class TxnDdlJournal {
     bool prebuilt_already_activated = false;
   };
 
+  // Post-commit HNSW vector index lifecycle event staged by DDL (`DROP INDEX`,
+  // `DROP TABLE`, `TRUNCATE TABLE`, or `ALTER TABLE` touching an HNSW index).
+  // Unwound automatically across `ROLLBACK TO SAVEPOINT` and delivered strictly
+  // AFTER `ReleaseOrHandoffLeader()` on durable COMMIT.
+  struct VectorIndexDdlOp {
+    uint32_t table_id = 0;
+    uint32_t dropped_index_id = 0;
+    bool is_drop_table = false;
+    bool refresh_table_indexes = false;
+  };
+
   TxnDdlJournal() = default;
 
   // Returns true iff no rollbackable DDL side effects and no staged `_rowid`
@@ -121,7 +132,8 @@ class TxnDdlJournal {
     return deferred_drops_.empty() && dropped_data_prefixes_.empty() &&
            table_write_effects_.empty() && table_epoch_mutations_.empty() &&
            truncated_table_ids_.empty() && staged_seq_runtimes_.empty() &&
-           columnar_replica_ops_.empty() && staged_rowid_next_.empty();
+           columnar_replica_ops_.empty() && vector_index_ops_.empty() &&
+           staged_rowid_next_.empty();
   }
 
   // --- Recording Mutators --------------------------------------------------
@@ -410,9 +422,28 @@ class TxnDdlJournal {
     return staged_seq_runtimes_;
   }
 
+  void RecordVectorIndexOp(uint32_t table_id, uint32_t dropped_index_id = 0,
+                           bool is_drop_table = false,
+                           bool refresh_table_indexes = false) {
+    if (table_id == 0 && dropped_index_id == 0) {
+      return;
+    }
+    vector_index_ops_.push_back(VectorIndexDdlOp{
+        table_id,
+        dropped_index_id,
+        is_drop_table,
+        refresh_table_indexes,
+    });
+  }
+
   [[nodiscard]] const std::vector<ColumnarReplicaDdlOp>& columnar_replica_ops()
       const noexcept {
     return columnar_replica_ops_;
+  }
+
+  [[nodiscard]] const std::vector<VectorIndexDdlOp>& vector_index_ops()
+      const noexcept {
+    return vector_index_ops_;
   }
 
   [[nodiscard]] const std::vector<std::pair<uint32_t, int64_t>>&
@@ -431,6 +462,7 @@ class TxnDdlJournal {
         truncated_table_ids_.size(),
         staged_seq_runtimes_.size(),
         columnar_replica_ops_.size(),
+        vector_index_ops_.size(),
     });
   }
 
@@ -446,6 +478,7 @@ class TxnDdlJournal {
     truncated_table_ids_.resize(wm.truncated_tables_len);
     staged_seq_runtimes_.resize(wm.seq_runtimes_len);
     columnar_replica_ops_.resize(wm.columnar_replica_ops_len);
+    vector_index_ops_.resize(wm.vector_index_ops_len);
     // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
     // inner savepoints created after it.
     savepoints_.resize(sp_idx + 1);
@@ -466,6 +499,7 @@ class TxnDdlJournal {
     truncated_table_ids_.clear();
     staged_seq_runtimes_.clear();
     columnar_replica_ops_.clear();
+    vector_index_ops_.clear();
     staged_rowid_next_.clear();
     savepoints_.clear();
   }
@@ -479,6 +513,7 @@ class TxnDdlJournal {
     size_t truncated_tables_len = 0;
     size_t seq_runtimes_len = 0;
     size_t columnar_replica_ops_len = 0;
+    size_t vector_index_ops_len = 0;
   };
 
   std::vector<DeferredDropOp> deferred_drops_;
@@ -488,6 +523,7 @@ class TxnDdlJournal {
   std::vector<uint32_t> truncated_table_ids_;
   std::vector<StagedSeqRuntime> staged_seq_runtimes_;
   std::vector<ColumnarReplicaDdlOp> columnar_replica_ops_;
+  std::vector<VectorIndexDdlOp> vector_index_ops_;
   std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;
   std::vector<Watermark> savepoints_;
 };

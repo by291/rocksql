@@ -660,6 +660,10 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
       cit->second->columnar_replica.has_value()) {
     committed_rid = cit->second->columnar_replica->replica_id;
   }
+  if (!deferred_vector_ids.empty()) {
+    txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
+                                           /*is_drop_table=*/true);
+  }
   if (committed_rid != 0) {
     txn->ddl_journal().RecordColumnarReplicaOp(
         tid, /*new_replica_id=*/0, committed_rid,
@@ -753,6 +757,7 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   // post-commit initializes clean empty HNSW graphs for the truncated table,
   // while pre-truncate artifact directories are reclaimed once older snapshots
   // finish.
+  bool rotated_any_hnsw = false;
   for (IndexCatalogEntry& idx : updated.indexes) {
     if (idx.IsHnsw()) {
       auto new_aid_res = AllocateSidecarArtifactId();
@@ -760,6 +765,7 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
         return new_aid_res.status();
       }
       idx.hnsw_spec->artifact_id = new_aid_res.value();
+      rotated_any_hnsw = true;
     }
   }
 
@@ -824,6 +830,11 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
     txn->ddl_journal().RecordColumnarReplicaOp(
         table_id, new_replica_id, old_replica_id,
         /*prebuilt_already_activated=*/false);
+  }
+  if (rotated_any_hnsw) {
+    txn->ddl_journal().RecordVectorIndexOp(table_id, /*dropped_index_id=*/0,
+                                           /*is_drop_table=*/false,
+                                           /*refresh_table_indexes=*/true);
   }
   txn->ddl_journal().RecordDroppedTableDataPrefix(old_storage_id);
   txn->ddl_journal().RecordTableWriteEffect(table_id, /*clear_stats=*/true,
@@ -1044,6 +1055,32 @@ Status CatalogStore::StageTableMutationInTxn(
   txn->ddl_journal().RecordTableEpochMutation(
       tid, /*schema_mutated=*/!flags.replica_only,
       /*replica_mutated=*/flags.replica_only || replica_changed);
+
+  if (!retired_vector_ids.empty() || !flags.row_layout_rewritten) {
+    bool has_hnsw = !retired_vector_ids.empty();
+    if (!has_hnsw) {
+      for (const IndexCatalogEntry& idx : updated->indexes) {
+        if (idx.IsHnsw()) {
+          has_hnsw = true;
+          break;
+        }
+      }
+    }
+    if (has_hnsw) {
+      txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
+                                             /*is_drop_table=*/false,
+                                             /*refresh_table_indexes=*/true);
+    }
+  } else {
+    for (const IndexCatalogEntry& idx : updated->indexes) {
+      if (idx.IsHnsw()) {
+        txn->ddl_journal().RecordVectorIndexOp(tid, /*dropped_index_id=*/0,
+                                               /*is_drop_table=*/false,
+                                               /*refresh_table_indexes=*/true);
+        break;
+      }
+    }
+  }
 
   const uint64_t old_replica_id = cur->columnar_replica.has_value()
                                       ? cur->columnar_replica->replica_id

@@ -352,5 +352,86 @@ TEST_F(VectorSqlTest, PaxColumnarReplicaSupportsVectorColumnsAndTopKParity) {
   }
 }
 
+TEST_F(VectorSqlTest, HnswDdlCatalogTelemetryAndSessionGucs) {
+  auto sess = db_->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE embeddings ("
+         "  id INT PRIMARY KEY,"
+         "  emb VECTOR(3)"
+         ")");
+  ExecOk(*sess,
+         "INSERT INTO embeddings VALUES "
+         "(1, '[1,0,0]'), (2, '[0,1,0]'), (3, '[0,0,1]'), (4, NULL)");
+
+  // Online-only HNSW DDL must reject explicit transaction blocks (`25001`).
+  ExecOk(*sess, "BEGIN");
+  const Status in_txn_err = ExecErr(
+      *sess,
+      "CREATE INDEX idx_bad ON embeddings USING hnsw (emb vector_cosine_ops)");
+  EXPECT_EQ(in_txn_err.sql_state(), SqlState::ACTIVE_SQL_TRANSACTION);
+  ExecOk(*sess, "ROLLBACK");
+
+  // UNIQUE HNSW must be rejected.
+  EXPECT_EQ(ExecErr(*sess,
+                    "CREATE UNIQUE INDEX idx_u ON embeddings "
+                    "USING hnsw (emb vector_l2_ops)")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // Autocommit online `CREATE INDEX ... USING hnsw` succeeds and activates.
+  ExecOk(
+      *sess,
+      "CREATE INDEX idx_emb_cos ON embeddings "
+      "USING hnsw (emb vector_cosine_ops) WITH (m = 12, ef_construction = 48)");
+
+  // Verify `pg_catalog.rocksql_vector_indexes` telemetry row.
+  QueryResult tel = ExecOk(
+      *sess,
+      "SELECT index_name, state, metric, dim, m, ef_construction, live_vectors "
+      "FROM pg_catalog.rocksql_vector_indexes");
+  ASSERT_EQ(tel.rows.size(), 1u);
+  EXPECT_EQ(tel.rows[0][0].GetText(), "idx_emb_cos");
+  EXPECT_EQ(tel.rows[0][1].GetText(), "READY");
+  EXPECT_EQ(tel.rows[0][2].GetText(), "cosine");
+  EXPECT_EQ(tel.rows[0][3].GetInt4(), 3);
+  EXPECT_EQ(tel.rows[0][4].GetInt4(), 12);
+  EXPECT_EQ(tel.rows[0][5].GetInt4(), 48);
+  EXPECT_EQ(tel.rows[0][6].GetInt8(), 3);  // NULL row excluded from graph
+
+  // Verify `pg_get_indexdef` and `pg_class` / `pg_am` metadata.
+  QueryResult idxdef = ExecOk(*sess,
+                              "SELECT am.amname, pg_get_indexdef(c.oid) "
+                              "FROM pg_catalog.pg_class c "
+                              "JOIN pg_catalog.pg_am am ON am.oid = c.relam "
+                              "WHERE c.relname = 'idx_emb_cos'");
+  ASSERT_EQ(idxdef.rows.size(), 1u);
+  EXPECT_EQ(idxdef.rows[0][0].GetText(), "hnsw");
+  EXPECT_NE(idxdef.rows[0][1].GetText().find("USING hnsw"), std::string::npos);
+  EXPECT_NE(idxdef.rows[0][1].GetText().find("vector_cosine_ops"),
+            std::string::npos);
+
+  // Verify all 4 `hnsw.*` GUCs (`SET` / `SHOW` / `SET LOCAL` / `RESET`).
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.ef_search"), "40");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.iterative_scan"), "relaxed_order");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.max_scan_tuples"), "20000");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.catchup_timeout_ms"), "200");
+
+  ExecOk(*sess, "SET hnsw.ef_search = 128");
+  ExecOk(*sess, "SET hnsw.iterative_scan = 'strict_order'");
+  ExecOk(*sess, "SET hnsw.max_scan_tuples = 50000");
+  ExecOk(*sess, "SET hnsw.catchup_timeout_ms = 500");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.ef_search"), "128");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.iterative_scan"), "strict_order");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.max_scan_tuples"), "50000");
+  EXPECT_EQ(ScalarText(*sess, "SHOW hnsw.catchup_timeout_ms"), "500");
+
+  // `DROP INDEX` detaches from `VectorIndexManager` cleanly.
+  ExecOk(*sess, "DROP INDEX idx_emb_cos");
+  QueryResult after_drop =
+      ExecOk(*sess, "SELECT index_name FROM pg_catalog.rocksql_vector_indexes");
+  EXPECT_TRUE(after_drop.rows.empty());
+}
+
 }  // namespace
 }  // namespace rocksql

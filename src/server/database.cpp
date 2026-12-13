@@ -26,6 +26,7 @@
 #include "txn/change_stream.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
+#include "vector_index/vector_index_manager.hpp"
 
 namespace rocksql {
 
@@ -38,6 +39,7 @@ Database::Database(
     std::unique_ptr<SessionRegistry> session_registry,
     std::unique_ptr<Catalog> catalog,
     std::unique_ptr<ColumnarManager> columnar_manager,
+    std::unique_ptr<VectorIndexManager> vector_index_manager,
     std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept
     : config_(std::move(config)),
       spill_dir_(std::move(spill_dir)),
@@ -50,6 +52,7 @@ Database::Database(
       session_registry_(std::move(session_registry)),
       catalog_(std::move(catalog)),
       columnar_manager_(std::move(columnar_manager)),
+      vector_index_manager_(std::move(vector_index_manager)),
       resource_scheduler_(std::move(resource_scheduler)) {}
 
 StorageAccess* Database::storage_access() const noexcept {
@@ -81,6 +84,7 @@ Database::~Database() {
   if (txn_manager_ != nullptr) {
     txn_manager_->SetPostCommitMutationCallback(nullptr);
     txn_manager_->SetPostCommitColumnarDdlCallback(nullptr);
+    txn_manager_->SetPostCommitVectorDdlCallback(nullptr);
     txn_manager_->SetPostAbortCallback(nullptr);
   }
   if (catalog_ != nullptr) {
@@ -88,19 +92,26 @@ Database::~Database() {
                "shutdown_flush_mutation_counters_failed",
                catalog_->FlushDirtyMutationCounters());
     catalog_->SetColumnarDropCallback(nullptr);
+    catalog_->SetVectorIndexDropCallback(nullptr);
     catalog_->SetOldestActiveReadTsCallback(nullptr);
     catalog_->SetTelemetryProvider(nullptr);
   }
   const auto t2 = std::chrono::steady_clock::now();
 
-  // 3. Durably flush buffered columnar deltas and unsubscribe all live
-  //    replicas strictly BEFORE closing `ChangeStream` and tearing down
+  // 3. Durably flush buffered columnar & vector deltas and unsubscribe all live
+  //    sidecars strictly BEFORE closing `ChangeStream` and tearing down
   //    `memory_pool_` / `engine_`.
   if (columnar_manager_ != nullptr) {
     LogIfError(LogComp::COLUMNAR, LogLevel::WARN,
                "shutdown_flush_columnar_replicas_failed",
                columnar_manager_->FlushAllReplicas());
     columnar_manager_->Stop();
+  }
+  if (vector_index_manager_ != nullptr) {
+    LogIfError(LogComp::OPS, LogLevel::WARN,
+               "shutdown_flush_vector_indexes_failed",
+               vector_index_manager_->FlushAllIndexes());
+    vector_index_manager_->Stop();
   }
   const auto t3 = std::chrono::steady_clock::now();
 
@@ -459,29 +470,43 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   // Instantiate `ColumnarManager`, wire deferred columnar directory drop
   // reclamation and post-commit sync wakeups, and run Zero-WAL startup
   // recovery strictly BEFORE returning `db` or launching background threads.
+  if (normalized.vector_index_memory_budget_bytes > 0) {
+    memory_pool->SetVectorIndexMemoryBudget(
+        normalized.vector_index_memory_budget_bytes);
+  }
+
   auto columnar_manager = std::make_unique<ColumnarManager>(
       engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),
       resource_scheduler->scheduler());
   ColumnarManager* raw_col_mgr = columnar_manager.get();
 
-  // Wire post-commit per-table statistics delta tracking and columnar sync
-  // wakeup into `Catalog` / `TxnManager` so committed DML batches and barrier
-  // commits drive `AUTO-ANALYZE`, incremental row deltas, and cooperative
-  // columnar catch-up safely without counting rolled-back transactions.
+  auto vector_index_manager = std::make_unique<VectorIndexManager>(
+      engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),
+      resource_scheduler->scheduler());
+  VectorIndexManager* raw_vec_mgr = vector_index_manager.get();
+
+  // Wire post-commit per-table statistics delta tracking and columnar/vector
+  // sync wakeup into `Catalog` / `TxnManager` so committed DML batches and
+  // barrier commits drive `AUTO-ANALYZE`, incremental row deltas, and
+  // cooperative catch-up safely without counting rolled-back transactions.
   Catalog* raw_catalog = catalog.get();
   TxnManager* raw_txn_mgr = txn_manager.get();
   catalog->SetColumnarDropCallback([raw_col_mgr](uint64_t replica_id) {
     raw_col_mgr->ReclaimRetiredReplicaDir(replica_id);
+  });
+  catalog->SetVectorIndexDropCallback([raw_vec_mgr](uint64_t artifact_id) {
+    raw_vec_mgr->ReclaimRetiredArtifactDir(artifact_id);
   });
   catalog->SetOldestActiveReadTsCallback(
       [raw_txn_mgr](uint64_t exclude_txn_id) -> uint64_t {
         return raw_txn_mgr->OldestActiveReadTsExcluding(exclude_txn_id);
       });
   txn_manager->SetPostCommitMutationCallback(
-      [raw_catalog, raw_col_mgr](
+      [raw_catalog, raw_col_mgr, raw_vec_mgr](
           const std::unordered_map<uint32_t, TableCommitStatsDelta>& deltas) {
         raw_catalog->RecordCommittedTableMutations(deltas);
         raw_col_mgr->WakeSync();
+        raw_vec_mgr->WakeSync();
       });
   txn_manager->SetPostCommitColumnarDdlCallback(
       [raw_catalog, raw_col_mgr, raw_txn_mgr](
@@ -563,17 +588,56 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           }
         }
       });
+  txn_manager->SetPostCommitVectorDdlCallback(
+      [raw_catalog, raw_vec_mgr](
+          const std::vector<TxnDdlJournal::VectorIndexDdlOp>& ops,
+          uint64_t /*commit_ts*/) {
+        if (raw_vec_mgr == nullptr || raw_catalog == nullptr || ops.empty()) {
+          return;
+        }
+        for (const TxnDdlJournal::VectorIndexDdlOp& op : ops) {
+          if (op.is_drop_table) {
+            raw_vec_mgr->OnTableDropped(op.table_id);
+          } else if (op.dropped_index_id != 0) {
+            raw_vec_mgr->OnIndexDropped(op.dropped_index_id);
+          } else if (op.refresh_table_indexes && op.table_id != 0) {
+            auto tbl_res = raw_catalog->GetTableById(op.table_id);
+            if (tbl_res.ok() && tbl_res.value() != nullptr) {
+              LogIfError(LogComp::OPS, LogLevel::WARN,
+                         "vector_index_post_commit_refresh_failed",
+                         raw_vec_mgr->OnTableCommitted(tbl_res.value()),
+                         KV("table_id", op.table_id));
+            }
+          }
+        }
+      });
   txn_manager->SetPostAbortCallback(
       [raw_catalog](uint64_t txn_id) { raw_catalog->OnTxnAborted(txn_id); });
 
   if (Status rec_st = columnar_manager->RecoverOnOpen(); !rec_st.ok()) {
     txn_manager->SetPostCommitMutationCallback(nullptr);
     txn_manager->SetPostCommitColumnarDdlCallback(nullptr);
+    txn_manager->SetPostCommitVectorDdlCallback(nullptr);
     txn_manager->SetPostAbortCallback(nullptr);
     catalog->SetColumnarDropCallback(nullptr);
+    catalog->SetVectorIndexDropCallback(nullptr);
     catalog->SetOldestActiveReadTsCallback(nullptr);
     columnar_manager->Stop();
+    vector_index_manager->Stop();
     return rec_st;
+  }
+
+  if (Status vrec_st = vector_index_manager->RecoverOnOpen(); !vrec_st.ok()) {
+    txn_manager->SetPostCommitMutationCallback(nullptr);
+    txn_manager->SetPostCommitColumnarDdlCallback(nullptr);
+    txn_manager->SetPostCommitVectorDdlCallback(nullptr);
+    txn_manager->SetPostAbortCallback(nullptr);
+    catalog->SetColumnarDropCallback(nullptr);
+    catalog->SetVectorIndexDropCallback(nullptr);
+    catalog->SetOldestActiveReadTsCallback(nullptr);
+    columnar_manager->Stop();
+    vector_index_manager->Stop();
+    return vrec_st;
   }
 
   const size_t table_count = catalog->ListTables().size();
@@ -583,7 +647,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       normalized, spill_dir, block_cache_min_bytes, block_cache_max_bytes,
       std::move(engine), std::move(memory_pool), std::move(spill_engine),
       std::move(txn_manager), std::move(session_registry), std::move(catalog),
-      std::move(columnar_manager), std::move(resource_scheduler)));
+      std::move(columnar_manager), std::move(vector_index_manager),
+      std::move(resource_scheduler)));
   db->catalog_->SetTelemetryProvider(db.get());
 
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
@@ -814,6 +879,13 @@ std::vector<ColumnarReplicaTelemetryRow> Database::GetColumnarReplicaStats()
   return columnar_manager_->GetTelemetryRows();
 }
 
+std::vector<VectorIndexTelemetryRow> Database::GetVectorIndexStats() const {
+  if (vector_index_manager_ == nullptr) {
+    return {};
+  }
+  return vector_index_manager_->GetTelemetryRows();
+}
+
 bool Database::EmitHealthSummaryNow(bool force) {
   const size_t active_conns =
       (session_registry_ != nullptr) ? session_registry_->Count() : 0u;
@@ -891,6 +963,13 @@ Status Database::FlushColumnarReplicas() {
   return columnar_manager_->FlushAllReplicas();
 }
 
+Status Database::FlushVectorIndexes() {
+  if (vector_index_manager_ == nullptr) {
+    return Status::Ok();
+  }
+  return vector_index_manager_->FlushAllIndexes();
+}
+
 Result<GcStats> Database::RunVacuum() {
   return resource_scheduler_->RunGcSerialized(
       [this]() { return RunVacuumBody("vacuum"); });
@@ -941,15 +1020,43 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
     }
   }
 
+  if (vector_index_manager_ != nullptr &&
+      vector_index_manager_->ActiveIndexCount() > 0) {
+    if (trigger == "vacuum") {
+      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_vector_flush_failed",
+                 vector_index_manager_->FlushAllIndexes(),
+                 KV("trigger", trigger));
+      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_vector_compact_failed",
+                 vector_index_manager_->CompactEligibleIndexes(
+                     oldest_active_read_ts, /*schedule_async=*/false),
+                 KV("trigger", trigger));
+    } else {
+      vector_index_manager_->WakeSync();
+      LogIfError(LogComp::OPS, LogLevel::WARN, "vacuum_vector_compact_failed",
+                 vector_index_manager_->CompactEligibleIndexes(
+                     oldest_active_read_ts, /*schedule_async=*/true),
+                 KV("trigger", trigger));
+    }
+  }
+
   // Coordinate RocksDB's MVCC GC watermark with the minimum durable columnar
-  // `applied_ts` (bounded by a staleness guard so a paused or lagging replica
-  // never pins RocksDB GC indefinitely; if RocksDB advances past
-  // `applied_ts + 1`, `RecoverOnOpen()` detects the gap and rebuilds cleanly).
+  // and vector index `applied_ts` (bounded by a staleness guard so a paused or
+  // lagging sidecar never pins RocksDB GC indefinitely; if RocksDB advances
+  // past `applied_ts + 1`, `RecoverOnOpen()` detects the gap and rebuilds).
   uint64_t safe_gc_ts = oldest_active_read_ts;
   uint64_t max_columnar_gc_ts_low = std::numeric_limits<uint64_t>::max();
+  uint64_t min_sidecar_applied = std::numeric_limits<uint64_t>::max();
   if (columnar_manager_ != nullptr) {
-    const uint64_t min_applied = columnar_manager_->MinDurableAppliedTs();
-    if (min_applied < std::numeric_limits<uint64_t>::max()) {
+    min_sidecar_applied =
+        std::min(min_sidecar_applied, columnar_manager_->MinDurableAppliedTs());
+  }
+  if (vector_index_manager_ != nullptr) {
+    min_sidecar_applied = std::min(
+        min_sidecar_applied, vector_index_manager_->MinDurableAppliedTs());
+  }
+  if (min_sidecar_applied < std::numeric_limits<uint64_t>::max()) {
+    const uint64_t min_applied = min_sidecar_applied;
+    {
       constexpr uint64_t kColumnarGcLagGuardTs = 100'000;
       const uint64_t min_allowed_gc_ts =
           (oldest_active_read_ts > kColumnarGcLagGuardTs)

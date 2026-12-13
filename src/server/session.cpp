@@ -516,6 +516,10 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (effective_ctx.services.columnar_manager == nullptr && db_ != nullptr) {
     effective_ctx.services.columnar_manager = db_->columnar_manager();
   }
+  if (effective_ctx.services.vector_index_manager == nullptr &&
+      db_ != nullptr) {
+    effective_ctx.services.vector_index_manager = db_->vector_index_manager();
+  }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = activity_.get();
   }
@@ -552,6 +556,10 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   effective_ctx.config.min_parallel_rows = eff.optimizer.cost.min_parallel_rows;
   effective_ctx.config.enable_hashjoin = eff.optimizer.toggles.enable_hashjoin;
   effective_ctx.config.enable_seqscan = eff.optimizer.toggles.enable_seqscan;
+  effective_ctx.config.hnsw_ef_search = eff.hnsw_ef_search;
+  effective_ctx.config.hnsw_iterative_scan = eff.hnsw_iterative_scan;
+  effective_ctx.config.hnsw_max_scan_tuples = eff.hnsw_max_scan_tuples;
+  effective_ctx.config.hnsw_catchup_timeout_ms = eff.hnsw_catchup_timeout_ms;
   if (base_ctx == nullptr && db_ != nullptr) {
     effective_ctx.config.analyze_sampling_threshold_bytes =
         db_->config().analyze_sampling_threshold_bytes;

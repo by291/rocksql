@@ -1254,6 +1254,17 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     }
   }
 
+  if (!journal.vector_index_ops().empty()) {
+    PostCommitVectorDdlCallback vec_cb;
+    {
+      std::lock_guard<std::mutex> lock(test_hook_mu_);
+      vec_cb = post_commit_vector_ddl_cb_;
+    }
+    if (vec_cb) {
+      vec_cb(journal.vector_index_ops(), commit_ts);
+    }
+  }
+
   if (!staged.table_mutations.empty()) {
     PostCommitMutationCallback cb;
     {

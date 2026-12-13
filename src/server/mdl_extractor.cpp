@@ -520,14 +520,26 @@ class MdlCollector {
         const auto& s = static_cast<const ast::CreateIndexStmt&>(stmt);
         // Resolve the owning table's schema ONCE via `search_path` so both
         // `TABLE` and `INDEX` targets lock the exact schema where `bind_ddl`
-        // creates the index. `ShareRowExclusiveLock` allows concurrent OLTP
-        // and OLAP `SELECT`s (`AccessShareLock`) while blocking concurrent DML
-        // writes during backfill and serializing peer `CREATE INDEX`es.
+        // creates the index.
+        //   - B-Tree `CREATE INDEX` acquires `ShareRowExclusiveLock` (allows
+        //     concurrent reads, blocks concurrent DML during synchronous KV
+        //     backfill).
+        //   - Online HNSW `CREATE INDEX ... USING hnsw` acquires
+        //     `ShareUpdateExclusiveLock` (allows concurrent OLTP reads AND
+        //     DML writes while pre-building the graph from a snapshot +
+        //     `ChangeStream` catch-up, serializing peer DDL).
+        std::string am_lower = s.access_method;
+        std::transform(
+            am_lower.begin(), am_lower.end(), am_lower.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const RowLockMode tbl_mode = (am_lower == "hnsw")
+                                         ? RowLockMode::SHARE_UPDATE_EXCLUSIVE
+                                         : RowLockMode::SHARE_ROW_EXCLUSIVE;
         const std::string tbl_schema =
             ResolveLookupSchema(s.schema_name, s.table_name);
         AddSchemaTarget(tbl_schema, RowLockMode::ACCESS_SHARE);
         AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  tbl_schema, s.table_name, RowLockMode::SHARE_ROW_EXCLUSIVE,
+                  tbl_schema, s.table_name, tbl_mode,
                   /*check_virtual_unqualified=*/true);
         AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX, tbl_schema,
                   s.index_name, RowLockMode::ACCESS_EXCLUSIVE,

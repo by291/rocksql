@@ -50,6 +50,7 @@
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
+#include "vector_index/vector_index_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -87,6 +88,8 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ddl::DdlContext ctx;
   ctx.catalog = (db_ != nullptr) ? db_->catalog() : nullptr;
   ctx.columnar_manager = (db_ != nullptr) ? db_->columnar_manager() : nullptr;
+  ctx.vector_index_manager =
+      (db_ != nullptr) ? db_->vector_index_manager() : nullptr;
   ctx.txn_mgr = (db_ != nullptr) ? db_->txn_manager() : nullptr;
   ctx.txn = txn;
   ctx.base_exec_ctx = exec_ctx;
@@ -140,40 +143,63 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
     return commit_st;
   }
 
-  // Activate any prebuilt online columnar backfill strictly AFTER the DDL
-  // transaction committed and released the commit leader lock so the replica
-  // is `READY` immediately upon DDL return!
+  // Activate any prebuilt online sidecar backfill (PAX columnar replica or
+  // HNSW vector index) strictly AFTER the DDL transaction committed and
+  // released the commit leader lock so it is `READY` immediately upon return!
   if (ddl_res.prebuilt_columnar_backfill.has_value() && db_ != nullptr &&
-      db_->columnar_manager() != nullptr && db_->catalog() != nullptr &&
-      db_->txn_manager() != nullptr) {
-    ddl::PrebuiltColumnarBackfill& pb = *ddl_res.prebuilt_columnar_backfill;
+      db_->catalog() != nullptr && db_->txn_manager() != nullptr) {
+    ddl::PrebuiltSidecarBackfill& pb = *ddl_res.prebuilt_columnar_backfill;
     pb.DisarmCleanup();
 
-    auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
-    if (tbl_res.ok() && tbl_res.value() != nullptr &&
-        tbl_res.value()->HasReadyColumnarReplica() &&
-        tbl_res.value()->columnar_replica->replica_id == pb.new_replica_id) {
-      const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
-      Status act_st = db_->columnar_manager()->ActivatePrebuiltReplica(
-          tbl_res.value(), std::move(pb.pre_backfill_sub), pb.backfill_read_ts,
-          commit_ts);
-      if (!act_st.ok()) {
-        if (pb.old_replica_id != 0) {
-          db_->columnar_manager()->OnReplicaDisabledOrDropped(
-              pb.table_id, pb.old_replica_id);
-        }
-        RSQL_LOG(COLUMNAR, WARN, "columnar_activate_prebuilt_failed",
-                 KV("table_id", pb.table_id),
-                 KV("replica_id", pb.new_replica_id),
-                 KV("msg", act_st.message()),
-                 KV("falling_back_to_post_commit_build", true));
-        if (Status fb_st =
-                db_->columnar_manager()->OnReplicaCommitted(tbl_res.value());
-            !fb_st.ok()) {
-          RSQL_LOG(COLUMNAR, WARN, "columnar_fallback_build_failed",
+    if (pb.kind == ddl::SidecarBackfillKind::COLUMNAR_REPLICA &&
+        db_->columnar_manager() != nullptr) {
+      auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
+      if (tbl_res.ok() && tbl_res.value() != nullptr &&
+          tbl_res.value()->HasReadyColumnarReplica() &&
+          tbl_res.value()->columnar_replica->replica_id == pb.new_replica_id) {
+        const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
+        Status act_st = db_->columnar_manager()->ActivatePrebuiltReplica(
+            tbl_res.value(), std::move(pb.pre_backfill_sub),
+            pb.backfill_read_ts, commit_ts);
+        if (!act_st.ok()) {
+          if (pb.old_replica_id != 0) {
+            db_->columnar_manager()->OnReplicaDisabledOrDropped(
+                pb.table_id, pb.old_replica_id);
+          }
+          RSQL_LOG(COLUMNAR, WARN, "columnar_activate_prebuilt_failed",
                    KV("table_id", pb.table_id),
                    KV("replica_id", pb.new_replica_id),
-                   KV("msg", fb_st.message()));
+                   KV("msg", act_st.message()),
+                   KV("falling_back_to_post_commit_build", true));
+          if (Status fb_st =
+                  db_->columnar_manager()->OnReplicaCommitted(tbl_res.value());
+              !fb_st.ok()) {
+            RSQL_LOG(COLUMNAR, WARN, "columnar_fallback_build_failed",
+                     KV("table_id", pb.table_id),
+                     KV("replica_id", pb.new_replica_id),
+                     KV("msg", fb_st.message()));
+          }
+        }
+      }
+    } else if (pb.kind == ddl::SidecarBackfillKind::VECTOR_INDEX &&
+               db_->vector_index_manager() != nullptr) {
+      auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
+      if (tbl_res.ok() && tbl_res.value() != nullptr) {
+        for (const IndexCatalogEntry& idx : tbl_res.value()->indexes) {
+          if (idx.index_id == pb.index_id && idx.IsHnsw() &&
+              idx.hnsw_spec->artifact_id == pb.new_replica_id) {
+            const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
+            Status act_st = db_->vector_index_manager()->ActivatePrebuiltIndex(
+                tbl_res.value(), idx, std::move(pb.pre_backfill_sub),
+                pb.backfill_read_ts, commit_ts);
+            if (!act_st.ok()) {
+              RSQL_LOG(OPS, WARN, "vector_index_activate_prebuilt_failed",
+                       KV("table_id", pb.table_id), KV("index_id", pb.index_id),
+                       KV("artifact_id", pb.new_replica_id),
+                       KV("msg", act_st.message()));
+            }
+            break;
+          }
         }
       }
     }

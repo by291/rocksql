@@ -71,6 +71,15 @@ struct SessionGucs {
   std::string timezone = "UTC";
   std::shared_ptr<const TimeZoneSpec> timezone_spec = UtcTimeZone();
 
+  // Runtime HNSW vector search GUCs (`hnsw.*`). Intentionally kept outside
+  // `OptimizerConfig` so `SET LOCAL hnsw.ef_search = ...` tunes execution
+  // recall per query without invalidating compiled Generic Plans.
+  uint32_t hnsw_ef_search = kDefaultHnswEfSearch;
+  HnswIterativeScanMode hnsw_iterative_scan =
+      HnswIterativeScanMode::RELAXED_ORDER;
+  uint32_t hnsw_max_scan_tuples = kDefaultHnswMaxScanTuples;
+  uint64_t hnsw_catchup_timeout_ms = kDefaultHnswCatchupTimeoutMs;
+
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
@@ -80,7 +89,11 @@ struct SessionGucs {
            search_path == o.search_path &&
            plan_cache_mode == o.plan_cache_mode && enable_aqe == o.enable_aqe &&
            enable_psp_cache == o.enable_psp_cache &&
-           spill_compression == o.spill_compression && timezone == o.timezone;
+           spill_compression == o.spill_compression && timezone == o.timezone &&
+           hnsw_ef_search == o.hnsw_ef_search &&
+           hnsw_iterative_scan == o.hnsw_iterative_scan &&
+           hnsw_max_scan_tuples == o.hnsw_max_scan_tuples &&
+           hnsw_catchup_timeout_ms == o.hnsw_catchup_timeout_ms;
   }
 };
 

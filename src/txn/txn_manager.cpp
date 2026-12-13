@@ -713,6 +713,12 @@ void TxnManager::SetPostCommitColumnarDdlCallback(
   post_commit_columnar_ddl_cb_ = std::move(cb);
 }
 
+void TxnManager::SetPostCommitVectorDdlCallback(
+    PostCommitVectorDdlCallback cb) {
+  std::lock_guard<std::mutex> lock(test_hook_mu_);
+  post_commit_vector_ddl_cb_ = std::move(cb);
+}
+
 void TxnManager::SetPostAbortCallback(PostAbortCallback cb) {
   std::lock_guard<std::mutex> lock(post_abort_cb_->mu);
   post_abort_cb_->cb = std::move(cb);

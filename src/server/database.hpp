@@ -45,6 +45,7 @@ class RootMemoryPool;
 class StorageAccess;
 class Session;
 class TxnManager;
+class VectorIndexManager;
 
 // Session identity and wire metadata supplied when creating a `Session`.
 struct SessionInitInfo {
@@ -141,7 +142,11 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] ColumnarManager* columnar_manager() const noexcept {
     return columnar_manager_.get();
   }
+  [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept {
+    return vector_index_manager_.get();
+  }
   [[nodiscard]] Status FlushColumnarReplicas();
+  [[nodiscard]] Status FlushVectorIndexes();
   [[nodiscard]] RootMemoryPool* memory_pool() const noexcept {
     return memory_pool_.get();
   }
@@ -180,6 +185,8 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] SchedulerStatsSnapshot SnapshotSchedulerStats() const override;
   [[nodiscard]] std::vector<ColumnarReplicaTelemetryRow>
   GetColumnarReplicaStats() const override;
+  [[nodiscard]] std::vector<VectorIndexTelemetryRow> GetVectorIndexStats()
+      const override;
 
  private:
   Database(DbConfig config, std::string spill_dir,
@@ -191,6 +198,7 @@ class Database final : public EngineTelemetryProvider {
            std::unique_ptr<SessionRegistry> session_registry,
            std::unique_ptr<Catalog> catalog,
            std::unique_ptr<ColumnarManager> columnar_manager,
+           std::unique_ptr<VectorIndexManager> vector_index_manager,
            std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept;
 
   // Must be invoked strictly under `resource_scheduler_->RunGcSerialized` (or
@@ -221,6 +229,7 @@ class Database final : public EngineTelemetryProvider {
   std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<ColumnarManager> columnar_manager_;
+  std::unique_ptr<VectorIndexManager> vector_index_manager_;
 
   // High-water marks observed on the most recent successful GC sweep (guarded
   // by `resource_scheduler_`'s GC serialization mutex). Used by background GC

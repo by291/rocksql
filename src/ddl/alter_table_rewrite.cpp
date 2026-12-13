@@ -317,7 +317,14 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
   new_tbl->RefreshEvolutionLayouts();
 
   for (const IndexCatalogEntry& old_idx : old_tbl.indexes) {
-    flags->replaced_or_dropped_index_ids.push_back(old_idx.index_id);
+    if (old_idx.IsHnsw()) {
+      if (old_idx.hnsw_spec->artifact_id != 0) {
+        flags->retired_vector_artifact_ids.push_back(
+            old_idx.hnsw_spec->artifact_id);
+      }
+    } else {
+      flags->replaced_or_dropped_index_ids.push_back(old_idx.index_id);
+    }
   }
 
   for (IndexCatalogEntry& idx : new_tbl->indexes) {
@@ -329,6 +336,13 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
     idx.table_id = new_tbl->table_id;
     idx.schema_name = new_tbl->schema_name;
     idx.created_commit_ts = 0;
+    if (idx.IsHnsw()) {
+      auto new_aid_res = catalog->AllocateSidecarArtifactId();
+      if (!new_aid_res.ok()) {
+        return new_aid_res.status();
+      }
+      idx.hnsw_spec->artifact_id = new_aid_res.value();
+    }
     flags->newly_created_index_ids.push_back(idx.index_id);
   }
 

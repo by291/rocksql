@@ -36,6 +36,7 @@ class CooperativeScheduler;
 class SessionRegistry;
 class Transaction;
 class TxnManager;
+class VectorIndexManager;
 
 namespace ddl {
 
@@ -43,16 +44,25 @@ namespace ddl {
 // loops (`ALTER TABLE` validation/rewrites and `TRUNCATE`).
 inline constexpr uint64_t kDdlCancelCheckStride = 256;
 
-// Prebuilt online columnar replica staging state produced by autocommit
-// `ALTER TABLE ... SET/RESET (columnar_replica ...)`. Owns the pre-backfill
-// `ChangeStream::Subscription` and the staging `<data_dir>/columnar/r_<id>/`
-// directory:
+// Identifies which sidecar subsystem owns a `PrebuiltSidecarBackfill`.
+enum class SidecarBackfillKind : uint8_t {
+  COLUMNAR_REPLICA = 0,
+  VECTOR_INDEX = 1,
+};
+
+// Prebuilt online sidecar staging state shared by autocommit
+// `ALTER TABLE ... SET (columnar_replica = on)` and autocommit
+// `CREATE INDEX ... USING hnsw`. Owns the pre-backfill
+// `ChangeStream::Subscription` and the staging artifact directory:
 //   - If the DDL transaction fails or aborts prior to commit, the RAII
 //     destructor removes `staging_dir` immediately (zero orphan directories).
 //   - Once the autocommit DDL commits, `Session::ExecuteDdl` disarms cleanup
-//     and hands `pre_backfill_sub` to `ColumnarManager::ActivatePrebuiltReplica`.
-struct PrebuiltColumnarBackfill {
+//     and hands `pre_backfill_sub` to `ColumnarManager::ActivatePrebuiltReplica`
+//     or `VectorIndexManager::ActivatePrebuiltIndex`.
+struct PrebuiltSidecarBackfill {
+  SidecarBackfillKind kind = SidecarBackfillKind::COLUMNAR_REPLICA;
   uint32_t table_id = 0;
+  uint32_t index_id = 0;
   uint64_t new_replica_id = 0;
   uint64_t old_replica_id = 0;
   uint64_t backfill_read_ts = 0;
@@ -60,31 +70,33 @@ struct PrebuiltColumnarBackfill {
   ChangeStream::Subscription pre_backfill_sub;
   bool cleanup_on_destroy = false;
 
-  PrebuiltColumnarBackfill() = default;
-  ~PrebuiltColumnarBackfill() noexcept;
+  PrebuiltSidecarBackfill() = default;
+  ~PrebuiltSidecarBackfill() noexcept;
 
-  PrebuiltColumnarBackfill(const PrebuiltColumnarBackfill&) = delete;
-  PrebuiltColumnarBackfill& operator=(const PrebuiltColumnarBackfill&) = delete;
-  PrebuiltColumnarBackfill(PrebuiltColumnarBackfill&& other) noexcept;
-  PrebuiltColumnarBackfill& operator=(
-      PrebuiltColumnarBackfill&& other) noexcept;
+  PrebuiltSidecarBackfill(const PrebuiltSidecarBackfill&) = delete;
+  PrebuiltSidecarBackfill& operator=(const PrebuiltSidecarBackfill&) = delete;
+  PrebuiltSidecarBackfill(PrebuiltSidecarBackfill&& other) noexcept;
+  PrebuiltSidecarBackfill& operator=(PrebuiltSidecarBackfill&& other) noexcept;
 
   void DisarmCleanup() noexcept { cleanup_on_destroy = false; }
   void CleanupStagingDirNow() noexcept;
 };
+
+using PrebuiltColumnarBackfill = PrebuiltSidecarBackfill;
 
 // Narrow result returned by `ddl::ExecuteDdlStatement` and
 // `ddl::ExecuteAlterTableStatement` (wrapped into `QueryResult` by `Session`).
 struct DdlResult {
   std::string command_tag;
   uint64_t rows_affected = 0;
-  std::optional<PrebuiltColumnarBackfill> prebuilt_columnar_backfill;
+  std::optional<PrebuiltSidecarBackfill> prebuilt_columnar_backfill;
 };
 
 // Narrow execution context supplied by `Session` to `src/ddl/` entry points.
 struct DdlContext {
   Catalog* catalog = nullptr;
   ColumnarManager* columnar_manager = nullptr;
+  VectorIndexManager* vector_index_manager = nullptr;
   TxnManager* txn_mgr = nullptr;
   Transaction* txn = nullptr;
   const ExecContext* base_exec_ctx = nullptr;
@@ -143,6 +155,9 @@ struct DdlContext {
   }
   if (effective_ctx.services.columnar_manager == nullptr) {
     effective_ctx.services.columnar_manager = ctx.columnar_manager;
+  }
+  if (effective_ctx.services.vector_index_manager == nullptr) {
+    effective_ctx.services.vector_index_manager = ctx.vector_index_manager;
   }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = ctx.activity;

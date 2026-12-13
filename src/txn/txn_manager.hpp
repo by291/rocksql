@@ -251,6 +251,10 @@ class TxnManager {
       uint64_t commit_ts)>;
   void SetPostCommitColumnarDdlCallback(PostCommitColumnarDdlCallback cb);
 
+  using PostCommitVectorDdlCallback = std::function<void(
+      const std::vector<TxnDdlJournal::VectorIndexDdlOp>&, uint64_t commit_ts)>;
+  void SetPostCommitVectorDdlCallback(PostCommitVectorDdlCallback cb);
+
   // Registers an optional callback invoked strictly on `Abort()` and RAII
   // `~Transaction()` auto-abort when the transaction had staged `0x03`
   // metadata writes (`HasMetaWrites() == true`). Zero overhead on non-DDL
@@ -435,6 +439,7 @@ class TxnManager {
   std::function<Status(size_t chunk_idx)> recovery_chunk_hook_;
   PostCommitMutationCallback post_commit_mutation_cb_;
   PostCommitColumnarDdlCallback post_commit_columnar_ddl_cb_;
+  PostCommitVectorDdlCallback post_commit_vector_ddl_cb_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
   // unregisters forgotten transactions and releases row locks without dangling

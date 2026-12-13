@@ -193,6 +193,24 @@ std::string FormatWorkMemBytes(uint64_t bytes) {
   return fmt::format("{}B", bytes);
 }
 
+Result<uint64_t> ParseBoundedUint64Guc(std::string_view name,
+                                       std::string_view raw, uint64_t min_val,
+                                       uint64_t max_val) {
+  const std::string_view trimmed = TrimAsciiWs(raw);
+  uint64_t val = 0;
+  const auto [ptr, ec] =
+      std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
+  if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size() ||
+      val < min_val || val > max_val) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "invalid value for parameter \"{}\": \"{}\" (expected integer in "
+        "[{}, {}])",
+        name, raw, min_val, max_val);
+  }
+  return val;
+}
+
 Result<bool> ParsePgBoolGuc(std::string_view name, std::string_view raw) {
   const std::string lowered = ToLowerAscii(TrimAsciiWs(raw));
   if (lowered == "on" || lowered == "true" || lowered == "t" ||
@@ -1193,6 +1211,139 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
       [](const GucShowContext& ctx) -> std::string {
         return ctx.config->effective().timezone;
+      },
+  });
+
+  // --- 6b. HNSW Vector Index Runtime GUCs (4, outside OptimizerConfig) -----
+  d.push_back(GucDescriptor{
+      "hnsw.ef_search",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint32_t val = ctx.config->reset_baseline().hnsw_ef_search;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed =
+              ParseBoundedUint64Guc("hnsw.ef_search", stmt.value_text,
+                                    kMinHnswEfSearch, kMaxHnswEfSearch);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = static_cast<uint32_t>(parsed.value());
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().hnsw_ef_search = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().hnsw_ef_search = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(ctx.config->effective().hnsw_ef_search);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "hnsw.iterative_scan",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        HnswIterativeScanMode mode =
+            ctx.config->reset_baseline().hnsw_iterative_scan;
+        if (!stmt.is_default && !stmt.is_reset) {
+          std::string lower = stmt.value_text;
+          std::transform(lower.begin(), lower.end(), lower.begin(),
+                         [](unsigned char c) {
+                           return static_cast<char>(std::tolower(c));
+                         });
+          if (lower == "off" || lower == "false" || lower == "0") {
+            mode = HnswIterativeScanMode::OFF;
+          } else if (lower == "relaxed_order") {
+            mode = HnswIterativeScanMode::RELAXED_ORDER;
+          } else if (lower == "strict_order") {
+            mode = HnswIterativeScanMode::STRICT_ORDER;
+          } else {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid value for parameter \"hnsw.iterative_scan\": \"{}\" "
+                "(expected off, relaxed_order, or strict_order)",
+                stmt.value_text);
+          }
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().hnsw_iterative_scan = mode;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().hnsw_iterative_scan = mode;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        switch (ctx.config->effective().hnsw_iterative_scan) {
+          case HnswIterativeScanMode::OFF:
+            return "off";
+          case HnswIterativeScanMode::RELAXED_ORDER:
+            return "relaxed_order";
+          case HnswIterativeScanMode::STRICT_ORDER:
+            return "strict_order";
+        }
+        return "relaxed_order";
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "hnsw.max_scan_tuples",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint32_t val = ctx.config->reset_baseline().hnsw_max_scan_tuples;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed =
+              ParseBoundedUint64Guc("hnsw.max_scan_tuples", stmt.value_text, 1u,
+                                    kMaxHnswMaxScanTuples);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = static_cast<uint32_t>(parsed.value());
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().hnsw_max_scan_tuples = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().hnsw_max_scan_tuples = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(ctx.config->effective().hnsw_max_scan_tuples);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "hnsw.catchup_timeout_ms",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t val = ctx.config->reset_baseline().hnsw_catchup_timeout_ms;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed =
+              ParseBoundedUint64Guc("hnsw.catchup_timeout_ms", stmt.value_text,
+                                    0u, kMaxHnswCatchupTimeoutMs);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().hnsw_catchup_timeout_ms = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().hnsw_catchup_timeout_ms = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(ctx.config->effective().hnsw_catchup_timeout_ms);
       },
   });
 

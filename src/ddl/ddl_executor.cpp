@@ -42,6 +42,8 @@
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
+#include "txn/txn_manager.hpp"
+#include "vector_index/vector_index_manager.hpp"
 
 namespace rocksql::ddl {
 namespace {
@@ -97,15 +99,17 @@ Result<uint64_t> ExecuteCtasInsertInTxn(const BoundInsert& ins,
 
 }  // namespace
 
-PrebuiltColumnarBackfill::~PrebuiltColumnarBackfill() noexcept {
+PrebuiltSidecarBackfill::~PrebuiltSidecarBackfill() noexcept {
   if (cleanup_on_destroy) {
     CleanupStagingDirNow();
   }
 }
 
-PrebuiltColumnarBackfill::PrebuiltColumnarBackfill(
-    PrebuiltColumnarBackfill&& other) noexcept
-    : table_id(std::exchange(other.table_id, 0)),
+PrebuiltSidecarBackfill::PrebuiltSidecarBackfill(
+    PrebuiltSidecarBackfill&& other) noexcept
+    : kind(other.kind),
+      table_id(std::exchange(other.table_id, 0)),
+      index_id(std::exchange(other.index_id, 0)),
       new_replica_id(std::exchange(other.new_replica_id, 0)),
       old_replica_id(std::exchange(other.old_replica_id, 0)),
       backfill_read_ts(std::exchange(other.backfill_read_ts, 0)),
@@ -113,13 +117,15 @@ PrebuiltColumnarBackfill::PrebuiltColumnarBackfill(
       pre_backfill_sub(std::move(other.pre_backfill_sub)),
       cleanup_on_destroy(std::exchange(other.cleanup_on_destroy, false)) {}
 
-PrebuiltColumnarBackfill& PrebuiltColumnarBackfill::operator=(
-    PrebuiltColumnarBackfill&& other) noexcept {
+PrebuiltSidecarBackfill& PrebuiltSidecarBackfill::operator=(
+    PrebuiltSidecarBackfill&& other) noexcept {
   if (this != &other) {
     if (cleanup_on_destroy) {
       CleanupStagingDirNow();
     }
+    kind = other.kind;
     table_id = std::exchange(other.table_id, 0);
+    index_id = std::exchange(other.index_id, 0);
     new_replica_id = std::exchange(other.new_replica_id, 0);
     old_replica_id = std::exchange(other.old_replica_id, 0);
     backfill_read_ts = std::exchange(other.backfill_read_ts, 0);
@@ -130,7 +136,7 @@ PrebuiltColumnarBackfill& PrebuiltColumnarBackfill::operator=(
   return *this;
 }
 
-void PrebuiltColumnarBackfill::CleanupStagingDirNow() noexcept {
+void PrebuiltSidecarBackfill::CleanupStagingDirNow() noexcept {
   cleanup_on_destroy = false;
   if (staging_dir.empty()) {
     return;
@@ -210,8 +216,130 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     if (!bound_res.ok()) {
       return bound_res.status();
     }
-    const auto& create_idx =
-        static_cast<const BoundCreateIndex&>(*bound_res.value());
+    auto& create_idx = static_cast<BoundCreateIndex&>(*bound_res.value());
+
+    // Online non-blocking `CREATE INDEX ... USING hnsw` lifecycle (autocommit
+    // only under `SHARE_UPDATE_EXCLUSIVE`; rejects explicit transaction blocks
+    // with `25001 ACTIVE_SQL_TRANSACTION` so concurrent OLTP DML proceeds
+    // freely during graph pre-build and `ChangeStream` tail catch-up).
+    if (create_idx.request.access_method == IndexAccessMethod::HNSW) {
+      if (ctx.in_explicit_txn) {
+        return Status::Error(
+            SqlState::ACTIVE_SQL_TRANSACTION,
+            "CREATE INDEX USING hnsw cannot run inside a transaction block");
+      }
+
+      auto tbl_res = cat_view.ResolveTable(create_idx.request.schema_name,
+                                           create_idx.request.table_name);
+      if (!tbl_res.ok()) {
+        return tbl_res.status();
+      }
+      const std::shared_ptr<const TableCatalogEntry>& table = tbl_res.value();
+
+      // Short-circuit `IF NOT EXISTS` or duplicate relation name BEFORE
+      // allocating a sidecar artifact ID or scanning the table.
+      if (auto existing_idx = catalog->GetIndex(create_idx.request.schema_name,
+                                                create_idx.request.index_name,
+                                                CatalogReadContext{txn});
+          existing_idx.ok()) {
+        if (create_idx.request.if_not_exists) {
+          return DdlResult{.command_tag = "CREATE INDEX"};
+        }
+        return Status::Errorf(SqlState::DUPLICATE_OBJECT,
+                              "relation \"{}\" already exists",
+                              create_idx.request.index_name);
+      }
+
+      auto aid_res = catalog->AllocateSidecarArtifactId();
+      if (!aid_res.ok()) {
+        return aid_res.status();
+      }
+      const uint64_t artifact_id = aid_res.value();
+      create_idx.request.hnsw_spec->artifact_id = artifact_id;
+
+      std::optional<PrebuiltSidecarBackfill> prebuilt_out;
+      if (ctx.vector_index_manager != nullptr && ctx.txn_mgr != nullptr) {
+        ChangeStream* cs = ctx.txn_mgr->change_stream();
+        ChangeStream::Subscription pre_sub =
+            (cs != nullptr) ? cs->Subscribe({table->table_id})
+                            : ChangeStream::Subscription{};
+
+        // Pin `backfill_read_ts` strictly AFTER subscribing to `ChangeStream`
+        // (Dekker fence) using a read-only transaction so MVCC GC retains
+        // snapshot history across the online graph build.
+        auto backfill_txn = ctx.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+                                               AccessMode::READ_ONLY);
+        struct BackfillTxnGuard {
+          TxnManager* mgr = nullptr;
+          std::unique_ptr<Transaction> t;
+          void CloseNow() noexcept {
+            if (mgr != nullptr && t != nullptr) {
+              mgr->Abort(t.get());
+              t.reset();
+            }
+          }
+          ~BackfillTxnGuard() noexcept { CloseNow(); }
+        } backfill_guard{ctx.txn_mgr, std::move(backfill_txn)};
+
+        const uint64_t backfill_read_ts = backfill_guard.t->read_ts();
+
+        IndexCatalogEntry prebuild_entry(
+            /*iid=*/0, table->table_id, table->schema_name,
+            create_idx.request.index_name, /*unique=*/false,
+            create_idx.request.key_columns, /*created_ts=*/0,
+            /*constraint=*/false, IndexAccessMethod::HNSW,
+            create_idx.request.hnsw_spec);
+
+        auto cancel_check = [&ctx]() -> Status {
+          return (ctx.activity != nullptr) ? ctx.activity->CheckCancelled()
+                                           : Status::Ok();
+        };
+
+        if (Status pre_st =
+                ctx.vector_index_manager->PrebuildIndexSnapshotToDir(
+                    table, prebuild_entry, backfill_read_ts, cancel_check);
+            !pre_st.ok()) {
+          return pre_st;
+        }
+        backfill_guard.CloseNow();
+
+        PrebuiltSidecarBackfill pb;
+        pb.kind = SidecarBackfillKind::VECTOR_INDEX;
+        pb.table_id = table->table_id;
+        pb.new_replica_id = artifact_id;
+        pb.backfill_read_ts = backfill_read_ts;
+        pb.staging_dir =
+            ctx.vector_index_manager->ArtifactDirPath(artifact_id).string();
+        pb.pre_backfill_sub = std::move(pre_sub);
+        pb.cleanup_on_destroy = true;
+        prebuilt_out = std::move(pb);
+      }
+
+      auto idx_res =
+          catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      if (prebuilt_out.has_value()) {
+        prebuilt_out->index_id = idx_res.value().index_id;
+      }
+
+      RSQL_LOG(
+          AUDIT, INFO, "ddl_create_hnsw_index", KV("conn_id", ctx.conn_id),
+          KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
+          KV("index", create_idx.request.index_name),
+          KV("table", create_idx.request.table_name),
+          KV("artifact_id", artifact_id),
+          KV("m", create_idx.request.hnsw_spec->m),
+          KV("ef_construction", create_idx.request.hnsw_spec->ef_construction),
+          KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      return DdlResult{
+          .command_tag = "CREATE INDEX",
+          .rows_affected = 0,
+          .prebuilt_columnar_backfill = std::move(prebuilt_out),
+      };
+    }
+
     auto idx_res =
         catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
     if (!idx_res.ok()) {

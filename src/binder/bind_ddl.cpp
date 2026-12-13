@@ -13,6 +13,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -896,12 +897,25 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
   const std::shared_ptr<const TableCatalogEntry>& table = table_res.value();
   const uint32_t user_col_count = UserColumnCount(*table);
 
+  std::string am_lower = stmt.access_method;
+  std::transform(
+      am_lower.begin(), am_lower.end(), am_lower.begin(),
+      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const bool is_hnsw = (am_lower == "hnsw");
+  if (!am_lower.empty() && am_lower != "btree" && !is_hnsw) {
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "access method \"{}\" is not supported",
+                          stmt.access_method);
+  }
+
   CreateIndexRequest req;
   req.schema_name = table->schema_name;
   req.index_name = stmt.index_name;
   req.table_name = table->table_name;
   req.is_unique = stmt.is_unique;
   req.if_not_exists = stmt.if_not_exists;
+  req.access_method =
+      is_hnsw ? IndexAccessMethod::HNSW : IndexAccessMethod::BTREE;
   req.key_columns.reserve(stmt.columns.size());
 
   std::unordered_set<uint32_t> seen_cols;
@@ -921,6 +935,90 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
                                col.col_name + "\"");
     }
     req.key_columns.push_back(IndexColumnDef{*col_idx, col.is_desc});
+  }
+
+  if (is_hnsw) {
+    if (stmt.is_unique) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "HNSW indexes do not support UNIQUE");
+    }
+    if (stmt.columns.size() != 1u) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "HNSW indexes support exactly one VECTOR column");
+    }
+    const ColumnDef& target_col = table->columns[req.key_columns[0].col_idx];
+    if (target_col.type.id != TypeId::VECTOR ||
+        target_col.type.vector_dim == 0) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "HNSW index requires a fixed-dimension VECTOR(dim) column (column "
+          "\"{}\" has type {})",
+          target_col.name, target_col.type.Name());
+    }
+
+    HnswIndexSpec spec;
+    std::string opclass = stmt.columns[0].opclass;
+    std::transform(
+        opclass.begin(), opclass.end(), opclass.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    constexpr std::string_view kPgCatalogPrefix = "pg_catalog.";
+    if (opclass.starts_with(kPgCatalogPrefix)) {
+      opclass.erase(0, kPgCatalogPrefix.size());
+    }
+    if (opclass.empty() || opclass == "vector_l2_ops") {
+      spec.metric = VectorDistanceMetric::L2;
+    } else if (opclass == "vector_cosine_ops") {
+      spec.metric = VectorDistanceMetric::COSINE;
+    } else if (opclass == "vector_ip_ops") {
+      spec.metric = VectorDistanceMetric::IP;
+    } else {
+      return Status::Errorf(
+          SqlState::UNDEFINED_OBJECT,
+          "operator class \"{}\" does not exist for access method \"hnsw\"",
+          stmt.columns[0].opclass);
+    }
+
+    for (const auto& [opt_key_raw, opt_val] : stmt.with_options) {
+      std::string k = opt_key_raw;
+      std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      int64_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(
+          opt_val.data(), opt_val.data() + opt_val.size(), parsed);
+      if (ec != std::errc{} || ptr != opt_val.data() + opt_val.size()) {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "invalid integer value \"{}\" for HNSW option "
+                              "\"{}\"",
+                              opt_val, opt_key_raw);
+      }
+      if (k == "m") {
+        if (parsed < 2 || parsed > 100) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "HNSW option \"m\" must be between 2 and 100 "
+                                "(got {})",
+                                parsed);
+        }
+        spec.m = static_cast<uint16_t>(parsed);
+      } else if (k == "ef_construction") {
+        if (parsed < 4 || parsed > 1000) {
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "HNSW option \"ef_construction\" must be "
+                                "between 4 and 1000 (got {})",
+                                parsed);
+        }
+        spec.ef_construction = static_cast<uint16_t>(parsed);
+      } else {
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "unrecognized HNSW index option \"{}\"",
+                              opt_key_raw);
+      }
+    }
+
+    req.hnsw_spec = spec;
+  } else if (!stmt.with_options.empty()) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "WITH options are not supported for B-Tree indexes");
   }
 
   return std::make_unique<BoundCreateIndex>(std::move(req));
