@@ -31,7 +31,7 @@ The goal of this project is to restore an **immediately intuitive module map and
 - **Strictly preserved & strengthened compile-time firewalls**: Maintain `0 SCCs` across the CMake static library DAG, preserve `execution` isolation from `binder`/`parser`/`optimizer`/`logical_plan`, preserve strict Pimpl/PRIVATE isolation of third-party dependencies (`RocksDB`, `Protobuf`, `libpg-query`, `asio`, `CLI11`, `simdjson`, `re2`), and eliminate `parser -> catalog/txn` upward header includes.
 - **Unified, symmetric table scan layer (`src/scan/`)**: Place the `TableScanSession` contract, the decoupled `RowStoreScanSession`, and `ColumnarScanSession` side by side under `src/scan/` with zero execution-layer dependencies and zero circular coupling with `src/columnar/`.
 - **Co-located built-in functions (`src/function/`)**: Gather `registry/`, `bind/`, and `kernels/` under `src/function/` while keeping strict compile-time separation between `bind` and `kernels`.
-- **Clean layered `common/` foundation**: Unify stateless primitives and shared runtime foundations under one top-level `src/common/` with five strictly acyclic subdirectories (`base/` → `types/` → `observability/` → `resource/` → `vector/`) compiled into 4 separate static libraries (`rocksql_common` → `rocksql_common_obs` → `rocksql_common_res` → `rocksql_common_vector`), retiring the separate `src/runtime/` top-level directory without losing any compile-time firewall.
+- **Clean layered `common/` foundation**: Unify stateless primitives and shared runtime foundations under one top-level `src/common/` with three cohesive subdirectories (`base/`, `types/`, `vector/`) plus flat engine runtime services (`logging`, `flight_recorder`, `engine_telemetry`, `session_activity`, `blocking_wait_scope`, `memory_pool`, `workload_budget`, `cooperative_scheduler`, `spill_engine`, `sorted_spill_file`), compiled into 4 strictly acyclic static libraries (`rocksql_common` → `rocksql_common_obs` → `rocksql_common_res` → `rocksql_common_vector`), retiring the separate `src/runtime/` top-level directory without losing any compile-time firewall.
 - **Clear `plan/` IR vs structured `optimizer/`, `execution/`, and `server/`**: Separate pure Plan IR (`src/plan/`) from planning/optimization passes (`src/optimizer/`), and add clean internal sub-layers to `optimizer/`, `execution/`, and `server/`.
 - **God-file decomposition + permanent anti-rot guardrails**: Split all 18 files ≥ 2,500 lines into cohesive translation units (target ≤ 1,200 lines, hard ceiling ≤ 1,500 lines), and add an automated per-file line-count ratchet in `scripts/check_layer_deps.py` covering the entire repository so code rot cannot creep back.
 
@@ -83,8 +83,8 @@ Leave `src/common/`, `src/planner/`, and `src/server/` top-level boundaries unto
 - **Pros**: Smallest path churn.
 - **Cons**: Leaves `src/common/` as a bloated dumping ground and `src/server/` mixing embedded engine and wire protocol, failing the "full-repo intuitive module boundaries" goal.
 
-### Naming Decision: Unified 5-Tier `src/common/` vs Separate `src/runtime/` / `infra/` / `system/`
-Instead of introducing a vague catch-all top-level name (`infra/` or `system/`) or splitting foundational services across two top-level directories (`common/` + `runtime/`), all shared engine foundations live under `src/common/` in five strictly acyclic subdirectories: `common/base/`, `common/types/`, `common/observability/`, `common/resource/`, and `common/vector/` (retiring `src/runtime/`). CMake keeps the exact same four strictly acyclic static libraries (`rocksql_common`, `rocksql_common_obs`, `rocksql_common_res`, `rocksql_common_vector`), preserving 100% compile-time isolation (`parser` sees only `base`/`types`; `storage` sees only up to `observability`; `txn`/`catalog` never see `vector`) while making every shared primitive immediately discoverable under one root.
+### Naming Decision: Unified `src/common/` Layout vs Separate `src/runtime/` / `infra/` / `system/`
+Instead of introducing a vague catch-all top-level name (`infra/` or `system/`) or clunky subdirectory names (`observability/`), all shared engine foundations live under `src/common/` (retiring `src/runtime/`): `common/base/` (stateless primitives), `common/types/` (SQL type/value/codec system), `common/vector/` (columnar vector/DataChunk/HashTable/TupleDataCollection), and flat root-level runtime services (`logging`, `flight_recorder`, `engine_telemetry`, `session_activity`, `blocking_wait_scope`, `memory_pool`, `workload_budget`, `cooperative_scheduler`, `spill_engine`, `sorted_spill_file`). CMake keeps the exact same four strictly acyclic static libraries (`rocksql_common`, `rocksql_common_obs`, `rocksql_common_res`, `rocksql_common_vector`), preserving 100% compile-time isolation (`parser` sees only `base`/`types`; `storage` sees only up to observability; `txn`/`catalog` never see `vector`) with crisp, ergonomic `#include "common/logging.hpp"` / `"common/memory_pool.hpp"` paths.
 
 ---
 
@@ -95,14 +95,15 @@ Instead of introducing a vague catch-all top-level name (`infra/` or `system/`) 
 ```text
 src/
 ├── main.cpp
-├── common/                        # Shared engine foundation (5 strictly acyclic tiers, 4 CMake libs)
+├── common/                        # Shared engine foundation (5 logical acyclic tiers, 4 CMake libs)
 │   ├── base/                      #   status, config, scope_exit, hash_utils, text_utils, sql_ident,
 │   │                              #   binary_codec, expr_enums, scan_direction, sql_enums, table_stats_delta
 │   ├── types/                     #   type, value*, timezone, composite_codec, jsonb_utils*
-│   ├── observability/             #   blocking_wait_scope, logging, flight_recorder, engine_telemetry, session_activity
-│   ├── resource/                  #   memory_pool, workload_budget, cooperative_scheduler*, spill_engine*, sorted_spill_file
-│   └── vector/                    #   vector, data_chunk, chunk_utils, validity_mask, type_traits,
-│                                  #   hash_table, tuple_data_collection*
+│   ├── vector/                    #   vector, data_chunk, chunk_utils, validity_mask, type_traits,
+│   │                              #   hash_table, tuple_data_collection*
+│   └── *.{hpp,cpp}                #   logging, flight_recorder, engine_telemetry, session_activity,
+│                                  #   blocking_wait_scope, memory_pool, workload_budget,
+│                                  #   cooperative_scheduler*, spill_engine*, sorted_spill_file
 │
 ├── storage/                       # RocksDB KV engine (Pimpl) + key/row codecs + scan_options + storage_perf
 ├── txn/                           # MVCC transactions, write buffer, locks, SSI, ChangeStream, watermark, GC
