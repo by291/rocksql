@@ -1,0 +1,1115 @@
+// =============================================================================
+// columnar/pax_encoder.cpp — PAX Adaptive Mini-Block Encoder, Protobuf Footer
+//                            Serialization & Exact RowGroup ZoneMap Pruning
+// =============================================================================
+//
+// Confines `columnar/proto/columnar.pb.h` strictly to this translation unit
+// inside the PAX codec (enforced by `scripts/check_layer_deps.py` Rule 2g).
+// Implements adaptive encoding selection (`PLAIN`, `RLE`, `DICTIONARY`,
+// `FOR_BITPACK`, `DELTA_BITPACK`), Protobuf footer serialization, and
+// exact RowGroup ZoneMap / RuntimeFilter pruning.
+// =============================================================================
+
+#include "columnar/pax_codec.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <ankerl/unordered_dense.h>
+
+#include "columnar/pax_codec_internal.hpp"
+#include "columnar/proto/columnar.pb.h"
+#include "common/base/binary_codec.hpp"
+#include "common/base/hash_utils.hpp"
+#include "storage/key_codec.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace pb = ::rocksql::columnar::pb;
+
+[[nodiscard]] inline bool IsRowValid(const PaxRawColumnSlice& slice,
+                                     uint32_t local_idx) noexcept {
+  if (slice.valid == nullptr) {
+    return true;
+  }
+  return slice.valid[slice.start_row + local_idx] != 0;
+}
+
+[[nodiscard]] inline std::string_view SliceVarlenAt(
+    const PaxRawColumnSlice& slice, uint32_t local_idx) noexcept {
+  const uint32_t abs_idx = slice.start_row + local_idx;
+  const uint64_t begin = slice.varlen_offsets[abs_idx];
+  const uint64_t end = slice.varlen_offsets[abs_idx + 1u];
+  return std::string_view(slice.varlen_bytes + begin,
+                          static_cast<size_t>(end - begin));
+}
+
+// Reads an integer-like column element at `local_idx` as a `uint64_t` bit
+// pattern (sign-extending `int32_t` to `int64_t` first so two's-complement
+// modular arithmetic is uniform across 32-bit and 64-bit integers).
+[[nodiscard]] inline uint64_t ReadIntAsU64(const PaxRawColumnSlice& slice,
+                                           uint32_t local_idx) noexcept {
+  const uint32_t abs_idx = slice.start_row + local_idx;
+  if (slice.is_unsigned_u64) {
+    return slice.u64s[abs_idx];
+  }
+
+  switch (slice.type.id) {
+    case TypeId::INT4:
+    case TypeId::DATE:
+      return static_cast<uint64_t>(static_cast<int64_t>(slice.i32s[abs_idx]));
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      return static_cast<uint64_t>(slice.i64s[abs_idx]);
+    default:
+      return 0;
+  }
+}
+
+// Exact bit-for-bit equality check between two non-NULL rows inside `slice`
+// (preserving `-0.0` vs `+0.0` for `FLOAT8` and exact `{months, days, usecs}`
+// structure for `INTERVAL`).
+[[nodiscard]] bool ElementsBitEqual(const PaxRawColumnSlice& slice,
+                                    uint32_t local_a,
+                                    uint32_t local_b) noexcept {
+  const uint32_t a = slice.start_row + local_a;
+  const uint32_t b = slice.start_row + local_b;
+
+  switch (slice.type.id) {
+    case TypeId::BOOLEAN:
+      return (slice.bools[a] != 0) == (slice.bools[b] != 0);
+    case TypeId::INT4:
+    case TypeId::DATE:
+      return slice.i32s[a] == slice.i32s[b];
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      return slice.is_unsigned_u64 ? (slice.u64s[a] == slice.u64s[b])
+                                   : (slice.i64s[a] == slice.i64s[b]);
+    case TypeId::FLOAT8:
+      return slice.u64s[a] == slice.u64s[b];
+    case TypeId::NUMERIC:
+      return slice.i128s[a] == slice.i128s[b];
+    case TypeId::INTERVAL:
+      return slice.intervals[a] == slice.intervals[b];
+    case TypeId::UUID:
+      return slice.uuids[a] == slice.uuids[b];
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return SliceVarlenAt(slice, local_a) == SliceVarlenAt(slice, local_b);
+    default:
+      return false;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Plain Encoding Helpers (Used Directly and Inside RLE / Dictionary Payloads)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Status EncodePlainValues(const PaxRawColumnSlice& slice,
+                                       std::span<const uint32_t> local_indices,
+                                       std::string* out) {
+  if (!pax_detail::IsVarLenPaxType(slice.type.id)) {
+    for (uint32_t idx : local_indices) {
+      pax_detail::AppendFixedElement(slice, idx, out);
+    }
+    return Status::Ok();
+  }
+
+  const uint32_t n = static_cast<uint32_t>(local_indices.size());
+  uint64_t running = 0;
+  binary_codec::AppendU32Le(out, 0);
+
+  for (uint32_t i = 0; i < n; ++i) {
+    running += SliceVarlenAt(slice, local_indices[i]).size();
+    if (running > pax_detail::kMaxMiniBlockUncompressedBytes ||
+        running > std::numeric_limits<uint32_t>::max()) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "PAX encode: varlen Mini-Block payload {} bytes exceeds ceiling {}",
+          running, pax_detail::kMaxMiniBlockUncompressedBytes);
+    }
+    binary_codec::AppendU32Le(out, static_cast<uint32_t>(running));
+  }
+
+  for (uint32_t idx : local_indices) {
+    const std::string_view sv = SliceVarlenAt(slice, idx);
+    out->append(sv.data(), sv.size());
+  }
+
+  return Status::Ok();
+}
+
+// -----------------------------------------------------------------------------
+// Adaptive Dictionary Candidate Builder (Zero-Copy Keys, Bit-Exact FLOAT8)
+// -----------------------------------------------------------------------------
+
+struct DictionaryCandidate {
+  bool eligible = false;
+  std::vector<uint32_t> dict_local_indices;  // First occurrence per distinct val
+  std::vector<uint64_t> codes;               // Dense code per non-NULL value
+  uint8_t code_bit_width = 0;
+  size_t encoded_bytes = 0;
+};
+
+// Fixed-width 16-byte canonical key for `NUMERIC` / `INTERVAL` / `UUID`
+// dictionary deduplication.
+struct Raw16Key {
+  std::array<uint8_t, 16> bytes{};
+  bool operator==(const Raw16Key&) const noexcept = default;
+};
+
+struct Raw16Hash {
+  using is_avalanching = void;
+  size_t operator()(const Raw16Key& k) const noexcept {
+    return static_cast<size_t>(HashRawBytes64(k.bytes.data(), 16));
+  }
+};
+
+[[nodiscard]] DictionaryCandidate BuildDictionaryCandidate(
+    const PaxRawColumnSlice& slice, std::span<const uint32_t> non_null_rows,
+    size_t max_distinct) {
+  DictionaryCandidate cand;
+  const size_t n = non_null_rows.size();
+  if (n == 0 || max_distinct == 0) {
+    return cand;
+  }
+
+  cand.codes.reserve(n);
+  size_t dict_payload_bytes = 0;
+
+  if (pax_detail::IsVarLenPaxType(slice.type.id)) {
+    ankerl::unordered_dense::map<std::string_view, uint32_t,
+                                 TransparentStringHash, std::equal_to<>>
+        seen;
+    seen.reserve(std::min<size_t>(n, max_distinct + 1u));
+
+    for (uint32_t row : non_null_rows) {
+      const std::string_view sv = SliceVarlenAt(slice, row);
+      auto [it, inserted] =
+          seen.emplace(sv, static_cast<uint32_t>(cand.dict_local_indices.size()));
+      if (inserted) {
+        if (cand.dict_local_indices.size() >= max_distinct) {
+          return cand;  // Exceeded cardinality ceiling -> ineligible.
+        }
+        cand.dict_local_indices.push_back(row);
+        dict_payload_bytes += sv.size();
+      }
+      cand.codes.push_back(it->second);
+    }
+
+    dict_payload_bytes += (cand.dict_local_indices.size() + 1u) * 4u;
+  } else {
+    const size_t elem_bytes = pax_detail::FixedElementBytes(slice.type.id);
+    if (elem_bytes <= 8u) {
+      ankerl::unordered_dense::map<uint64_t, uint32_t> seen;
+      seen.reserve(std::min<size_t>(n, max_distinct + 1u));
+
+      for (uint32_t row : non_null_rows) {
+        const uint32_t abs_idx = slice.start_row + row;
+        uint64_t key = 0;
+        switch (slice.type.id) {
+          case TypeId::BOOLEAN:
+            key = slice.bools[abs_idx] != 0 ? 1u : 0u;
+            break;
+          case TypeId::INT4:
+          case TypeId::DATE:
+            key = static_cast<uint32_t>(slice.i32s[abs_idx]);
+            break;
+          case TypeId::INT8:
+          case TypeId::TIMESTAMP:
+          case TypeId::TIMESTAMPTZ:
+            key = slice.is_unsigned_u64
+                      ? slice.u64s[abs_idx]
+                      : static_cast<uint64_t>(slice.i64s[abs_idx]);
+            break;
+          case TypeId::FLOAT8:
+            // Bit-exact `uint64_t` key preserves `-0.0` vs `+0.0` and NaN bits.
+            key = slice.u64s[abs_idx];
+            break;
+          default:
+            break;
+        }
+
+        auto [it, inserted] = seen.emplace(
+            key, static_cast<uint32_t>(cand.dict_local_indices.size()));
+        if (inserted) {
+          if (cand.dict_local_indices.size() >= max_distinct) {
+            return cand;
+          }
+          cand.dict_local_indices.push_back(row);
+        }
+        cand.codes.push_back(it->second);
+      }
+    } else {
+      ankerl::unordered_dense::map<Raw16Key, uint32_t, Raw16Hash> seen;
+      seen.reserve(std::min<size_t>(n, max_distinct + 1u));
+
+      for (uint32_t row : non_null_rows) {
+        const uint32_t abs_idx = slice.start_row + row;
+        Raw16Key key;
+        if (slice.type.id == TypeId::NUMERIC) {
+          const UInt128 u = static_cast<UInt128>(slice.i128s[abs_idx]);
+          std::memcpy(key.bytes.data(), &u, 16);
+        } else if (slice.type.id == TypeId::INTERVAL) {
+          const PgInterval& iv = slice.intervals[abs_idx];
+          binary_codec::EncodeU32Le(static_cast<uint32_t>(iv.months),
+                                    key.bytes.data());
+          binary_codec::EncodeU32Le(static_cast<uint32_t>(iv.days),
+                                    key.bytes.data() + 4);
+          const uint64_t u = static_cast<uint64_t>(iv.usecs);
+          std::memcpy(key.bytes.data() + 8, &u, 8);
+        } else {
+          key.bytes = slice.uuids[abs_idx].bytes;
+        }
+
+        auto [it, inserted] = seen.emplace(
+            key, static_cast<uint32_t>(cand.dict_local_indices.size()));
+        if (inserted) {
+          if (cand.dict_local_indices.size() >= max_distinct) {
+            return cand;
+          }
+          cand.dict_local_indices.push_back(row);
+        }
+        cand.codes.push_back(it->second);
+      }
+    }
+
+    dict_payload_bytes = cand.dict_local_indices.size() * elem_bytes;
+  }
+
+  const uint32_t dict_size = static_cast<uint32_t>(cand.dict_local_indices.size());
+  cand.code_bit_width =
+      (dict_size <= 1u) ? 0u : static_cast<uint8_t>(std::bit_width(dict_size - 1u));
+  cand.encoded_bytes =
+      4u + dict_payload_bytes + 1u + pax_detail::BitPackedBytes(n, cand.code_bit_width);
+  cand.eligible = true;
+  return cand;
+}
+
+// -----------------------------------------------------------------------------
+// Protobuf Enum Mapping Helpers (Confined to `pax_codec.cpp`)
+// -----------------------------------------------------------------------------
+
+pb::PaxEncodingPb ToPbEncoding(PaxEncoding enc) noexcept {
+  switch (enc) {
+    case PaxEncoding::PLAIN:
+      return pb::PAX_ENCODING_PLAIN;
+    case PaxEncoding::RLE:
+      return pb::PAX_ENCODING_RLE;
+    case PaxEncoding::DICTIONARY:
+      return pb::PAX_ENCODING_DICTIONARY;
+    case PaxEncoding::FOR_BITPACK:
+      return pb::PAX_ENCODING_FOR_BITPACK;
+    case PaxEncoding::DELTA_BITPACK:
+      return pb::PAX_ENCODING_DELTA_BITPACK;
+  }
+  return pb::PAX_ENCODING_PLAIN;
+}
+
+Result<PaxEncoding> FromPbEncoding(pb::PaxEncodingPb enc) {
+  switch (enc) {
+    case pb::PAX_ENCODING_PLAIN:
+      return PaxEncoding::PLAIN;
+    case pb::PAX_ENCODING_RLE:
+      return PaxEncoding::RLE;
+    case pb::PAX_ENCODING_DICTIONARY:
+      return PaxEncoding::DICTIONARY;
+    case pb::PAX_ENCODING_FOR_BITPACK:
+      return PaxEncoding::FOR_BITPACK;
+    case pb::PAX_ENCODING_DELTA_BITPACK:
+      return PaxEncoding::DELTA_BITPACK;
+    default:
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "PAX footer: unknown PaxEncodingPb {}",
+                            static_cast<int>(enc));
+  }
+}
+
+pb::PaxCompressionPb ToPbCompression(ColumnarCompression comp) noexcept {
+  switch (comp) {
+    case ColumnarCompression::NONE:
+      return pb::PAX_COMPRESSION_NONE;
+    case ColumnarCompression::LZ4:
+      return pb::PAX_COMPRESSION_LZ4;
+    case ColumnarCompression::ZSTD:
+      return pb::PAX_COMPRESSION_ZSTD;
+  }
+  return pb::PAX_COMPRESSION_NONE;
+}
+
+Result<ColumnarCompression> FromPbCompression(pb::PaxCompressionPb comp) {
+  switch (comp) {
+    case pb::PAX_COMPRESSION_NONE:
+      return ColumnarCompression::NONE;
+    case pb::PAX_COMPRESSION_LZ4:
+      return ColumnarCompression::LZ4;
+    case pb::PAX_COMPRESSION_ZSTD:
+      return ColumnarCompression::ZSTD;
+    default:
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "PAX footer: unknown PaxCompressionPb {}",
+                            static_cast<int>(comp));
+  }
+}
+
+bool IsValidPaxTypeId(uint32_t raw_id) noexcept {
+  switch (static_cast<TypeId>(raw_id)) {
+    case TypeId::BOOLEAN:
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TEXT:
+    case TypeId::NUMERIC:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return true;
+    case TypeId::INVALID:
+    case TypeId::SQL_NULL:
+      return false;
+  }
+  return false;
+}
+
+// Evaluates a single `PushedColumnPredicate` against one `ColumnZoneMap`.
+// Returns `true` iff the entire RowGroup is guaranteed to contain zero matching
+// rows and can be safely pruned.
+[[nodiscard]] bool PredicatePrunesZoneMap(const PushedColumnPredicate& pred,
+                                          const ColumnZoneMap& zm) noexcept {
+  switch (pred.op) {
+    case ScanPredOp::IS_NULL:
+      // Prune strictly when there are zero NULLs in the RowGroup.
+      return zm.null_count == 0;
+
+    case ScanPredOp::IS_NOT_NULL:
+      // Prune strictly when the RowGroup is all-NULL.
+      return !zm.has_non_null;
+
+    case ScanPredOp::EQ: {
+      if (pred.literal.IsNull() || !zm.has_non_null) {
+        return true;
+      }
+      if (!zm.has_zone_map || pred.encoded_lo.empty()) {
+        return false;
+      }
+      return pred.encoded_lo < zm.min_encoded_key ||
+             pred.encoded_lo > zm.max_encoded_key;
+    }
+
+    case ScanPredOp::NE: {
+      // `NULL != x` and `x != NULL` are both SQL UNKNOWN (falsy).
+      if (pred.literal.IsNull() || !zm.has_non_null) {
+        return true;
+      }
+      if (!zm.has_zone_map || pred.encoded_lo.empty()) {
+        return false;
+      }
+      return zm.min_encoded_key == zm.max_encoded_key &&
+             zm.min_encoded_key == pred.encoded_lo;
+    }
+
+    case ScanPredOp::LT: {
+      if (pred.literal.IsNull() || !zm.has_non_null) {
+        return true;
+      }
+      if (!zm.has_zone_map || pred.encoded_lo.empty()) {
+        return false;
+      }
+      return zm.min_encoded_key >= pred.encoded_lo;
+    }
+
+    case ScanPredOp::LE: {
+      if (pred.literal.IsNull() || !zm.has_non_null) {
+        return true;
+      }
+      if (!zm.has_zone_map || pred.encoded_lo.empty()) {
+        return false;
+      }
+      return zm.min_encoded_key > pred.encoded_lo;
+    }
+
+    case ScanPredOp::GT: {
+      if (pred.literal.IsNull() || !zm.has_non_null) {
+        return true;
+      }
+      if (!zm.has_zone_map || pred.encoded_lo.empty()) {
+        return false;
+      }
+      return zm.max_encoded_key <= pred.encoded_lo;
+    }
+
+    case ScanPredOp::GE: {
+      if (pred.literal.IsNull() || !zm.has_non_null) {
+        return true;
+      }
+      if (!zm.has_zone_map || pred.encoded_lo.empty()) {
+        return false;
+      }
+      return zm.max_encoded_key < pred.encoded_lo;
+    }
+
+    case ScanPredOp::BETWEEN: {
+      if (pred.literal.IsNull() || pred.literal_hi.IsNull() ||
+          !zm.has_non_null) {
+        return true;
+      }
+      if (!pred.encoded_lo.empty() && !pred.encoded_hi.empty() &&
+          pred.encoded_lo > pred.encoded_hi) {
+        return true;
+      }
+      if (!zm.has_zone_map || pred.encoded_lo.empty() ||
+          pred.encoded_hi.empty()) {
+        return false;
+      }
+      return zm.max_encoded_key < pred.encoded_lo ||
+             zm.min_encoded_key > pred.encoded_hi;
+    }
+
+    case ScanPredOp::IN_LIST: {
+      if (pred.in_values.empty()) {
+        return true;
+      }
+
+      size_t non_null_literals = 0;
+      for (const Value& v : pred.in_values) {
+        if (!v.IsNull()) {
+          ++non_null_literals;
+        }
+      }
+      if (non_null_literals == 0 || !zm.has_non_null) {
+        return true;
+      }
+
+      // Only prune via `encoded_in` when every non-NULL literal has an encoded
+      // key in `encoded_in`.
+      if (!zm.has_zone_map || pred.encoded_in.size() != non_null_literals) {
+        return false;
+      }
+
+      for (const std::string& key : pred.encoded_in) {
+        if (key >= zm.min_encoded_key && key <= zm.max_encoded_key) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Synthesizes an exact constant `ColumnZoneMap` for an absent column written
+// prior to an O(1) `ALTER TABLE ADD COLUMN` evolution.
+ColumnZoneMap SynthesizeMissingColumnZoneMap(const ColumnDef& col_def,
+                                             uint32_t rg_row_count) {
+  ColumnZoneMap zm;
+  if (!col_def.missing_default_value.has_value() ||
+      col_def.missing_default_value->IsNull()) {
+    zm.has_zone_map = false;
+    zm.has_non_null = false;
+    zm.null_count = rg_row_count;
+    return zm;
+  }
+
+  std::string enc;
+  KeyCodec::EncodeValueAsc(*col_def.missing_default_value, &enc);
+  zm.has_non_null = (rg_row_count > 0);
+  zm.null_count = 0;
+  if (rg_row_count > 0 && enc.size() <= kMaxZoneMapKeyBytes) {
+    zm.has_zone_map = true;
+    zm.min_encoded_key = enc;
+    zm.max_encoded_key = std::move(enc);
+  }
+  return zm;
+}
+
+
+}  // namespace
+
+// =============================================================================
+// Mini-Block Encoder
+// =============================================================================
+
+Result<EncodedMiniBlock> EncodePaxMiniBlock(
+    const PaxRawColumnSlice& slice, ColumnarCompression compression,
+    int zstd_level, std::optional<PaxEncoding> forced_encoding) {
+  EncodedMiniBlock result;
+  result.meta.row_count = slice.row_count;
+
+  if (slice.row_count == 0) {
+    result.meta.null_count = 0;
+    result.meta.encoding = PaxEncoding::PLAIN;
+    result.meta.compression = ColumnarCompression::NONE;
+    result.meta.uncompressed_size = 0;
+    result.meta.compressed_size = 0;
+    result.meta.checksum_xxh3 = HashBytes64(std::string_view{});
+    return result;
+  }
+
+  // Step 1: Collect dense non-NULL row indices and count NULLs.
+  std::vector<uint32_t> non_null_rows;
+  non_null_rows.reserve(slice.row_count);
+  uint32_t null_count = 0;
+
+  for (uint32_t i = 0; i < slice.row_count; ++i) {
+    if (IsRowValid(slice, i)) {
+      non_null_rows.push_back(i);
+    } else {
+      ++null_count;
+    }
+  }
+
+  result.meta.null_count = null_count;
+
+  // All-NULL Mini-Block: omit both validity bitmap and value payload completely
+  // (`0` bytes on disk).
+  if (non_null_rows.empty()) {
+    result.meta.encoding = PaxEncoding::PLAIN;
+    result.meta.compression = ColumnarCompression::NONE;
+    result.meta.uncompressed_size = 0;
+    result.meta.compressed_size = 0;
+    result.meta.checksum_xxh3 = HashBytes64(std::string_view{});
+    return result;
+  }
+
+  const size_t n = non_null_rows.size();
+  const bool is_varlen = pax_detail::IsVarLenPaxType(slice.type.id);
+  const size_t elem_bytes = pax_detail::FixedElementBytes(slice.type.id);
+
+  // Compute exact `PLAIN` byte size as the baseline for adaptive selection.
+  size_t plain_size = 0;
+  if (is_varlen) {
+    plain_size = (n + 1u) * 4u;
+    for (uint32_t r : non_null_rows) {
+      plain_size += SliceVarlenAt(slice, r).size();
+    }
+  } else {
+    plain_size = n * elem_bytes;
+  }
+
+  // Step 2: Analyze RLE runs in a single linear pass.
+  std::vector<uint32_t> rle_val_rows;
+  std::vector<uint32_t> rle_run_lens;
+  size_t rle_varlen_bytes = 0;
+  {
+    uint32_t cur_row = non_null_rows[0];
+    uint32_t cur_len = 1;
+    for (size_t i = 1; i < n; ++i) {
+      if (ElementsBitEqual(slice, cur_row, non_null_rows[i])) {
+        ++cur_len;
+      } else {
+        rle_val_rows.push_back(cur_row);
+        rle_run_lens.push_back(cur_len);
+        if (is_varlen) {
+          rle_varlen_bytes += SliceVarlenAt(slice, cur_row).size();
+        }
+        cur_row = non_null_rows[i];
+        cur_len = 1;
+      }
+    }
+    rle_val_rows.push_back(cur_row);
+    rle_run_lens.push_back(cur_len);
+    if (is_varlen) {
+      rle_varlen_bytes += SliceVarlenAt(slice, cur_row).size();
+    }
+  }
+
+  const size_t num_runs = rle_val_rows.size();
+  const size_t rle_val_bytes =
+      is_varlen ? ((num_runs + 1u) * 4u + rle_varlen_bytes)
+                : (num_runs * elem_bytes);
+  const size_t rle_size = 4u + num_runs * 4u + rle_val_bytes;
+
+  // Step 3: Analyze `DELTA_BITPACK` & `FOR_BITPACK` for integer-like types.
+  const bool int_bitpackable =
+      pax_detail::IsBitpackableIntType(slice.type.id) || slice.is_unsigned_u64;
+  bool is_monotonic = false;
+  uint8_t delta_bw = 64;
+  size_t delta_size = std::numeric_limits<size_t>::max();
+  uint64_t for_min_u64 = 0;
+  uint8_t for_bw = 64;
+  size_t for_size = std::numeric_limits<size_t>::max();
+
+  if (int_bitpackable && n >= 2u) {
+    is_monotonic = true;
+    uint64_t max_delta = 0;
+
+    if (slice.is_unsigned_u64) {
+      uint64_t prev = ReadIntAsU64(slice, non_null_rows[0]);
+      uint64_t min_v = prev;
+      uint64_t max_v = prev;
+      for (size_t i = 1; i < n; ++i) {
+        const uint64_t cur = ReadIntAsU64(slice, non_null_rows[i]);
+        if (cur < min_v) min_v = cur;
+        if (cur > max_v) max_v = cur;
+        if (is_monotonic) {
+          if (cur < prev) {
+            is_monotonic = false;
+          } else {
+            const uint64_t d = cur - prev;
+            if (d > max_delta) max_delta = d;
+          }
+        }
+        prev = cur;
+      }
+      for_min_u64 = min_v;
+      const uint64_t range = max_v - min_v;
+      for_bw = (range == 0) ? 0u : static_cast<uint8_t>(std::bit_width(range));
+    } else {
+      int64_t prev = static_cast<int64_t>(ReadIntAsU64(slice, non_null_rows[0]));
+      int64_t min_v = prev;
+      int64_t max_v = prev;
+      for (size_t i = 1; i < n; ++i) {
+        const int64_t cur =
+            static_cast<int64_t>(ReadIntAsU64(slice, non_null_rows[i]));
+        if (cur < min_v) min_v = cur;
+        if (cur > max_v) max_v = cur;
+        if (is_monotonic) {
+          if (cur < prev) {
+            is_monotonic = false;
+          } else {
+            const uint64_t d =
+                static_cast<uint64_t>(cur) - static_cast<uint64_t>(prev);
+            if (d > max_delta) max_delta = d;
+          }
+        }
+        prev = cur;
+      }
+      for_min_u64 = static_cast<uint64_t>(min_v);
+      const uint64_t range =
+          static_cast<uint64_t>(max_v) - static_cast<uint64_t>(min_v);
+      for_bw = (range == 0) ? 0u : static_cast<uint8_t>(std::bit_width(range));
+    }
+
+    for_size = 9u + pax_detail::BitPackedBytes(n, for_bw);
+    if (is_monotonic) {
+      delta_bw =
+          (max_delta == 0) ? 0u : static_cast<uint8_t>(std::bit_width(max_delta));
+      delta_size = 9u + pax_detail::BitPackedBytes(n - 1u, delta_bw);
+    }
+  }
+
+  // Step 4: Choose encoding (either forced for testing or adaptive priority:
+  //   1. RLE when `num_runs <= row_count / 4`
+  //   2. DICTIONARY when `distinct <= min(4096, row_count / 2)`
+  //   3. DELTA_BITPACK / FOR_BITPACK for integer-like types
+  //   4. PLAIN fallback).
+  PaxEncoding chosen = PaxEncoding::PLAIN;
+  DictionaryCandidate dict_cand;
+
+  if (forced_encoding.has_value()) {
+    switch (*forced_encoding) {
+      case PaxEncoding::PLAIN:
+        chosen = PaxEncoding::PLAIN;
+        break;
+      case PaxEncoding::RLE:
+        chosen = PaxEncoding::RLE;
+        break;
+      case PaxEncoding::DICTIONARY:
+        dict_cand = BuildDictionaryCandidate(slice, non_null_rows, n);
+        chosen = dict_cand.eligible ? PaxEncoding::DICTIONARY
+                                    : PaxEncoding::PLAIN;
+        break;
+      case PaxEncoding::FOR_BITPACK:
+        chosen = (int_bitpackable && n >= 2u) ? PaxEncoding::FOR_BITPACK
+                                              : PaxEncoding::PLAIN;
+        break;
+      case PaxEncoding::DELTA_BITPACK:
+        chosen = (int_bitpackable && n >= 2u && is_monotonic)
+                     ? PaxEncoding::DELTA_BITPACK
+                     : PaxEncoding::PLAIN;
+        break;
+    }
+  } else {
+    const bool rle_eligible =
+        (n >= 4u) && (num_runs <= n / 4u) && (rle_size < plain_size);
+    if (rle_eligible) {
+      chosen = PaxEncoding::RLE;
+    } else {
+      const size_t dict_cap = std::min<size_t>(4096u, n / 2u);
+      if (n >= 4u && dict_cap >= 1u) {
+        dict_cand = BuildDictionaryCandidate(slice, non_null_rows, dict_cap);
+      }
+
+      if (dict_cand.eligible && dict_cand.encoded_bytes < plain_size) {
+        chosen = PaxEncoding::DICTIONARY;
+      } else if (int_bitpackable && n >= 2u) {
+        if (is_monotonic && delta_size <= for_size && delta_size < plain_size) {
+          chosen = PaxEncoding::DELTA_BITPACK;
+        } else if (for_size < plain_size) {
+          chosen = PaxEncoding::FOR_BITPACK;
+        } else {
+          chosen = PaxEncoding::PLAIN;
+        }
+      } else {
+        chosen = PaxEncoding::PLAIN;
+      }
+    }
+  }
+
+  // Step 5: Assemble uncompressed Mini-Block payload `[optional validity bitmap
+  // | encoded non-NULL values]`.
+  std::string raw;
+  const bool emit_bitmap = (null_count > 0 && null_count < slice.row_count);
+  const size_t bitmap_bytes =
+      emit_bitmap ? pax_detail::ValidityBitmapBytes(slice.row_count) : 0u;
+  raw.reserve(bitmap_bytes + std::min(plain_size, size_t{65536}));
+
+  if (emit_bitmap) {
+    raw.resize(bitmap_bytes, '\0');
+    for (uint32_t i = 0; i < slice.row_count; ++i) {
+      if (IsRowValid(slice, i)) {
+        raw[i >> 3u] = static_cast<char>(
+            static_cast<uint8_t>(raw[i >> 3u]) | static_cast<uint8_t>(1u << (i & 7u)));
+      }
+    }
+  }
+
+  switch (chosen) {
+    case PaxEncoding::PLAIN:
+      if (Status st = EncodePlainValues(slice, non_null_rows, &raw); !st.ok()) {
+        return st;
+      }
+      break;
+
+    case PaxEncoding::RLE: {
+      binary_codec::AppendU32Le(&raw, static_cast<uint32_t>(num_runs));
+      for (uint32_t len : rle_run_lens) {
+        binary_codec::AppendU32Le(&raw, len);
+      }
+      if (Status st = EncodePlainValues(slice, rle_val_rows, &raw); !st.ok()) {
+        return st;
+      }
+      break;
+    }
+
+    case PaxEncoding::DICTIONARY: {
+      binary_codec::AppendU32Le(
+          &raw, static_cast<uint32_t>(dict_cand.dict_local_indices.size()));
+      if (Status st = EncodePlainValues(slice, dict_cand.dict_local_indices,
+                                        &raw);
+          !st.ok()) {
+        return st;
+      }
+      raw.push_back(static_cast<char>(dict_cand.code_bit_width));
+      pax_detail::BitPackU64(dict_cand.codes, dict_cand.code_bit_width, &raw);
+      break;
+    }
+
+    case PaxEncoding::FOR_BITPACK: {
+      binary_codec::AppendU64Le(&raw, for_min_u64);
+      raw.push_back(static_cast<char>(for_bw));
+      std::vector<uint64_t> offsets(n);
+      for (size_t i = 0; i < n; ++i) {
+        offsets[i] = ReadIntAsU64(slice, non_null_rows[i]) - for_min_u64;
+      }
+      pax_detail::BitPackU64(offsets, for_bw, &raw);
+      break;
+    }
+
+    case PaxEncoding::DELTA_BITPACK: {
+      uint64_t prev = ReadIntAsU64(slice, non_null_rows[0]);
+      binary_codec::AppendU64Le(&raw, prev);
+      raw.push_back(static_cast<char>(delta_bw));
+      std::vector<uint64_t> deltas(n - 1u);
+      for (size_t i = 1; i < n; ++i) {
+        const uint64_t cur = ReadIntAsU64(slice, non_null_rows[i]);
+        deltas[i - 1u] = cur - prev;
+        prev = cur;
+      }
+      pax_detail::BitPackU64(deltas, delta_bw, &raw);
+      break;
+    }
+  }
+
+  if (raw.size() > pax_detail::kMaxMiniBlockUncompressedBytes) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PAX encode: Mini-Block uncompressed payload {} bytes exceeds limit {}",
+        raw.size(), pax_detail::kMaxMiniBlockUncompressedBytes);
+  }
+
+  // Step 6: Conditional outer compression (< 95% threshold) and XXH3 checksum.
+  ColumnarCompression actual_comp = ColumnarCompression::NONE;
+  pax_detail::ApplyOuterCompression(raw, compression, zstd_level, &result.payload,
+                        &actual_comp);
+
+  if (result.payload.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PAX encode: compressed Mini-Block exceeds 4 GiB");
+  }
+
+  result.meta.encoding = chosen;
+  result.meta.compression = actual_comp;
+  result.meta.uncompressed_size = static_cast<uint32_t>(raw.size());
+  result.meta.compressed_size = static_cast<uint32_t>(result.payload.size());
+  result.meta.checksum_xxh3 = HashBytes64(result.payload);
+  return result;
+}
+
+// =============================================================================
+// Protobuf Footer Serialization (`columnar/proto/columnar.pb.h`)
+// =============================================================================
+
+Result<std::string> EncodePaxFooter(const PaxSegmentFooter& footer) {
+  pb::PaxSegmentFooterPb msg;
+  msg.set_format_version(footer.format_version);
+  msg.set_segment_id(footer.segment_id);
+  msg.set_table_id(footer.table_id);
+  msg.set_storage_id(footer.storage_id);
+  msg.set_schema_version(footer.schema_version);
+  msg.set_total_rows(footer.total_rows);
+  msg.set_min_commit_ts(footer.min_commit_ts);
+  msg.set_max_commit_ts(footer.max_commit_ts);
+
+  for (const RowGroupMeta& rg : footer.row_groups) {
+    auto* rg_pb = msg.add_row_groups();
+    rg_pb->set_row_group_id(rg.row_group_id);
+    rg_pb->set_row_count(rg.row_count);
+    rg_pb->set_base_row_id(rg.base_row_id);
+    rg_pb->set_mini_block_rows(rg.mini_block_rows);
+
+    for (const ColumnChunkMeta& col : rg.columns) {
+      auto* col_pb = rg_pb->add_columns();
+      col_pb->set_col_id(col.col_id);
+      col_pb->set_type_id(static_cast<uint32_t>(col.type_id));
+
+      auto* zm_pb = col_pb->mutable_zone_map();
+      zm_pb->set_has_zone_map(col.zone_map.has_zone_map);
+      zm_pb->set_has_non_null(col.zone_map.has_non_null);
+      zm_pb->set_null_count(col.zone_map.null_count);
+      if (col.zone_map.has_zone_map) {
+        zm_pb->set_min_encoded_key(col.zone_map.min_encoded_key);
+        zm_pb->set_max_encoded_key(col.zone_map.max_encoded_key);
+      }
+
+      for (const MiniBlockMeta& mb : col.mini_blocks) {
+        auto* mb_pb = col_pb->add_mini_blocks();
+        mb_pb->set_offset(mb.offset);
+        mb_pb->set_compressed_size(mb.compressed_size);
+        mb_pb->set_uncompressed_size(mb.uncompressed_size);
+        mb_pb->set_row_count(mb.row_count);
+        mb_pb->set_null_count(mb.null_count);
+        mb_pb->set_encoding(ToPbEncoding(mb.encoding));
+        mb_pb->set_compression(ToPbCompression(mb.compression));
+        mb_pb->set_checksum_xxh3(mb.checksum_xxh3);
+      }
+    }
+  }
+
+  std::string out;
+  if (!msg.SerializeToString(&out)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PAX footer: Protobuf serialization failed");
+  }
+  return out;
+}
+
+Result<PaxSegmentFooter> DecodePaxFooter(std::string_view footer_bytes) {
+  if (footer_bytes.size() >
+      static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PAX footer: oversized Protobuf payload");
+  }
+
+  pb::PaxSegmentFooterPb msg;
+  if (!msg.ParseFromArray(footer_bytes.data(),
+                          static_cast<int>(footer_bytes.size()))) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PAX footer: corrupt Protobuf payload");
+  }
+
+  if (msg.format_version() != kPaxFormatVersion) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "PAX footer: unsupported format_version {}",
+                          msg.format_version());
+  }
+
+  PaxSegmentFooter out;
+  out.format_version = msg.format_version();
+  out.segment_id = msg.segment_id();
+  out.table_id = msg.table_id();
+  out.storage_id = msg.storage_id();
+  out.schema_version = static_cast<uint16_t>(msg.schema_version());
+  out.total_rows = msg.total_rows();
+  out.min_commit_ts = msg.min_commit_ts();
+  out.max_commit_ts = msg.max_commit_ts();
+
+  out.row_groups.reserve(static_cast<size_t>(msg.row_groups_size()));
+  for (const auto& rg_pb : msg.row_groups()) {
+    RowGroupMeta rg;
+    rg.row_group_id = rg_pb.row_group_id();
+    rg.row_count = rg_pb.row_count();
+    rg.base_row_id = rg_pb.base_row_id();
+    rg.mini_block_rows = rg_pb.mini_block_rows();
+    if (rg.row_count > 0 && rg.mini_block_rows == 0) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "PAX footer: mini_block_rows cannot be 0");
+    }
+
+    rg.columns.reserve(static_cast<size_t>(rg_pb.columns_size()));
+    for (const auto& col_pb : rg_pb.columns()) {
+      if (!IsValidPaxTypeId(col_pb.type_id())) {
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "PAX footer: invalid TypeId {} for col_id {}",
+                              col_pb.type_id(), col_pb.col_id());
+      }
+
+      ColumnChunkMeta col;
+      col.col_id = col_pb.col_id();
+      col.type_id = static_cast<TypeId>(col_pb.type_id());
+
+      const auto& zm_pb = col_pb.zone_map();
+      col.zone_map.has_zone_map = zm_pb.has_zone_map();
+      col.zone_map.has_non_null = zm_pb.has_non_null();
+      col.zone_map.null_count = zm_pb.null_count();
+      if (col.zone_map.has_zone_map) {
+        col.zone_map.min_encoded_key = zm_pb.min_encoded_key();
+        col.zone_map.max_encoded_key = zm_pb.max_encoded_key();
+      }
+
+      col.mini_blocks.reserve(static_cast<size_t>(col_pb.mini_blocks_size()));
+      for (const auto& mb_pb : col_pb.mini_blocks()) {
+        auto enc = FromPbEncoding(mb_pb.encoding());
+        if (!enc.ok()) {
+          return enc.status();
+        }
+        auto comp = FromPbCompression(mb_pb.compression());
+        if (!comp.ok()) {
+          return comp.status();
+        }
+
+        MiniBlockMeta mb;
+        mb.offset = mb_pb.offset();
+        mb.compressed_size = mb_pb.compressed_size();
+        mb.uncompressed_size = mb_pb.uncompressed_size();
+        mb.row_count = mb_pb.row_count();
+        mb.null_count = mb_pb.null_count();
+        mb.encoding = enc.value();
+        mb.compression = comp.value();
+        mb.checksum_xxh3 = mb_pb.checksum_xxh3();
+        col.mini_blocks.push_back(mb);
+      }
+
+      rg.columns.push_back(std::move(col));
+    }
+
+    out.row_groups.push_back(std::move(rg));
+  }
+
+  return out;
+}
+
+// =============================================================================
+// Exact RowGroup ZoneMap & RuntimeFilter Pruning
+// =============================================================================
+
+ZoneMapPruneResult EvaluateZoneMapPruning(
+    const RowGroupMeta& rg,
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs,
+    const TableCatalogEntry* table) {
+  // 1. Evaluate pushed single-column predicates against RowGroup ZoneMaps.
+  for (const PushedColumnPredicate& pred : pushed_predicates) {
+    const ColumnChunkMeta* col = rg.FindColumn(pred.col_id);
+    if (col != nullptr) {
+      if (PredicatePrunesZoneMap(pred, col->zone_map)) {
+        return ZoneMapPruneResult::PRUNED_BY_PREDICATE;
+      }
+      continue;
+    }
+
+    // Column absent from this historical `.pax` segment (O(1) `ADD COLUMN`).
+    // Never falsely prune unless we have the table schema to synthesize its
+    // exact frozen `missing_default_value` ZoneMap.
+    if (table != nullptr) {
+      for (const ColumnDef& col_def : table->columns) {
+        if (col_def.col_id == pred.col_id) {
+          const ColumnZoneMap synth_zm =
+              SynthesizeMissingColumnZoneMap(col_def, rg.row_count);
+          if (PredicatePrunesZoneMap(pred, synth_zm)) {
+            return ZoneMapPruneResult::PRUNED_BY_PREDICATE;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. Evaluate pushed HashJoin Runtime Filters.
+  for (const PushedRuntimeFilter& rf : pushed_rfs) {
+    if (rf.always_false) {
+      return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+    }
+
+    if (rf.col_id == PushedRuntimeFilter::kCompositeColSentinel) {
+      continue;
+    }
+
+    const ColumnZoneMap* zm_ptr = nullptr;
+    ColumnZoneMap synth_zm;
+
+    const ColumnChunkMeta* col = rg.FindColumn(rf.col_id);
+    if (col != nullptr) {
+      zm_ptr = &col->zone_map;
+    } else if (table != nullptr) {
+      for (const ColumnDef& col_def : table->columns) {
+        if (col_def.col_id == rf.col_id) {
+          synth_zm = SynthesizeMissingColumnZoneMap(col_def, rg.row_count);
+          zm_ptr = &synth_zm;
+          break;
+        }
+      }
+    }
+
+    if (zm_ptr == nullptr) {
+      continue;
+    }
+
+    // Inner/semi Runtime Filters only match non-NULL keys, so an all-NULL
+    // RowGroup can always be pruned regardless of min/max key bounds.
+    if (!zm_ptr->has_non_null) {
+      return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+    }
+
+    if (!rf.encoded_min_key.has_value() && !rf.encoded_max_key.has_value()) {
+      continue;
+    }
+
+    if (zm_ptr->has_zone_map) {
+      if (rf.encoded_min_key.has_value() &&
+          zm_ptr->max_encoded_key < *rf.encoded_min_key) {
+        return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+      }
+      if (rf.encoded_max_key.has_value() &&
+          zm_ptr->min_encoded_key > *rf.encoded_max_key) {
+        return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+      }
+    }
+  }
+
+  return ZoneMapPruneResult::KEEP;
+}
+
+}  // namespace rocksql

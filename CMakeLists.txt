@@ -49,7 +49,7 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 
 # Generate Protobuf binary columnar bindings into build-tree directory so
 # `protobuf::libprotobuf` and `columnar.pb.h` remain strictly `PRIVATE` to
-# `rocksql_columnar` (`pax_codec.cpp` and `columnar_manifest.cpp`).
+# `rocksql_columnar` (`pax_encoder.cpp` and `columnar_manifest.cpp`).
 set(COLUMNAR_PROTO_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/columnar/proto/columnar.proto")
 set(COLUMNAR_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${COLUMNAR_PROTO_GEN_DIR}/columnar/proto")
@@ -245,7 +245,9 @@ add_library(rocksql_columnar STATIC
   src/columnar/columnar_manifest.cpp
   src/columnar/columnar_replica.cpp
   src/columnar/delta_store.cpp
-  src/columnar/pax_codec.cpp
+  src/columnar/pax_bitpack.cpp
+  src/columnar/pax_decoder.cpp
+  src/columnar/pax_encoder.cpp
   src/columnar/pax_segment_reader.cpp
   src/columnar/pax_segment_writer.cpp
   src/columnar/segment_delete_map.cpp

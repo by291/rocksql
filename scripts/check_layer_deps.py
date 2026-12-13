@@ -55,7 +55,7 @@ ROCKSDB_HPP_ALLOWLIST = {
 }
 PROTOBUF_CPP_ALLOWLIST = {
     "catalog/catalog_codec.cpp",
-    "columnar/pax_codec.cpp",
+    "columnar/pax_encoder.cpp",
     "columnar/columnar_manifest.cpp",
 }
 
@@ -468,7 +468,7 @@ def main() -> int:
             print(f"  [OK]   src/{layer}/ has zero upward module includes")
 
     # 2g. Protobuf isolation: `.pb.h` and `<google/protobuf/...>` are strictly
-    #     confined to `catalog/catalog_codec.cpp`, `columnar/pax_codec.cpp`,
+    #     confined to `catalog/catalog_codec.cpp`, `columnar/pax_encoder.cpp`,
     #     and `columnar/columnar_manifest.cpp`, and `nlohmann` is deleted from
     #     both `src/` and `tests/`.
     proto_leaks = sorted(
@@ -486,7 +486,7 @@ def main() -> int:
     else:
         print(
             "  [OK]   Protobuf headers (.pb.h / google/protobuf) confined to "
-            "catalog/catalog_codec.cpp and columnar/{pax_codec,columnar_manifest}.cpp"
+            "catalog/catalog_codec.cpp and columnar/{pax_encoder,columnar_manifest}.cpp"
         )
 
     nlohmann_leaks: list[str] = []
@@ -1706,7 +1706,7 @@ def main() -> int:
     #        or `"value_internal.hpp"` can never bypass `closure()` or Tarjan SCC.
     #      - `<spdlog/...>` is confined strictly to `common/logging.{hpp,cpp}`.
     #      - `<lz4.h>` and `<zstd.h>` are confined strictly to
-    #        `common/spill_engine.cpp` and `columnar/pax_codec.cpp`.
+    #        `common/spill_engine.cpp` and `columnar/pax_bitpack.cpp`.
     #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_utils.cpp`.
     #      - `<re2/...>` is confined strictly to `common/base/text_utils.cpp`.
     generated_proto_headers = {
@@ -1725,7 +1725,7 @@ def main() -> int:
     }
     lz4_zstd_allowlist = {
         "common/spill_engine.cpp",
-        "columnar/pax_codec.cpp",
+        "columnar/pax_bitpack.cpp",
     }
     simdjson_allowlist = {"common/types/jsonb_utils.cpp"}
     re2_allowlist = {"common/base/text_utils.cpp"}
@@ -1782,6 +1782,10 @@ def main() -> int:
         (
             "storage/rocks_engine_internal.hpp",
             re.compile(r"storage/rocks_engine(?:|_io|_range)\.cpp"),
+        ),
+        (
+            "columnar/pax_codec_internal.hpp",
+            re.compile(r"columnar/pax_(?:bitpack|encoder|decoder)\.cpp"),
         ),
     ]
     core_private_leaks: list[str] = []
