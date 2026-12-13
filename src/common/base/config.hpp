@@ -44,9 +44,12 @@ inline constexpr uint32_t kDefaultHnswRerankFactor = 0;
 inline constexpr uint32_t kMaxHnswRerankFactor = 64;
 
 // Catch-up wait timeout bounds for native BM25 full-text indexes
-// (`bm25.catchup_timeout_ms`).
+// (`bm25.catchup_timeout_ms`) and native Trigram indexes
+// (`trigram.catchup_timeout_ms`).
 inline constexpr uint64_t kDefaultBm25CatchupTimeoutMs = 200;
 inline constexpr uint64_t kMaxBm25CatchupTimeoutMs = 60000;
+inline constexpr uint64_t kDefaultTrigramCatchupTimeoutMs = 200;
+inline constexpr uint64_t kMaxTrigramCatchupTimeoutMs = 60000;
 
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,

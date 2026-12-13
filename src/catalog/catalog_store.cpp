@@ -265,6 +265,10 @@ Status CatalogStore::LoadFromDisk() {
         if (idx.bm25_spec.has_value()) {
           max_replica_id = std::max(max_replica_id, idx.bm25_spec->artifact_id);
         }
+        if (idx.trigram_spec.has_value()) {
+          max_replica_id =
+              std::max(max_replica_id, idx.trigram_spec->artifact_id);
+        }
       }
     }
   }

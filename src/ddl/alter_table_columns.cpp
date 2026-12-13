@@ -940,9 +940,9 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
         if (idx.hnsw_spec->artifact_id != 0) {
           retired_vector_artifact_ids.push_back(idx.hnsw_spec->artifact_id);
         }
-      } else if (idx.IsBm25()) {
-        if (idx.bm25_spec->artifact_id != 0) {
-          retired_text_artifact_ids.push_back(idx.bm25_spec->artifact_id);
+      } else if (idx.IsTextInverted()) {
+        if (idx.TextArtifactId() != 0) {
+          retired_text_artifact_ids.push_back(idx.TextArtifactId());
         }
       } else {
         dropped_index_ids.push_back(idx.index_id);
@@ -1148,14 +1148,15 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
               old_col.name, new_type.Name(), idx.index_name);
         }
       }
-    } else if (idx.IsBm25()) {
+    } else if (idx.IsTextInverted()) {
+      const char* kind_label = idx.IsTrigram() ? "trigram" : "BM25";
       for (const IndexColumnDef& kc : idx.key_columns) {
         if (kc.col_idx == col_idx && new_type.id != TypeId::TEXT) {
           return Status::Errorf(
               SqlState::FEATURE_NOT_SUPPORTED,
-              "cannot alter type of column \"{}\" to \"{}\" because BM25 index "
+              "cannot alter type of column \"{}\" to \"{}\" because {} index "
               "\"{}\" requires TEXT or VARCHAR columns",
-              old_col.name, new_type.Name(), idx.index_name);
+              old_col.name, new_type.Name(), kind_label, idx.index_name);
         }
       }
     }

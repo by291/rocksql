@@ -171,11 +171,12 @@ message IndexColumnDefPb {
 }
 
 // Access method for a secondary index (`0` = B-Tree, `1` = HNSW vector index,
-// `2` = BM25 full-text inverted index).
+// `2` = BM25 full-text inverted index, `3` = Trigram inverted index).
 enum IndexAccessMethodPb {
   INDEX_ACCESS_METHOD_BTREE = 0;
   INDEX_ACCESS_METHOD_HNSW = 1;
   INDEX_ACCESS_METHOD_BM25 = 2;
+  INDEX_ACCESS_METHOD_TRIGRAM = 3;
 }
 
 // Distance metric for an HNSW vector index.
@@ -220,6 +221,14 @@ message Bm25IndexSpecPb {
   uint64 artifact_id = 5;
 }
 
+// Persistent Trigram/N-gram inverted index parameters and sidecar artifact
+// binding (`USING trigram`).
+message TrigramIndexSpecPb {
+  uint32 gram_size = 1;
+  bool cjk_bigram = 2;
+  uint64 artifact_id = 3;
+}
+
 // Secondary or unique index metadata attached to a table.
 message IndexCatalogEntryPb {
   uint32 index_id = 1;
@@ -234,6 +243,7 @@ message IndexCatalogEntryPb {
   IndexAccessMethodPb access_method = 10;
   HnswIndexSpecPb hnsw_spec = 11;
   Bm25IndexSpecPb bm25_spec = 12;
+  TrigramIndexSpecPb trigram_spec = 13;
 }
 
 // Multi-column extended statistics definition (`CREATE STATISTICS ...`).

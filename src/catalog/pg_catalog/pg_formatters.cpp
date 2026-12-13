@@ -368,6 +368,21 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
             idx.bm25_spec->b, fmt::join(weight_parts, ","));
       }
 
+      if (idx.IsTrigram()) {
+        const std::string col_name =
+            (!idx.key_columns.empty() &&
+             idx.key_columns[0].col_idx < tbl->columns.size())
+                ? QuotePgIdentIfNeeded(
+                      tbl->columns[idx.key_columns[0].col_idx].name)
+                : std::string("?");
+        return fmt::format(
+            "CREATE INDEX {} ON {}.{} USING trigram ({}) "
+            "WITH (gram_size={}, cjk_bigram={})",
+            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl, col_name,
+            idx.trigram_spec->gram_size,
+            idx.trigram_spec->cjk_bigram ? "true" : "false");
+      }
+
       std::vector<std::string> key_parts;
       key_parts.reserve(idx.key_columns.size());
       for (const IndexColumnDef& kc : idx.key_columns) {

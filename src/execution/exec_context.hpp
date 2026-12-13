@@ -173,6 +173,7 @@ struct QueryConfig {
   uint64_t hnsw_catchup_timeout_ms = kDefaultHnswCatchupTimeoutMs;
   uint32_t hnsw_rerank_factor = kDefaultHnswRerankFactor;
   uint64_t bm25_catchup_timeout_ms = kDefaultBm25CatchupTimeoutMs;
+  uint64_t trigram_catchup_timeout_ms = kDefaultTrigramCatchupTimeoutMs;
   double min_parallel_rows = 4096.0;
   bool enable_hashjoin = true;
   bool enable_seqscan = true;

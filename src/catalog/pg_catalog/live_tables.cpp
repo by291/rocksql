@@ -426,7 +426,11 @@ std::vector<std::vector<Value>> MaterializePgClass(
     // Emit each secondary index (`relkind = 'i'`).
     for (const IndexCatalogEntry& idx : tbl->indexes) {
       const int64_t am_oid =
-          idx.IsHnsw() ? kHnswAmOid : (idx.IsBm25() ? kBm25AmOid : kBtreeAmOid);
+          idx.IsHnsw()
+              ? kHnswAmOid
+              : (idx.IsBm25()
+                     ? kBm25AmOid
+                     : (idx.IsTrigram() ? kTrigramAmOid : kBtreeAmOid));
       std::optional<Value> idx_reloptions;
       if (idx.IsHnsw()) {
         std::vector<Value> opts;
@@ -440,6 +444,15 @@ std::vector<std::vector<Value>> MaterializePgClass(
                                          std::string(VectorQuantizationName(
                                              idx.hnsw_spec->quantization))));
         }
+        idx_reloptions = Value::MakeArray(
+            LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
+      } else if (idx.IsTrigram()) {
+        std::vector<Value> opts;
+        opts.push_back(Value::MakeText(
+            fmt::format("gram_size={}", idx.trigram_spec->gram_size)));
+        opts.push_back(Value::MakeText(idx.trigram_spec->cjk_bigram
+                                           ? "cjk_bigram=true"
+                                           : "cjk_bigram=false"));
         idx_reloptions = Value::MakeArray(
             LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
       } else if (idx.IsBm25()) {
@@ -459,6 +472,15 @@ std::vector<std::vector<Value>> MaterializePgClass(
           weights_str += fmt::format("{:g}", idx.bm25_spec->field_weights[wi]);
         }
         opts.push_back(Value::MakeText(std::move(weights_str)));
+        idx_reloptions = Value::MakeArray(
+            LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
+      } else if (idx.IsTrigram()) {
+        std::vector<Value> opts;
+        opts.push_back(Value::MakeText(
+            fmt::format("gram_size={}", idx.trigram_spec->gram_size)));
+        opts.push_back(Value::MakeText(idx.trigram_spec->cjk_bigram
+                                           ? "cjk_bigram=true"
+                                           : "cjk_bigram=false"));
         idx_reloptions = Value::MakeArray(
             LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(opts));
       }
@@ -2194,6 +2216,7 @@ const VirtualColumnDef kRocksqlTextIndexesCols[] = {
     {"segment_bytes", LogicalType{TypeId::INT8}},
     {"compaction_count", LogicalType{TypeId::INT8}},
     {"reload_count", LogicalType{TypeId::INT8}},
+    {"access_method", LogicalType{TypeId::TEXT}},
 };
 
 double EstimateRocksqlTextIndexesRows(const CatalogView& catalog) noexcept {
@@ -2206,7 +2229,7 @@ double EstimateRocksqlTextIndexesRows(const CatalogView& catalog) noexcept {
       continue;
     }
     for (const IndexCatalogEntry& idx : tbl->indexes) {
-      if (idx.IsBm25()) {
+      if (idx.IsTextInverted()) {
         ++count;
       }
     }
@@ -2248,6 +2271,7 @@ std::vector<std::vector<Value>> MaterializeRocksqlTextIndexes(
         Value::MakeInt8(ClampUint64ToInt8(r.segment_bytes)),
         Value::MakeInt8(ClampUint64ToInt8(r.compaction_count)),
         Value::MakeInt8(ClampUint64ToInt8(r.reload_count)),
+        Value::MakeText(r.access_method),
     };
     rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
   }

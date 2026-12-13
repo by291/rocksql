@@ -620,8 +620,8 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
     for (const IndexCatalogEntry& idx : cit->second->indexes) {
       if (idx.IsHnsw() && idx.hnsw_spec->artifact_id != 0) {
         deferred_vector_ids.push_back(idx.hnsw_spec->artifact_id);
-      } else if (idx.IsBm25() && idx.bm25_spec->artifact_id != 0) {
-        deferred_text_ids.push_back(idx.bm25_spec->artifact_id);
+      } else if (idx.IsTextInverted() && idx.TextArtifactId() != 0) {
+        deferred_text_ids.push_back(idx.TextArtifactId());
       }
     }
   }
@@ -784,6 +784,13 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
       }
       idx.bm25_spec->artifact_id = new_aid_res.value();
       rotated_any_bm25 = true;
+    } else if (idx.IsTrigram()) {
+      auto new_aid_res = AllocateSidecarArtifactId();
+      if (!new_aid_res.ok()) {
+        return new_aid_res.status();
+      }
+      idx.trigram_spec->artifact_id = new_aid_res.value();
+      rotated_any_bm25 = true;
     }
   }
 
@@ -820,8 +827,8 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
     for (const IndexCatalogEntry& cidx : cit->second->indexes) {
       if (cidx.IsHnsw() && cidx.hnsw_spec->artifact_id != 0) {
         deferred_vector_ids.push_back(cidx.hnsw_spec->artifact_id);
-      } else if (cidx.IsBm25() && cidx.bm25_spec->artifact_id != 0) {
-        deferred_text_ids.push_back(cidx.bm25_spec->artifact_id);
+      } else if (cidx.IsTextInverted() && cidx.TextArtifactId() != 0) {
+        deferred_text_ids.push_back(cidx.TextArtifactId());
       }
     }
   }
@@ -1097,7 +1104,7 @@ Status CatalogStore::StageTableMutationInTxn(
   for (const IndexCatalogEntry& idx : updated->indexes) {
     if (idx.IsHnsw()) {
       touches_hnsw = true;
-    } else if (idx.IsBm25()) {
+    } else if (idx.IsTextInverted()) {
       touches_bm25 = true;
     }
   }

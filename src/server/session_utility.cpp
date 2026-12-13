@@ -221,8 +221,8 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
       auto tbl_res = db_->catalog()->GetTableById(pb.table_id);
       if (tbl_res.ok() && tbl_res.value() != nullptr) {
         for (const IndexCatalogEntry& idx : tbl_res.value()->indexes) {
-          if (idx.index_id == pb.index_id && idx.IsBm25() &&
-              idx.bm25_spec->artifact_id == pb.new_replica_id) {
+          if (idx.index_id == pb.index_id && idx.IsTextInverted() &&
+              idx.TextArtifactId() == pb.new_replica_id) {
             const uint64_t commit_ts = db_->txn_manager()->CurrentTimestamp();
             Status act_st = db_->text_index_manager()->ActivatePrebuiltIndex(
                 tbl_res.value(), idx, std::move(pb.pre_backfill_sub),

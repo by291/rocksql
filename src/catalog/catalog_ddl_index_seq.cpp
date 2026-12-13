@@ -191,7 +191,7 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
       assigned_index_id, old_table_ptr->table_id, old_table_ptr->schema_name,
       req.index_name,    req.is_unique,           req.key_columns,
       /*created_ts=*/0,  /*constraint=*/false,    req.access_method,
-      req.hnsw_spec,     req.bm25_spec,
+      req.hnsw_spec,     req.bm25_spec,           req.trigram_spec,
   };
   new_index.pending_commit_ts_stamp = true;
 
@@ -202,12 +202,13 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     return tbl_pb.status();
   }
 
-  // Sidecar HNSW vector and BM25 full-text indexes do NOT store `cf_index`
-  // key-value entries; their persistent artifacts are pre-built off-line via
-  // `VectorIndexManager` / `TextIndexManager` and activated on commit. Skip
-  // the synchronous B-Tree KV backfill.
+  // Sidecar HNSW vector, BM25 full-text, and Trigram indexes do NOT store
+  // `cf_index` key-value entries; their persistent artifacts are pre-built
+  // off-line via `VectorIndexManager` / `TextIndexManager` and activated on
+  // commit. Skip the synchronous B-Tree KV backfill.
   if (req.access_method == IndexAccessMethod::HNSW ||
-      req.access_method == IndexAccessMethod::BM25) {
+      req.access_method == IndexAccessMethod::BM25 ||
+      req.access_method == IndexAccessMethod::TRIGRAM) {
     if (Status st = txn->ApplyMetaPut(
             KeyCodec::EncodeMetaTableKey(old_table_ptr->table_id),
             std::move(tbl_pb).value());
@@ -587,11 +588,11 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
       if (cidx.index_id == iid) {
         existed_committed = true;
         committed_is_hnsw = cidx.IsHnsw();
-        committed_is_bm25 = cidx.IsBm25();
+        committed_is_bm25 = cidx.IsTextInverted();
         if (committed_is_hnsw) {
           committed_vector_artifact_id = cidx.hnsw_spec->artifact_id;
         } else if (committed_is_bm25) {
-          committed_text_artifact_id = cidx.bm25_spec->artifact_id;
+          committed_text_artifact_id = cidx.TextArtifactId();
         }
         break;
       }

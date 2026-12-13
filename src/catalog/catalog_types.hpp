@@ -251,6 +251,7 @@ enum class IndexAccessMethod : uint8_t {
   BTREE = 0,
   HNSW = 1,
   BM25 = 2,
+  TRIGRAM = 3,
 };
 
 // Distance metric associated with a vector index operator class.
@@ -328,6 +329,16 @@ struct Bm25IndexSpec {
   bool operator==(const Bm25IndexSpec&) const = default;
 };
 
+// Persistent configuration & artifact binding for a native Trigram/N-gram
+// inverted index covering one TEXT/VARCHAR column (`USING trigram`).
+struct TrigramIndexSpec {
+  uint8_t gram_size = 3;
+  bool cjk_bigram = true;
+  uint64_t artifact_id = 0;
+
+  bool operator==(const TrigramIndexSpec&) const = default;
+};
+
 // Persistent catalog metadata for one secondary or unique index on a table.
 struct IndexCatalogEntry {
   uint32_t index_id = 0;
@@ -352,6 +363,7 @@ struct IndexCatalogEntry {
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
   std::optional<HnswIndexSpec> hnsw_spec;
   std::optional<Bm25IndexSpec> bm25_spec;
+  std::optional<TrigramIndexSpec> trigram_spec;
 
   IndexCatalogEntry() = default;
   IndexCatalogEntry(uint32_t iid, uint32_t tid, std::string schema,
@@ -360,7 +372,8 @@ struct IndexCatalogEntry {
                     bool constraint = false,
                     IndexAccessMethod am = IndexAccessMethod::BTREE,
                     std::optional<HnswIndexSpec> hnsw = std::nullopt,
-                    std::optional<Bm25IndexSpec> bm25 = std::nullopt)
+                    std::optional<Bm25IndexSpec> bm25 = std::nullopt,
+                    std::optional<TrigramIndexSpec> trigram = std::nullopt)
       : index_id(iid),
         table_id(tid),
         schema_name(std::move(schema)),
@@ -371,7 +384,8 @@ struct IndexCatalogEntry {
         is_constraint(constraint),
         access_method(am),
         hnsw_spec(hnsw),
-        bm25_spec(std::move(bm25)) {}
+        bm25_spec(std::move(bm25)),
+        trigram_spec(trigram) {}
 
   [[nodiscard]] bool IsBtree() const noexcept {
     return access_method == IndexAccessMethod::BTREE;
@@ -383,6 +397,25 @@ struct IndexCatalogEntry {
 
   [[nodiscard]] bool IsBm25() const noexcept {
     return access_method == IndexAccessMethod::BM25 && bm25_spec.has_value();
+  }
+
+  [[nodiscard]] bool IsTrigram() const noexcept {
+    return access_method == IndexAccessMethod::TRIGRAM &&
+           trigram_spec.has_value();
+  }
+
+  [[nodiscard]] bool IsTextInverted() const noexcept {
+    return IsBm25() || IsTrigram();
+  }
+
+  [[nodiscard]] uint64_t TextArtifactId() const noexcept {
+    if (IsBm25()) {
+      return bm25_spec->artifact_id;
+    }
+    if (IsTrigram()) {
+      return trigram_spec->artifact_id;
+    }
+    return 0;
   }
 
   bool operator==(const IndexCatalogEntry&) const = default;
@@ -878,6 +911,7 @@ struct CreateIndexRequest {
   IndexAccessMethod access_method = IndexAccessMethod::BTREE;
   std::optional<HnswIndexSpec> hnsw_spec;
   std::optional<Bm25IndexSpec> bm25_spec;
+  std::optional<TrigramIndexSpec> trigram_spec;
 };
 
 // Maximum per-column sample rows retained via reservoir sampling during

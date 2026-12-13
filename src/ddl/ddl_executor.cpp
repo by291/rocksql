@@ -341,15 +341,23 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       };
     }
 
-    // Online non-blocking `CREATE INDEX ... USING bm25` lifecycle (autocommit
-    // only under `SHARE_UPDATE_EXCLUSIVE`; rejects explicit transaction blocks
-    // with `25001 ACTIVE_SQL_TRANSACTION` so concurrent OLTP DML proceeds
-    // freely during segment pre-build and `ChangeStream` tail catch-up).
-    if (create_idx.request.access_method == IndexAccessMethod::BM25) {
+    // Online non-blocking `CREATE INDEX ... USING bm25 | trigram` lifecycle
+    // (autocommit only under `SHARE_UPDATE_EXCLUSIVE`; rejects explicit
+    // transaction blocks with `25001 ACTIVE_SQL_TRANSACTION` so concurrent OLTP
+    // DML proceeds freely during segment pre-build and `ChangeStream` tail
+    // catch-up).
+    if (create_idx.request.access_method == IndexAccessMethod::BM25 ||
+        create_idx.request.access_method == IndexAccessMethod::TRIGRAM) {
+      const bool is_trigram =
+          (create_idx.request.access_method == IndexAccessMethod::TRIGRAM);
       if (ctx.in_explicit_txn) {
         return Status::Error(
             SqlState::ACTIVE_SQL_TRANSACTION,
-            "CREATE INDEX USING bm25 cannot run inside a transaction block");
+            is_trigram
+                ? "CREATE INDEX USING trigram cannot run inside a transaction "
+                  "block"
+                : "CREATE INDEX USING bm25 cannot run inside a transaction "
+                  "block");
       }
 
       auto tbl_res = cat_view.ResolveTable(create_idx.request.schema_name,
@@ -378,7 +386,11 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return aid_res.status();
       }
       const uint64_t artifact_id = aid_res.value();
-      create_idx.request.bm25_spec->artifact_id = artifact_id;
+      if (is_trigram) {
+        create_idx.request.trigram_spec->artifact_id = artifact_id;
+      } else {
+        create_idx.request.bm25_spec->artifact_id = artifact_id;
+      }
 
       std::optional<PrebuiltSidecarBackfill> prebuilt_out;
       if (ctx.text_index_manager != nullptr && ctx.txn_mgr != nullptr) {
@@ -410,8 +422,9 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
             /*iid=*/0, table->table_id, table->schema_name,
             create_idx.request.index_name, /*unique=*/false,
             create_idx.request.key_columns, /*created_ts=*/0,
-            /*constraint=*/false, IndexAccessMethod::BM25,
-            /*hnsw=*/std::nullopt, create_idx.request.bm25_spec);
+            /*constraint=*/false, create_idx.request.access_method,
+            /*hnsw=*/std::nullopt, create_idx.request.bm25_spec,
+            create_idx.request.trigram_spec);
 
         auto cancel_check = [&ctx]() -> Status {
           return (ctx.activity != nullptr) ? ctx.activity->CheckCancelled()
@@ -446,15 +459,28 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         prebuilt_out->index_id = idx_res.value().index_id;
       }
 
-      RSQL_LOG(AUDIT, INFO, "ddl_create_bm25_index", KV("conn_id", ctx.conn_id),
-               KV("txn_id", txn_id),
-               KV("schema", create_idx.request.schema_name),
-               KV("index", create_idx.request.index_name),
-               KV("table", create_idx.request.table_name),
-               KV("artifact_id", artifact_id),
-               KV("tokenizer",
-                  TextTokenizerName(create_idx.request.bm25_spec->tokenizer)),
-               KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      if (is_trigram) {
+        RSQL_LOG(
+            AUDIT, INFO, "ddl_create_trigram_index", KV("conn_id", ctx.conn_id),
+            KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
+            KV("index", create_idx.request.index_name),
+            KV("table", create_idx.request.table_name),
+            KV("artifact_id", artifact_id),
+            KV("gram_size",
+               static_cast<int>(create_idx.request.trigram_spec->gram_size)),
+            KV("cjk_bigram", create_idx.request.trigram_spec->cjk_bigram),
+            KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      } else {
+        RSQL_LOG(AUDIT, INFO, "ddl_create_bm25_index",
+                 KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
+                 KV("schema", create_idx.request.schema_name),
+                 KV("index", create_idx.request.index_name),
+                 KV("table", create_idx.request.table_name),
+                 KV("artifact_id", artifact_id),
+                 KV("tokenizer",
+                    TextTokenizerName(create_idx.request.bm25_spec->tokenizer)),
+                 KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      }
       return DdlResult{
           .command_tag = "CREATE INDEX",
           .rows_affected = 0,

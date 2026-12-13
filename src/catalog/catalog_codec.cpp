@@ -492,6 +492,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       case IndexAccessMethod::BM25:
         i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_BM25);
         break;
+      case IndexAccessMethod::TRIGRAM:
+        i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_TRIGRAM);
+        break;
     }
     if (idx.hnsw_spec.has_value()) {
       pb::HnswIndexSpecPb* h_pb = i_pb->mutable_hnsw_spec();
@@ -543,6 +546,12 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       for (float w : idx.bm25_spec->field_weights) {
         b_pb->add_field_weights(w);
       }
+    }
+    if (idx.trigram_spec.has_value()) {
+      pb::TrigramIndexSpecPb* t_pb = i_pb->mutable_trigram_spec();
+      t_pb->set_gram_size(idx.trigram_spec->gram_size);
+      t_pb->set_cjk_bigram(idx.trigram_spec->cjk_bigram);
+      t_pb->set_artifact_id(idx.trigram_spec->artifact_id);
     }
     for (const IndexColumnDef& kc : idx.key_columns) {
       pb::IndexColumnDefPb* kc_pb = i_pb->add_key_columns();
@@ -870,6 +879,9 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       case pb::INDEX_ACCESS_METHOD_BM25:
         idx.access_method = IndexAccessMethod::BM25;
         break;
+      case pb::INDEX_ACCESS_METHOD_TRIGRAM:
+        idx.access_method = IndexAccessMethod::TRIGRAM;
+        break;
       default:
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -978,6 +990,29 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
             "Catalog: BM25 field_weights count mismatch in Protobuf metadata");
       }
       idx.bm25_spec = std::move(spec);
+    } else if (idx.access_method == IndexAccessMethod::TRIGRAM) {
+      if (!i_pb.has_trigram_spec()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: trigram index missing trigram_spec in Protobuf metadata");
+      }
+      const pb::TrigramIndexSpecPb& t_pb = i_pb.trigram_spec();
+      if (t_pb.gram_size() != 2u && t_pb.gram_size() != 3u) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid trigram gram_size in Protobuf metadata");
+      }
+      if (t_pb.gram_size() == 2u && t_pb.cjk_bigram()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid trigram cjk_bigram with gram_size=2 in Protobuf "
+            "metadata");
+      }
+      TrigramIndexSpec spec;
+      spec.gram_size = static_cast<uint8_t>(t_pb.gram_size());
+      spec.cjk_bigram = t_pb.cjk_bigram();
+      spec.artifact_id = t_pb.artifact_id();
+      idx.trigram_spec = spec;
     }
 
     idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));

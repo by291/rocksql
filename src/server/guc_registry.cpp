@@ -1402,6 +1402,35 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
+  d.push_back(GucDescriptor{
+      "trigram.catchup_timeout_ms",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t val = ctx.config->reset_baseline().trigram_catchup_timeout_ms;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc("trigram.catchup_timeout_ms",
+                                              stmt.value_text, 0u,
+                                              kMaxTrigramCatchupTimeoutMs);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().trigram_catchup_timeout_ms = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().trigram_catchup_timeout_ms = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(
+            ctx.config->effective().trigram_catchup_timeout_ms);
+      },
+  });
+
   // --- 7. Read-Only Internal GUCs (7) --------------------------------------
   d.push_back(GucDescriptor{
       "server_version",

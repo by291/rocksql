@@ -139,7 +139,7 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       2.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"),
                                             CatalogView{}),
-                   4.0);
+                   5.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_collation"),
                                CatalogView{}),

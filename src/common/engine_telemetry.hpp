@@ -165,6 +165,7 @@ struct TextIndexTelemetryRow {
   uint64_t segment_bytes = 0;
   uint64_t compaction_count = 0;
   uint64_t reload_count = 0;
+  std::string access_method = "bm25";
 };
 
 // Point-in-time summary row exposed by `pg_catalog.rocksql_notify_stats`.

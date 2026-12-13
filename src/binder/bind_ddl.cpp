@@ -903,7 +903,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   const bool is_hnsw = (am_lower == "hnsw");
   const bool is_bm25 = (am_lower == "bm25");
-  if (!am_lower.empty() && am_lower != "btree" && !is_hnsw && !is_bm25) {
+  const bool is_trigram = (am_lower == "trigram");
+  if (!am_lower.empty() && am_lower != "btree" && !is_hnsw && !is_bm25 &&
+      !is_trigram) {
     return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
                           "access method \"{}\" is not supported",
                           stmt.access_method);
@@ -915,9 +917,11 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
   req.table_name = table->table_name;
   req.is_unique = stmt.is_unique;
   req.if_not_exists = stmt.if_not_exists;
-  req.access_method =
-      is_hnsw ? IndexAccessMethod::HNSW
-              : (is_bm25 ? IndexAccessMethod::BM25 : IndexAccessMethod::BTREE);
+  req.access_method = is_hnsw
+                          ? IndexAccessMethod::HNSW
+                          : (is_bm25 ? IndexAccessMethod::BM25
+                                     : (is_trigram ? IndexAccessMethod::TRIGRAM
+                                                   : IndexAccessMethod::BTREE));
   req.key_columns.reserve(stmt.columns.size());
 
   std::unordered_set<uint32_t> seen_cols;
@@ -1204,6 +1208,97 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
     }
 
     req.bm25_spec = std::move(spec);
+  } else if (is_trigram) {
+    if (stmt.is_unique) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "trigram indexes do not support UNIQUE");
+    }
+    if (stmt.columns.size() != 1u) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "trigram indexes support exactly one TEXT column");
+    }
+    if (stmt.columns[0].is_desc) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "trigram indexes do not support DESC column order");
+    }
+    if (!stmt.columns[0].opclass.empty()) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_OBJECT,
+          "operator class \"{}\" does not exist for access method \"trigram\"",
+          stmt.columns[0].opclass);
+    }
+
+    const ColumnDef& target_col = table->columns[req.key_columns[0].col_idx];
+    if (target_col.type.id != TypeId::TEXT) {
+      return Status::Errorf(
+          SqlState::DATATYPE_MISMATCH,
+          "trigram index requires a TEXT or VARCHAR column (column \"{}\" has "
+          "type {})",
+          target_col.name, target_col.type.Name());
+    }
+
+    TrigramIndexSpec spec;
+    bool cjk_bigram_specified = false;
+    bool cjk_bigram_val = true;
+
+    for (const auto& [opt_key_raw, opt_val] : stmt.with_options) {
+      std::string k = opt_key_raw;
+      std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+
+      if (k == "gram_size") {
+        int64_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(
+            opt_val.data(), opt_val.data() + opt_val.size(), parsed);
+        if (ec != std::errc{} || ptr != opt_val.data() + opt_val.size() ||
+            (parsed != 2 && parsed != 3)) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "trigram option \"gram_size\" must be 2 or 3 (got \"{}\")",
+              opt_val);
+        }
+        spec.gram_size = static_cast<uint8_t>(parsed);
+        continue;
+      }
+
+      if (k == "cjk_bigram") {
+        std::string v = opt_val;
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+        if (v == "true" || v == "on" || v == "1" || v == "t" || v == "yes") {
+          cjk_bigram_val = true;
+        } else if (v == "false" || v == "off" || v == "0" || v == "f" ||
+                   v == "no") {
+          cjk_bigram_val = false;
+        } else {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid boolean value \"{}\" for trigram option \"cjk_bigram\"",
+              opt_val);
+        }
+        cjk_bigram_specified = true;
+        continue;
+      }
+
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "unrecognized trigram index option \"{}\"",
+                            opt_key_raw);
+    }
+
+    if (spec.gram_size == 2u) {
+      if (cjk_bigram_specified && cjk_bigram_val) {
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "trigram option \"cjk_bigram\" is redundant when gram_size = 2");
+      }
+      spec.cjk_bigram = false;
+    } else {
+      spec.cjk_bigram = cjk_bigram_specified ? cjk_bigram_val : true;
+    }
+
+    req.trigram_spec = spec;
   } else if (!stmt.with_options.empty()) {
     return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
                          "WITH options are not supported for B-Tree indexes");
