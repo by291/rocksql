@@ -896,4 +896,118 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
             "{}");
 }
 
+TEST(PgCatalogTest, PsqlVerboseMetaCommandCatalogSupport) {
+  ScopedTempDir dir("rocksql_psql_verbose_catalog_test");
+  auto db = OpenTestDb(dir);
+  auto s = db->CreateSession();
+
+  ASSERT_TRUE(
+      s->Execute(
+           "CREATE TABLE plain_t (id INT PRIMARY KEY, name TEXT NOT NULL);"
+           "CREATE TABLE col_t (id BIGINT PRIMARY KEY, v DOUBLE PRECISION) "
+           "  WITH (columnar_replica = on, columnar_compression = 'lz4', "
+           "        columnar_row_group_rows = 16384);"
+           "CREATE SEQUENCE standalone_seq START 10 INCREMENT 2;"
+           "CREATE TABLE serial_t (id SERIAL PRIMARY KEY, label TEXT);")
+          .ok());
+
+  // 1. `pg_class.reloptions` is `TEXT[]` so `psql \d+`'s `unnest(tc.reloptions)`
+  //    and `array_to_string(c.reloptions || array(...), ', ')` bind and run.
+  QueryResult relopts = MustExecOne(
+      s.get(),
+      "SELECT c.relname, "
+      "  pg_catalog.array_to_string("
+      "    c.reloptions || array(SELECT 'toast.' || x "
+      "                          FROM pg_catalog.unnest(tc.reloptions) x), "
+      "    ', ') "
+      "FROM pg_catalog.pg_class c "
+      "LEFT JOIN pg_catalog.pg_class tc ON c.reltoastrelid = tc.oid "
+      "WHERE c.relname IN ('plain_t', 'col_t') "
+      "ORDER BY c.relname");
+  ASSERT_EQ(relopts.rows.size(), 2u);
+  EXPECT_EQ(relopts.rows[0][0].GetText(), "col_t");
+  EXPECT_EQ(relopts.rows[0][1].GetText(),
+            "columnar_replica=on, columnar_compression=lz4, "
+            "columnar_row_group_rows=16384");
+  EXPECT_EQ(relopts.rows[1][0].GetText(), "plain_t");
+  EXPECT_TRUE(relopts.rows[1][1].IsNull() ||
+              relopts.rows[1][1].GetText().empty());
+
+  // 2. Description & size helper builtins required by `\d+`, `\dt+`, `\di+`,
+  //    `\dv+`, `\ds+`, `\dn+`.
+  QueryResult helpers = MustExecOne(
+      s.get(),
+      "SELECT pg_catalog.col_description('plain_t'::regclass, 1), "
+      "       pg_catalog.obj_description('plain_t'::regclass, 'pg_class'), "
+      "       pg_catalog.obj_description('plain_t'::regclass), "
+      "       pg_catalog.shobj_description(10, 'pg_authid'), "
+      "       pg_catalog.pg_table_size('plain_t'::regclass), "
+      "       pg_catalog.pg_relation_size('plain_t'::regclass), "
+      "       pg_catalog.pg_relation_size('plain_t'::regclass, 'main'), "
+      "       pg_catalog.pg_total_relation_size('plain_t'::regclass), "
+      "       pg_catalog.pg_indexes_size('plain_t'::regclass), "
+      "       pg_catalog.pg_size_pretty(0), "
+      "       pg_catalog.pg_size_pretty(10240), "
+      "       pg_catalog.pg_size_pretty(10485760), "
+      "       pg_catalog.pg_size_pretty(-20480)");
+  ASSERT_EQ(helpers.rows.size(), 1u);
+  EXPECT_TRUE(helpers.rows[0][0].IsNull());
+  EXPECT_TRUE(helpers.rows[0][1].IsNull());
+  EXPECT_TRUE(helpers.rows[0][2].IsNull());
+  EXPECT_TRUE(helpers.rows[0][3].IsNull());
+  EXPECT_EQ(helpers.rows[0][4].GetInt8(), 0);
+  EXPECT_EQ(helpers.rows[0][5].GetInt8(), 0);
+  EXPECT_EQ(helpers.rows[0][6].GetInt8(), 0);
+  EXPECT_EQ(helpers.rows[0][7].GetInt8(), 0);
+  EXPECT_EQ(helpers.rows[0][8].GetInt8(), 0);
+  EXPECT_EQ(helpers.rows[0][9].GetText(), "0 bytes");
+  EXPECT_EQ(helpers.rows[0][10].GetText(), "10 kB");
+  EXPECT_EQ(helpers.rows[0][11].GetText(), "10 MB");
+  EXPECT_EQ(helpers.rows[0][12].GetText(), "-20 kB");
+
+  // 3. `quote_ident` and `pg_namespace.nspacl` (`TEXT[]`).
+  QueryResult qi =
+      MustExecOne(s.get(),
+                  "SELECT pg_catalog.quote_ident('public'), "
+                  "       pg_catalog.quote_ident('MixedCase'), "
+                  "       pg_catalog.quote_ident('a\"b'), "
+                  "       pg_catalog.array_length(n.nspacl, 1) "
+                  "FROM pg_catalog.pg_namespace n WHERE n.nspname = 'public'");
+  ASSERT_EQ(qi.rows.size(), 1u);
+  EXPECT_EQ(qi.rows[0][0].GetText(), "public");
+  EXPECT_EQ(qi.rows[0][1].GetText(), "\"MixedCase\"");
+  EXPECT_EQ(qi.rows[0][2].GetText(), "\"a\"\"b\"");
+  EXPECT_TRUE(qi.rows[0][3].IsNull());
+
+  // 4. `pg_sequence`, `pg_depend`, and `'pg_catalog.pg_class'::regclass` for
+  //    `\d+ <sequence>` (both standalone and SERIAL-owned sequences).
+  QueryResult seq_meta = MustExecOne(
+      s.get(),
+      "SELECT pg_catalog.format_type(seqtypid, NULL), seqstart, seqincrement "
+      "FROM pg_catalog.pg_sequence "
+      "WHERE seqrelid = 'standalone_seq'::regclass");
+  ASSERT_EQ(seq_meta.rows.size(), 1u);
+  EXPECT_EQ(seq_meta.rows[0][0].GetText(), "bigint");
+  EXPECT_EQ(seq_meta.rows[0][1].GetInt8(), 10);
+  EXPECT_EQ(seq_meta.rows[0][2].GetInt8(), 2);
+
+  QueryResult seq_owner = MustExecOne(
+      s.get(),
+      "SELECT pg_catalog.quote_ident(n.nspname) || '.' || "
+      "       pg_catalog.quote_ident(c.relname) || '.' || "
+      "       pg_catalog.quote_ident(a.attname), d.deptype "
+      "FROM pg_catalog.pg_class c "
+      "INNER JOIN pg_catalog.pg_depend d ON c.oid = d.refobjid "
+      "INNER JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+      "INNER JOIN pg_catalog.pg_attribute a "
+      "  ON a.attrelid = c.oid AND a.attnum = d.refobjsubid "
+      "WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass "
+      "  AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass "
+      "  AND d.objid = 'serial_t_id_seq'::regclass "
+      "  AND d.deptype IN ('a', 'i')");
+  ASSERT_EQ(seq_owner.rows.size(), 1u);
+  EXPECT_EQ(seq_owner.rows[0][0].GetText(), "public.serial_t.id");
+  EXPECT_EQ(seq_owner.rows[0][1].GetText(), "a");
+}
+
 }  // namespace

@@ -54,6 +54,7 @@ inline constexpr int64_t kDefaultOwnerOid = 10;
 inline constexpr int64_t kHeapAmOid = 2;
 inline constexpr int64_t kBtreeAmOid = 403;
 inline constexpr int64_t kDefaultCollationOid = 100;
+inline constexpr int64_t kPgClassRelOid = 1259;
 
 // Maps internal RockSQL `table_id` and `index_id` sequences into widely
 // separated, non-overlapping PostgreSQL user OID ranges (`>= 16384`) that avoid

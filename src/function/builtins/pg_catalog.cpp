@@ -8,14 +8,17 @@
 // `current_database`, `version`, `pg_get_userbyid`, `pg_table_is_visible`,
 // `format_type`, `pg_get_expr`, `pg_get_constraintdef`, `pg_get_viewdef`,
 // `pg_partition_ancestors`, `pg_get_statisticsobjdef_columns`,
-// `pg_get_indexdef`, `pg_relation_is_publishable`, `pg_backend_pid`,
-// `pg_cancel_backend`, `pg_terminate_backend`, `pg_sleep`,
+// `pg_get_indexdef`, `pg_relation_is_publishable`, `col_description`,
+// `obj_description`, `shobj_description`, `pg_table_size`, `pg_relation_size`,
+// `pg_total_relation_size`, `pg_indexes_size`, `pg_size_pretty`,
+// `pg_backend_pid`, `pg_cancel_backend`, `pg_terminate_backend`, `pg_sleep`,
 // `rocksql_dump_diagnostics`).
 // =============================================================================
 
 #include "function/builtins/builtin_registration.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -344,6 +347,125 @@ Result<FunctionBindResult> ResolveUnaryFloat8ToText(
   return FunctionBindResult{
       .return_type = LogicalType{TypeId::TEXT},
       .arg_actions = {BoundArgAction::Cast(LogicalType{TypeId::FLOAT8})},
+  };
+}
+
+LogicalType HintOidAndOptText(size_t arg_idx, size_t /*total_args*/,
+                              const std::vector<BoundArgInfo>& /*bound_so_far*/,
+                              const LogicalType& /*expected_type*/) noexcept {
+  return (arg_idx == 0) ? LogicalType{TypeId::INT8} : LogicalType{TypeId::TEXT};
+}
+
+Result<FunctionBindResult> ResolveColDescription(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() != 2) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function col_description expects 2 arguments, got {}",
+        input.args.size());
+  }
+
+  auto oid_res =
+      CheckIntArg(input.func_name, input.args[0], LogicalType{TypeId::INT8});
+  if (!oid_res.ok()) {
+    return oid_res.status();
+  }
+  auto attnum_res =
+      CheckIntArg(input.func_name, input.args[1], LogicalType{TypeId::INT4});
+  if (!attnum_res.ok()) {
+    return attnum_res.status();
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::TEXT},
+      .arg_actions = {std::move(oid_res.value()),
+                      std::move(attnum_res.value())},
+  };
+}
+
+Result<FunctionBindResult> ResolveObjDescription(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.empty() || input.args.size() > 2) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function {} expects 1 or 2 arguments, got {}",
+                          input.func_name, input.args.size());
+  }
+
+  auto oid_res =
+      CheckIntArg(input.func_name, input.args[0], LogicalType{TypeId::INT8});
+  if (!oid_res.ok()) {
+    return oid_res.status();
+  }
+
+  std::vector<BoundArgAction> actions;
+  actions.reserve(input.args.size());
+  actions.push_back(std::move(oid_res.value()));
+
+  if (input.args.size() == 2) {
+    auto cat_res = CheckTextArg(input.func_name, input.args[1]);
+    if (!cat_res.ok()) {
+      return cat_res.status();
+    }
+    actions.push_back(std::move(cat_res.value()));
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::TEXT},
+      .arg_actions = std::move(actions),
+  };
+}
+
+Result<FunctionBindResult> ResolvePgRelationSize(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.empty() || input.args.size() > 2) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function pg_relation_size expects 1 or 2 arguments, got {}",
+        input.args.size());
+  }
+
+  auto oid_res =
+      CheckIntArg(input.func_name, input.args[0], LogicalType{TypeId::INT8});
+  if (!oid_res.ok()) {
+    return oid_res.status();
+  }
+
+  std::vector<BoundArgAction> actions;
+  actions.reserve(input.args.size());
+  actions.push_back(std::move(oid_res.value()));
+
+  if (input.args.size() == 2) {
+    auto fork_res = CheckTextArg(input.func_name, input.args[1]);
+    if (!fork_res.ok()) {
+      return fork_res.status();
+    }
+    actions.push_back(std::move(fork_res.value()));
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::INT8},
+      .arg_actions = std::move(actions),
+  };
+}
+
+Result<FunctionBindResult> ResolvePgSizePretty(const ScalarFunction& /*self*/,
+                                               const FunctionBindInput& input) {
+  if (input.args.size() != 1) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function pg_size_pretty expects 1 argument, got {}",
+                          input.args.size());
+  }
+
+  const BoundArgInfo& arg = input.args[0];
+  if (!arg.type.IsNumeric() && arg.type.id != TypeId::SQL_NULL) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function pg_size_pretty({}) does not exist",
+                          arg.type.Name());
+  }
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::TEXT},
+      .arg_actions = {BoundArgAction::Cast(LogicalType{TypeId::INT8})},
   };
 }
 
@@ -831,6 +953,55 @@ Status EvalRocksqlDumpDiagnosticsRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+Status EvalZeroSizeRow(const LogicalType& /*return_type*/,
+                       const std::vector<Vector>& arg_vecs, size_t in_idx,
+                       Vector* dst, size_t out_idx,
+                       const FunctionContext* /*ctx*/) {
+  for (const Vector& v : arg_vecs) {
+    if (v.IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+  }
+  dst->SetInt8(out_idx, 0);
+  return Status::Ok();
+}
+
+Status EvalPgSizePrettyRow(const LogicalType& /*return_type*/,
+                           const std::vector<Vector>& arg_vecs, size_t in_idx,
+                           Vector* dst, size_t out_idx,
+                           const FunctionContext* /*ctx*/) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  // Matches PostgreSQL `pg_size_pretty(bigint)`: switches unit at `10 * 1024`.
+  int64_t size = arg_vecs[0].GetInt8(in_idx);
+  const bool neg = (size < 0);
+  uint64_t mag = neg ? (static_cast<uint64_t>(-(size + 1)) + 1u)
+                     : static_cast<uint64_t>(size);
+
+  constexpr uint64_t kLimit = 10u * 1024u;
+  static constexpr std::array<std::string_view, 6> kUnits = {
+      "bytes", "kB", "MB", "GB", "TB", "PB"};
+  size_t unit_idx = 0;
+  while (unit_idx + 1 < kUnits.size() && mag >= kLimit) {
+    mag = (mag + 512u) / 1024u;
+    ++unit_idx;
+  }
+
+  std::string out;
+  if (neg && mag > 0) {
+    out.push_back('-');
+  }
+  out += std::to_string(mag);
+  out.push_back(' ');
+  out.append(kUnits[unit_idx]);
+  dst->SetText(out_idx, out);
+  return Status::Ok();
+}
+
 }  // namespace
 
 void RegisterPgCatalogBuiltins(FunctionRegistry& registry) {
@@ -1044,6 +1215,102 @@ void RegisterPgCatalogBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintAllFloat8,
       .resolve = &ResolveUnaryFloat8ToText,
       .eval = &RunVolatileRowLoop<&EvalPgSleepRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "col_description",
+      .explain_name = "col_description",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintFormatType,
+      .resolve = &ResolveColDescription,
+      .eval = &RunScalarRowLoop<&EvalAlwaysNullRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "obj_description",
+      .explain_name = "obj_description",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 2,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintOidAndOptText,
+      .resolve = &ResolveObjDescription,
+      .eval = &RunScalarRowLoop<&EvalAlwaysNullRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "shobj_description",
+      .explain_name = "shobj_description",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 2,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintOidAndOptText,
+      .resolve = &ResolveObjDescription,
+      .eval = &RunScalarRowLoop<&EvalAlwaysNullRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_table_size",
+      .explain_name = "pg_table_size",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintAllInt8,
+      .resolve = &ResolveUnaryOid<TypeId::INT8>,
+      .eval = &RunScalarRowLoop<&EvalZeroSizeRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_relation_size",
+      .explain_name = "pg_relation_size",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 2,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintOidAndOptText,
+      .resolve = &ResolvePgRelationSize,
+      .eval = &RunScalarRowLoop<&EvalZeroSizeRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_total_relation_size",
+      .explain_name = "pg_total_relation_size",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintAllInt8,
+      .resolve = &ResolveUnaryOid<TypeId::INT8>,
+      .eval = &RunScalarRowLoop<&EvalZeroSizeRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_indexes_size",
+      .explain_name = "pg_indexes_size",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintAllInt8,
+      .resolve = &ResolveUnaryOid<TypeId::INT8>,
+      .eval = &RunScalarRowLoop<&EvalZeroSizeRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_size_pretty",
+      .explain_name = "pg_size_pretty",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintAllInt8,
+      .resolve = &ResolvePgSizePretty,
+      .eval = &RunScalarRowLoop<&EvalPgSizePrettyRow>,
   });
 
   registry.RegisterScalar(ScalarFunction{

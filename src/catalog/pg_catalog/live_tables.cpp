@@ -17,6 +17,8 @@
 //   6. `pg_attrdef`            — column default expressions
 //   7. `pg_constraint`         — PK, UNIQUE, CHECK, FK constraints
 //   8. `pg_views`              — user views
+//   8b.`pg_sequence`           — sequence metadata (`\d` / `\d+` on sequences)
+//   8c.`pg_depend`             — owned-sequence dependency links (`SERIAL`/identity)
 //   9. `pg_statistic_ext`      — extended statistics definitions
 //  10. `pg_stats_ext`          — formatted extended statistics summaries
 //  11. `rocksql_memory_pools`    — live memory pool tier usage & elastic cache
@@ -85,6 +87,7 @@ const VirtualColumnDef kPgNamespaceCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"nspname", LogicalType{TypeId::TEXT}},
     {"nspowner", LogicalType{TypeId::INT8}},
+    {"nspacl", LogicalType::Array(LogicalType{TypeId::TEXT})},
 };
 
 double EstimatePgNamespaceRows(const CatalogView& catalog) noexcept {
@@ -98,17 +101,18 @@ std::vector<std::vector<Value>> MaterializePgNamespace(
     const CatalogView& catalog,
     std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
+  const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
 
   // Always emit built-in `pg_catalog` (OID 11).
-  const std::vector<Value> pg_cat = {Value::MakeInt8(kPgCatalogNsOid),
-                                     Value::MakeText("pg_catalog"),
-                                     Value::MakeInt8(kDefaultOwnerOid)};
+  const std::vector<Value> pg_cat = {
+      Value::MakeInt8(kPgCatalogNsOid), Value::MakeText("pg_catalog"),
+      Value::MakeInt8(kDefaultOwnerOid), Value::Null(text_arr_t)};
   rows.push_back(ProjectVirtualRow(pg_cat, projected_col_indices));
 
   if (!catalog) {
-    const std::vector<Value> pub = {Value::MakeInt8(kPublicNsOid),
-                                    Value::MakeText("public"),
-                                    Value::MakeInt8(kDefaultOwnerOid)};
+    const std::vector<Value> pub = {
+        Value::MakeInt8(kPublicNsOid), Value::MakeText("public"),
+        Value::MakeInt8(kDefaultOwnerOid), Value::Null(text_arr_t)};
     rows.push_back(ProjectVirtualRow(pub, projected_col_indices));
     return rows;
   }
@@ -118,6 +122,7 @@ std::vector<std::vector<Value>> MaterializePgNamespace(
         Value::MakeInt8(PgSchemaOid(sch.schema_id)),
         Value::MakeText(sch.schema_name),
         Value::MakeInt8(kDefaultOwnerOid),
+        Value::Null(text_arr_t),
     };
     rows.push_back(ProjectVirtualRow(row, projected_col_indices));
   }
@@ -297,15 +302,44 @@ const VirtualColumnDef kPgClassCols[] = {
     {"relrewrite", LogicalType{TypeId::INT8}},
     {"relfrozenxid", LogicalType{TypeId::INT8}},
     {"relminmxid", LogicalType{TypeId::INT8}},
-    {"reloptions", LogicalType{TypeId::TEXT}},
+    {"reloptions", LogicalType::Array(LogicalType{TypeId::TEXT})},
     {"relpartbound", LogicalType{TypeId::TEXT}},
 };
 
-std::vector<Value> MakePgClassRow(int64_t oid, const std::string& relname,
-                                  int64_t relnamespace, int64_t relam,
-                                  bool relhasindex, std::string relkind,
-                                  int32_t relnatts, int32_t relchecks,
-                                  double reltuples, std::string relreplident) {
+Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
+  const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
+  if (!tbl.columnar_replica.has_value()) {
+    return Value::Null(text_arr_t);
+  }
+  const ColumnarReplicaSpec& spec = *tbl.columnar_replica;
+  const char* comp_name = "zstd";
+  switch (spec.compression) {
+    case ColumnarCompression::ZSTD:
+      comp_name = "zstd";
+      break;
+    case ColumnarCompression::LZ4:
+      comp_name = "lz4";
+      break;
+    case ColumnarCompression::NONE:
+      comp_name = "none";
+      break;
+  }
+  std::vector<Value> elems;
+  elems.reserve(3);
+  elems.push_back(Value::MakeText("columnar_replica=on"));
+  elems.push_back(
+      Value::MakeText(std::string("columnar_compression=") + comp_name));
+  elems.push_back(Value::MakeText("columnar_row_group_rows=" +
+                                  std::to_string(spec.row_group_target_rows)));
+  return Value::MakeArray(text_arr_t, std::move(elems));
+}
+
+std::vector<Value> MakePgClassRow(
+    int64_t oid, const std::string& relname, int64_t relnamespace,
+    int64_t relam, bool relhasindex, std::string relkind, int32_t relnatts,
+    int32_t relchecks, double reltuples, std::string relreplident,
+    std::optional<Value> reloptions = std::nullopt) {
+  const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
   return {
       Value::MakeInt8(oid),
       Value::MakeText(relname),
@@ -333,12 +367,13 @@ std::vector<Value> MakePgClassRow(int64_t oid, const std::string& relname,
       Value::MakeBool(false),  // relforcerowsecurity
       Value::MakeBool(true),   // relispopulated
       Value::MakeText(std::move(relreplident)),
-      Value::MakeBool(false),                  // relispartition
-      Value::MakeInt8(0),                      // relrewrite
-      Value::MakeInt8(0),                      // relfrozenxid
-      Value::MakeInt8(0),                      // relminmxid
-      Value::Null(LogicalType{TypeId::TEXT}),  // reloptions
-      Value::Null(LogicalType{TypeId::TEXT}),  // relpartbound
+      Value::MakeBool(false),  // relispartition
+      Value::MakeInt8(0),      // relrewrite
+      Value::MakeInt8(0),      // relfrozenxid
+      Value::MakeInt8(0),      // relminmxid
+      reloptions.has_value() ? std::move(*reloptions)
+                             : Value::Null(text_arr_t),  // reloptions
+      Value::Null(LogicalType{TypeId::TEXT}),            // relpartbound
   };
 }
 
@@ -368,9 +403,10 @@ std::vector<std::vector<Value>> MaterializePgClass(
     }
 
     // Emit the table relation itself (`relkind = 'r'`).
-    const std::vector<Value> tbl_row = MakePgClassRow(
-        PgTableOid(tbl->table_id), tbl->table_name, ns_oid, kHeapAmOid,
-        has_index, "r", natts, nchecks, reltuples, "d");
+    const std::vector<Value> tbl_row =
+        MakePgClassRow(PgTableOid(tbl->table_id), tbl->table_name, ns_oid,
+                       kHeapAmOid, has_index, "r", natts, nchecks, reltuples,
+                       "d", MakeTableRelOptionsArray(*tbl));
     rows.push_back(ProjectVirtualRow(tbl_row, projected_col_indices));
 
     // Emit the explicit primary-key index (`relkind = 'i'`) when present,
@@ -1298,6 +1334,122 @@ std::vector<std::vector<Value>> MaterializePgViews(
 }
 
 // =============================================================================
+// 8b. pg_sequence (live sequence definitions for `psql \d` / `\d+`)
+// =============================================================================
+
+const VirtualColumnDef kPgSequenceCols[] = {
+    {"seqrelid", LogicalType{TypeId::INT8}},
+    {"seqtypid", LogicalType{TypeId::INT8}},
+    {"seqstart", LogicalType{TypeId::INT8}},
+    {"seqincrement", LogicalType{TypeId::INT8}},
+    {"seqmax", LogicalType{TypeId::INT8}},
+    {"seqmin", LogicalType{TypeId::INT8}},
+    {"seqcache", LogicalType{TypeId::INT8}},
+    {"seqcycle", LogicalType{TypeId::BOOLEAN}},
+};
+
+double EstimatePgSequenceRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  return std::max(1.0, static_cast<double>(catalog.ListSequences().size()));
+}
+
+std::vector<std::vector<Value>> MaterializePgSequence(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog) {
+    return rows;
+  }
+
+  for (const SequenceCatalogEntry& seq : catalog.ListSequences()) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt8(PgSequenceOid(seq.seq_id)),
+        Value::MakeInt8(static_cast<int64_t>(seq.data_type.PgOid())),
+        Value::MakeInt8(seq.start_value),
+        Value::MakeInt8(seq.increment),
+        Value::MakeInt8(seq.max_value),
+        Value::MakeInt8(seq.min_value),
+        Value::MakeInt8(seq.cache_size),
+        Value::MakeBool(seq.cycle),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+
+  return rows;
+}
+
+// =============================================================================
+// 8c. pg_depend (live sequence-ownership dependencies for `psql \d` / `\d+`)
+// =============================================================================
+
+const VirtualColumnDef kPgDependCols[] = {
+    {"classid", LogicalType{TypeId::INT8}},
+    {"objid", LogicalType{TypeId::INT8}},
+    {"objsubid", LogicalType{TypeId::INT4}},
+    {"refclassid", LogicalType{TypeId::INT8}},
+    {"refobjid", LogicalType{TypeId::INT8}},
+    {"refobjsubid", LogicalType{TypeId::INT4}},
+    {"deptype", LogicalType{TypeId::TEXT}},
+};
+
+double EstimatePgDependRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 0.0;
+  }
+  return static_cast<double>(catalog.ListSequences().size());
+}
+
+std::vector<std::vector<Value>> MaterializePgDepend(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog) {
+    return rows;
+  }
+
+  for (const SequenceCatalogEntry& seq : catalog.ListSequences()) {
+    if (seq.owned_by_table_id == 0) {
+      continue;
+    }
+
+    auto tbl_res = catalog.GetTableById(seq.owned_by_table_id);
+    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+      continue;
+    }
+
+    const TableCatalogEntry& tbl = *tbl_res.value();
+    const uint32_t user_cols = VirtualUserColumnCount(tbl);
+    int32_t attnum = 0;
+    const char* deptype = "a";
+    for (uint32_t i = 0; i < user_cols; ++i) {
+      if (tbl.columns[i].col_id == seq.owned_by_col_id) {
+        attnum = static_cast<int32_t>(i + 1);
+        deptype = (tbl.columns[i].identity != IdentityKind::NONE) ? "i" : "a";
+        break;
+      }
+    }
+    if (attnum == 0) {
+      continue;
+    }
+
+    const std::vector<Value> full_row = {
+        Value::MakeInt8(kPgClassRelOid),
+        Value::MakeInt8(PgSequenceOid(seq.seq_id)),
+        Value::MakeInt4(0),
+        Value::MakeInt8(kPgClassRelOid),
+        Value::MakeInt8(PgTableOid(seq.owned_by_table_id)),
+        Value::MakeInt4(attnum),
+        Value::MakeText(deptype),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+
+  return rows;
+}
+
+// =============================================================================
 // 9. pg_statistic_ext & pg_stats_ext (live multi-column extended statistics)
 // =============================================================================
 
@@ -2054,6 +2206,20 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgViewsCols,
       .estimate_rows = &EstimatePgViewsRows,
       .materialize = &MaterializePgViews,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_sequence",
+      .columns = kPgSequenceCols,
+      .estimate_rows = &EstimatePgSequenceRows,
+      .materialize = &MaterializePgSequence,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_depend",
+      .columns = kPgDependCols,
+      .estimate_rows = &EstimatePgDependRows,
+      .materialize = &MaterializePgDepend,
   });
 
   registry.RegisterTable(VirtualTable{

@@ -72,6 +72,24 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
         "relation \"" + std::string(raw) + "\" does not exist");
   }
 
+  // Built-in `pg_catalog` virtual relations (e.g. `'pg_catalog.pg_class'::regclass`
+  // used by `psql \d+` on sequences when joining `pg_depend`).
+  if (schema.empty() || schema == Catalog::kPgCatalogSchema) {
+    if (rel == "pg_class") {
+      return kPgClassRelOid;
+    }
+    if (schema == Catalog::kPgCatalogSchema &&
+        LookupVirtualCatalogTable(rel) != nullptr) {
+      // Deterministic system-catalog OID below user OID range (`< 16384`).
+      uint32_t h = 2166136261u;
+      for (unsigned char ch : rel) {
+        h ^= ch;
+        h *= 16777619u;
+      }
+      return static_cast<int64_t>(1000u + (h % 14000u));
+    }
+  }
+
   // Resolve tables, views, sequences, secondary indexes, and explicit PK
   // names honoring `catalog`'s explicit `search_path` when `schema` is empty.
   if (auto rel_res = catalog.ResolveRelation(schema, rel); rel_res.ok()) {

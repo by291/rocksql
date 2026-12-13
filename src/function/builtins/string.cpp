@@ -8,7 +8,8 @@
 //   - Length & slicing: `length`/`char_length`/`character_length`,
 //     `octet_length`, `substr`, `substring`, `left`, `right`
 //   - Trimming, padding & rewriting: `btrim`/`trim`, `ltrim`, `rtrim`,
-//     `replace`, `split_part`, `lpad`, `rpad`, `repeat`, `reverse`
+//     `replace`, `split_part`, `lpad`, `rpad`, `repeat`, `reverse`,
+//     `quote_ident`
 //   - Search & concatenation: `strpos`/`position`, `concat`, `concat_ws`
 // =============================================================================
 
@@ -1086,6 +1087,56 @@ Status EvalConcatRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+// -----------------------------------------------------------------------------
+// 13. QUOTE_IDENT(text)
+// -----------------------------------------------------------------------------
+
+Status EvalQuoteIdentRow(const LogicalType& /*return_type*/,
+                         const std::vector<Vector>& arg_vecs, size_t in_idx,
+                         Vector* dst, size_t out_idx,
+                         const FunctionContext* /*ctx*/) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+
+  const std::string_view sv = arg_vecs[0].GetText(in_idx);
+  bool needs_quote = sv.empty();
+  if (!needs_quote) {
+    const unsigned char first = static_cast<unsigned char>(sv[0]);
+    const bool valid_first = (first >= 'a' && first <= 'z') || first == '_';
+    if (!valid_first) {
+      needs_quote = true;
+    }
+    for (size_t i = 1; !needs_quote && i < sv.size(); ++i) {
+      const unsigned char ch = static_cast<unsigned char>(sv[i]);
+      const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                      ch == '_' || ch == '$';
+      if (!ok) {
+        needs_quote = true;
+      }
+    }
+  }
+
+  if (!needs_quote) {
+    dst->SetText(out_idx, sv);
+    return Status::Ok();
+  }
+
+  std::string out;
+  out.reserve(sv.size() + 2);
+  out.push_back('"');
+  for (char ch : sv) {
+    if (ch == '"') {
+      out.push_back('"');
+    }
+    out.push_back(ch);
+  }
+  out.push_back('"');
+  dst->SetText(out_idx, out);
+  return Status::Ok();
+}
+
 }  // namespace
 
 void RegisterStringBuiltins(FunctionRegistry& registry) {
@@ -1357,6 +1408,19 @@ void RegisterStringBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintConcatWsArg0,
       .resolve = &ResolveConcatFunc<true>,
       .eval = &RunScalarRowLoop<&EvalConcatRow<true>>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "quote_ident",
+      .explain_name = "quote_ident",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintAllText,
+      .resolve = &ResolveUnaryText<TypeId::TEXT>,
+      .eval = &RunScalarRowLoop<&EvalQuoteIdentRow>,
+      .is_strict = true,
   });
 }
 

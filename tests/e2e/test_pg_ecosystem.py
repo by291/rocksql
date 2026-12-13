@@ -96,6 +96,83 @@ def test_psql_meta_commands_dt_d_and_di(server: RockSqlServer) -> None:
         assert expected in out_di, out_di
 
 
+def test_psql_verbose_meta_commands(server: RockSqlServer) -> None:
+    """Verify live `psql` verbose meta-commands (`\\d+`, `\\dt+`, `\\di+`, `\\dv+`, `\\ds+`, `\\dn+`)."""
+    rc_ddl, out_ddl = server.run_psql(
+        "CREATE TABLE parent_t (id INT PRIMARY KEY);\n"
+        "CREATE TABLE plain_t ("
+        "  id INT PRIMARY KEY,"
+        "  parent_id INT REFERENCES parent_t(id),"
+        "  name TEXT NOT NULL DEFAULT 'anon',"
+        "  score INT CHECK (score >= 0)"
+        ");\n"
+        "CREATE INDEX idx_plain_name ON plain_t (name);\n"
+        "CREATE TABLE col_t ("
+        "  id BIGINT PRIMARY KEY,"
+        "  val DOUBLE PRECISION"
+        ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+        "        columnar_row_group_rows = 32768);\n"
+        "CREATE VIEW v_plain AS SELECT id, name FROM plain_t;\n"
+        "CREATE SEQUENCE seq_standalone START 10;\n"
+        "CREATE TABLE serial_t (id SERIAL PRIMARY KEY, label TEXT);"
+    )
+    assert rc_ddl == 0, out_ddl
+
+    # 1. `\d+ plain_t`: storage, compression, stats target, description, constraints.
+    rc_d1, out_d1 = server.run_psql("\\d+ plain_t", aligned=True)
+    assert rc_d1 == 0, out_d1
+    assert "ERROR" not in out_d1, out_d1
+    for expected in (
+        'Table "public.plain_t"',
+        "Storage",
+        "Description",
+        "plain_t_pkey",
+        "idx_plain_name",
+        "plain_t_score_check",
+        "plain_t_parent_id_fkey",
+        "Access method: heap",
+    ):
+        assert expected in out_d1, out_d1
+
+    # 2. `\d+ col_t`: prints columnar replica `Options:` from `pg_class.reloptions`.
+    rc_d2, out_d2 = server.run_psql("\\d+ col_t", aligned=True)
+    assert rc_d2 == 0, out_d2
+    assert "ERROR" not in out_d2, out_d2
+    assert (
+        "Options: columnar_replica=on, columnar_compression=zstd, "
+        "columnar_row_group_rows=32768" in out_d2
+    ), out_d2
+
+    # 3. `\d+ v_plain`, `\d+ seq_standalone`, `\d+ serial_t_id_seq`.
+    rc_dv1, out_dv1 = server.run_psql("\\d+ v_plain", aligned=True)
+    assert rc_dv1 == 0 and "ERROR" not in out_dv1, out_dv1
+    assert 'View "public.v_plain"' in out_dv1, out_dv1
+
+    rc_ds1, out_ds1 = server.run_psql("\\d+ seq_standalone", aligned=True)
+    assert rc_ds1 == 0 and "ERROR" not in out_ds1, out_ds1
+    assert 'Sequence "public.seq_standalone"' in out_ds1, out_ds1
+    assert "10" in out_ds1, out_ds1
+
+    rc_ds2, out_ds2 = server.run_psql("\\d+ serial_t_id_seq", aligned=True)
+    assert rc_ds2 == 0 and "ERROR" not in out_ds2, out_ds2
+    assert "Owned by: public.serial_t.id" in out_ds2, out_ds2
+
+    # 4. List-style verbose commands: `\d+`, `\dt+`, `\di+`, `\dv+`, `\ds+`, `\dn+`.
+    for cmd, must_contain in (
+        ("\\d+", ("plain_t", "col_t", "v_plain", "seq_standalone", "0 bytes")),
+        ("\\dt+", ("plain_t", "col_t", "0 bytes")),
+        ("\\di+", ("idx_plain_name", "plain_t_pkey", "0 bytes")),
+        ("\\dv+", ("v_plain", "0 bytes")),
+        ("\\ds+", ("seq_standalone", "serial_t_id_seq", "0 bytes")),
+        ("\\dn+", ("public", "Access privileges", "Description")),
+    ):
+        rc_cmd, out_cmd = server.run_psql(cmd, aligned=True)
+        assert rc_cmd == 0, f"{cmd}: {out_cmd}"
+        assert "ERROR" not in out_cmd, f"{cmd}: {out_cmd}"
+        for expected in must_contain:
+            assert expected in out_cmd, f"{cmd} missing {expected!r}: {out_cmd}"
+
+
 def test_extended_query_parameterized_dml_and_bind(
     server: RockSqlServer,
 ) -> None:
