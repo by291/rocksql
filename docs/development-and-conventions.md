@@ -118,6 +118,15 @@ ROCKSQL_SERVER_BIN=./build/rocksql-server .venv/bin/pytest -v tests/e2e/
 
 # Lint & format-check E2E tests
 .venv/bin/ruff check tests/e2e && .venv/bin/ruff format --check tests/e2e
+
+# Format or check C++20 files (`.clang-format`, Google C++20, 80 cols)
+clang-format -i src/plan/physical_plan.cpp
+
+# Run C++20 static analysis (`.clang-tidy` + `build/compile_commands.json`)
+clang-tidy -p build src/plan/physical_plan.cpp
+
+# IDE language server (`.clangd` auto-loads `build/compile_commands.json` & `.clang-tidy`)
+clangd --check=src/plan/physical_plan.cpp
 ```
 
 ---

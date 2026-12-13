@@ -1,0 +1,69 @@
+# =============================================================================
+# .clang-tidy — RockSQL C++20 Static Analysis Profile
+# =============================================================================
+# High-signal correctness, performance, and readability checks tuned for a
+# C++20 database engine (zero dynamic_cast / RTTI, raw pointers on vectorized
+# hot paths, public-field IR structs, and strict compile-firewall boundaries).
+#
+# Run against build/compile_commands.json:
+#   clang-tidy -p build src/plan/physical_plan.cpp
+# =============================================================================
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-branch-clone,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-narrowing-conversions,
+  -bugprone-signed-bitwise,
+  -bugprone-signed-char-misuse,
+  -bugprone-suspicious-stringview-data-usage,
+  -bugprone-unchecked-optional-access,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  clang-analyzer-deadcode.*,
+  clang-analyzer-nullability.*,
+  clang-analyzer-unix.*,
+  misc-definitions-in-headers,
+  misc-redundant-expression,
+  misc-static-assert,
+  misc-unused-alias-decls,
+  misc-unused-using-decls,
+  modernize-deprecated-headers,
+  modernize-loop-convert,
+  modernize-make-shared,
+  modernize-make-unique,
+  modernize-redundant-void-arg,
+  modernize-use-bool-literals,
+  modernize-use-emplace,
+  modernize-use-equals-default,
+  modernize-use-nullptr,
+  modernize-use-override,
+  performance-*,
+  -performance-avoid-endl,
+  -performance-enum-size,
+  -performance-inefficient-string-concatenation,
+  readability-container-size-empty,
+  readability-inconsistent-declaration-parameter-name,
+  readability-misleading-indentation,
+  readability-redundant-control-flow,
+  readability-redundant-member-init,
+  readability-redundant-string-cstr,
+  readability-redundant-string-init,
+  readability-simplify-boolean-expr
+
+WarningsAsErrors: ''
+
+# Lint only RockSQL's own headers under src/; ignore vcpkg & generated protobufs.
+HeaderFilterRegex: '^(.*/)?src/.*\.(h|hpp)$'
+ExcludeHeaderFilterRegex: '.*(\.pb\.(h|cc)|vcpkg_installed|build(-[^/]*)?/).*'
+
+FormatStyle: file
+
+CheckOptions:
+  - key: bugprone-assert-side-effect.CheckFunctionCalls
+    value: 'false'
+  - key: performance-for-range-copy.WarnOnAllAutoCopies
+    value: 'false'
+  - key: readability-inconsistent-declaration-parameter-name.Strict
+    value: 'false'

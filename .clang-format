@@ -1,0 +1,47 @@
+# =============================================================================
+# .clang-format — RockSQL C++20 Formatting Style (Google-based)
+# =============================================================================
+BasedOnStyle: Google
+Language: Cpp
+Standard: c++20
+
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+ColumnLimit: 80
+
+PointerAlignment: Left
+DerivePointerAlignment: false
+ReferenceAlignment: Pointer
+
+# Keep explicit single blank lines between logical blocks without collapsing
+# intentional structure or allowing multi-line gaps.
+MaxEmptyLinesToKeep: 1
+
+# Preserve RockSQL's canonical 3-group include layout:
+#   1. Corresponding module header
+#   2. C / C++ standard library headers (<...>)
+#   3. Third-party (<...>) and canonical src/-relative project headers ("...")
+IncludeBlocks: Preserve
+SortIncludes: CaseSensitive
+SortUsingDeclarations: LexicographicNumeric
+
+# Consistent control-flow and inline helper readability
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Empty
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortLambdasOnASingleLine: Inline
+NamespaceIndentation: None
+FixNamespaceComments: true
+
+# Keep multi-line macro/parameter layouts clean
+AlignAfterOpenBracket: Align
+BinPackArguments: true
+BinPackParameters: true
+ConstructorInitializerIndentWidth: 4
+ContinuationIndentWidth: 4
+BreakConstructorInitializers: BeforeColon
+PackConstructorInitializers: NextLine
+PenaltyBreakComment: 300
+ReflowComments: false

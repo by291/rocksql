@@ -1,0 +1,39 @@
+# =============================================================================
+# .clangd — RockSQL IDE Language Server Configuration
+# =============================================================================
+CompileFlags:
+  CompilationDatabase: build
+  Add:
+    - -Wno-unknown-warning-option
+  Remove:
+    - -m*
+
+Index:
+  Background: Build
+  StandardLibrary: true
+
+Diagnostics:
+  UnusedIncludes: Strict
+  MissingIncludes: None
+  ClangTidy:
+    FastCheckFilter: Loose
+
+InlayHints:
+  Enabled: true
+  ParameterNames: true
+  DeducedTypes: true
+  Designators: true
+  BlockEnd: false
+
+Hover:
+  ShowAKA: true
+
+---
+# Suppress diagnostics in generated Protobuf code and third-party vcpkg headers.
+If:
+  PathMatch:
+    - build/.*
+    - build-.*/.*
+    - vcpkg_installed/.*
+Diagnostics:
+  Suppress: '*'
