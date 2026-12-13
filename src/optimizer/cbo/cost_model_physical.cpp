@@ -157,6 +157,43 @@ CostEstimate CostModel::EstimateVectorIndexScanCost(
   return CostEstimate{est_rows, total_cost, total_cost};
 }
 
+CostEstimate CostModel::EstimateBm25IndexScanCost(
+    double table_rows, uint64_t k, bool ordered_by_score,
+    double text_selectivity, double residual_selectivity, size_t num_fields,
+    const CostParameters& params) noexcept {
+  const double rows = std::max(0.0, table_rows);
+  const double txt_sel = std::clamp(text_selectivity, 1e-4, 1.0);
+  const double res_sel = std::clamp(residual_selectivity, 1e-4, 1.0);
+  const double matching_docs = rows * txt_sel;
+  const double field_factor =
+      1.0 + 0.10 * static_cast<double>(std::max<size_t>(1, num_fields) - 1u);
+
+  if (ordered_by_score) {
+    const double need = static_cast<double>(k);
+    if (need <= 0.0) {
+      return CostEstimate{0.0, 0.0, 0.0};
+    }
+    const double est_rows = std::min(need, matching_docs * res_sel);
+    const double wand_docs =
+        std::min(matching_docs, std::max(16.0, need * 4.0) / res_sel);
+    const double verify_lookups =
+        std::min(matching_docs, std::max(need, 8.0) / res_sel);
+    const double total_cost =
+        params.index_seek_cost +
+        wand_docs * (params.seq_page_cost * 0.05 * field_factor) +
+        verify_lookups * params.random_page_cost;
+    return CostEstimate{est_rows, total_cost, total_cost};
+  }
+
+  // Unordered `@@@` / `bm25_match` filter streaming mode.
+  const double est_rows = matching_docs * res_sel;
+  const double total_cost =
+      params.index_seek_cost +
+      matching_docs * (params.seq_page_cost * 0.05 * field_factor +
+                       params.random_page_cost);
+  return CostEstimate{est_rows, total_cost, params.index_seek_cost};
+}
+
 namespace {
 
 // resolved `child_srcs` (shared between `ResolvePhysicalColumnSourcesImpl` and
@@ -296,6 +333,23 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         s.scan_instance_id = scan_id;
       }
       if (scan.emit_distance_col) {
+        srcs.emplace_back();
+      }
+      return srcs;
+    }
+
+    case PhysicalPlanKind::BM25_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalBm25IndexScanNode&>(node);
+      if (scan.table == nullptr) {
+        return std::vector<ColumnStatSource>(node.schema.size());
+      }
+      auto srcs = BuildScanColumnSources(*scan.table,
+                                         scan.projected_col_indices, catalog);
+      const uint64_t scan_id = ++(*next_scan_id);
+      for (ColumnStatSource& s : srcs) {
+        s.scan_instance_id = scan_id;
+      }
+      if (scan.emit_score_col) {
         srcs.emplace_back();
       }
       return srcs;
@@ -840,6 +894,17 @@ CostEstimate CostModel::EstimatePhysicalNode(
       return EstimateVectorIndexScanCost(base_rows, need, kDefaultHnswEfSearch,
                                          scan.filter_selectivity, scan.dim, m,
                                          quant, params);
+    }
+
+    case PhysicalPlanKind::BM25_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalBm25IndexScanNode&>(node);
+      const double base_rows = (scan.table != nullptr)
+                                   ? EstimateSeqScanRows(*scan.table, catalog)
+                                   : 1000.0;
+      const uint64_t need = scan.limit + scan.offset;
+      return EstimateBm25IndexScanCost(
+          base_rows, need, scan.ordered_by_score, scan.text_selectivity,
+          scan.filter_selectivity, scan.indexed_col_indices.size(), params);
     }
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {
@@ -1921,6 +1986,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::MULTI_INDEX_SCAN:
     case PhysicalPlanKind::VECTOR_INDEX_SCAN:
+    case PhysicalPlanKind::BM25_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::WORK_TABLE_SCAN:

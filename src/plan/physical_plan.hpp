@@ -81,6 +81,15 @@ struct OperatorTelemetry {
   uint64_t vector_mvcc_filtered = 0;
   uint64_t vector_filter_rejected = 0;
   bool vector_fallback_exact = false;
+
+  // Native BM25 full-text index scan telemetry (`EXPLAIN (ANALYZE, BUFFERS)`).
+  uint64_t bm25_blocks_visited = 0;
+  uint64_t bm25_blocks_skipped = 0;
+  uint64_t bm25_docs_scored = 0;
+  uint64_t bm25_delta_scanned = 0;
+  uint64_t bm25_mvcc_filtered = 0;
+  uint64_t bm25_filter_rejected = 0;
+  bool bm25_fallback_exact = false;
 };
 
 // Discriminator for physical plan nodes.
@@ -90,6 +99,7 @@ enum class PhysicalPlanKind {
   INDEX_SCAN,
   MULTI_INDEX_SCAN,
   VECTOR_INDEX_SCAN,
+  BM25_INDEX_SCAN,
   TABLE_FUNC,
   VALUES,
   UNION,
@@ -350,6 +360,57 @@ struct PhysicalVectorIndexScanNode : PhysicalPlanNode {
         emit_distance_col(emit_dist),
         residual_filter(std::move(res_filter)),
         col_is_not_null(not_null),
+        filter_selectivity(filt_sel) {}
+};
+
+// Native multi-version BM25/BM25F full-text inverted index scan (supporting
+// both Top-K Block-Max WAND ranked queries and unordered `@@@` / `bm25_match`
+// filter scans, with automatic exact fallback when evicted/resyncing or when
+// `!require_match` requires zero-score padding).
+struct PhysicalBm25IndexScanNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> table;
+  IndexCatalogEntry index;
+  std::vector<uint32_t> indexed_col_indices;
+  std::unique_ptr<PhysicalExpr> query_expr;
+  bool ordered_by_score = true;
+  // True iff non-matching rows are excluded (`!ordered_by_score` or an
+  // equivalent `@@@`/`bm25_match` predicate was absorbed from `WHERE`).
+  // When `false` (`ORDER BY bm25_score(...) DESC LIMIT K` without `WHERE`
+  // match), fewer than `limit + offset` matching rows triggers exact fallback
+  // so non-matching rows are padded with `0.0` / `NULL` identically to
+  // `SeqScan + TopN`.
+  bool require_match = true;
+  uint64_t limit = 0;
+  uint64_t offset = 0;
+  std::vector<uint32_t> projected_col_indices;
+  bool emit_score_col = false;
+  std::unique_ptr<PhysicalExpr> residual_filter;
+  double text_selectivity = 0.05;
+  double filter_selectivity = 1.0;
+
+  PhysicalBm25IndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
+                            IndexCatalogEntry idx,
+                            std::vector<uint32_t> idx_cols,
+                            std::unique_ptr<PhysicalExpr> q_expr, bool ordered,
+                            bool req_match, uint64_t lim, uint64_t off,
+                            std::vector<uint32_t> col_indices, bool emit_score,
+                            std::vector<ColumnSchema> out_schema,
+                            std::unique_ptr<PhysicalExpr> res_filter = nullptr,
+                            double txt_sel = 0.05, double filt_sel = 1.0)
+      : PhysicalPlanNode(PhysicalPlanKind::BM25_INDEX_SCAN,
+                         std::move(out_schema)),
+        table(std::move(tbl)),
+        index(std::move(idx)),
+        indexed_col_indices(std::move(idx_cols)),
+        query_expr(std::move(q_expr)),
+        ordered_by_score(ordered),
+        require_match(req_match),
+        limit(lim),
+        offset(off),
+        projected_col_indices(std::move(col_indices)),
+        emit_score_col(emit_score),
+        residual_filter(std::move(res_filter)),
+        text_selectivity(txt_sel),
         filter_selectivity(filt_sel) {}
 };
 
@@ -1202,6 +1263,13 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       const auto& vs = static_cast<const PhysicalVectorIndexScanNode&>(node);
       visit(vs.query_vec_expr.get());
       visit(vs.residual_filter.get());
+      return;
+    }
+
+    case PhysicalPlanKind::BM25_INDEX_SCAN: {
+      const auto& bs = static_cast<const PhysicalBm25IndexScanNode&>(node);
+      visit(bs.query_expr.get());
+      visit(bs.residual_filter.get());
       return;
     }
 

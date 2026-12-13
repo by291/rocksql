@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "execution/operators/bm25_index_scan.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/vector_index_scan.hpp"
 #include "execution/tuple_utils.hpp"
@@ -168,6 +169,21 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           scan.emit_distance_col,
           scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
           scan.col_is_not_null, ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::BM25_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalBm25IndexScanNode&>(node);
+      LoweredChain out;
+      out.must_run_serial = true;
+      out.source = std::make_unique<PhysicalBm25IndexScan>(
+          scan.table, scan.index, scan.indexed_col_indices,
+          scan.query_expr ? scan.query_expr->Clone() : nullptr,
+          scan.ordered_by_score, scan.require_match, scan.limit, scan.offset,
+          scan.projected_col_indices, scan.emit_score_col,
+          scan.residual_filter ? scan.residual_filter->Clone() : nullptr,
+          ctx.txn, ctx.exec_ctx, ctx.telemetry, &node);
       out.source_plan = &node;
       return out;
     }

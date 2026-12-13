@@ -192,6 +192,26 @@ void PipelineTelemetryTable::AddVectorIndexStats(
       records[idx].vector_fallback_exact || fallback_exact;
 }
 
+void PipelineTelemetryTable::AddBm25IndexStats(
+    const PhysicalPlanNode* node, uint64_t blocks_visited,
+    uint64_t blocks_skipped, uint64_t docs_scored, uint64_t delta_scanned,
+    uint64_t mvcc_filtered, uint64_t filter_rejected, bool fallback_exact) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].bm25_blocks_visited += blocks_visited;
+  records[idx].bm25_blocks_skipped += blocks_skipped;
+  records[idx].bm25_docs_scored += docs_scored;
+  records[idx].bm25_delta_scanned += delta_scanned;
+  records[idx].bm25_mvcc_filtered += mvcc_filtered;
+  records[idx].bm25_filter_rejected += filter_rejected;
+  records[idx].bm25_fallback_exact =
+      records[idx].bm25_fallback_exact || fallback_exact;
+}
+
 void FlushLocalTelemetry(PipelineTelemetryTable* telemetry,
                          const PhysicalPlanNode* source_plan,
                          std::span<const PhysicalPlanNode* const> op_plans,

@@ -145,6 +145,19 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
              PhysicalExprIsPureAndFaultFree(s.residual_filter.get());
     }
 
+    case PhysicalPlanKind::BM25_INDEX_SCAN: {
+      const auto& s = static_cast<const PhysicalBm25IndexScanNode&>(node);
+      if (s.table == nullptr) {
+        return false;
+      }
+      if (txn != nullptr && s.table->min_compatible_read_ts > 0 &&
+          txn->read_ts() < s.table->min_compatible_read_ts) {
+        return false;
+      }
+      return PhysicalExprIsPureAndFaultFree(s.query_expr.get()) &&
+             PhysicalExprIsPureAndFaultFree(s.residual_filter.get());
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& f = static_cast<const PhysicalFilterNode&>(node);
       if (!PhysicalExprIsPureAndFaultFree(f.predicate.get())) {

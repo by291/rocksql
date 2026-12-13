@@ -98,6 +98,10 @@ struct PipelineTelemetryTable {
   void AddVectorIndexStats(const PhysicalPlanNode* node, uint64_t hnsw_visited,
                            uint64_t delta_scanned, uint64_t mvcc_filtered,
                            uint64_t filter_rejected, bool fallback_exact);
+  void AddBm25IndexStats(const PhysicalPlanNode* node, uint64_t blocks_visited,
+                         uint64_t blocks_skipped, uint64_t docs_scored,
+                         uint64_t delta_scanned, uint64_t mvcc_filtered,
+                         uint64_t filter_rejected, bool fallback_exact);
 
  private:
   size_t RegisterLocked(const PhysicalPlanNode* node);

@@ -485,6 +485,14 @@ class CostModel {
       VectorQuantization quantization = VectorQuantization::NONE,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
+  // Estimates total & startup cost of a `PhysicalBm25IndexScanNode` in either
+  // Top-K Block-Max WAND mode (`ordered_by_score == true`) or unordered filter
+  // streaming mode (`ordered_by_score == false`).
+  [[nodiscard]] static CostEstimate EstimateBm25IndexScanCost(
+      double table_rows, uint64_t k, bool ordered_by_score,
+      double text_selectivity, double residual_selectivity, size_t num_fields,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
   // Estimates `Distinct` cost with `out_rows`-gated base-16 partitioned spill
   // cliffs and parallel worker speedup + `CombineWorkerSinks`.
   [[nodiscard]] static CostEstimate EstimateDistinctCost(

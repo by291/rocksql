@@ -777,6 +777,49 @@ std::string FormatNodeLine(
       return out;
     }
 
+    case PhysicalPlanKind::BM25_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalBm25IndexScanNode&>(node);
+      const std::string_view tbl =
+          scan.table ? std::string_view(scan.table->table_name)
+                     : std::string_view("<unknown>");
+      const std::string_view idx_name =
+          scan.index.index_name.empty()
+              ? std::string_view("<unknown>")
+              : std::string_view(scan.index.index_name);
+      const std::string_view tok_name =
+          scan.index.bm25_spec.has_value()
+              ? TextTokenizerName(scan.index.bm25_spec->tokenizer)
+              : std::string_view("standard");
+
+      std::string out = fmt::format(
+          "Bm25IndexScan on {} using {} (mode={}, tokenizer={}", tbl, idx_name,
+          scan.ordered_by_score ? "topk" : "filter", tok_name);
+      if (scan.ordered_by_score) {
+        fmt::format_to(std::back_inserter(out), ", limit={}", scan.limit);
+        if (scan.offset > 0) {
+          fmt::format_to(std::back_inserter(out), ", offset={}", scan.offset);
+        }
+      }
+      fmt::format_to(std::back_inserter(out), ", cols={}",
+                     FormatColumnList(scan.table.get(),
+                                      scan.projected_col_indices, scan.schema));
+      if (scan.emit_score_col) {
+        out += ", emit_score=true";
+      }
+      if (scan.residual_filter != nullptr && scan.table != nullptr) {
+        std::vector<ColumnSchema> base_schema;
+        base_schema.reserve(scan.table->columns.size());
+        for (const ColumnDef& col : scan.table->columns) {
+          base_schema.push_back(ColumnSchema{col.name, col.type});
+        }
+        fmt::format_to(std::back_inserter(out), ", filter={}",
+                       FormatPhysicalExpr(scan.residual_filter.get(),
+                                          &base_schema, false, subplan_labels));
+      }
+      out.push_back(')');
+      return out;
+    }
+
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       return fmt::format(
@@ -1742,7 +1785,8 @@ void AppendPlanLines(
           (node.kind == PhysicalPlanKind::SEQ_SCAN ||
            node.kind == PhysicalPlanKind::INDEX_SCAN ||
            node.kind == PhysicalPlanKind::MULTI_INDEX_SCAN ||
-           node.kind == PhysicalPlanKind::VECTOR_INDEX_SCAN);
+           node.kind == PhysicalPlanKind::VECTOR_INDEX_SCAN ||
+           node.kind == PhysicalPlanKind::BM25_INDEX_SCAN);
       const bool has_storage_stats =
           (tel->multiget_calls > 0 || tel->block_cache_hits > 0 ||
            tel->block_cache_misses > 0 || tel->storage_bytes_read > 0);
@@ -1812,6 +1856,34 @@ void AppendPlanLines(
               "filter_rejected={})",
               tel->vector_hnsw_visited, tel->vector_delta_scanned,
               tel->vector_mvcc_filtered, tel->vector_filter_rejected);
+        }
+      }
+
+      const bool is_bm25_scan =
+          (node.kind == PhysicalPlanKind::BM25_INDEX_SCAN);
+      const bool has_bm25_stats =
+          (tel->bm25_blocks_visited > 0 || tel->bm25_blocks_skipped > 0 ||
+           tel->bm25_docs_scored > 0 || tel->bm25_delta_scanned > 0 ||
+           tel->bm25_mvcc_filtered > 0 || tel->bm25_filter_rejected > 0 ||
+           tel->bm25_fallback_exact);
+      if (is_bm25_scan || has_bm25_stats) {
+        if (tel->bm25_fallback_exact) {
+          fmt::format_to(
+              out,
+              " (bm25: blocks_visited={} blocks_skipped={} docs_scored={} "
+              "delta_scanned={} mvcc_filtered={} filter_rejected={} "
+              "fallback=exact)",
+              tel->bm25_blocks_visited, tel->bm25_blocks_skipped,
+              tel->bm25_docs_scored, tel->bm25_delta_scanned,
+              tel->bm25_mvcc_filtered, tel->bm25_filter_rejected);
+        } else {
+          fmt::format_to(
+              out,
+              " (bm25: blocks_visited={} blocks_skipped={} docs_scored={} "
+              "delta_scanned={} mvcc_filtered={} filter_rejected={})",
+              tel->bm25_blocks_visited, tel->bm25_blocks_skipped,
+              tel->bm25_docs_scored, tel->bm25_delta_scanned,
+              tel->bm25_mvcc_filtered, tel->bm25_filter_rejected);
         }
       }
     }

@@ -350,6 +350,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/index_scan_bounds.cpp
   src/execution/operators/index_scan_parallel.cpp
   src/execution/operators/multi_index_scan.cpp
+  src/execution/operators/bm25_index_scan.cpp
   src/execution/operators/vector_index_scan.cpp
   src/execution/operators/update.cpp
   src/execution/operators/update_plan_buffer.cpp
@@ -632,6 +633,7 @@ if(BUILD_TESTING)
     tests/unit/params_binding_test.cpp
     tests/unit/physical_props_test.cpp
     tests/unit/planner_explain_test.cpp
+    tests/unit/bm25_optimizer_test.cpp
     tests/unit/vector_optimizer_test.cpp
     tests/unit/stats_cost_test.cpp
     tests/unit/streaming_pipeline_test.cpp
