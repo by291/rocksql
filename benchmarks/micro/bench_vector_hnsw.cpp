@@ -314,5 +314,147 @@ void BM_SqlThreeWayHybrid(benchmark::State& state) {
 // Selectivities in per-mille: 1000 (100%), 100 (10%), 10 (1%), 1 (0.1%).
 BENCHMARK(BM_SqlThreeWayHybrid)->Arg(1000)->Arg(100)->Arg(10)->Arg(1);
 
+// -----------------------------------------------------------------------------
+// 4. Quantized HNSW Comparison (`NONE` vs `FP16` vs `SQ8` vs `BQ`)
+// -----------------------------------------------------------------------------
+
+struct SharedQuantFixture {
+  static constexpr uint16_t kDim = 128;
+  static constexpr size_t kNumRows = 2000;
+  static constexpr size_t kNumQueries = 32;
+  static constexpr size_t kTopK = 10;
+
+  std::unique_ptr<HnswGraph> graphs[4];
+  std::vector<std::vector<float>> vectors;
+  std::vector<std::vector<float>> queries;
+  std::vector<std::set<std::string>> exact_top10;
+
+  SharedQuantFixture() {
+    std::mt19937 rng(8888);
+    std::normal_distribution<float> center_dist(0.0f, 1.0f);
+    std::normal_distribution<float> noise_dist(0.0f, 0.30f);
+    constexpr size_t kClusters = 32;
+    std::vector<std::vector<float>> centers(kClusters,
+                                            std::vector<float>(kDim));
+    for (auto& c : centers) {
+      for (float& x : c) {
+        x = center_dist(rng);
+      }
+    }
+
+    const HnswVectorEncoding encodings[4] = {
+        HnswVectorEncoding::FLOAT32_RAW,
+        HnswVectorEncoding::FLOAT16,
+        HnswVectorEncoding::SQ8_PER_VECTOR,
+        HnswVectorEncoding::BINARY_1BIT,
+    };
+    for (int e = 0; e < 4; ++e) {
+      graphs[e] = std::make_unique<HnswGraph>(
+          kDim, VectorDistanceMetric::COSINE,
+          /*m=*/16, /*ef_construction=*/64, encodings[e]);
+    }
+
+    vectors.reserve(kNumRows);
+    for (size_t i = 0; i < kNumRows; ++i) {
+      std::vector<float> v(kDim);
+      const auto& c = centers[i % kClusters];
+      for (size_t d = 0; d < kDim; ++d) {
+        v[d] = c[d] + noise_dist(rng);
+      }
+      vectors.push_back(std::move(v));
+      const std::string pk = std::to_string(i);
+      for (int e = 0; e < 4; ++e) {
+        (void)graphs[e]->Insert(pk, vectors.back(), /*insert_ts=*/1);
+      }
+    }
+
+    queries.reserve(kNumQueries);
+    exact_top10.reserve(kNumQueries);
+    for (size_t q = 0; q < kNumQueries; ++q) {
+      std::vector<float> qv(kDim);
+      const auto& c = centers[q % kClusters];
+      for (size_t d = 0; d < kDim; ++d) {
+        qv[d] = c[d] + noise_dist(rng);
+      }
+      queries.push_back(std::move(qv));
+
+      std::vector<std::pair<double, size_t>> scored;
+      scored.reserve(kNumRows);
+      for (size_t i = 0; i < kNumRows; ++i) {
+        scored.emplace_back(vector_ops::CosineDistance(
+                                vectors[i].data(), queries.back().data(), kDim),
+                            i);
+      }
+      std::partial_sort(scored.begin(), scored.begin() + kTopK, scored.end());
+      std::set<std::string> top;
+      for (size_t k = 0; k < kTopK; ++k) {
+        top.insert(std::to_string(scored[k].second));
+      }
+      exact_top10.push_back(std::move(top));
+    }
+  }
+};
+
+const SharedQuantFixture& GetQuantFixture() {
+  static const SharedQuantFixture kFix;
+  return kFix;
+}
+
+void BM_HnswQuantizedSearch(benchmark::State& state) {
+  const auto& fix = GetQuantFixture();
+  const int mode = static_cast<int>(state.range(0));  // 0=f32,1=fp16,2=sq8,3=bq
+  const size_t rerank_mult[4] = {1u, 1u, 2u, 4u};
+  const size_t fetch_k = SharedQuantFixture::kTopK * rerank_mult[mode];
+  const uint32_t ef = static_cast<uint32_t>(std::max<size_t>(40u, fetch_k));
+
+  std::vector<HnswCandidate> batch;
+  std::vector<std::pair<double, std::string>> reranked;
+  size_t q_idx = 0;
+  size_t total_hits = 0;
+  size_t total_queries = 0;
+
+  for (auto _ : state) {
+    const size_t qi = q_idx++ % SharedQuantFixture::kNumQueries;
+    HnswSearchCursor cur;
+    (void)cur.Init(fix.graphs[mode].get(), fix.queries[qi], /*read_ts=*/10, ef,
+                   /*max_scan_tuples=*/20000);
+    batch.clear();
+    (void)cur.NextBatch(fetch_k, &batch);
+
+    // Exact float32 reranking over fetched candidates.
+    reranked.clear();
+    reranked.reserve(batch.size());
+    for (const auto& c : batch) {
+      const size_t idx = std::stoull(std::string(c.logical_pk));
+      reranked.emplace_back(vector_ops::CosineDistance(
+                                fix.vectors[idx].data(), fix.queries[qi].data(),
+                                SharedQuantFixture::kDim),
+                            std::string(c.logical_pk));
+    }
+    const size_t lim = std::min(SharedQuantFixture::kTopK, reranked.size());
+    std::partial_sort(reranked.begin(),
+                      reranked.begin() + static_cast<ptrdiff_t>(lim),
+                      reranked.end());
+    for (size_t k = 0; k < lim; ++k) {
+      if (fix.exact_top10[qi].contains(reranked[k].second)) {
+        ++total_hits;
+      }
+    }
+    ++total_queries;
+    benchmark::DoNotOptimize(reranked.size());
+  }
+
+  state.counters["graph_bytes"] =
+      static_cast<double>(fix.graphs[mode]->EstimatedMemoryBytes());
+  state.counters["recall@10"] =
+      total_queries > 0
+          ? static_cast<double>(total_hits) /
+                static_cast<double>(total_queries * SharedQuantFixture::kTopK)
+          : 0.0;
+  state.SetItemsProcessed(state.iterations());
+}
+// Mode: 0=NONE(f32), 1=FP16, 2=SQ8(2x rerank), 3=BQ(4x rerank).
+BENCHMARK(BM_HnswQuantizedSearch)->Arg(0)->Arg(1)->Arg(2)->Arg(3);
+
 }  // namespace
 }  // namespace rocksql

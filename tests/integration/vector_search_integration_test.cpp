@@ -689,5 +689,364 @@ TEST_F(VectorSearchIntegrationTest,
       << err_unconstrained.message();
 }
 
+TEST_F(VectorSearchIntegrationTest, QuantizedSqlSearchRerankAndExplain) {
+  Session sess(db_.get());
+  ExecOk(sess,
+         "CREATE TABLE qvec ("
+         "  id INT PRIMARY KEY,"
+         "  emb VECTOR(32) NOT NULL"
+         ")");
+
+  // Build clustered 32D dataset so BQ, SQ8, and FP16 all exhibit strong
+  // directional recall under SQL exact float32 reranking.
+  std::mt19937 rng(707);
+  std::normal_distribution<float> center_dist(0.0f, 1.0f);
+  std::normal_distribution<float> noise_dist(0.0f, 0.25f);
+  constexpr int kClusters = 12;
+  constexpr int kRows = 240;
+  std::vector<std::vector<float>> centers(kClusters, std::vector<float>(32));
+  for (auto& c : centers) {
+    for (float& x : c) {
+      x = center_dist(rng);
+    }
+  }
+
+  std::string batch = "INSERT INTO qvec VALUES ";
+  for (int i = 1; i <= kRows; ++i) {
+    if (i > 1) {
+      batch += ",";
+    }
+    std::vector<float> v(32);
+    const auto& c = centers[i % kClusters];
+    for (size_t d = 0; d < 32; ++d) {
+      v[d] = c[d] + noise_dist(rng);
+    }
+    fmt::format_to(std::back_inserter(batch), "({}, '{}')", i,
+                   FormatVecLiteral(v));
+  }
+  ExecOk(sess, batch);
+  ExecOk(sess, "ANALYZE qvec");
+
+  auto measure_mode = [&](std::string_view quant, uint64_t* out_bytes,
+                          double* out_recall) {
+    ExecOk(sess, fmt::format("CREATE INDEX idx_q_cur ON qvec USING hnsw "
+                             "(emb vector_cosine_ops) WITH (m = 16, "
+                             "ef_construction = 64, quantization = '{}')",
+                             quant));
+    auto tel = ExecOk(sess,
+                      "SELECT quantization, graph_bytes, reload_count "
+                      "FROM pg_catalog.rocksql_vector_indexes "
+                      "WHERE index_name = 'idx_q_cur'");
+    ASSERT_EQ(tel.rows.size(), 1U);
+    EXPECT_EQ(tel.rows[0][0].GetText(), quant);
+    EXPECT_EQ(tel.rows[0][2].GetInt8(), 0);
+    *out_bytes = static_cast<uint64_t>(tel.rows[0][1].GetInt8());
+
+    const std::string probe = FormatVecLiteral(centers[0]);
+    const std::string sql = fmt::format(
+        "SELECT id FROM qvec ORDER BY emb <=> '{}' LIMIT 10", probe);
+    const std::string exp = ExplainText(sess, "EXPLAIN (ANALYZE) " + sql);
+    EXPECT_NE(exp.find("VectorIndexScan"), std::string::npos) << exp;
+    EXPECT_EQ(exp.find("fallback=exact"), std::string::npos) << exp;
+    if (quant != "none") {
+      EXPECT_NE(exp.find(fmt::format("quant={}", quant)), std::string::npos)
+          << exp;
+    }
+
+    // Measure Recall@10 across 12 cluster-center queries.
+    size_t hits = 0;
+    for (int ci = 0; ci < kClusters; ++ci) {
+      const std::string qsql =
+          fmt::format("SELECT id FROM qvec ORDER BY emb <=> '{}' LIMIT 10",
+                      FormatVecLiteral(centers[ci]));
+      ExecOk(sess, "SET enable_indexscan = off");
+      const auto exact_ids = CollectIntIds(ExecOk(sess, qsql));
+      ExecOk(sess, "SET enable_indexscan = on");
+      const auto ann_ids = CollectIntIds(ExecOk(sess, qsql));
+      const std::set<int32_t> gt(exact_ids.begin(), exact_ids.end());
+      for (int32_t id : ann_ids) {
+        if (gt.contains(id)) {
+          ++hits;
+        }
+      }
+    }
+    *out_recall =
+        static_cast<double>(hits) / static_cast<double>(kClusters * 10);
+
+    // Verify RYOW uncommitted insert with exact distance 0.0 is NEVER dropped
+    // under `STRICT_ORDER` or `RELAXED_ORDER` even for quantized `BQ`/`SQ8`!
+    ExecOk(sess, "BEGIN");
+    ExecOk(sess, fmt::format("INSERT INTO qvec VALUES (99999, '{}')", probe));
+    ExecOk(sess, "SET LOCAL hnsw.iterative_scan = 'strict_order'");
+    const auto ryow_top = CollectIntIds(ExecOk(sess, sql));
+    ASSERT_FALSE(ryow_top.empty());
+    EXPECT_EQ(ryow_top[0], 99999) << "quant=" << quant;
+    ExecOk(sess, "ROLLBACK");
+
+    ExecOk(sess, "DROP INDEX idx_q_cur");
+  };
+
+  uint64_t bytes_none = 0;
+  uint64_t bytes_fp16 = 0;
+  uint64_t bytes_sq8 = 0;
+  uint64_t bytes_bq = 0;
+  double rec_none = 0.0;
+  double rec_fp16 = 0.0;
+  double rec_sq8 = 0.0;
+  double rec_bq = 0.0;
+
+  measure_mode("none", &bytes_none, &rec_none);
+  measure_mode("fp16", &bytes_fp16, &rec_fp16);
+  measure_mode("sq8", &bytes_sq8, &rec_sq8);
+  ExecOk(sess, "SET hnsw.rerank_factor = 6");
+  measure_mode("bq", &bytes_bq, &rec_bq);
+  ExecOk(sess, "RESET hnsw.rerank_factor");
+
+  EXPECT_LT(bytes_fp16, bytes_none);
+  EXPECT_LT(bytes_sq8, bytes_fp16);
+  EXPECT_LT(bytes_bq, bytes_sq8);
+  EXPECT_GE(rec_none, 0.95);
+  EXPECT_GE(rec_fp16, 0.95);
+  EXPECT_GE(rec_sq8, 0.92);
+  EXPECT_GE(rec_bq, 0.85);
+}
+
+TEST_F(VectorSearchIntegrationTest,
+       SingleFlightColdIndexReloadWithPostEvictionDml) {
+  Session sess(db_.get());
+  ExecOk(sess,
+         "CREATE TABLE reload_t (id INT PRIMARY KEY, emb VECTOR(16) NOT NULL)");
+
+  std::mt19937 rng(919);
+  for (int i = 1; i <= 200; ++i) {
+    // Keep rows away from `[1, 0, ...]` so our post-eviction insert stands out.
+    std::vector<float> v = MakeRandVec(rng, 16);
+    v[0] = -std::abs(v[0]) - 0.5f;
+    ExecOk(sess, fmt::format("INSERT INTO reload_t VALUES ({}, '{}')", i,
+                             FormatVecLiteral(v)));
+  }
+  ExecOk(sess,
+         "CREATE INDEX idx_reload_sq8 ON reload_t USING hnsw "
+         "(emb vector_cosine_ops) WITH (m = 12, ef_construction = 48, "
+         "quantization = 'sq8')");
+  ExecOk(sess, "ANALYZE reload_t");
+
+  auto tele_before = db_->vector_index_manager()->GetTelemetryRows();
+  ASSERT_EQ(tele_before.size(), 1U);
+  auto vidx = db_->vector_index_manager()->GetIndex(tele_before[0].index_id);
+  ASSERT_NE(vidx, nullptr);
+  EXPECT_EQ(vidx->reload_count(), 0U);
+
+  // Evict resident graph from memory (`READY -> EVICTED`).
+  vidx->EvictFromMemory();
+  EXPECT_EQ(vidx->state(), VectorIndexState::EVICTED);
+
+  // Commit post-eviction DML while the index is cold on disk:
+  //   - INSERT exact target row `id = 9999`
+  //   - DELETE existing row `id = 2`
+  //   - UPDATE existing row `id = 1`
+  ExecOk(sess,
+         "INSERT INTO reload_t VALUES "
+         "(9999, '[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]')");
+  ExecOk(sess, "DELETE FROM reload_t WHERE id = 2");
+  ExecOk(sess,
+         "UPDATE reload_t SET emb = '[0.9,0.1,0,0,0,0,0,0,0,0,0,0,0,0,0,0]' "
+         "WHERE id = 1");
+
+  // Fire an 8-thread stampede simultaneously against the evicted index.
+  constexpr int kThreads = 8;
+  std::atomic<int> ready_count{0};
+  std::atomic<bool> go{false};
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+
+  const std::string qsql =
+      "SELECT id FROM reload_t "
+      "ORDER BY emb <=> '[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]' LIMIT 5";
+
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&]() {
+      Session ws(db_.get());
+      (void)ws.Execute("SET hnsw.catchup_timeout_ms = 5000");
+      ready_count.fetch_add(1, std::memory_order_acq_rel);
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      auto res = ws.Execute(qsql);
+      if (!res.ok() || res.value().empty() || res.value()[0].rows.size() < 2U) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      const auto& rows = res.value()[0].rows;
+      const int32_t top1 = rows[0][0].GetInt4();
+      const int32_t top2 = rows[1][0].GetInt4();
+      if (top1 != 9999 || top2 != 1) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+      }
+      for (const auto& r : rows) {
+        if (r[0].GetInt4() == 2) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+
+  while (ready_count.load(std::memory_order_acquire) < kThreads) {
+    std::this_thread::yield();
+  }
+  go.store(true, std::memory_order_release);
+  for (auto& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+
+  // Verify strictly single-flight reload (`reload_count == 1`), `READY` state,
+  // and subsequent queries serve directly from HNSW with zero `fallback=exact`.
+  auto tel_after = ExecOk(sess,
+                          "SELECT state, quantization, reload_count "
+                          "FROM pg_catalog.rocksql_vector_indexes "
+                          "WHERE index_name = 'idx_reload_sq8'");
+  ASSERT_EQ(tel_after.rows.size(), 1U);
+  EXPECT_EQ(tel_after.rows[0][0].GetText(), "READY");
+  EXPECT_EQ(tel_after.rows[0][1].GetText(), "sq8");
+  EXPECT_EQ(tel_after.rows[0][2].GetInt8(), 1);
+
+  const std::string exp = ExplainText(sess, "EXPLAIN (ANALYZE) " + qsql);
+  EXPECT_NE(exp.find("VectorIndexScan"), std::string::npos) << exp;
+  EXPECT_NE(exp.find("quant=sq8"), std::string::npos) << exp;
+  EXPECT_EQ(exp.find("fallback=exact"), std::string::npos) << exp;
+}
+
+TEST_F(VectorSearchIntegrationTest,
+       AntiThrashBudgetCapProtectsSiblingResidentIndex) {
+  Session sess(db_.get());
+  ExecOk(sess,
+         "CREATE TABLE small_t (id INT PRIMARY KEY, emb VECTOR(8) NOT NULL)");
+  ExecOk(sess,
+         "CREATE TABLE big_t (id INT PRIMARY KEY, emb VECTOR(64) NOT NULL)");
+
+  std::mt19937 rng(1234);
+  for (int i = 1; i <= 60; ++i) {
+    ExecOk(sess, fmt::format("INSERT INTO small_t VALUES ({}, '{}')", i,
+                             FormatVecLiteral(MakeRandVec(rng, 8))));
+  }
+  for (int i = 1; i <= 350; ++i) {
+    ExecOk(sess, fmt::format("INSERT INTO big_t VALUES ({}, '{}')", i,
+                             FormatVecLiteral(MakeRandVec(rng, 64))));
+  }
+
+  ExecOk(sess,
+         "CREATE INDEX idx_small_bq ON small_t USING hnsw "
+         "(emb vector_cosine_ops) WITH (m = 8, ef_construction = 32, "
+         "quantization = 'bq')");
+  ExecOk(sess,
+         "CREATE INDEX idx_big_f32 ON big_t USING hnsw "
+         "(emb vector_l2_ops) WITH (m = 16, ef_construction = 64)");
+  ExecOk(sess, "ANALYZE small_t");
+  ExecOk(sess, "ANALYZE big_t");
+
+  std::shared_ptr<VectorIndex> small_idx;
+  std::shared_ptr<VectorIndex> big_idx;
+  for (const auto& row : db_->vector_index_manager()->GetTelemetryRows()) {
+    auto ptr = db_->vector_index_manager()->GetIndex(row.index_id);
+    if (row.index_name == "idx_small_bq") {
+      small_idx = ptr;
+    } else if (row.index_name == "idx_big_f32") {
+      big_idx = ptr;
+    }
+  }
+  ASSERT_NE(small_idx, nullptr);
+  ASSERT_NE(big_idx, nullptr);
+
+  const uint64_t small_bytes = small_idx->tracked_bytes();
+  const uint64_t big_bytes = big_idx->tracked_bytes();
+  ASSERT_GT(big_bytes, small_bytes * 2u);
+
+  // Evict `big_idx`, then set total `VECTOR_INDEX` budget strictly below
+  // `big_bytes` (while comfortably above `small_bytes`).
+  big_idx->EvictFromMemory();
+  db_->memory_pool()->SetVectorIndexMemoryBudget(small_bytes +
+                                                 (big_bytes / 2u));
+
+  // Querying `big_t` MUST abort reload with backoff and fall back cleanly
+  // without evicting sibling `small_idx`!
+  const std::string big_sql =
+      fmt::format("SELECT id FROM big_t ORDER BY emb <-> '{}' LIMIT 5",
+                  FormatVecLiteral(MakeRandVec(rng, 64)));
+  const std::string exp = ExplainText(sess, "EXPLAIN (ANALYZE) " + big_sql);
+  EXPECT_NE(exp.find("fallback=exact"), std::string::npos) << exp;
+  EXPECT_EQ(big_idx->state(), VectorIndexState::EVICTED);
+  EXPECT_EQ(big_idx->reload_count(), 0U);
+
+  // Sibling resident index MUST remain completely untouched!
+  EXPECT_EQ(small_idx->state(), VectorIndexState::READY);
+  EXPECT_EQ(small_idx->tracked_bytes(), small_bytes);
+}
+
+TEST_F(VectorSearchIntegrationTest,
+       ConcurrentDropIndexDuringColdReloadReleasesAllBytes) {
+  Session sess(db_.get());
+  ExecOk(sess,
+         "CREATE TABLE drop_race_t (id INT PRIMARY KEY, emb VECTOR(32) NOT "
+         "NULL)");
+
+  std::mt19937 rng(2027);
+  for (int i = 1; i <= 200; ++i) {
+    ExecOk(sess, fmt::format("INSERT INTO drop_race_t VALUES ({}, '{}')", i,
+                             FormatVecLiteral(MakeRandVec(rng, 32))));
+  }
+  ExecOk(sess, "ANALYZE drop_race_t");
+
+  for (int iter = 0; iter < 3; ++iter) {
+    const std::string idx_name = fmt::format("idx_race_{}", iter);
+    ExecOk(sess, fmt::format("CREATE INDEX {} ON drop_race_t USING hnsw "
+                             "(emb vector_l2_ops) WITH (quantization = 'fp16')",
+                             idx_name));
+
+    auto tele = db_->vector_index_manager()->GetTelemetryRows();
+    ASSERT_EQ(tele.size(), 1U);
+    auto vidx = db_->vector_index_manager()->GetIndex(tele[0].index_id);
+    ASSERT_NE(vidx, nullptr);
+    vidx->EvictFromMemory();
+
+    std::atomic<bool> go{false};
+    const std::string qsql =
+        fmt::format("SELECT id FROM drop_race_t ORDER BY emb <-> '{}' LIMIT 5",
+                    FormatVecLiteral(MakeRandVec(rng, 32)));
+
+    std::thread reader([&]() {
+      Session rs(db_.get());
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      // Reader either succeeds via reload/fallback or observes table/index
+      // change cleanly; must never crash or deadlock.
+      (void)rs.Execute(qsql);
+    });
+
+    std::thread dropper([&]() {
+      Session ds(db_.get());
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      ExecOk(ds, fmt::format("DROP INDEX {}", idx_name));
+    });
+
+    go.store(true, std::memory_order_release);
+    reader.join();
+    dropper.join();
+
+    // Wait briefly for any in-flight background reload task to finish aborting
+    // cleanly, then verify zero leaked `VECTOR_INDEX` bytes.
+    for (int spin = 0; spin < 100 && db_->memory_pool()->VectorIndexBytes() > 0;
+         ++spin) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(db_->memory_pool()->VectorIndexBytes(), 0U);
+    EXPECT_TRUE(db_->vector_index_manager()->GetTelemetryRows().empty());
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

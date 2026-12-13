@@ -1383,13 +1383,15 @@ def test_native_vector_hnsw_psql_and_psycopg(server: RockSqlServer) -> None:
         # 2. Verify `hnsw.*` GUC updates and `pg_catalog.rocksql_vector_indexes`.
         conn.execute("SET hnsw.ef_search = 64")
         assert conn.execute("SHOW hnsw.ef_search").fetchone() == ("64",)
+        conn.execute("SET hnsw.rerank_factor = 4")
+        assert conn.execute("SHOW hnsw.rerank_factor").fetchone() == ("4",)
 
         tel = conn.execute(
-            "SELECT index_name, metric, dim, state, lag_ts "
+            "SELECT index_name, metric, dim, state, lag_ts, quantization, reload_count "
             "FROM pg_catalog.rocksql_vector_indexes "
             "WHERE index_name = 'idx_vec_docs_hnsw'"
         ).fetchall()
-        assert tel == [("idx_vec_docs_hnsw", "cosine", 8, "READY", 0)]
+        assert tel == [("idx_vec_docs_hnsw", "cosine", 8, "READY", 0, "none", 0)]
 
         # 3. Verify `EXPLAIN (ANALYZE, BUFFERS)` chooses `VectorIndexScan`.
         ea = "\n".join(
@@ -1404,7 +1406,37 @@ def test_native_vector_hnsw_psql_and_psycopg(server: RockSqlServer) -> None:
         assert "(vector: hnsw_visited=" in ea, ea
         assert "fallback=exact" not in ea, ea
 
-        # 4. Verify Extended Query parameterized vector search (`%t`).
+        # 4. Verify quantized SQ8 HNSW index creation, `\d+` output, EXPLAIN
+        #    `quant=sq8`, and exact float32 reranked Extended Query search.
+        conn.execute("DROP INDEX idx_vec_docs_hnsw")
+        conn.execute(
+            "CREATE INDEX idx_vec_docs_sq8 ON vec_docs USING hnsw "
+            "(emb vector_cosine_ops) "
+            "WITH (m = 12, ef_construction = 48, quantization = 'sq8')"
+        )
+        rc_dq, out_dq = server.run_psql("\\d+ vec_docs", aligned=True)
+        assert rc_dq == 0, out_dq
+        assert "quantization='sq8'" in out_dq, out_dq
+
+        tel_sq8 = conn.execute(
+            "SELECT index_name, quantization, reload_count, state "
+            "FROM pg_catalog.rocksql_vector_indexes "
+            "WHERE index_name = 'idx_vec_docs_sq8'"
+        ).fetchall()
+        assert tel_sq8 == [("idx_vec_docs_sq8", "sq8", 0, "READY")]
+
+        ea_sq8 = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN (ANALYZE) "
+                "SELECT id, title, emb <=> '[1,0,0,0,0,0,0,0]' AS dist "
+                "FROM vec_docs ORDER BY dist LIMIT 5"
+            ).fetchall()
+        )
+        assert "quant=sq8" in ea_sq8, ea_sq8
+        assert "fallback=exact" not in ea_sq8, ea_sq8
+
+        # 5. Verify Extended Query parameterized vector search (`%t`).
         top = conn.execute(
             "SELECT id, title, emb <=> %t::vector AS dist "
             "FROM vec_docs ORDER BY dist LIMIT 3",
@@ -1415,8 +1447,9 @@ def test_native_vector_hnsw_psql_and_psycopg(server: RockSqlServer) -> None:
         assert top[0][1] == "doc_42"
         assert abs(top[0][2]) < 1e-6
 
-        # 5. Cleanup.
-        conn.execute("DROP INDEX idx_vec_docs_hnsw")
+        # 6. Cleanup.
+        conn.execute("RESET hnsw.rerank_factor")
+        conn.execute("DROP INDEX idx_vec_docs_sq8")
         conn.execute("DROP TABLE vec_docs")
 
 
