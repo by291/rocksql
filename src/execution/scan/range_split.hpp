@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/range_split_utils.hpp — Prefix-Free Midpoint & Work-Stealing Ranges
+// execution/scan/range_split.hpp — Prefix-Free Midpoint & Work-Stealing Ranges
 // =============================================================================
 //
 // Provides skew-resilient dynamic key-range splitting shared by parallel Mode A

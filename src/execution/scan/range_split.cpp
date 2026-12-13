@@ -1,8 +1,8 @@
 // =============================================================================
-// execution/range_split_utils.cpp — Prefix-Free Midpoint & Work-Stealing Ranges
+// execution/scan/range_split.cpp — Prefix-Free Midpoint & Work-Stealing Ranges
 // =============================================================================
 
-#include "execution/range_split_utils.hpp"
+#include "execution/scan/range_split.hpp"
 
 #include <algorithm>
 #include <chrono>

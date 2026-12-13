@@ -1,8 +1,8 @@
 // =============================================================================
-// columnar/columnar_scan_session.cpp — Vectorized PAX Columnar TableScanSession
+// execution/scan/columnar_scan_session.cpp — Vectorized PAX Columnar TableScanSession
 // =============================================================================
 
-#include "columnar/columnar_scan_session.hpp"
+#include "execution/scan/columnar_scan_session.hpp"
 
 #include <algorithm>
 #include <cassert>

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// columnar/columnar_scan_session.hpp — Vectorized PAX Columnar TableScanSession
+// execution/scan/columnar_scan_session.hpp — Vectorized PAX Columnar TableScanSession
 // =============================================================================
 //
 // Implements the format-agnostic `TableScanSession` contract over a live
@@ -37,11 +37,11 @@
 #include "columnar/columnar_replica.hpp"
 #include "columnar/delta_store.hpp"
 #include "columnar/pax_codec.hpp"
-#include "columnar/table_scan_session.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/vector.hpp"
+#include "execution/scan/table_scan_session.hpp"
 
 namespace rocksql {
 

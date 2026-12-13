@@ -1,8 +1,8 @@
 // =============================================================================
-// execution/row_store_scan_session.cpp — RocksDB Row-Store TableScanSession
+// execution/scan/row_store_scan_session.cpp — RocksDB Row-Store TableScanSession
 // =============================================================================
 
-#include "execution/row_store_scan_session.hpp"
+#include "execution/scan/row_store_scan_session.hpp"
 
 #include <algorithm>
 #include <array>

@@ -1,24 +1,22 @@
 #pragma once
 
 // =============================================================================
-// columnar/table_scan_session.hpp — Format-Agnostic Vectorized Table Scan API
+// execution/scan/table_scan_session.hpp — Format-Agnostic Table Scan Contract
 // =============================================================================
 //
 // Defines the unified scan-session contract bridging `PhysicalSeqScan`
-// (`rocksql_execution`) to both storage engines without introducing upward
-// dependencies from `rocksql_columnar`:
+// (`execution/operators/seq_scan.cpp`) symmetrically to both storage engines:
 //
-//   - `ColumnarScanSession` (`rocksql_columnar`): parallel RowGroup morsels,
-//     ZoneMap / RuntimeFilter pruning, 4K Mini-Block Late Materialization,
-//     `DeltaStore` merge, and RYOW overlay.
-//   - `RowStoreScanSession` (`rocksql_execution`): RocksDB `TxnIterator` scans
-//     over Mode A `DynamicRangeQueue`, Mode B morsels, and two-stage late
-//     materialization.
+//   - `RowStoreScanSession` (`execution/scan/row_store_scan_session.hpp`):
+//     RocksDB `TxnIterator` scans over Mode A `DynamicRangeQueue`, Mode B
+//     morsels, and two-stage late materialization (zero `columnar/` includes).
+//   - `ColumnarScanSession` (`execution/scan/columnar_scan_session.hpp`):
+//     PAX RowGroup morsels, ZoneMap / RuntimeFilter pruning, 4K Mini-Block
+//     Late Materialization, `DeltaStore` merge, and RYOW overlay.
 //
-// Dependency Invariant:
-//   Depends strictly on `common/`, `runtime/`, `storage/scan_options.hpp`, and
-//   `catalog/catalog_types.hpp` (zero `execution/`, `planner/`, `optimizer/`,
-//   `ddl/`, `server/`, or `<rocksdb/...>`).
+// Pushed predicate & runtime-filter value contracts (`PushedColumnPredicate`,
+// `PushedRuntimeFilter`) live in `storage/scan_predicate.hpp` so
+// `src/columnar/` stays strictly free of `execution/` dependencies.
 // =============================================================================
 
 #include <atomic>

@@ -235,7 +235,6 @@ add_library(rocksql_columnar STATIC
   src/columnar/columnar_manager.cpp
   src/columnar/columnar_manifest.cpp
   src/columnar/columnar_replica.cpp
-  src/columnar/columnar_scan_session.cpp
   src/columnar/delta_store.cpp
   src/columnar/pax_codec.cpp
   src/columnar/pax_segment_reader.cpp
@@ -355,11 +354,12 @@ add_library(rocksql_execution STATIC
   src/execution/pipeline_builder_analytics.cpp
   src/execution/pipeline_builder_setops_dml.cpp
   src/execution/point_executor.cpp
-  src/execution/range_split_utils.cpp
   src/execution/runtime_filter.cpp
+  src/execution/scan/columnar_scan_session.cpp
+  src/execution/scan/range_split.cpp
+  src/execution/scan/row_store_scan_session.cpp
   src/execution/tuple_utils.cpp
   src/execution/operators/seq_scan.cpp
-  src/execution/row_store_scan_session.cpp
   src/execution/operators/virtual_scan.cpp
   src/execution/operators/filter.cpp
   src/execution/operators/projection.cpp

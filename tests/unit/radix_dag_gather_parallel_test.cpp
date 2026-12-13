@@ -38,7 +38,7 @@
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/pipeline.hpp"
-#include "execution/range_split_utils.hpp"
+#include "execution/scan/range_split.hpp"
 #include "function/function_registry.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"

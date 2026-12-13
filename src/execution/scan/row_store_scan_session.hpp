@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/row_store_scan_session.hpp — RocksDB Row-Store TableScanSession
+// execution/scan/row_store_scan_session.hpp — RocksDB Row-Store TableScanSession
 // =============================================================================
 //
 // Implements the format-agnostic vectorized `TableScanSession` contract over
@@ -31,14 +31,14 @@
 #include <string_view>
 #include <vector>
 
-#include "columnar/table_scan_session.hpp"
 #include "common/base/status.hpp"
 #include "common/memory_pool.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/perf_profiler.hpp"
-#include "execution/range_split_utils.hpp"
+#include "execution/scan/range_split.hpp"
+#include "execution/scan/table_scan_session.hpp"
 #include "execution/tuple_utils.hpp"
 #include "planner/physical_expr.hpp"
 #include "storage/scan_options.hpp"

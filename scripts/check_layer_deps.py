@@ -505,8 +505,12 @@ def main() -> int:
     #     tests/, and benchmarks/) or on disk.
     dead_headers = {
         "catalog/ddl_types.hpp",
+        "columnar/columnar_scan_session.hpp",
+        "columnar/table_scan_session.hpp",
         "common/shared_gate.hpp",
         "execution/memory_manager.hpp",
+        "execution/range_split_utils.hpp",
+        "execution/row_store_scan_session.hpp",
         "optimizer/const_eval.hpp",
         "planner/physical_lowering_helpers.hpp",
         "planner/planner.hpp",
@@ -1852,10 +1856,12 @@ def main() -> int:
             "7 legacy paths absent)"
         )
 
-    # 3c. Columnar Engine & `TableScanSession` Firewall:
+    # 3c. Columnar Engine & Unified `execution/scan/` Firewall:
     #     - `src/columnar/` must have ZERO transitive includes from
     #       `{parser, binder, function, planner, optimizer, execution, ddl,
     #       server}`, `<rocksdb/...>`, or `<asio/...>`.
+    #     - `src/execution/scan/row_store_scan_session.{hpp,cpp}` must have ZERO
+    #       transitive `columnar/` includes (row-store scan never depends on PAX).
     #     - `src/execution/operators/seq_scan.cpp` must contain ZERO direct
     #       `KeyCodec::Decode*` or `RowCodec::Decode*` row-decoding calls.
     #     - Zero remaining `TableCatalogEntry::storage_format` (or
@@ -1877,6 +1883,15 @@ def main() -> int:
         if rel.startswith("columnar/")
         for inc in incs
         if module_of(inc) in columnar_forbidden_mods
+    )
+    row_scan_columnar_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel in (
+            "execution/scan/row_store_scan_session.hpp",
+            "execution/scan/row_store_scan_session.cpp",
+        )
+        for inc in memo_local.get(rel, set())
+        if inc.startswith("columnar/")
     )
     columnar_sys_leaks = sorted(
         f"{rel} -> <{inc}>"
@@ -1918,6 +1933,7 @@ def main() -> int:
 
     if (
         columnar_mod_leaks
+        or row_scan_columnar_leaks
         or columnar_sys_leaks
         or seq_scan_decode_hits
         or storage_format_hits
@@ -1925,6 +1941,7 @@ def main() -> int:
         failures.append(
             "Columnar engine firewall (Rule 3c) violations: "
             f"mod_leaks={columnar_mod_leaks}, "
+            f"row_scan_columnar={row_scan_columnar_leaks}, "
             f"sys_leaks={columnar_sys_leaks}, "
             f"seq_scan_decodes={seq_scan_decode_hits}, "
             f"storage_format_refs={storage_format_hits}"
@@ -1932,14 +1949,16 @@ def main() -> int:
         print(
             "  [FAIL] Rule 3c columnar engine firewall violations: "
             f"mod_leaks={columnar_mod_leaks}, "
+            f"row_scan_columnar={row_scan_columnar_leaks}, "
             f"sys_leaks={columnar_sys_leaks}, "
             f"seq_scan_decodes={seq_scan_decode_hits}, "
             f"storage_format_refs={storage_format_hits}"
         )
     else:
         print(
-            "  [OK]   Columnar engine firewall (Rule 3c) enforced "
+            "  [OK]   Columnar engine & execution/scan/ firewall (Rule 3c) enforced "
             "(src/columnar/ isolated from upper/rocksdb/asio layers, "
+            "row_store_scan_session has zero columnar/ includes, "
             "zero direct KeyCodec/RowCodec decode in seq_scan.cpp, "
             "zero TableCatalogEntry::storage_format references in src/)"
         )
