@@ -86,6 +86,66 @@ void RemapEquivalenceClasses(const EquivalenceClassSet& src,
   }
 }
 
+// Returns `true` iff `a` and `b` denote strictly order-isomorphic columns
+// across `props.eq_classes` and lossless widening-cast `props.order_eq_pairs`.
+[[nodiscard]] bool BindingsAreOrderEquivalent(const PhysicalProperties& props,
+                                              ColumnBinding a,
+                                              ColumnBinding b) noexcept {
+  if (!a.IsValid() || !b.IsValid()) {
+    return false;
+  }
+  if (a == b || props.eq_classes.AreEquivalent(a, b)) {
+    return true;
+  }
+  if (props.order_eq_pairs.empty()) {
+    return false;
+  }
+
+  std::vector<ColumnBinding> visited;
+  visited.push_back(a);
+  for (size_t idx = 0; idx < visited.size(); ++idx) {
+    const ColumnBinding cur = visited[idx];
+    for (const auto& [lhs, rhs] : props.order_eq_pairs) {
+      ColumnBinding next{};
+      if (cur == lhs || props.eq_classes.AreEquivalent(cur, lhs)) {
+        next = rhs;
+      } else if (cur == rhs || props.eq_classes.AreEquivalent(cur, rhs)) {
+        next = lhs;
+      } else {
+        continue;
+      }
+      if (next == b || props.eq_classes.AreEquivalent(next, b)) {
+        return true;
+      }
+      bool seen = false;
+      for (const ColumnBinding& v : visited) {
+        if (v == next || props.eq_classes.AreEquivalent(v, next)) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        visited.push_back(next);
+      }
+    }
+  }
+  return false;
+}
+
+void AppendUniqueOrderEqPair(
+    std::vector<std::pair<ColumnBinding, ColumnBinding>>* dst, ColumnBinding a,
+    ColumnBinding b) {
+  if (!a.IsValid() || !b.IsValid() || a == b) {
+    return;
+  }
+  for (const auto& [u, v] : *dst) {
+    if ((u == a && v == b) || (u == b && v == a)) {
+      return;
+    }
+  }
+  dst->emplace_back(a, b);
+}
+
 }  // namespace
 
 // =============================================================================
@@ -102,19 +162,24 @@ bool IsBindingConstantInProps(const PhysicalProperties& props,
   }
 
   const auto cid = props.eq_classes.FindClassId(b);
-  if (!cid.has_value()) {
-    return false;
+  if (cid.has_value()) {
+    const EquivalenceClass* ec = props.eq_classes.GetClass(*cid);
+    if (ec != nullptr) {
+      if (!ec->constants.empty()) {
+        return true;
+      }
+      for (const ColumnBinding& member : ec->members) {
+        if (props.constant_bindings.contains(member)) {
+          return true;
+        }
+      }
+    }
   }
-  const EquivalenceClass* ec = props.eq_classes.GetClass(*cid);
-  if (ec == nullptr) {
-    return false;
-  }
-  if (!ec->constants.empty()) {
-    return true;
-  }
-  for (const ColumnBinding& member : ec->members) {
-    if (props.constant_bindings.contains(member)) {
-      return true;
+  if (!props.order_eq_pairs.empty()) {
+    for (const ColumnBinding& cb : props.constant_bindings) {
+      if (BindingsAreOrderEquivalent(props, b, cb)) {
+        return true;
+      }
     }
   }
   return false;
@@ -130,16 +195,21 @@ bool IsBindingNonNullInProps(const PhysicalProperties& props,
   }
 
   const auto cid = props.eq_classes.FindClassId(b);
-  if (!cid.has_value()) {
-    return false;
+  if (cid.has_value()) {
+    const EquivalenceClass* ec = props.eq_classes.GetClass(*cid);
+    if (ec != nullptr) {
+      for (const ColumnBinding& member : ec->members) {
+        if (props.non_null_bindings.contains(member)) {
+          return true;
+        }
+      }
+    }
   }
-  const EquivalenceClass* ec = props.eq_classes.GetClass(*cid);
-  if (ec == nullptr) {
-    return false;
-  }
-  for (const ColumnBinding& member : ec->members) {
-    if (props.non_null_bindings.contains(member)) {
-      return true;
+  if (!props.order_eq_pairs.empty()) {
+    for (const ColumnBinding& nb : props.non_null_bindings) {
+      if (BindingsAreOrderEquivalent(props, b, nb)) {
+        return true;
+      }
     }
   }
   return false;
@@ -159,7 +229,7 @@ bool OrderSatisfies(const PhysicalProperties& provided,
 
   auto already_matched = [&](ColumnBinding b) noexcept -> bool {
     for (const ColumnBinding& prev : matched_keys) {
-      if (prev == b || provided.eq_classes.AreEquivalent(prev, b)) {
+      if (BindingsAreOrderEquivalent(provided, prev, b)) {
         return true;
       }
     }
@@ -198,8 +268,7 @@ bool OrderSatisfies(const PhysicalProperties& provided,
 
     const OrderKey& prov = provided.order.keys[prov_idx];
     const bool binding_matches =
-        (prov.binding == req.binding) ||
-        provided.eq_classes.AreEquivalent(prov.binding, req.binding);
+        BindingsAreOrderEquivalent(provided, prov.binding, req.binding);
     if (!binding_matches) {
       return false;
     }
@@ -238,7 +307,7 @@ bool OrderSatisfies(const PhysicalProperties& provided,
       }
       bool dup = false;
       for (const ColumnBinding& existing : remaining_tail) {
-        if (existing == b || provided.eq_classes.AreEquivalent(existing, b)) {
+        if (BindingsAreOrderEquivalent(provided, existing, b)) {
           dup = true;
           break;
         }
@@ -262,8 +331,7 @@ bool OrderSatisfies(const PhysicalProperties& provided,
       const ColumnBinding prov_b = provided.order.keys[prov_idx].binding;
       size_t found_idx = remaining_tail.size();
       for (size_t i = 0; i < remaining_tail.size(); ++i) {
-        if (remaining_tail[i] == prov_b ||
-            provided.eq_classes.AreEquivalent(remaining_tail[i], prov_b)) {
+        if (BindingsAreOrderEquivalent(provided, remaining_tail[i], prov_b)) {
           found_idx = i;
           break;
         }
@@ -306,8 +374,7 @@ bool WindowOrderSatisfied(
     }
     bool dup = false;
     for (const ColumnBinding& existing : remaining_part) {
-      if (existing == ref->binding ||
-          provided.eq_classes.AreEquivalent(existing, ref->binding)) {
+      if (BindingsAreOrderEquivalent(provided, existing, ref->binding)) {
         dup = true;
         break;
       }
@@ -328,7 +395,7 @@ bool WindowOrderSatisfied(
 
   auto already_matched = [&](ColumnBinding b) noexcept -> bool {
     for (const ColumnBinding& prev : matched_keys) {
-      if (prev == b || provided.eq_classes.AreEquivalent(prev, b)) {
+      if (BindingsAreOrderEquivalent(provided, prev, b)) {
         return true;
       }
     }
@@ -353,8 +420,7 @@ bool WindowOrderSatisfied(
     const ColumnBinding prov_b = provided.order.keys[prov_idx].binding;
     size_t found_idx = remaining_part.size();
     for (size_t i = 0; i < remaining_part.size(); ++i) {
-      if (remaining_part[i] == prov_b ||
-          provided.eq_classes.AreEquivalent(remaining_part[i], prov_b)) {
+      if (BindingsAreOrderEquivalent(provided, remaining_part[i], prov_b)) {
         found_idx = i;
         break;
       }
@@ -393,8 +459,7 @@ bool WindowOrderSatisfied(
 
     const OrderKey& prov = provided.order.keys[prov_idx];
     const bool binding_matches =
-        (prov.binding == req.binding) ||
-        provided.eq_classes.AreEquivalent(prov.binding, req.binding);
+        BindingsAreOrderEquivalent(provided, prov.binding, req.binding);
     if (!binding_matches || prov.is_desc != req.is_desc) {
       return false;
     }
@@ -1062,9 +1127,21 @@ PhysicalProperties PropagateProjectionProperties(
         }
       });
 
+  // Remap lossless widening order-equivalence pairs into projected space.
+  for (const auto& [lhs, rhs] : child_props.order_eq_pairs) {
+    const auto lit = child_to_outs.find(lhs);
+    const auto rit = child_to_outs.find(rhs);
+    if (lit != child_to_outs.end() && !lit->second.empty() &&
+        rit != child_to_outs.end() && !rit->second.empty()) {
+      AppendUniqueOrderEqPair(&out.order_eq_pairs, lit->second[0].out_binding,
+                              rit->second[0].out_binding);
+    }
+  }
+
   // Map `child_props.order` forward through projected columns (including EC
-  // equivalents if the original key column was pruned in favor of an equal
-  // column, and skipping pruned constant keys cleanly).
+  // equivalents and lossless widening-cast order-equivalent aliases if the
+  // original key column was pruned in favor of an equal column, and skipping
+  // pruned constant keys cleanly).
   for (const OrderKey& k : child_props.order.keys) {
     std::optional<ColumnBinding> mapped_out;
 
@@ -1080,6 +1157,15 @@ PhysicalProperties PropagateProjectionProperties(
             mapped_out = mit->second[0].out_binding;
             break;
           }
+        }
+      }
+    }
+    if (!mapped_out.has_value() && !child_props.order_eq_pairs.empty()) {
+      for (const auto& [child_b, outs] : child_to_outs) {
+        if (!outs.empty() &&
+            BindingsAreOrderEquivalent(child_props, k.binding, child_b)) {
+          mapped_out = outs[0].out_binding;
+          break;
         }
       }
     }
@@ -1139,11 +1225,32 @@ PhysicalProperties PropagateSubqueryProperties(
         }
       });
 
+  for (const auto& [lhs, rhs] : child_props.order_eq_pairs) {
+    const auto lit = child_to_sub.find(lhs);
+    const auto rit = child_to_sub.find(rhs);
+    if (lit != child_to_sub.end() && rit != child_to_sub.end()) {
+      AppendUniqueOrderEqPair(&out.order_eq_pairs, lit->second, rit->second);
+    }
+  }
+
   for (const OrderKey& k : child_props.order.keys) {
     if (const auto it = child_to_sub.find(k.binding);
         it != child_to_sub.end()) {
       out.order.keys.push_back(OrderKey{it->second, k.is_desc, k.nulls_first});
       continue;
+    }
+    if (!child_props.order_eq_pairs.empty()) {
+      bool remapped = false;
+      for (const auto& [child_b, sub_b] : child_to_sub) {
+        if (BindingsAreOrderEquivalent(child_props, k.binding, child_b)) {
+          out.order.keys.push_back(OrderKey{sub_b, k.is_desc, k.nulls_first});
+          remapped = true;
+          break;
+        }
+      }
+      if (remapped) {
+        continue;
+      }
     }
     if (IsBindingConstantInProps(child_props, k.binding)) {
       continue;
@@ -1172,6 +1279,7 @@ PhysicalProperties DeriveSortProperties(
     const std::vector<BoundOrderByItem>& order_by) {
   PhysicalProperties out;
   out.eq_classes = child_props.eq_classes;
+  out.order_eq_pairs = child_props.order_eq_pairs;
   out.constant_bindings = child_props.constant_bindings;
   out.non_null_bindings = child_props.non_null_bindings;
 
@@ -1223,6 +1331,10 @@ PhysicalProperties PropagateMergeJoinProperties(
         [](ColumnBinding b, std::vector<ColumnBinding>* dst) {
           dst->push_back(b);
         });
+    out.order_eq_pairs = left_props.order_eq_pairs;
+    for (const auto& [lhs, rhs] : right_props.order_eq_pairs) {
+      AppendUniqueOrderEqPair(&out.order_eq_pairs, lhs, rhs);
+    }
 
     for (size_t i = 0; i < n_keys; ++i) {
       const auto* l_direct = AsDirectValidColRef(left_keys[i].get());
@@ -1233,13 +1345,18 @@ PhysicalProperties PropagateMergeJoinProperties(
             l_direct->binding, l_direct->return_type, "", r_direct->binding,
             r_direct->return_type, "");
       }
-      if (const auto* l_ord =
-              AsOrderPreservingValidColRef(left_keys[i].get())) {
+      const auto* l_ord = AsOrderPreservingValidColRef(left_keys[i].get());
+      const auto* r_ord = AsOrderPreservingValidColRef(right_keys[i].get());
+      if (l_ord != nullptr) {
         out.non_null_bindings.insert(l_ord->binding);
       }
-      if (const auto* r_ord =
-              AsOrderPreservingValidColRef(right_keys[i].get())) {
+      if (r_ord != nullptr) {
         out.non_null_bindings.insert(r_ord->binding);
+      }
+      if (l_ord != nullptr && r_ord != nullptr &&
+          l_ord->return_type != r_ord->return_type) {
+        AppendUniqueOrderEqPair(&out.order_eq_pairs, l_ord->binding,
+                                r_ord->binding);
       }
     }
 
@@ -1272,6 +1389,7 @@ PhysicalProperties PropagateMergeJoinProperties(
     out.constant_bindings = left_props.constant_bindings;
     out.non_null_bindings = left_props.non_null_bindings;
     out.eq_classes = left_props.eq_classes;
+    out.order_eq_pairs = left_props.order_eq_pairs;
 
     for (size_t i = 0; i < n_keys; ++i) {
       const auto* l_ord = AsOrderPreservingValidColRef(left_keys[i].get());
@@ -1289,6 +1407,7 @@ PhysicalProperties PropagateMergeJoinProperties(
   out.constant_bindings = right_props.constant_bindings;
   out.non_null_bindings = right_props.non_null_bindings;
   out.eq_classes = right_props.eq_classes;
+  out.order_eq_pairs = right_props.order_eq_pairs;
 
   for (size_t i = 0; i < n_keys; ++i) {
     const auto* r_ord = AsOrderPreservingValidColRef(right_keys[i].get());
@@ -1341,8 +1460,8 @@ bool GroupByOrderSatisfied(
 
     bool dup = false;
     for (const PendingGbKey& existing : remaining) {
-      if (existing.binding == ref->binding ||
-          provided.eq_classes.AreEquivalent(existing.binding, ref->binding)) {
+      if (BindingsAreOrderEquivalent(provided, existing.binding,
+                                     ref->binding)) {
         dup = true;
         break;
       }
@@ -1367,7 +1486,7 @@ bool GroupByOrderSatisfied(
 
   auto already_matched = [&](ColumnBinding b) noexcept -> bool {
     for (const ColumnBinding& prev : matched_bindings) {
-      if (prev == b || provided.eq_classes.AreEquivalent(prev, b)) {
+      if (BindingsAreOrderEquivalent(provided, prev, b)) {
         return true;
       }
     }
@@ -1389,9 +1508,8 @@ bool GroupByOrderSatisfied(
     const OrderKey& prov = provided.order.keys[prov_idx];
     size_t found_idx = remaining.size();
     for (size_t i = 0; i < remaining.size(); ++i) {
-      if (remaining[i].binding == prov.binding ||
-          provided.eq_classes.AreEquivalent(remaining[i].binding,
-                                            prov.binding)) {
+      if (BindingsAreOrderEquivalent(provided, remaining[i].binding,
+                                     prov.binding)) {
         found_idx = i;
         break;
       }
@@ -1571,6 +1689,10 @@ PhysicalProperties PropagateStreamAggProperties(
         out.eq_classes.AddColumnEquality(
             agg.bindings[i], gb_refs[i]->return_type, gb_refs[i]->col_name,
             agg.bindings[j], gb_refs[j]->return_type, gb_refs[j]->col_name);
+      } else if (BindingsAreOrderEquivalent(child_props, gb_refs[i]->binding,
+                                            gb_refs[j]->binding)) {
+        AppendUniqueOrderEqPair(&out.order_eq_pairs, agg.bindings[i],
+                                agg.bindings[j]);
       }
     }
   }
@@ -1589,9 +1711,8 @@ PhysicalProperties PropagateStreamAggProperties(
       if (gb_refs[i] == nullptr || !agg.bindings[i].IsValid()) {
         continue;
       }
-      if (gb_refs[i]->binding == ck.binding ||
-          child_props.eq_classes.AreEquivalent(gb_refs[i]->binding,
-                                               ck.binding)) {
+      if (BindingsAreOrderEquivalent(child_props, gb_refs[i]->binding,
+                                     ck.binding)) {
         match_i = i;
         break;
       }
@@ -1622,7 +1743,7 @@ bool DistinctOrderSatisfied(
     }
     bool dup = false;
     for (const ColumnBinding& existing : remaining) {
-      if (existing == b || provided.eq_classes.AreEquivalent(existing, b)) {
+      if (BindingsAreOrderEquivalent(provided, existing, b)) {
         dup = true;
         break;
       }
@@ -1636,7 +1757,7 @@ bool DistinctOrderSatisfied(
   matched.reserve(remaining.size());
   auto already_matched = [&](ColumnBinding b) noexcept -> bool {
     for (const ColumnBinding& prev : matched) {
-      if (prev == b || provided.eq_classes.AreEquivalent(prev, b)) {
+      if (BindingsAreOrderEquivalent(provided, prev, b)) {
         return true;
       }
     }
@@ -1658,8 +1779,7 @@ bool DistinctOrderSatisfied(
     const ColumnBinding prov_b = provided.order.keys[prov_idx].binding;
     size_t found_idx = remaining.size();
     for (size_t i = 0; i < remaining.size(); ++i) {
-      if (remaining[i] == prov_b ||
-          provided.eq_classes.AreEquivalent(remaining[i], prov_b)) {
+      if (BindingsAreOrderEquivalent(provided, remaining[i], prov_b)) {
         found_idx = i;
         break;
       }
@@ -1735,6 +1855,66 @@ OrderSpec BuildDistinctRequiredOrder(
 PhysicalProperties PropagateSortedDistinctProperties(
     const PhysicalProperties& child_props) {
   return child_props;
+}
+
+// Returns `true` iff `a` and `b` denote strictly order-isomorphic columns
+// across `props.eq_classes` and lossless widening-cast `props.order_eq_pairs`.
+[[nodiscard]] bool BindingsAreOrderEquivalent(const PhysicalProperties& props,
+                                              ColumnBinding a,
+                                              ColumnBinding b) noexcept {
+  if (!a.IsValid() || !b.IsValid()) {
+    return false;
+  }
+  if (a == b || props.eq_classes.AreEquivalent(a, b)) {
+    return true;
+  }
+  if (props.order_eq_pairs.empty()) {
+    return false;
+  }
+
+  std::vector<ColumnBinding> visited;
+  visited.push_back(a);
+  for (size_t idx = 0; idx < visited.size(); ++idx) {
+    const ColumnBinding cur = visited[idx];
+    for (const auto& [lhs, rhs] : props.order_eq_pairs) {
+      ColumnBinding next{};
+      if (cur == lhs || props.eq_classes.AreEquivalent(cur, lhs)) {
+        next = rhs;
+      } else if (cur == rhs || props.eq_classes.AreEquivalent(cur, rhs)) {
+        next = lhs;
+      } else {
+        continue;
+      }
+      if (next == b || props.eq_classes.AreEquivalent(next, b)) {
+        return true;
+      }
+      bool seen = false;
+      for (const ColumnBinding& v : visited) {
+        if (v == next || props.eq_classes.AreEquivalent(v, next)) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        visited.push_back(next);
+      }
+    }
+  }
+  return false;
+}
+
+void AppendUniqueOrderEqPair(
+    std::vector<std::pair<ColumnBinding, ColumnBinding>>* dst, ColumnBinding a,
+    ColumnBinding b) {
+  if (!a.IsValid() || !b.IsValid() || a == b) {
+    return;
+  }
+  for (const auto& [u, v] : *dst) {
+    if ((u == a && v == b) || (u == b && v == a)) {
+      return;
+    }
+  }
+  dst->emplace_back(a, b);
 }
 
 }  // namespace rocksql

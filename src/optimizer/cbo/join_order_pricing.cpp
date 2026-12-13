@@ -161,21 +161,38 @@ void ExtractMergeJoinKeys(
   }
 }
 
+const BoundColumnRefExpr* AsOrderPreservingKeyColRef(
+    const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return nullptr;
+  }
+  if (expr->kind == BoundExprKind::COLUMN_REF) {
+    const auto* ref = static_cast<const BoundColumnRefExpr*>(expr);
+    return ref->binding.IsValid() ? ref : nullptr;
+  }
+  if (expr->kind == BoundExprKind::CAST) {
+    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    if (cast.return_type.id == TypeId::INT8 && cast.arg != nullptr &&
+        cast.arg->return_type.id == TypeId::INT4 &&
+        cast.arg->kind == BoundExprKind::COLUMN_REF) {
+      const auto* ref = static_cast<const BoundColumnRefExpr*>(cast.arg.get());
+      return ref->binding.IsValid() ? ref : nullptr;
+    }
+  }
+  return nullptr;
+}
+
 OrderSpec BuildOrderSpecFromKeyExprs(
     const std::vector<std::unique_ptr<BoundExpr>>& keys,
     const std::vector<size_t>& perm, bool is_desc) {
   OrderSpec spec;
   spec.keys.reserve(perm.size());
   for (size_t idx : perm) {
-    const BoundExpr* expr = keys[idx].get();
-    if (expr == nullptr || expr->kind != BoundExprKind::COLUMN_REF) {
-      return {};  // Non-column join expression requires explicit Sort.
+    const auto* cref = AsOrderPreservingKeyColRef(keys[idx].get());
+    if (cref == nullptr) {
+      return {};  // Non-order-preserving join expression requires explicit Sort.
     }
-    const auto& cref = static_cast<const BoundColumnRefExpr&>(*expr);
-    if (!cref.binding.IsValid()) {
-      return {};
-    }
-    spec.keys.push_back(OrderKey{cref.binding, is_desc,
+    spec.keys.push_back(OrderKey{cref->binding, is_desc,
                                  /*nulls_first=*/is_desc});
   }
   return spec;
@@ -980,22 +997,18 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
           if (used[i]) {
             continue;
           }
+          const auto* l_ref =
+              AsOrderPreservingKeyColRef(merge_left_keys[i].get());
+          const auto* r_ref =
+              AsOrderPreservingKeyColRef(merge_right_keys[i].get());
           const bool match_l =
-              merge_left_keys[i]->kind == BoundExprKind::COLUMN_REF &&
-              (static_cast<const BoundColumnRefExpr&>(*merge_left_keys[i])
-                       .binding == req_k.binding ||
-               order_cat.pure_inner_ec.AreEquivalent(
-                   static_cast<const BoundColumnRefExpr&>(*merge_left_keys[i])
-                       .binding,
-                   req_k.binding));
+              l_ref != nullptr && (l_ref->binding == req_k.binding ||
+                                   order_cat.pure_inner_ec.AreEquivalent(
+                                       l_ref->binding, req_k.binding));
           const bool match_r =
-              merge_right_keys[i]->kind == BoundExprKind::COLUMN_REF &&
-              (static_cast<const BoundColumnRefExpr&>(*merge_right_keys[i])
-                       .binding == req_k.binding ||
-               order_cat.pure_inner_ec.AreEquivalent(
-                   static_cast<const BoundColumnRefExpr&>(*merge_right_keys[i])
-                       .binding,
-                   req_k.binding));
+              r_ref != nullptr && (r_ref->binding == req_k.binding ||
+                                   order_cat.pure_inner_ec.AreEquivalent(
+                                       r_ref->binding, req_k.binding));
           if (match_l || match_r) {
             used[i] = true;
             aligned.push_back(i);

@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <ankerl/unordered_dense.h>
@@ -69,6 +70,10 @@ struct OrderSpec {
 struct PhysicalProperties {
   OrderSpec order;
   EquivalenceClassSet eq_classes;
+  // Cross-type strictly order-isomorphic column pairs (e.g. lossless
+  // `INT4 -> INT8` widening equi-joins `CAST(a AS INT8) = b`) kept separate
+  // from `eq_classes` so same-type predicate invariants stay untouched.
+  std::vector<std::pair<ColumnBinding, ColumnBinding>> order_eq_pairs;
   ankerl::unordered_dense::set<ColumnBinding> constant_bindings;
   ankerl::unordered_dense::set<ColumnBinding> non_null_bindings;
 };
