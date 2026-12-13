@@ -8,9 +8,9 @@
 // yielding.
 // =============================================================================
 
-#include "common/workload_budget.hpp"
+#include "runtime/resource/workload_budget.hpp"
 
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 
 #include <utility>
 

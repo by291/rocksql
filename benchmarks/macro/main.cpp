@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 
 #ifndef ROCKSQL_BENCH_SQL_DIR
 #define ROCKSQL_BENCH_SQL_DIR "benchmarks/macro/sql"

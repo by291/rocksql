@@ -20,8 +20,8 @@
 #include <vector>
 
 #include "common/base/expr_enums.hpp"
-#include "common/io/spill_engine.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"

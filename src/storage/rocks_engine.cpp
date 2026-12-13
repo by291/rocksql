@@ -46,8 +46,8 @@
 #include <rocksdb/write_buffer_manager.h>
 
 #include "common/base/config.hpp"
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/observability/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 

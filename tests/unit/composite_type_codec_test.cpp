@@ -30,7 +30,7 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/tuple_data_collection.hpp"
 #include "execution/tuple_utils.hpp"
 #include "runtime/vector.hpp"

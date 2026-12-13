@@ -27,9 +27,9 @@
 #include <string_view>
 
 #include "common/base/config.hpp"
-#include "common/engine_telemetry.hpp"
-#include "common/io/spill_engine.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/observability/engine_telemetry.hpp"
+#include "runtime/resource/spill_engine.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
 #include "txn/mvcc_gc.hpp"
 

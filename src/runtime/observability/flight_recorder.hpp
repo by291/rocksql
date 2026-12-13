@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 
 namespace rocksql {
 

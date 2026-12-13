@@ -50,7 +50,7 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"

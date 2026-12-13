@@ -32,10 +32,10 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
-#include "common/workload_budget.hpp"
+#include "runtime/resource/workload_budget.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/vector.hpp"
 #include "storage/scan_options.hpp"

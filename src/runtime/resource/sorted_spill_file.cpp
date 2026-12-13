@@ -7,7 +7,7 @@
 // limiter, and open-file telemetry.
 // =============================================================================
 
-#include "common/io/sorted_spill_file.hpp"
+#include "runtime/resource/sorted_spill_file.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -16,7 +16,7 @@
 #include <utility>
 
 #include "common/base/binary_codec.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 
 namespace rocksql {
 

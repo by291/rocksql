@@ -27,9 +27,9 @@
 #include <string_view>
 #include <vector>
 
-#include "common/io/sorted_spill_file.hpp"
-#include "common/io/spill_engine.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/sorted_spill_file.hpp"
+#include "runtime/resource/spill_engine.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "execution/operators/dml_operators.hpp"

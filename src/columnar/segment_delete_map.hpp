@@ -48,7 +48,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "columnar/pax_segment_reader.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "runtime/vector.hpp"
 

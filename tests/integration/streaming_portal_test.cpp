@@ -28,7 +28,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"

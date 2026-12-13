@@ -48,7 +48,7 @@
 #include <utility>
 
 #include "common/base/config.hpp"
-#include "common/cooperative_scheduler.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
 #include "server/concurrency_policy.hpp"
 
 namespace rocksql {

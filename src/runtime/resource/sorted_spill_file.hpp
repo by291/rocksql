@@ -30,7 +30,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/io/spill_engine.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "common/base/scan_direction.hpp"
 #include "common/base/status.hpp"
 

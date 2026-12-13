@@ -48,8 +48,8 @@
 #include <memory>
 #include <utility>
 
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/observability/logging.hpp"
 #include "optimizer/constraint_rewrites.hpp"
 #include "optimizer/equivalence_class.hpp"
 #include "optimizer/expr_properties.hpp"

@@ -10,7 +10,7 @@
 
 #include "function/function_registry.hpp"
 
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 
 #include <cstdlib>
 #include <memory>

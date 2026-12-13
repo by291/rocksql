@@ -19,7 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "common/io/spill_engine.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/spill_telemetry.hpp"
 

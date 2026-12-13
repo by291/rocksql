@@ -33,7 +33,7 @@
 #include "columnar/segment_delete_map.hpp"
 #include "columnar/table_scan_session.hpp"
 #include "common/base/config.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"

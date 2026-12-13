@@ -16,7 +16,7 @@
 //     `>= max(4 MiB, max_cache / 32)` hysteresis, lock-free fast skip).
 // =============================================================================
 
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -26,8 +26,8 @@
 #include <new>
 #include <utility>
 
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/observability/logging.hpp"
 
 namespace rocksql {
 namespace {

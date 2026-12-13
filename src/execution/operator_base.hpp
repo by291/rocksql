@@ -37,7 +37,7 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/validity_mask.hpp"
 

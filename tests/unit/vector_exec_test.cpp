@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "planner/physical_expr.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "runtime/chunk_utils.hpp"

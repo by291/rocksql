@@ -26,7 +26,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
-#include "common/io/sorted_spill_file.hpp"
+#include "runtime/resource/sorted_spill_file.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"

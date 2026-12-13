@@ -28,7 +28,7 @@
 #include "columnar/table_scan_session.hpp"
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"

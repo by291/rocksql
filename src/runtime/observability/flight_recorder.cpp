@@ -2,7 +2,7 @@
 // common/flight_recorder.cpp — Lock-Free Sharded Flight Recorder Implementation
 // =============================================================================
 
-#include "common/flight_recorder.hpp"
+#include "runtime/observability/flight_recorder.hpp"
 
 #include <fmt/format.h>
 

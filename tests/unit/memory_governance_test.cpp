@@ -26,8 +26,8 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
-#include "common/io/spill_engine.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/fk_enforcer.hpp"

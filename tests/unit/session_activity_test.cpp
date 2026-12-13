@@ -22,8 +22,8 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/blocking_wait_scope.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"

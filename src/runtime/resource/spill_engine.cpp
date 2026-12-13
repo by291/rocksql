@@ -15,13 +15,13 @@
 //     `force = true` so spill-time allocation never self-OOMs.
 // =============================================================================
 
-#include "common/io/spill_engine.hpp"
+#include "runtime/resource/spill_engine.hpp"
 
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <lz4.h>
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/observability/logging.hpp"
 #include <unistd.h>
 #include <zstd.h>
 

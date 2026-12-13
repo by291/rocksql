@@ -19,7 +19,9 @@ SRC_ROOT = REPO_ROOT / "src"
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 
 DOMAIN_MODULES = {
-    "runtime",
+    "runtime/observability",
+    "runtime/resource",
+    "runtime/vector",
     "storage",
     "txn",
     "catalog",
@@ -114,7 +116,13 @@ def tarjan_scc(nodes: set[str], edges: dict[str, set[str]]) -> list[list[str]]:
 
 def module_of(rel_path: str) -> str:
     parts = rel_path.split("/")
-    return parts[0] if len(parts) > 1 else "<root>"
+    if len(parts) <= 1:
+        return "<root>"
+    if parts[0] == "runtime":
+        if len(parts) >= 3 and parts[1] in {"observability", "resource", "vector"}:
+            return f"runtime/{parts[1]}"
+        return "runtime/vector"
+    return parts[0]
 
 
 def parse_cmake_executable_sources(
@@ -273,36 +281,40 @@ def main() -> int:
     else:
         print("  [OK]   execution/pipeline.hpp does not include umbrella execution/operator.hpp")
 
-    # 2d. `src/common/` headers must not depend on any higher domain module, and
-    #     `src/common/base/` must never include `common/types/` transitively.
+    # 2d. `src/common/` (both headers and .cpp) must not depend on any higher
+    #     domain module (including `runtime/*`), `src/common/base/` must never
+    #     include `common/types/` transitively, and zero flat files may live
+    #     directly under `src/common/`.
     common_leaks: list[str] = []
     common_base_type_leaks: list[str] = []
-    for path in hpp_files:
-        rel = path.relative_to(SRC_ROOT).as_posix()
+    common_flat_files = sorted(
+        p.relative_to(SRC_ROOT).as_posix()
+        for p in (SRC_ROOT / "common").iterdir()
+        if p.is_file()
+    )
+    for rel, incs in memo_local.items():
         if not rel.startswith("common/"):
             continue
-        for inc in direct_local[rel]:
+        for inc in incs:
             if module_of(inc) in DOMAIN_MODULES:
                 common_leaks.append(f"{rel} -> {inc}")
-    for rel, incs in memo_local.items():
-        if not rel.startswith("common/base/"):
-            continue
-        for inc in incs:
-            if inc.startswith("common/types/") or module_of(inc) in DOMAIN_MODULES:
-                common_base_type_leaks.append(f"{rel} -> {inc}")
-    if common_leaks or common_base_type_leaks:
+        if rel.startswith("common/base/"):
+            for inc in incs:
+                if inc.startswith("common/types/"):
+                    common_base_type_leaks.append(f"{rel} -> {inc}")
+    if common_leaks or common_base_type_leaks or common_flat_files:
         failures.append(
             f"src/common/ firewall violations: domain={common_leaks}, "
-            f"base_to_types={common_base_type_leaks}"
+            f"base_to_types={common_base_type_leaks}, flat_files={common_flat_files}"
         )
         print(
             f"  [FAIL] src/common/ leaks: domain={common_leaks}, "
-            f"base_to_types={common_base_type_leaks}"
+            f"base_to_types={common_base_type_leaks}, flat_files={common_flat_files}"
         )
     else:
         print(
-            "  [OK]   src/common/ headers have zero upward domain module includes "
-            "and common/base/ is isolated from common/types/"
+            "  [OK]   src/common/ is strictly stateless (zero runtime/* or upward domain "
+            "includes, common/base/ isolated from common/types/, zero flat files)"
         )
 
     # 2e. `<rocksdb/...>` is strictly isolated inside `storage/rocks_engine.cpp`,
@@ -349,13 +361,26 @@ def main() -> int:
         )
 
     # 2f. Lower-layer acyclic boundaries enforced at header level:
-    #       storage/ -> common/ only
-    #       txn/     -> common/, storage/ only
-    #       catalog/ -> common/, storage/, txn/ only
+    #       storage/ -> common/, runtime/observability/ only
+    #       txn/     -> common/, runtime/{observability,resource}/, storage/ only
+    #       catalog/ -> common/, runtime/{observability,resource}/, storage/, txn/ only
     lower_layer_rules = [
-        ("storage", {"common", "storage"}),
-        ("txn", {"common", "storage", "txn"}),
-        ("catalog", {"common", "storage", "txn", "catalog"}),
+        ("storage", {"common", "runtime/observability", "storage"}),
+        (
+            "txn",
+            {"common", "runtime/observability", "runtime/resource", "storage", "txn"},
+        ),
+        (
+            "catalog",
+            {
+                "common",
+                "runtime/observability",
+                "runtime/resource",
+                "storage",
+                "txn",
+                "catalog",
+            },
+        ),
     ]
     for layer, allowed_mods in lower_layer_rules:
         upward = sorted(
@@ -568,12 +593,12 @@ def main() -> int:
     )
     thread_local_re = re.compile(r"\bthread_local\b")
     tls_allowlist = {
-        "common/blocking_wait_scope.cpp",
-        "common/cooperative_scheduler.cpp",
+        "runtime/observability/blocking_wait_scope.cpp",
+        "runtime/resource/cooperative_scheduler.cpp",
         "common/types/jsonb_utils.cpp",
         # Purely diagnostic correlation metadata (`LogContext`: conn_id/txn_id/
         # qid/tier); never alters SQL execution semantics or query correctness.
-        "common/logging.cpp",
+        "runtime/observability/logging.cpp",
         "execution/functions/math_kernels.cpp",
         "execution/functions/string_kernels.cpp",
     }
@@ -861,21 +886,36 @@ def main() -> int:
     #     - `src/optimizer/`: zero transitive includes of `execution/`.
     #     - `common/value_internal.hpp` strictly private to `src/common/value*.cpp`.
     #     - Zero references to deleted `execution/memory_manager.hpp` in `tests/`.
+    runtime_allowed_by_tier = {
+        "runtime/observability": {"common", "runtime/observability"},
+        "runtime/resource": {"common", "runtime/observability", "runtime/resource"},
+        "runtime/vector": {
+            "common",
+            "runtime/observability",
+            "runtime/resource",
+            "runtime/vector",
+        },
+    }
     runtime_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
         if rel.startswith("runtime/")
         for inc in incs
-        if module_of(inc) in DOMAIN_MODULES and module_of(inc) not in {"common", "runtime"}
+        if module_of(inc) in DOMAIN_MODULES
+        and module_of(inc) not in runtime_allowed_by_tier[module_of(rel)]
     )
     function_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
         if rel.startswith("function/")
         for inc in incs
-        if module_of(inc) in DOMAIN_MODULES and module_of(inc) not in {"common", "function"}
+        if module_of(inc) in DOMAIN_MODULES
+        and module_of(inc) not in {"common", "runtime/observability", "function"}
     )
     parser_forbidden = {
+        "runtime/observability",
+        "runtime/resource",
+        "runtime/vector",
         "storage",
         "txn",
         "catalog",
@@ -1110,7 +1150,7 @@ def main() -> int:
     unit_target_rules: dict[str, tuple[set[str], set[str], bool]] = {
         "rocksql_storage_txn_tests": (
             {
-                "runtime",
+                "runtime/vector",
                 "columnar",
                 "function",
                 "parser",
@@ -1481,10 +1521,10 @@ def main() -> int:
             "SelectIndexesInPlan/FinalizeCoveringFlags/TrySelectInljForJoin)"
         )
 
-    # 2aa. Structured logging v2 firewall (`common/logging.hpp` single gateway):
+    # 2aa. Structured logging v2 firewall (`runtime/observability/logging.hpp` single gateway):
     #      - `<spdlog/spdlog.h>` and raw `spdlog::(trace|debug|info|warn|error|
     #        critical|log|should_log|default_logger|set_default_logger)` calls
-    #        are strictly confined to `src/common/logging.cpp`.
+    #        are strictly confined to `src/runtime/observability/logging.cpp`.
     #      - All engine modules must emit logs via `RSQL_LOG*` / `LogIfError`.
     raw_spdlog_call_re = re.compile(
         r"\bspdlog::(?:trace|debug|info|warn|error|critical|log|should_log|"
@@ -1494,7 +1534,7 @@ def main() -> int:
     raw_spdlog_calls: list[str] = []
     for path in all_files:
         rel = path.relative_to(SRC_ROOT).as_posix()
-        if rel == "common/logging.cpp":
+        if rel == "runtime/observability/logging.cpp":
             continue
         _, sys_incs = parse_includes(path)
         for inc in sys_incs:
@@ -1520,7 +1560,7 @@ def main() -> int:
         print(
             "  [OK]   Structured logging v2 firewall (Rule 2aa) enforced "
             "(zero <spdlog/spdlog.h> includes or raw spdlog::* calls outside "
-            "common/logging.cpp)"
+            "runtime/observability/logging.cpp)"
         )
 
     # 3a. MemoryPool / SpillEngine unification & retired legacy memory/spill

@@ -21,7 +21,7 @@
 // =============================================================================
 
 #include "execution/operators/window_operator.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 
 #include <algorithm>

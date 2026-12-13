@@ -47,8 +47,8 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/observability/logging.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/join_hypergraph.hpp"
 #include "optimizer/logical_properties.hpp"

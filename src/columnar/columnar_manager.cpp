@@ -4,7 +4,7 @@
 
 #include "columnar/columnar_manager.hpp"
 
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -16,10 +16,10 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
-#include "common/blocking_wait_scope.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 #include "txn/txn_manager.hpp"

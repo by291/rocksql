@@ -25,8 +25,8 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "ddl/ddl_context.hpp"

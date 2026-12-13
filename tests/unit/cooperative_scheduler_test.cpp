@@ -41,12 +41,12 @@
 #include <thread>
 #include <vector>
 
-#include "common/blocking_wait_scope.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "common/base/status.hpp"
-#include "common/workload_budget.hpp"
+#include "runtime/resource/workload_budget.hpp"
 
 namespace {
 

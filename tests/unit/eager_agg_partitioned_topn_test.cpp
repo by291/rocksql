@@ -26,7 +26,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "parser/parser.hpp"

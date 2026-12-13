@@ -7,7 +7,7 @@
 // embedded callers never depend on `server/` or Asio.
 // =============================================================================
 
-#include "common/blocking_wait_scope.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
 
 #include <cstdint>
 

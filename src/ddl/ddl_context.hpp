@@ -20,9 +20,9 @@
 #include <string_view>
 
 #include "catalog/catalog.hpp"
-#include "common/io/spill_engine.hpp"
-#include "common/memory_pool.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/resource/spill_engine.hpp"
+#include "runtime/resource/memory_pool.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer_context.hpp"

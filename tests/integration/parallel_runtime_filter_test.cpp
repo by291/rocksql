@@ -45,9 +45,9 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "execution/exec_context.hpp"
-#include "common/cooperative_scheduler.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"

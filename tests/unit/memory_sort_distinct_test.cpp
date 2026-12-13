@@ -37,12 +37,12 @@
 #include "common/types/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/hash_table.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "runtime/tuple_data_collection.hpp"
 #include "catalog/catalog_types.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/row_codec.hpp"
-#include "common/io/spill_engine.hpp"
+#include "runtime/resource/spill_engine.hpp"
 
 namespace rocksql {
 namespace {

@@ -42,7 +42,7 @@
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/operators/window_setop_operators.hpp"
-#include "common/cooperative_scheduler.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/runtime_filter.hpp"
 #include "function/function_registry.hpp"

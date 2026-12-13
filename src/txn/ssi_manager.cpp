@@ -9,8 +9,8 @@
 #include <tuple>
 #include <utility>
 
-#include "common/blocking_wait_scope.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/observability/logging.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

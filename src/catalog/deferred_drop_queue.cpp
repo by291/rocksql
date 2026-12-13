@@ -12,7 +12,7 @@
 #include <string_view>
 
 #include "catalog/catalog_codec.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {

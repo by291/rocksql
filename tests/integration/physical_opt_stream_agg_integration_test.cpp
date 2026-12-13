@@ -27,7 +27,7 @@
 #include <vector>
 
 #include "common/types/value.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

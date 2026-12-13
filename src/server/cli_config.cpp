@@ -22,9 +22,9 @@
 #include <limits>
 #include <string>
 
-#include "common/io/spill_engine.hpp"
-#include "common/logging.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/resource/spill_engine.hpp"
+#include "runtime/observability/logging.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "common/base/text_utils.hpp"
 
 namespace rocksql {

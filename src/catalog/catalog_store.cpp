@@ -34,13 +34,13 @@
 #include <vector>
 
 #include "catalog/catalog_codec.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 #include "catalog/deferred_drop_queue.hpp"
 #include "catalog/sequence_manager.hpp"
 #include "catalog/stats_manager.hpp"
 #include "catalog/table_row_codec.hpp"
-#include "common/io/sorted_spill_file.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/resource/sorted_spill_file.hpp"
+#include "runtime/observability/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"

@@ -57,9 +57,9 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/engine_telemetry.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
+#include "runtime/observability/engine_telemetry.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/resource_scheduler.hpp"

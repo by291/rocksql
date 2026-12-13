@@ -99,7 +99,7 @@ extern char** environ;
 #include "columnar/columnar_manager.hpp"
 #include "columnar/columnar_manifest.hpp"
 #include "common/base/config.hpp"
-#include "common/io/spill_engine.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "server/database.hpp"

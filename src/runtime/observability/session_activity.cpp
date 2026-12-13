@@ -7,7 +7,7 @@
 // and `SessionRegistry` lock-safe dispatch.
 // =============================================================================
 
-#include "common/session_activity.hpp"
+#include "runtime/observability/session_activity.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -15,8 +15,8 @@
 #include <system_error>
 #include <utility>
 
-#include "common/blocking_wait_scope.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/observability/logging.hpp"
 #include "common/base/text_utils.hpp"
 
 namespace rocksql {

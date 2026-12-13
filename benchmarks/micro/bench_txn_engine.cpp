@@ -45,8 +45,8 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "common/logging.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/observability/logging.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"

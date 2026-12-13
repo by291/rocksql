@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <utility>
 
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 
 namespace rocksql {
 

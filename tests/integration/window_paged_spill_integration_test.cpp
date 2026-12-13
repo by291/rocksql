@@ -39,8 +39,8 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "common/io/spill_engine.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"

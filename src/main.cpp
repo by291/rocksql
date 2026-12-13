@@ -16,7 +16,7 @@
 #include <iostream>
 
 #include "common/base/config.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 #include "common/base/scope_exit.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"

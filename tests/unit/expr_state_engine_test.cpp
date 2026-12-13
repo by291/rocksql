@@ -27,7 +27,7 @@
 #include <vector>
 
 #include "planner/physical_expr.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/types/type.hpp"

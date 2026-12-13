@@ -7,7 +7,7 @@
 // aligned cooperative yield signaling.
 // =============================================================================
 
-#include "common/cooperative_scheduler.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -32,10 +32,10 @@
 #include <intrin.h>
 #endif
 
-#include "common/blocking_wait_scope.hpp"
-#include "common/flight_recorder.hpp"
-#include "common/logging.hpp"
-#include "common/session_activity.hpp"
+#include "runtime/observability/blocking_wait_scope.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/observability/logging.hpp"
+#include "runtime/observability/session_activity.hpp"
 
 namespace rocksql {
 namespace {

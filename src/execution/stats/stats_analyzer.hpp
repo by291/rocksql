@@ -39,7 +39,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"

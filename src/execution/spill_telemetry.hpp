@@ -12,8 +12,8 @@
 
 #include <cstdint>
 
-#include "common/io/spill_engine.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/spill_engine.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "execution/exec_context.hpp"
 
 namespace rocksql {

@@ -21,7 +21,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"

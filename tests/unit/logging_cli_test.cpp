@@ -32,13 +32,13 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "common/cooperative_scheduler.hpp"
-#include "common/flight_recorder.hpp"
-#include "common/io/spill_engine.hpp"
+#include "runtime/resource/cooperative_scheduler.hpp"
+#include "runtime/observability/flight_recorder.hpp"
+#include "runtime/resource/spill_engine.hpp"
 #include "common/types/jsonb_utils.hpp"
-#include "common/logging.hpp"
+#include "runtime/observability/logging.hpp"
 #include "common/base/scope_exit.hpp"
-#include "common/memory_pool.hpp"
+#include "runtime/resource/memory_pool.hpp"
 #include "common/base/status.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
