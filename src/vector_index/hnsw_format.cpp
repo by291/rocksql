@@ -38,6 +38,26 @@ constexpr std::string_view kManifestMagic = "RSQVMAN1";
   }
 }
 
+[[nodiscard]] bool DecodeEncoding(uint8_t raw,
+                                  HnswVectorEncoding* out) noexcept {
+  switch (raw) {
+    case 0:
+      *out = HnswVectorEncoding::FLOAT32_RAW;
+      return true;
+    case 1:
+      *out = HnswVectorEncoding::FLOAT16;
+      return true;
+    case 2:
+      *out = HnswVectorEncoding::SQ8_PER_VECTOR;
+      return true;
+    case 3:
+      *out = HnswVectorEncoding::BINARY_1BIT;
+      return true;
+    default:
+      return false;
+  }
+}
+
 [[nodiscard]] uint16_t ReadU16Le(const uint8_t* p) noexcept {
   return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
                                (static_cast<uint16_t>(p[1]) << 8u));
@@ -80,18 +100,66 @@ Status SaveGraphToFile(const std::filesystem::path& dest_path,
   // Assemble contiguous little-endian payload first so we can compute exact
   // `payload_bytes` and `checksum_xxh3` before prepending the 80-byte header.
   std::string payload;
+  const size_t section1_bytes = [&]() -> size_t {
+    switch (graph.encoding()) {
+      case HnswVectorEncoding::FLOAT32_RAW:
+        return graph.vectors_raw().size() * sizeof(float);
+      case HnswVectorEncoding::FLOAT16:
+        return graph.fp16_vectors_raw().size() * sizeof(uint16_t);
+      case HnswVectorEncoding::SQ8_PER_VECTOR:
+        return graph.sq8_headers_raw().size() *
+                   sizeof(vector_quant::Sq8Header) +
+               graph.sq8_codes_raw().size();
+      case HnswVectorEncoding::BINARY_1BIT:
+        return graph.bq_words_raw().size() * sizeof(uint64_t);
+    }
+    return 0;
+  }();
   const size_t approx_payload =
-      graph.vectors_raw().size() * sizeof(float) +
-      graph.is_zero_norm_raw().size() +
+      section1_bytes + graph.is_zero_norm_raw().size() +
       graph.level0_links_raw().size() * sizeof(uint32_t) +
       graph.node_levels_raw().size() * sizeof(uint32_t) +
       graph.node_mvcc_raw().size() * 16u + num_nodes * 24u;
   payload.reserve(approx_payload);
 
-  // Section 1: flat `float32` vectors (`N * dim`).
-  if (!graph.vectors_raw().empty()) {
-    payload.append(reinterpret_cast<const char*>(graph.vectors_raw().data()),
-                   graph.vectors_raw().size() * sizeof(float));
+  // Section 1: encoding-specific contiguous vector payload.
+  switch (graph.encoding()) {
+    case HnswVectorEncoding::FLOAT32_RAW:
+      if (!graph.vectors_raw().empty()) {
+        payload.append(
+            reinterpret_cast<const char*>(graph.vectors_raw().data()),
+            graph.vectors_raw().size() * sizeof(float));
+      }
+      break;
+
+    case HnswVectorEncoding::FLOAT16:
+      if (!graph.fp16_vectors_raw().empty()) {
+        payload.append(
+            reinterpret_cast<const char*>(graph.fp16_vectors_raw().data()),
+            graph.fp16_vectors_raw().size() * sizeof(uint16_t));
+      }
+      break;
+
+    case HnswVectorEncoding::SQ8_PER_VECTOR:
+      if (!graph.sq8_headers_raw().empty()) {
+        payload.append(
+            reinterpret_cast<const char*>(graph.sq8_headers_raw().data()),
+            graph.sq8_headers_raw().size() * sizeof(vector_quant::Sq8Header));
+      }
+      if (!graph.sq8_codes_raw().empty()) {
+        payload.append(
+            reinterpret_cast<const char*>(graph.sq8_codes_raw().data()),
+            graph.sq8_codes_raw().size());
+      }
+      break;
+
+    case HnswVectorEncoding::BINARY_1BIT:
+      if (!graph.bq_words_raw().empty()) {
+        payload.append(
+            reinterpret_cast<const char*>(graph.bq_words_raw().data()),
+            graph.bq_words_raw().size() * sizeof(uint64_t));
+      }
+      break;
   }
 
   // Section 2: `is_zero_norm` flags (`N` bytes).
@@ -163,7 +231,7 @@ Status SaveGraphToFile(const std::filesystem::path& dest_path,
   binary_codec::AppendU32Le(&file_bytes, kGraphFormatVersion);
   file_bytes.push_back(static_cast<char>(static_cast<uint8_t>(graph.metric())));
   file_bytes.push_back(
-      static_cast<char>(static_cast<uint8_t>(HnswVectorEncoding::FLOAT32_RAW)));
+      static_cast<char>(static_cast<uint8_t>(graph.encoding())));
   AppendU16Le(&file_bytes, graph.dim());
   AppendU16Le(&file_bytes, graph.m());
   AppendU16Le(&file_bytes, graph.ef_construction());
@@ -222,11 +290,11 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
                           path.string());
   }
 
-  const uint8_t encoding = hdr[13];
-  if (encoding != static_cast<uint8_t>(HnswVectorEncoding::FLOAT32_RAW)) {
+  HnswVectorEncoding encoding = HnswVectorEncoding::FLOAT32_RAW;
+  if (!DecodeEncoding(hdr[13], &encoding)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: unsupported encoding {} in '{}'",
-                          encoding, path.string());
+                          "HNSW load: unsupported encoding {} in '{}'", hdr[13],
+                          path.string());
   }
 
   const uint16_t dim = ReadU16Le(hdr + 14);
@@ -269,6 +337,14 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
                           path.string());
   }
 
+  // Every node requires at least 16 bytes for `node_mvcc` alone; guard against
+  // crafted `num_nodes` causing `size_t` multiplication overflow below.
+  if (num_nodes > payload_bytes / 16u) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "HNSW load: implausible num_nodes {} in '{}'",
+                          num_nodes, path.string());
+  }
+
   const auto* cur = reinterpret_cast<const uint8_t*>(payload_view.data());
   const auto* end = cur + payload_view.size();
   auto require_bytes = [&](size_t need) -> Status {
@@ -279,15 +355,69 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
     return Status::Ok();
   };
 
-  // Section 1: vectors.
-  const size_t vec_floats = static_cast<size_t>(num_nodes) * dim;
-  if (Status st = require_bytes(vec_floats * sizeof(float)); !st.ok()) {
-    return st;
-  }
-  std::vector<float> vectors(vec_floats);
-  if (vec_floats > 0) {
-    std::memcpy(vectors.data(), cur, vec_floats * sizeof(float));
-    cur += vec_floats * sizeof(float);
+  // Section 1: encoding-specific contiguous vector payload.
+  HnswDeserializedVectors vec_payload;
+  const size_t n_nodes = static_cast<size_t>(num_nodes);
+  switch (encoding) {
+    case HnswVectorEncoding::FLOAT32_RAW: {
+      const size_t vec_floats = n_nodes * dim;
+      if (Status st = require_bytes(vec_floats * sizeof(float)); !st.ok()) {
+        return st;
+      }
+      vec_payload.vectors.resize(vec_floats);
+      if (vec_floats > 0) {
+        std::memcpy(vec_payload.vectors.data(), cur,
+                    vec_floats * sizeof(float));
+        cur += vec_floats * sizeof(float);
+      }
+      break;
+    }
+
+    case HnswVectorEncoding::FLOAT16: {
+      const size_t vec_elems = n_nodes * dim;
+      if (Status st = require_bytes(vec_elems * sizeof(uint16_t)); !st.ok()) {
+        return st;
+      }
+      vec_payload.fp16_vectors.resize(vec_elems);
+      if (vec_elems > 0) {
+        std::memcpy(vec_payload.fp16_vectors.data(), cur,
+                    vec_elems * sizeof(uint16_t));
+        cur += vec_elems * sizeof(uint16_t);
+      }
+      break;
+    }
+
+    case HnswVectorEncoding::SQ8_PER_VECTOR: {
+      const size_t hdr_bytes = n_nodes * sizeof(vector_quant::Sq8Header);
+      const size_t code_bytes = n_nodes * dim;
+      if (Status st = require_bytes(hdr_bytes + code_bytes); !st.ok()) {
+        return st;
+      }
+      vec_payload.sq8_headers.resize(n_nodes);
+      vec_payload.sq8_codes.resize(code_bytes);
+      if (hdr_bytes > 0) {
+        std::memcpy(vec_payload.sq8_headers.data(), cur, hdr_bytes);
+        cur += hdr_bytes;
+      }
+      if (code_bytes > 0) {
+        std::memcpy(vec_payload.sq8_codes.data(), cur, code_bytes);
+        cur += code_bytes;
+      }
+      break;
+    }
+
+    case HnswVectorEncoding::BINARY_1BIT: {
+      const size_t words = n_nodes * vector_quant::BinaryWordsForDim(dim);
+      if (Status st = require_bytes(words * sizeof(uint64_t)); !st.ok()) {
+        return st;
+      }
+      vec_payload.bq_words.resize(words);
+      if (words > 0) {
+        std::memcpy(vec_payload.bq_words.data(), cur, words * sizeof(uint64_t));
+        cur += words * sizeof(uint64_t);
+      }
+      break;
+    }
   }
 
   // Section 2: is_zero_norm.
@@ -390,8 +520,8 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
   }
 
   auto graph_res = HnswGraph::FromDeserialized(
-      dim, metric, m, ef_construction, entry_point, max_level,
-      std::move(vectors), std::move(is_zero_norm), std::move(level0_links),
+      dim, metric, encoding, m, ef_construction, entry_point, max_level,
+      std::move(vec_payload), std::move(is_zero_norm), std::move(level0_links),
       std::move(node_levels), std::move(upper_links), std::move(node_mvcc),
       std::move(pk_keys));
   if (!graph_res.ok()) {
@@ -407,11 +537,13 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
 
 Status SaveManifest(const std::filesystem::path& artifact_dir,
                     const VectorIndexManifest& manifest) {
-  // Fixed 56-byte little-endian manifest:
+  // Fixed 64-byte little-endian manifest:
   //   [0..8)   magic ("RSQVMAN1")
   //   [8..12)  version (u32 = 1)
   //   [12]     metric (u8)
-  //   [13..16) reserved (3 bytes = 0)
+  //   [13]     encoding (u8: 0=FLOAT32_RAW, 1=FLOAT16, 2=SQ8_PER_VECTOR,
+  //            3=BINARY_1BIT; legacy manifests carry 0)
+  //   [14..16) reserved (2 bytes = 0)
   //   [16..18) dim (u16)
   //   [18..20) m (u16)
   //   [20..22) ef_construction (u16)
@@ -426,7 +558,7 @@ Status SaveManifest(const std::filesystem::path& artifact_dir,
   body.append(kManifestMagic.data(), kManifestMagic.size());
   binary_codec::AppendU32Le(&body, kManifestFormatVersion);
   body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.metric)));
-  body.push_back('\0');
+  body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.encoding)));
   body.push_back('\0');
   body.push_back('\0');
   AppendU16Le(&body, manifest.dim);
@@ -488,8 +620,16 @@ Result<VectorIndexManifest> LoadManifest(
                           path.string());
   }
 
+  HnswVectorEncoding encoding = HnswVectorEncoding::FLOAT32_RAW;
+  if (!DecodeEncoding(p[13], &encoding)) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "HNSW manifest: invalid encoding {} in '{}'", p[13],
+                          path.string());
+  }
+
   VectorIndexManifest out;
   out.metric = metric;
+  out.encoding = encoding;
   out.dim = ReadU16Le(p + 16);
   out.m = ReadU16Le(p + 18);
   out.ef_construction = ReadU16Le(p + 20);

@@ -393,5 +393,232 @@ TEST(HnswGraphTest, DeltaStoreMultiVersionAndVectorIndexEviction) {
       vidx.SnapshotForSearch(10, std::vector<float>{1, 2, 3, 4}, &snap));
 }
 
+TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
+  constexpr size_t kNum = 600;
+  constexpr uint16_t kDim = 128;
+  constexpr size_t kQueries = 25;
+  constexpr size_t kTopK = 10;
+
+  const auto dataset = GenerateRandomVectors(kNum, kDim, 4242);
+  const auto queries = GenerateRandomVectors(kQueries, kDim, 9001);
+
+  // Build graphs for all 4 encodings (`COSINE`) and verify strict monotonic
+  // memory savings (`FLOAT32 > FP16 > SQ8 > BQ`).
+  HnswGraph g_f32(kDim, VectorDistanceMetric::COSINE, 16, 64,
+                  HnswVectorEncoding::FLOAT32_RAW);
+  HnswGraph g_fp16(kDim, VectorDistanceMetric::COSINE, 16, 64,
+                   HnswVectorEncoding::FLOAT16);
+  HnswGraph g_sq8(kDim, VectorDistanceMetric::COSINE, 16, 64,
+                  HnswVectorEncoding::SQ8_PER_VECTOR);
+  HnswGraph g_bq(kDim, VectorDistanceMetric::COSINE, 16, 64,
+                 HnswVectorEncoding::BINARY_1BIT);
+
+  for (size_t i = 0; i < kNum; ++i) {
+    const std::string pk = MakePk(i);
+    ASSERT_TRUE(g_f32.Insert(pk, dataset[i], 10).ok());
+    ASSERT_TRUE(g_fp16.Insert(pk, dataset[i], 10).ok());
+    ASSERT_TRUE(g_sq8.Insert(pk, dataset[i], 10).ok());
+    ASSERT_TRUE(g_bq.Insert(pk, dataset[i], 10).ok());
+  }
+
+  EXPECT_LT(g_fp16.EstimatedMemoryBytes(), g_f32.EstimatedMemoryBytes());
+  EXPECT_LT(g_sq8.EstimatedMemoryBytes(), g_fp16.EstimatedMemoryBytes());
+  EXPECT_LT(g_bq.EstimatedMemoryBytes(), g_sq8.EstimatedMemoryBytes());
+
+  // Measure Recall@10 with oversampled exact float32 reranking against exact
+  // cosine ground truth.
+  auto measure_recall = [&](const HnswGraph& g, size_t oversample,
+                            uint32_t ef) -> double {
+    double hits = 0.0;
+    for (const auto& q : queries) {
+      // Ground truth top-k exact cosine distance.
+      std::vector<std::pair<double, size_t>> exact;
+      exact.reserve(kNum);
+      for (size_t i = 0; i < kNum; ++i) {
+        const double d =
+            vector_ops::CosineDistance(q.data(), dataset[i].data(), kDim);
+        exact.emplace_back(std::isnan(d) ? 1e30 : d, i);
+      }
+      std::partial_sort(exact.begin(), exact.begin() + kTopK, exact.end());
+      std::unordered_set<std::string> gt;
+      for (size_t j = 0; j < kTopK; ++j) {
+        gt.insert(MakePk(exact[j].second));
+      }
+
+      HnswSearchCursor cur;
+      EXPECT_TRUE(cur.Init(&g, q, /*read_ts=*/100, ef, 20000).ok());
+      std::vector<HnswCandidate> cands;
+      (void)cur.NextBatch(kTopK * oversample, &cands);
+
+      // Rerank fetched candidates using exact float32 cosine distance.
+      std::vector<std::pair<double, std::string>> reranked;
+      reranked.reserve(cands.size());
+      for (const auto& c : cands) {
+        const size_t idx = std::stoull(std::string(c.logical_pk.substr(3)));
+        const double d =
+            vector_ops::CosineDistance(q.data(), dataset[idx].data(), kDim);
+        reranked.emplace_back(std::isnan(d) ? 1e30 : d,
+                              std::string(c.logical_pk));
+      }
+      std::sort(reranked.begin(), reranked.end());
+      const size_t lim = std::min(kTopK, reranked.size());
+      for (size_t j = 0; j < lim; ++j) {
+        if (gt.contains(reranked[j].second)) {
+          hits += 1.0;
+        }
+      }
+    }
+    return hits / static_cast<double>(kQueries * kTopK);
+  };
+
+  EXPECT_GE(measure_recall(g_fp16, /*oversample=*/1, /*ef=*/64), 0.94);
+  EXPECT_GE(measure_recall(g_sq8, /*oversample=*/2, /*ef=*/64), 0.90);
+  // On unstructured i.i.d. 128D Gaussians all points are nearly orthogonal, so
+  // verify BQ oversampling monotonically lifts recall; then test BQ on
+  // realistic clustered embeddings where true neighbors share directional mass.
+  const double bq_r1 = measure_recall(g_bq, /*oversample=*/1, /*ef=*/64);
+  const double bq_r8 = measure_recall(g_bq, /*oversample=*/8, /*ef=*/128);
+  EXPECT_GT(bq_r8, bq_r1);
+
+  {
+    std::mt19937_64 rng(7777);
+    std::normal_distribution<float> center_dist(0.0f, 1.0f);
+    std::normal_distribution<float> noise_dist(0.0f, 0.35f);
+    constexpr size_t kClusters = 20;
+    std::vector<std::vector<float>> centers(kClusters,
+                                            std::vector<float>(kDim));
+    for (auto& c : centers) {
+      for (float& x : c) {
+        x = center_dist(rng);
+      }
+    }
+    std::vector<std::vector<float>> clustered(kNum, std::vector<float>(kDim));
+    HnswGraph g_bq_clustered(kDim, VectorDistanceMetric::COSINE, 16, 64,
+                             HnswVectorEncoding::BINARY_1BIT);
+    for (size_t i = 0; i < kNum; ++i) {
+      const auto& c = centers[i % kClusters];
+      for (size_t d = 0; d < kDim; ++d) {
+        clustered[i][d] = c[d] + noise_dist(rng);
+      }
+      ASSERT_TRUE(g_bq_clustered.Insert(MakePk(i), clustered[i], 10).ok());
+    }
+    double bq_hits = 0.0;
+    for (size_t qi = 0; qi < kQueries; ++qi) {
+      std::vector<float> q(kDim);
+      const auto& c = centers[qi % kClusters];
+      for (size_t d = 0; d < kDim; ++d) {
+        q[d] = c[d] + noise_dist(rng);
+      }
+      std::vector<std::pair<double, size_t>> exact;
+      exact.reserve(kNum);
+      for (size_t i = 0; i < kNum; ++i) {
+        exact.emplace_back(
+            vector_ops::CosineDistance(q.data(), clustered[i].data(), kDim), i);
+      }
+      std::partial_sort(exact.begin(), exact.begin() + kTopK, exact.end());
+      std::unordered_set<std::string> gt;
+      for (size_t j = 0; j < kTopK; ++j) {
+        gt.insert(MakePk(exact[j].second));
+      }
+      HnswSearchCursor cur;
+      ASSERT_TRUE(
+          cur.Init(&g_bq_clustered, q, /*read_ts=*/100, 64, 20000).ok());
+      std::vector<HnswCandidate> cands;
+      (void)cur.NextBatch(kTopK * 4u, &cands);
+      std::vector<std::pair<double, std::string>> reranked;
+      reranked.reserve(cands.size());
+      for (const auto& cand : cands) {
+        const size_t idx = std::stoull(std::string(cand.logical_pk.substr(3)));
+        reranked.emplace_back(
+            vector_ops::CosineDistance(q.data(), clustered[idx].data(), kDim),
+            std::string(cand.logical_pk));
+      }
+      std::sort(reranked.begin(), reranked.end());
+      for (size_t j = 0; j < std::min(kTopK, reranked.size()); ++j) {
+        if (gt.contains(reranked[j].second)) {
+          bq_hits += 1.0;
+        }
+      }
+    }
+    EXPECT_GE(bq_hits / static_cast<double>(kQueries * kTopK), 0.90);
+  }
+
+  // Verify persistence round-trip, manifest byte-13 encoding, corruption catch,
+  // and MVCC-safe lossless compaction for every quantized encoding.
+  const auto nonce =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto base_dir = std::filesystem::temp_directory_path() /
+                        ("rocksql_hnsw_quant_" + std::to_string(nonce));
+  std::filesystem::remove_all(base_dir);
+
+  for (HnswVectorEncoding enc :
+       {HnswVectorEncoding::FLOAT16, HnswVectorEncoding::SQ8_PER_VECTOR,
+        HnswVectorEncoding::BINARY_1BIT}) {
+    HnswGraph g(33, VectorDistanceMetric::L2, 8, 32, enc);
+    const auto vecs = GenerateRandomVectors(60, 33, 777);
+    for (size_t i = 0; i < vecs.size(); ++i) {
+      ASSERT_TRUE(g.Insert(MakePk(i), vecs[i], 10).ok());
+    }
+    // Delete pk_0 at ts=20, update pk_1 at ts=25.
+    g.MarkDeleted("pk_0", 20);
+    ASSERT_TRUE(g.Insert("pk_1", vecs[0], 25).ok());
+
+    const auto dir =
+        base_dir / ("enc_" + std::to_string(static_cast<int>(enc)));
+    const auto gpath = hnsw_format::GraphFilePath(dir, 3);
+    ASSERT_TRUE(hnsw_format::SaveGraphToFile(gpath, g, 99, 25).ok());
+
+    VectorIndexManifest man;
+    man.artifact_id = 99;
+    man.active_gen = 3;
+    man.applied_ts = 25;
+    man.dim = 33;
+    man.m = 8;
+    man.ef_construction = 32;
+    man.metric = VectorDistanceMetric::L2;
+    man.encoding = enc;
+    ASSERT_TRUE(hnsw_format::SaveManifest(dir, man).ok());
+
+    auto loaded_man = hnsw_format::LoadManifest(dir);
+    ASSERT_TRUE(loaded_man.ok()) << loaded_man.status().message();
+    EXPECT_EQ(loaded_man.value(), man);
+
+    auto loaded_g = hnsw_format::LoadGraphFromFile(gpath);
+    ASSERT_TRUE(loaded_g.ok()) << loaded_g.status().message();
+    EXPECT_EQ(loaded_g.value().graph.encoding(), enc);
+    EXPECT_EQ(loaded_g.value().graph.live_count(), g.live_count());
+    EXPECT_EQ(loaded_g.value().graph.deleted_count(), g.deleted_count());
+
+    // Compact at safe_gc_ts=15 (keeps deleted pk_0 & old pk_1 for old snaps).
+    auto keep_c = loaded_g.value().graph.Compact(15);
+    ASSERT_TRUE(keep_c.ok()) << keep_c.status().message();
+    EXPECT_EQ(keep_c.value().encoding(), enc);
+    EXPECT_EQ(keep_c.value().num_nodes(), g.num_nodes());
+
+    // Compact at safe_gc_ts=30 (purges both obsolete nodes physically).
+    auto purge_c = loaded_g.value().graph.Compact(30);
+    ASSERT_TRUE(purge_c.ok()) << purge_c.status().message();
+    EXPECT_EQ(purge_c.value().encoding(), enc);
+    EXPECT_EQ(purge_c.value().live_count(), 59u);
+    EXPECT_EQ(purge_c.value().deleted_count(), 0u);
+
+    // Flip 1 bit in payload and confirm checksum catches corruption.
+    {
+      std::fstream f(gpath, std::ios::in | std::ios::out | std::ios::binary);
+      ASSERT_TRUE(f.is_open());
+      f.seekg(static_cast<std::streamoff>(hnsw_format::kGraphHeaderBytes + 8));
+      char b = 0;
+      f.read(&b, 1);
+      b ^= 0x04;
+      f.seekp(static_cast<std::streamoff>(hnsw_format::kGraphHeaderBytes + 8));
+      f.write(&b, 1);
+    }
+    EXPECT_FALSE(hnsw_format::LoadGraphFromFile(gpath).ok());
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(base_dir, ec);
+}
+
 }  // namespace
 }  // namespace rocksql

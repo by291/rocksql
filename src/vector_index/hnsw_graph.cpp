@@ -56,9 +56,11 @@ void PrepareVectorForMetric(std::span<const float> src,
 // =============================================================================
 
 HnswGraph::HnswGraph(uint16_t dim, VectorDistanceMetric metric, uint16_t m,
-                     uint16_t ef_construction)
+                     uint16_t ef_construction, HnswVectorEncoding encoding)
     : dim_(dim),
       metric_(metric),
+      encoding_(encoding),
+      bq_words_per_vec_(vector_quant::BinaryWordsForDim(dim)),
       m_(std::max<uint16_t>(2u, m)),
       m_max0_(static_cast<uint16_t>(std::max<uint16_t>(2u, m) * 2u)),
       ef_construction_(std::max<uint16_t>(4u, ef_construction)),
@@ -68,6 +70,10 @@ HnswGraph::HnswGraph(uint16_t dim, VectorDistanceMetric metric, uint16_t m,
 uint64_t HnswGraph::EstimatedMemoryBytes() const noexcept {
   uint64_t bytes = sizeof(HnswGraph);
   bytes += vectors_.capacity() * sizeof(float);
+  bytes += fp16_vectors_.capacity() * sizeof(uint16_t);
+  bytes += sq8_headers_.capacity() * sizeof(vector_quant::Sq8Header);
+  bytes += sq8_codes_.capacity() * sizeof(uint8_t);
+  bytes += bq_words_.capacity() * sizeof(uint64_t);
   bytes += is_zero_norm_.capacity() * sizeof(uint8_t);
   bytes += level0_links_.capacity() * sizeof(uint32_t);
   bytes += node_levels_.capacity() * sizeof(uint32_t);
@@ -98,49 +104,191 @@ uint32_t HnswGraph::SampleNodeLevel(uint32_t node_id) const noexcept {
   return std::min<uint32_t>(31u, static_cast<uint32_t>(raw));
 }
 
-float HnswGraph::ComputeGraphDistance(const float* norm_query,
-                                      bool query_zero_norm,
+float HnswGraph::ComputeGraphDistance(const HnswQueryView& query,
                                       uint32_t node_id) const noexcept {
-  const float* vec = NodeVector(node_id);
-  switch (metric_) {
-    case VectorDistanceMetric::L2:
-      return static_cast<float>(
-          vector_ops::L2DistanceSq(norm_query, vec, dim_));
+  if (metric_ == VectorDistanceMetric::COSINE &&
+      (query.query_zero_norm || is_zero_norm_[node_id] != 0)) {
+    return kPosInf;
+  }
 
-    case VectorDistanceMetric::COSINE:
-      if (query_zero_norm || is_zero_norm_[node_id] != 0) {
-        return kPosInf;
+  switch (encoding_) {
+    case HnswVectorEncoding::FLOAT32_RAW: {
+      const float* vec = NodeVector(node_id);
+      switch (metric_) {
+        case VectorDistanceMetric::L2:
+          return static_cast<float>(
+              vector_ops::L2DistanceSq(query.norm_query, vec, dim_));
+        case VectorDistanceMetric::COSINE:
+          return static_cast<float>(
+              1.0 - vector_ops::InnerProduct(query.norm_query, vec, dim_));
+        case VectorDistanceMetric::IP:
+          return static_cast<float>(
+              -vector_ops::InnerProduct(query.norm_query, vec, dim_));
       }
-      return static_cast<float>(
-          1.0 - vector_ops::InnerProduct(norm_query, vec, dim_));
+      return kPosInf;
+    }
 
-    case VectorDistanceMetric::IP:
-      return static_cast<float>(
-          -vector_ops::InnerProduct(norm_query, vec, dim_));
+    case HnswVectorEncoding::FLOAT16: {
+      const uint16_t* vec = NodeFp16Vector(node_id);
+      switch (metric_) {
+        case VectorDistanceMetric::L2:
+          return vector_quant::L2DistanceSqF32Fp16(query.norm_query, vec, dim_);
+        case VectorDistanceMetric::COSINE:
+          return 1.0f -
+                 vector_quant::InnerProductF32Fp16(query.norm_query, vec, dim_);
+        case VectorDistanceMetric::IP:
+          return -vector_quant::InnerProductF32Fp16(query.norm_query, vec,
+                                                    dim_);
+      }
+      return kPosInf;
+    }
+
+    case HnswVectorEncoding::SQ8_PER_VECTOR: {
+      const vector_quant::Sq8Header& hdr = NodeSq8Header(node_id);
+      const uint8_t* codes = NodeSq8Codes(node_id);
+      switch (metric_) {
+        case VectorDistanceMetric::L2:
+          return vector_quant::L2DistanceSqF32Sq8(query.norm_query, codes, hdr,
+                                                  dim_);
+        case VectorDistanceMetric::COSINE:
+          return 1.0f - vector_quant::InnerProductF32Sq8(query.norm_query,
+                                                         query.query_sum, codes,
+                                                         hdr, dim_);
+        case VectorDistanceMetric::IP:
+          return -vector_quant::InnerProductF32Sq8(
+              query.norm_query, query.query_sum, codes, hdr, dim_);
+      }
+      return kPosInf;
+    }
+
+    case HnswVectorEncoding::BINARY_1BIT:
+      // 1-bit sign Hamming distance orders candidates by directional similarity
+      // in ~1-2 ns/vector; exact `float32` reranking restores exact L2/Cosine/
+      // IP scores over the oversampled candidate pool.
+      return static_cast<float>(vector_quant::HammingDistance(
+          query.bq_words, NodeBqWords(node_id), bq_words_per_vec_));
   }
   return kPosInf;
 }
 
+float HnswGraph::ComputeGraphDistance(const float* norm_query,
+                                      bool query_zero_norm,
+                                      uint32_t node_id) const noexcept {
+  HnswQueryView qview;
+  qview.norm_query = norm_query;
+  qview.query_zero_norm = query_zero_norm;
+
+  std::vector<uint64_t> bq_tmp;
+  if (encoding_ == HnswVectorEncoding::SQ8_PER_VECTOR &&
+      metric_ != VectorDistanceMetric::L2) {
+    qview.query_sum = vector_quant::SumFloats(norm_query, dim_);
+  } else if (encoding_ == HnswVectorEncoding::BINARY_1BIT) {
+    bq_tmp.resize(bq_words_per_vec_, 0);
+    vector_quant::EncodeBinary(norm_query, bq_tmp.data(), dim_);
+    qview.bq_words = bq_tmp.data();
+  }
+  return ComputeGraphDistance(qview, node_id);
+}
+
 float HnswGraph::NodePairDistance(uint32_t a, uint32_t b) const noexcept {
-  return ComputeGraphDistance(NodeVector(a), is_zero_norm_[a] != 0, b);
+  if (metric_ == VectorDistanceMetric::COSINE &&
+      (is_zero_norm_[a] != 0 || is_zero_norm_[b] != 0)) {
+    return kPosInf;
+  }
+
+  switch (encoding_) {
+    case HnswVectorEncoding::FLOAT32_RAW: {
+      const float* va = NodeVector(a);
+      const float* vb = NodeVector(b);
+      switch (metric_) {
+        case VectorDistanceMetric::L2:
+          return static_cast<float>(vector_ops::L2DistanceSq(va, vb, dim_));
+        case VectorDistanceMetric::COSINE:
+          return static_cast<float>(1.0 -
+                                    vector_ops::InnerProduct(va, vb, dim_));
+        case VectorDistanceMetric::IP:
+          return static_cast<float>(-vector_ops::InnerProduct(va, vb, dim_));
+      }
+      return kPosInf;
+    }
+
+    case HnswVectorEncoding::FLOAT16: {
+      const uint16_t* va = NodeFp16Vector(a);
+      const uint16_t* vb = NodeFp16Vector(b);
+      switch (metric_) {
+        case VectorDistanceMetric::L2:
+          return vector_quant::L2DistanceSqFp16Fp16(va, vb, dim_);
+        case VectorDistanceMetric::COSINE:
+          return 1.0f - vector_quant::InnerProductFp16Fp16(va, vb, dim_);
+        case VectorDistanceMetric::IP:
+          return -vector_quant::InnerProductFp16Fp16(va, vb, dim_);
+      }
+      return kPosInf;
+    }
+
+    case HnswVectorEncoding::SQ8_PER_VECTOR: {
+      const auto& ha = NodeSq8Header(a);
+      const auto& hb = NodeSq8Header(b);
+      const uint8_t* ca = NodeSq8Codes(a);
+      const uint8_t* cb = NodeSq8Codes(b);
+      switch (metric_) {
+        case VectorDistanceMetric::L2:
+          return vector_quant::L2DistanceSqSq8Sq8(ca, ha, cb, hb, dim_);
+        case VectorDistanceMetric::COSINE:
+          return 1.0f - vector_quant::InnerProductSq8Sq8(ca, ha, cb, hb, dim_);
+        case VectorDistanceMetric::IP:
+          return -vector_quant::InnerProductSq8Sq8(ca, ha, cb, hb, dim_);
+      }
+      return kPosInf;
+    }
+
+    case HnswVectorEncoding::BINARY_1BIT:
+      return static_cast<float>(vector_quant::HammingDistance(
+          NodeBqWords(a), NodeBqWords(b), bq_words_per_vec_));
+  }
+  return kPosInf;
 }
 
 // =============================================================================
 // HNSW Search Primitives (Greedy Upper Descent + Beam Search + Heuristic)
 // =============================================================================
 
-uint32_t HnswGraph::GreedySearchLayer(const float* norm_query,
-                                      bool query_zero_norm, uint32_t ep,
+uint32_t HnswGraph::GreedySearchLayer(const HnswQueryView& query, uint32_t ep,
                                       uint32_t level) const noexcept {
   uint32_t cur = ep;
-  float cur_dist = ComputeGraphDistance(norm_query, query_zero_norm, cur);
+  float cur_dist = ComputeGraphDistance(query, cur);
 
   for (;;) {
     bool improved = false;
     const std::span<const uint32_t> nbrs =
         (level == 0) ? Level0Neighbors(cur) : UpperNeighbors(cur, level);
     for (uint32_t nbr : nbrs) {
-      const float d = ComputeGraphDistance(norm_query, query_zero_norm, nbr);
+      const float d = ComputeGraphDistance(query, nbr);
+      if (d < cur_dist) {
+        cur = nbr;
+        cur_dist = d;
+        improved = true;
+      }
+    }
+    if (!improved) {
+      break;
+    }
+  }
+  return cur;
+}
+
+uint32_t HnswGraph::GreedySearchLayerFromNode(uint32_t query_node_id,
+                                              uint32_t ep,
+                                              uint32_t level) const noexcept {
+  uint32_t cur = ep;
+  float cur_dist = NodePairDistance(query_node_id, cur);
+
+  for (;;) {
+    bool improved = false;
+    const std::span<const uint32_t> nbrs =
+        (level == 0) ? Level0Neighbors(cur) : UpperNeighbors(cur, level);
+    for (uint32_t nbr : nbrs) {
+      const float d = NodePairDistance(query_node_id, nbr);
       if (d < cur_dist) {
         cur = nbr;
         cur_dist = d;
@@ -155,7 +303,7 @@ uint32_t HnswGraph::GreedySearchLayer(const float* norm_query,
 }
 
 std::vector<HnswGraph::DistNode> HnswGraph::SearchLayerForInsert(
-    const float* norm_query, bool query_zero_norm, uint32_t ep, uint32_t ef,
+    const HnswQueryView& query, uint32_t ep, uint32_t ef,
     uint32_t level) const {
   const size_t n = node_mvcc_.size();
   if (insert_visited_tag_.size() < n) {
@@ -179,7 +327,7 @@ std::vector<HnswGraph::DistNode> HnswGraph::SearchLayerForInsert(
   std::priority_queue<DistNode, std::vector<DistNode>, decltype(max_cmp)> top_w(
       max_cmp);
 
-  const float ep_dist = ComputeGraphDistance(norm_query, query_zero_norm, ep);
+  const float ep_dist = ComputeGraphDistance(query, ep);
   insert_visited_tag_[ep] = tag;
   candidates.push(DistNode{ep_dist, ep});
   top_w.push(DistNode{ep_dist, ep});
@@ -201,7 +349,80 @@ std::vector<HnswGraph::DistNode> HnswGraph::SearchLayerForInsert(
       }
       insert_visited_tag_[nbr] = tag;
 
-      const float d = ComputeGraphDistance(norm_query, query_zero_norm, nbr);
+      const float d = ComputeGraphDistance(query, nbr);
+      if (top_w.size() < ef || d < top_w.top().dist) {
+        candidates.push(DistNode{d, nbr});
+        top_w.push(DistNode{d, nbr});
+        if (top_w.size() > ef) {
+          top_w.pop();
+        }
+      }
+    }
+  }
+
+  std::vector<DistNode> result;
+  result.reserve(top_w.size());
+  while (!top_w.empty()) {
+    result.push_back(top_w.top());
+    top_w.pop();
+  }
+  std::sort(result.begin(), result.end(),
+            [](const DistNode& a, const DistNode& b) noexcept {
+              if (a.dist != b.dist) {
+                return a.dist < b.dist;
+              }
+              return a.id < b.id;
+            });
+  return result;
+}
+
+std::vector<HnswGraph::DistNode> HnswGraph::SearchLayerForInsertFromNode(
+    uint32_t query_node_id, uint32_t ep, uint32_t ef, uint32_t level) const {
+  const size_t n = node_mvcc_.size();
+  if (insert_visited_tag_.size() < n) {
+    insert_visited_tag_.resize(n, 0);
+  }
+  if (++insert_visited_epoch_ == 0) {
+    std::fill(insert_visited_tag_.begin(), insert_visited_tag_.end(), 0);
+    insert_visited_epoch_ = 1;
+  }
+  const uint32_t tag = insert_visited_epoch_;
+
+  auto min_cmp = [](const DistNode& a, const DistNode& b) noexcept {
+    return a.dist > b.dist;
+  };
+  auto max_cmp = [](const DistNode& a, const DistNode& b) noexcept {
+    return a.dist < b.dist;
+  };
+
+  std::priority_queue<DistNode, std::vector<DistNode>, decltype(min_cmp)>
+      candidates(min_cmp);
+  std::priority_queue<DistNode, std::vector<DistNode>, decltype(max_cmp)> top_w(
+      max_cmp);
+
+  const float ep_dist = NodePairDistance(query_node_id, ep);
+  insert_visited_tag_[ep] = tag;
+  candidates.push(DistNode{ep_dist, ep});
+  top_w.push(DistNode{ep_dist, ep});
+
+  while (!candidates.empty()) {
+    const DistNode cur = candidates.top();
+    candidates.pop();
+
+    const float worst_dist = top_w.top().dist;
+    if (cur.dist > worst_dist && top_w.size() >= ef) {
+      break;
+    }
+
+    const std::span<const uint32_t> nbrs =
+        (level == 0) ? Level0Neighbors(cur.id) : UpperNeighbors(cur.id, level);
+    for (uint32_t nbr : nbrs) {
+      if (insert_visited_tag_[nbr] == tag) {
+        continue;
+      }
+      insert_visited_tag_[nbr] = tag;
+
+      const float d = NodePairDistance(query_node_id, nbr);
       if (top_w.size() < ef || d < top_w.top().dist) {
         candidates.push(DistNode{d, nbr});
         top_w.push(DistNode{d, nbr});
@@ -345,6 +566,113 @@ void HnswGraph::AddBidirectionalEdge(uint32_t from_id, uint32_t to_id,
 // Insert, Delete, Compaction & Persistence Restoration
 // =============================================================================
 
+void HnswGraph::LinkInsertedNode(uint32_t new_id, uint32_t new_level,
+                                 const HnswQueryView* query_opt) {
+  // First node in the graph establishes the entry point directly.
+  if (entry_point_ == kInvalidNode) {
+    entry_point_ = new_id;
+    max_level_ = static_cast<int>(new_level);
+    return;
+  }
+
+  uint32_t cur_ep = entry_point_;
+
+  // Phase 1: Greedy descent through upper layers strictly above `new_level`.
+  for (int l = max_level_; l > static_cast<int>(new_level); --l) {
+    const uint32_t ulevel = static_cast<uint32_t>(l);
+    cur_ep = (query_opt != nullptr)
+                 ? GreedySearchLayer(*query_opt, cur_ep, ulevel)
+                 : GreedySearchLayerFromNode(new_id, cur_ep, ulevel);
+  }
+
+  // Phase 2: Beam search (`ef_construction_`) + heuristic linking from
+  // `min(new_level, max_level_)` down to Layer 0.
+  const int top_link_level = std::min(static_cast<int>(new_level), max_level_);
+  for (int l = top_link_level; l >= 0; --l) {
+    const uint32_t ulevel = static_cast<uint32_t>(l);
+    const std::vector<DistNode> cands =
+        (query_opt != nullptr)
+            ? SearchLayerForInsert(*query_opt, cur_ep, ef_construction_, ulevel)
+            : SearchLayerForInsertFromNode(new_id, cur_ep, ef_construction_,
+                                           ulevel);
+    if (!cands.empty()) {
+      cur_ep = cands.front().id;
+    }
+
+    const uint32_t max_conn = (ulevel == 0) ? m_max0_ : m_;
+    const std::vector<uint32_t> selected =
+        SelectNeighborsHeuristic(cands, max_conn);
+    SetNeighbors(new_id, ulevel, selected);
+
+    for (uint32_t nbr : selected) {
+      AddBidirectionalEdge(new_id, nbr, ulevel);
+    }
+  }
+
+  if (static_cast<int>(new_level) > max_level_) {
+    entry_point_ = new_id;
+    max_level_ = static_cast<int>(new_level);
+  }
+}
+
+void HnswGraph::InsertFromExistingNode(const HnswGraph& src, uint32_t old_id,
+                                       uint64_t insert_ts) {
+  const std::string_view logical_pk = src.pk_keys_[old_id];
+
+  // Stamp `delete_ts` on any prior live version of this primary key to
+  // preserve multi-version MVCC visibility for older snapshots.
+  if (auto it = live_pk_to_node_.find(logical_pk);
+      it != live_pk_to_node_.end()) {
+    const uint32_t prev_id = it->second;
+    if (node_mvcc_[prev_id].delete_ts == std::numeric_limits<uint64_t>::max()) {
+      node_mvcc_[prev_id].delete_ts = insert_ts;
+      --live_count_;
+      ++deleted_count_;
+    }
+  }
+
+  const uint32_t new_id = static_cast<uint32_t>(node_mvcc_.size());
+  const uint32_t new_level = SampleNodeLevel(new_id);
+
+  // Copy the exact already-encoded payload directly so compaction never incurs
+  // double-quantization drift or float32 decode/re-encode overhead.
+  switch (encoding_) {
+    case HnswVectorEncoding::FLOAT32_RAW: {
+      const float* p = src.NodeVector(old_id);
+      vectors_.insert(vectors_.end(), p, p + dim_);
+      break;
+    }
+    case HnswVectorEncoding::FLOAT16: {
+      const uint16_t* p = src.NodeFp16Vector(old_id);
+      fp16_vectors_.insert(fp16_vectors_.end(), p, p + dim_);
+      break;
+    }
+    case HnswVectorEncoding::SQ8_PER_VECTOR: {
+      sq8_headers_.push_back(src.NodeSq8Header(old_id));
+      const uint8_t* p = src.NodeSq8Codes(old_id);
+      sq8_codes_.insert(sq8_codes_.end(), p, p + dim_);
+      break;
+    }
+    case HnswVectorEncoding::BINARY_1BIT: {
+      const uint64_t* p = src.NodeBqWords(old_id);
+      bq_words_.insert(bq_words_.end(), p, p + bq_words_per_vec_);
+      break;
+    }
+  }
+
+  is_zero_norm_.push_back(src.is_zero_norm_[old_id]);
+  level0_links_.resize(static_cast<size_t>(new_id + 1u) * level0_stride_, 0);
+  node_levels_.push_back(new_level);
+  upper_links_.emplace_back(new_level);
+  node_mvcc_.push_back(
+      NodeMvccTs{insert_ts, std::numeric_limits<uint64_t>::max()});
+  pk_keys_.emplace_back(logical_pk);
+  live_pk_to_node_[pk_keys_.back()] = new_id;
+  ++live_count_;
+
+  LinkInsertedNode(new_id, new_level, /*query_opt=*/nullptr);
+}
+
 Status HnswGraph::Insert(std::string_view logical_pk,
                          std::span<const float> vec, uint64_t insert_ts) {
   if (vec.size() != dim_) {
@@ -373,7 +701,49 @@ Status HnswGraph::Insert(std::string_view logical_pk,
   bool zero_norm = false;
   PrepareVectorForMetric(vec, metric_, &prepared, &zero_norm);
 
-  vectors_.insert(vectors_.end(), prepared.begin(), prepared.end());
+  HnswQueryView qview;
+  qview.norm_query = prepared.data();
+  qview.query_zero_norm = zero_norm;
+
+  // Encode the incoming vector into the active quantized (or raw) storage
+  // layout while retaining exact `float32` `prepared` in `qview` for zero
+  // query-side quantization error during neighbor discovery.
+  switch (encoding_) {
+    case HnswVectorEncoding::FLOAT32_RAW:
+      vectors_.insert(vectors_.end(), prepared.begin(), prepared.end());
+      break;
+
+    case HnswVectorEncoding::FLOAT16: {
+      const size_t offset = fp16_vectors_.size();
+      fp16_vectors_.resize(offset + dim_);
+      vector_quant::EncodeFp16(prepared.data(), fp16_vectors_.data() + offset,
+                               dim_);
+      break;
+    }
+
+    case HnswVectorEncoding::SQ8_PER_VECTOR: {
+      if (metric_ != VectorDistanceMetric::L2) {
+        qview.query_sum = vector_quant::SumFloats(prepared.data(), dim_);
+      }
+      vector_quant::Sq8Header hdr{};
+      const size_t offset = sq8_codes_.size();
+      sq8_codes_.resize(offset + dim_);
+      vector_quant::EncodeSq8(prepared.data(), sq8_codes_.data() + offset, dim_,
+                              &hdr);
+      sq8_headers_.push_back(hdr);
+      break;
+    }
+
+    case HnswVectorEncoding::BINARY_1BIT: {
+      const size_t offset = bq_words_.size();
+      bq_words_.resize(offset + bq_words_per_vec_, 0);
+      vector_quant::EncodeBinary(prepared.data(), bq_words_.data() + offset,
+                                 dim_);
+      qview.bq_words = bq_words_.data() + offset;
+      break;
+    }
+  }
+
   is_zero_norm_.push_back(zero_norm ? 1u : 0u);
   level0_links_.resize(static_cast<size_t>(new_id + 1u) * level0_stride_, 0);
   node_levels_.push_back(new_level);
@@ -384,48 +754,7 @@ Status HnswGraph::Insert(std::string_view logical_pk,
   live_pk_to_node_[pk_keys_.back()] = new_id;
   ++live_count_;
 
-  // First node in the graph establishes the entry point directly.
-  if (entry_point_ == kInvalidNode) {
-    entry_point_ = new_id;
-    max_level_ = static_cast<int>(new_level);
-    return Status::Ok();
-  }
-
-  const float* new_vec = NodeVector(new_id);
-  uint32_t cur_ep = entry_point_;
-
-  // Phase 1: Greedy descent through upper layers strictly above `new_level`.
-  for (int l = max_level_; l > static_cast<int>(new_level); --l) {
-    cur_ep =
-        GreedySearchLayer(new_vec, zero_norm, cur_ep, static_cast<uint32_t>(l));
-  }
-
-  // Phase 2: Beam search (`ef_construction_`) + heuristic linking from
-  // `min(new_level, max_level_)` down to Layer 0.
-  const int top_link_level = std::min(static_cast<int>(new_level), max_level_);
-  for (int l = top_link_level; l >= 0; --l) {
-    const uint32_t ulevel = static_cast<uint32_t>(l);
-    const std::vector<DistNode> cands = SearchLayerForInsert(
-        new_vec, zero_norm, cur_ep, ef_construction_, ulevel);
-    if (!cands.empty()) {
-      cur_ep = cands.front().id;
-    }
-
-    const uint32_t max_conn = (ulevel == 0) ? m_max0_ : m_;
-    const std::vector<uint32_t> selected =
-        SelectNeighborsHeuristic(cands, max_conn);
-    SetNeighbors(new_id, ulevel, selected);
-
-    for (uint32_t nbr : selected) {
-      AddBidirectionalEdge(new_id, nbr, ulevel);
-    }
-  }
-
-  if (static_cast<int>(new_level) > max_level_) {
-    entry_point_ = new_id;
-    max_level_ = static_cast<int>(new_level);
-  }
-
+  LinkInsertedNode(new_id, new_level, &qview);
   return Status::Ok();
 }
 
@@ -445,7 +774,7 @@ void HnswGraph::MarkDeleted(std::string_view logical_pk, uint64_t delete_ts) {
 }
 
 Result<HnswGraph> HnswGraph::Compact(uint64_t safe_gc_ts) const {
-  HnswGraph compacted(dim_, metric_, m_, ef_construction_);
+  HnswGraph compacted(dim_, metric_, m_, ef_construction_, encoding_);
 
   // Collect surviving nodes (`delete_ts > safe_gc_ts`) sorted by ascending
   // `insert_ts` so multi-version chains for the same PK replay chronologically
@@ -465,11 +794,7 @@ Result<HnswGraph> HnswGraph::Compact(uint64_t safe_gc_ts) const {
 
   for (uint32_t old_id : survivors) {
     const NodeMvccTs& ts = node_mvcc_[old_id];
-    const std::span<const float> raw_vec(NodeVector(old_id), dim_);
-    if (Status st = compacted.Insert(pk_keys_[old_id], raw_vec, ts.insert_ts);
-        !st.ok()) {
-      return st;
-    }
+    compacted.InsertFromExistingNode(*this, old_id, ts.insert_ts);
     // Restore finite `delete_ts` for surviving historical versions whose
     // deletion occurred strictly after `safe_gc_ts`.
     if (ts.delete_ts != std::numeric_limits<uint64_t>::max()) {
@@ -491,21 +816,67 @@ Result<HnswGraph> HnswGraph::Compact(uint64_t safe_gc_ts) const {
 }
 
 Result<HnswGraph> HnswGraph::FromDeserialized(
-    uint16_t dim, VectorDistanceMetric metric, uint16_t m,
-    uint16_t ef_construction, uint32_t entry_point, int max_level,
-    std::vector<float> vectors, std::vector<uint8_t> is_zero_norm,
+    uint16_t dim, VectorDistanceMetric metric, HnswVectorEncoding encoding,
+    uint16_t m, uint16_t ef_construction, uint32_t entry_point, int max_level,
+    HnswDeserializedVectors vec_payload, std::vector<uint8_t> is_zero_norm,
     std::vector<uint32_t> level0_links, std::vector<uint32_t> node_levels,
     std::vector<std::vector<std::vector<uint32_t>>> upper_links,
     std::vector<NodeMvccTs> node_mvcc, std::vector<std::string> pk_keys) {
-  HnswGraph g(dim, metric, m, ef_construction);
+  HnswGraph g(dim, metric, m, ef_construction, encoding);
   const size_t n = node_mvcc.size();
 
-  if (dim == 0 || vectors.size() != n * dim || is_zero_norm.size() != n ||
+  if (dim == 0 || is_zero_norm.size() != n ||
       level0_links.size() != n * g.level0_stride_ || node_levels.size() != n ||
       upper_links.size() != n || pk_keys.size() != n) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "HnswGraph::FromDeserialized section size mismatch");
   }
+
+  // Validate that strictly the active encoding's vector payload matches `n`.
+  bool vec_ok = false;
+  switch (encoding) {
+    case HnswVectorEncoding::FLOAT32_RAW:
+      vec_ok = (vec_payload.vectors.size() == n * dim &&
+                vec_payload.fp16_vectors.empty() &&
+                vec_payload.sq8_headers.empty() &&
+                vec_payload.sq8_codes.empty() && vec_payload.bq_words.empty());
+      break;
+    case HnswVectorEncoding::FLOAT16:
+      vec_ok =
+          (vec_payload.fp16_vectors.size() == n * dim &&
+           vec_payload.vectors.empty() && vec_payload.sq8_headers.empty() &&
+           vec_payload.sq8_codes.empty() && vec_payload.bq_words.empty());
+      break;
+    case HnswVectorEncoding::SQ8_PER_VECTOR:
+      vec_ok =
+          (vec_payload.sq8_headers.size() == n &&
+           vec_payload.sq8_codes.size() == n * dim &&
+           vec_payload.vectors.empty() && vec_payload.fp16_vectors.empty() &&
+           vec_payload.bq_words.empty());
+      if (vec_ok) {
+        for (const auto& hdr : vec_payload.sq8_headers) {
+          if (!std::isfinite(hdr.min_val) || !std::isfinite(hdr.scale) ||
+              hdr.scale < 0.0f || !std::isfinite(hdr.sum_q) ||
+              !std::isfinite(hdr.norm_sq) || hdr.norm_sq < 0.0f) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "HnswGraph::FromDeserialized invalid SQ8 "
+                                 "header");
+          }
+        }
+      }
+      break;
+    case HnswVectorEncoding::BINARY_1BIT:
+      vec_ok =
+          (vec_payload.bq_words.size() == n * g.bq_words_per_vec_ &&
+           vec_payload.vectors.empty() && vec_payload.fp16_vectors.empty() &&
+           vec_payload.sq8_headers.empty() && vec_payload.sq8_codes.empty());
+      break;
+  }
+  if (!vec_ok) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "HnswGraph::FromDeserialized vector payload mismatch");
+  }
+
   if (n > 0 && entry_point >= n) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "HnswGraph::FromDeserialized entry_point out of "
@@ -547,7 +918,11 @@ Result<HnswGraph> HnswGraph::FromDeserialized(
 
   g.entry_point_ = (n == 0) ? kInvalidNode : entry_point;
   g.max_level_ = (n == 0) ? -1 : max_level;
-  g.vectors_ = std::move(vectors);
+  g.vectors_ = std::move(vec_payload.vectors);
+  g.fp16_vectors_ = std::move(vec_payload.fp16_vectors);
+  g.sq8_headers_ = std::move(vec_payload.sq8_headers);
+  g.sq8_codes_ = std::move(vec_payload.sq8_codes);
+  g.bq_words_ = std::move(vec_payload.bq_words);
   g.is_zero_norm_ = std::move(is_zero_norm);
   g.level0_links_ = std::move(level0_links);
   g.node_levels_ = std::move(node_levels);
@@ -607,20 +982,36 @@ Status HnswSearchCursor::Init(const HnswGraph* graph,
 
   PrepareVectorForMetric(query, graph_->metric(), &norm_query_,
                          &query_zero_norm_);
+  query_sum_ = 0.0f;
+  query_bq_words_.clear();
+
+  if (graph_->encoding() == HnswVectorEncoding::SQ8_PER_VECTOR &&
+      graph_->metric() != VectorDistanceMetric::L2) {
+    query_sum_ = vector_quant::SumFloats(norm_query_.data(), graph_->dim());
+  } else if (graph_->encoding() == HnswVectorEncoding::BINARY_1BIT) {
+    query_bq_words_.resize(graph_->bq_words_per_vec(), 0);
+    vector_quant::EncodeBinary(norm_query_.data(), query_bq_words_.data(),
+                               graph_->dim());
+  }
+
+  const HnswQueryView qview{
+      .norm_query = norm_query_.data(),
+      .query_sum = query_sum_,
+      .bq_words = query_bq_words_.empty() ? nullptr : query_bq_words_.data(),
+      .query_zero_norm = query_zero_norm_,
+  };
 
   // Greedy descent through upper layers (`max_level_` down to 1) to locate a
   // strong Layer-0 entry point.
   uint32_t ep = graph_->entry_point();
   for (int l = graph_->max_level(); l >= 1; --l) {
-    ep = graph_->GreedySearchLayer(norm_query_.data(), query_zero_norm_, ep,
-                                   static_cast<uint32_t>(l));
+    ep = graph_->GreedySearchLayer(qview, ep, static_cast<uint32_t>(l));
   }
 
   visited_bits_.assign((static_cast<size_t>(n) + 63u) / 64u, 0);
   (void)MarkVisited(ep);
 
-  const float ep_dist =
-      graph_->ComputeGraphDistance(norm_query_.data(), query_zero_norm_, ep);
+  const float ep_dist = graph_->ComputeGraphDistance(qview, ep);
   pending_.push_back(HeapItem{ep_dist, ep});
   return Status::Ok();
 }
@@ -694,13 +1085,18 @@ void HnswSearchCursor::ExpandStep(size_t target_visible) {
       }
     }
 
+    const HnswQueryView qview{
+        .norm_query = norm_query_.data(),
+        .query_sum = query_sum_,
+        .bq_words = query_bq_words_.empty() ? nullptr : query_bq_words_.data(),
+        .query_zero_norm = query_zero_norm_,
+    };
     const std::span<const uint32_t> nbrs = graph_->Level0Neighbors(cur.node_id);
     for (uint32_t nbr : nbrs) {
       if (!MarkVisited(nbr)) {
         continue;
       }
-      const float d = graph_->ComputeGraphDistance(norm_query_.data(),
-                                                   query_zero_norm_, nbr);
+      const float d = graph_->ComputeGraphDistance(qview, nbr);
       pending_.push_back(HeapItem{d, nbr});
       std::push_heap(pending_.begin(), pending_.end(), MinDistCmp{});
     }

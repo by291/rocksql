@@ -8,11 +8,17 @@
 // (HNSW) approximate nearest-neighbor graph for fixed-dimension `float32`
 // vectors (`L2`, `COSINE`, and `IP` metrics):
 //
-//   - Flat Contiguous Vector Storage:
-//       All node vectors live in a single flat `std::vector<float>` (`N * dim`).
-//       For `COSINE`, stored vectors are L2-normalized at insert time (with a
-//       per-node `is_zero_norm_` byte) so every graph hop executes a single
-//       SIMD dot product (`1.0f - dot`) without norm recomputation.
+//   - Flat Contiguous Vector Storage (Raw or Quantized):
+//       All node vectors live in a single flat contiguous array selected by
+//       `HnswVectorEncoding`:
+//         - `FLOAT32_RAW`: `std::vector<float>` (`N * dim`, 4 B/dim)
+//         - `FLOAT16`: `std::vector<uint16_t>` (`N * dim`, 2 B/dim)
+//         - `SQ8_PER_VECTOR`: `std::vector<Sq8Header>` (`16 B/vec`) +
+//           `std::vector<uint8_t>` (`N * dim`, 1 B/dim)
+//         - `BINARY_1BIT`: `std::vector<uint64_t>` (`N * ceil(dim/64)` words)
+//       For `COSINE`, vectors are L2-normalized prior to storage/quantization
+//       (with a per-node `is_zero_norm_` byte) so every graph hop evaluates
+//       directly without per-hop norm recomputation.
 //   - Flat Fixed-Stride Layer-0 Adjacency:
 //       Layer-0 neighbor lists live in one flat `uint32_t` array of stride
 //       `1 + 2 * M` (`[degree, nbr_0, ..., nbr_{2M-1}]`), eliminating per-node
@@ -43,8 +49,54 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
+#include "common/types/vector_quant.hpp"
 
 namespace rocksql {
+
+// Vector payload encoding stored inside an `HnswGraph` and its `.hnsw` /
+// `manifest.bin` byte-13 header slot.
+enum class HnswVectorEncoding : uint8_t {
+  FLOAT32_RAW = 0,
+  FLOAT16 = 1,
+  SQ8_PER_VECTOR = 2,
+  BINARY_1BIT = 3,
+};
+
+// Maps catalog-level `VectorQuantization` to physical `HnswVectorEncoding`.
+[[nodiscard]] inline constexpr HnswVectorEncoding EncodingFromQuantization(
+    VectorQuantization quant) noexcept {
+  switch (quant) {
+    case VectorQuantization::NONE:
+      return HnswVectorEncoding::FLOAT32_RAW;
+    case VectorQuantization::FP16:
+      return HnswVectorEncoding::FLOAT16;
+    case VectorQuantization::SQ8:
+      return HnswVectorEncoding::SQ8_PER_VECTOR;
+    case VectorQuantization::BQ:
+      return HnswVectorEncoding::BINARY_1BIT;
+  }
+  return HnswVectorEncoding::FLOAT32_RAW;
+}
+
+// Lightweight non-owning prepared query bundle evaluated against quantized or
+// exact graph nodes during HNSW search and insertion.
+struct HnswQueryView {
+  const float* norm_query = nullptr;
+  float query_sum = 0.0f;
+  const uint64_t* bq_words = nullptr;
+  bool query_zero_norm = false;
+};
+
+// Bundle of encoding-specific vector payload buffers passed into
+// `HnswGraph::FromDeserialized`. Only the buffer(s) matching `encoding` are
+// populated; all other vectors must be empty.
+struct HnswDeserializedVectors {
+  std::vector<float> vectors;
+  std::vector<uint16_t> fp16_vectors;
+  std::vector<vector_quant::Sq8Header> sq8_headers;
+  std::vector<uint8_t> sq8_codes;
+  std::vector<uint64_t> bq_words;
+};
 
 // Per-node MVCC visibility lifespan (`[insert_ts, delete_ts)`).
 struct NodeMvccTs {
@@ -121,6 +173,8 @@ class HnswSearchCursor {
 
   const HnswGraph* graph_ = nullptr;
   std::vector<float> norm_query_;
+  float query_sum_ = 0.0f;
+  std::vector<uint64_t> query_bq_words_;
   bool query_zero_norm_ = false;
   uint64_t read_ts_ = 0;
   uint32_t ef_search_ = 40;
@@ -153,7 +207,8 @@ class HnswGraph {
   static constexpr uint32_t kInvalidNode = std::numeric_limits<uint32_t>::max();
 
   HnswGraph(uint16_t dim, VectorDistanceMetric metric, uint16_t m = 16,
-            uint16_t ef_construction = 64);
+            uint16_t ef_construction = 64,
+            HnswVectorEncoding encoding = HnswVectorEncoding::FLOAT32_RAW);
 
   HnswGraph(const HnswGraph&) = delete;
   HnswGraph& operator=(const HnswGraph&) = delete;
@@ -164,6 +219,12 @@ class HnswGraph {
 
   [[nodiscard]] uint16_t dim() const noexcept { return dim_; }
   [[nodiscard]] VectorDistanceMetric metric() const noexcept { return metric_; }
+  [[nodiscard]] HnswVectorEncoding encoding() const noexcept {
+    return encoding_;
+  }
+  [[nodiscard]] size_t bq_words_per_vec() const noexcept {
+    return bq_words_per_vec_;
+  }
   [[nodiscard]] uint16_t m() const noexcept { return m_; }
   [[nodiscard]] uint16_t m_max0() const noexcept { return m_max0_; }
   [[nodiscard]] uint16_t ef_construction() const noexcept {
@@ -204,12 +265,35 @@ class HnswGraph {
 
   // --- Read / Distance Accessors (Thread-Safe on Immutable/Shared Lock) ----
 
+  [[nodiscard]] float ComputeGraphDistance(const HnswQueryView& query,
+                                           uint32_t node_id) const noexcept;
+
+  // Convenience overload constructing a temporary `HnswQueryView` from a
+  // pre-normalized float32 query vector.
   [[nodiscard]] float ComputeGraphDistance(const float* norm_query,
                                            bool query_zero_norm,
                                            uint32_t node_id) const noexcept;
 
   [[nodiscard]] const float* NodeVector(uint32_t node_id) const noexcept {
     return vectors_.data() + static_cast<size_t>(node_id) * dim_;
+  }
+
+  [[nodiscard]] const uint16_t* NodeFp16Vector(
+      uint32_t node_id) const noexcept {
+    return fp16_vectors_.data() + static_cast<size_t>(node_id) * dim_;
+  }
+
+  [[nodiscard]] const vector_quant::Sq8Header& NodeSq8Header(
+      uint32_t node_id) const noexcept {
+    return sq8_headers_[node_id];
+  }
+
+  [[nodiscard]] const uint8_t* NodeSq8Codes(uint32_t node_id) const noexcept {
+    return sq8_codes_.data() + static_cast<size_t>(node_id) * dim_;
+  }
+
+  [[nodiscard]] const uint64_t* NodeBqWords(uint32_t node_id) const noexcept {
+    return bq_words_.data() + static_cast<size_t>(node_id) * bq_words_per_vec_;
   }
 
   [[nodiscard]] bool NodeIsZeroNorm(uint32_t node_id) const noexcept {
@@ -250,6 +334,19 @@ class HnswGraph {
   [[nodiscard]] const std::vector<float>& vectors_raw() const noexcept {
     return vectors_;
   }
+  [[nodiscard]] const std::vector<uint16_t>& fp16_vectors_raw() const noexcept {
+    return fp16_vectors_;
+  }
+  [[nodiscard]] const std::vector<vector_quant::Sq8Header>& sq8_headers_raw()
+      const noexcept {
+    return sq8_headers_;
+  }
+  [[nodiscard]] const std::vector<uint8_t>& sq8_codes_raw() const noexcept {
+    return sq8_codes_;
+  }
+  [[nodiscard]] const std::vector<uint64_t>& bq_words_raw() const noexcept {
+    return bq_words_;
+  }
   [[nodiscard]] const std::vector<uint8_t>& is_zero_norm_raw() const noexcept {
     return is_zero_norm_;
   }
@@ -273,9 +370,9 @@ class HnswGraph {
   // Restores a validated graph directly from deserialized sections (used by
   // `LoadGraphFromFile`). Rebuilds `live_pk_to_node_` and verifies invariants.
   [[nodiscard]] static Result<HnswGraph> FromDeserialized(
-      uint16_t dim, VectorDistanceMetric metric, uint16_t m,
-      uint16_t ef_construction, uint32_t entry_point, int max_level,
-      std::vector<float> vectors, std::vector<uint8_t> is_zero_norm,
+      uint16_t dim, VectorDistanceMetric metric, HnswVectorEncoding encoding,
+      uint16_t m, uint16_t ef_construction, uint32_t entry_point, int max_level,
+      HnswDeserializedVectors vec_payload, std::vector<uint8_t> is_zero_norm,
       std::vector<uint32_t> level0_links, std::vector<uint32_t> node_levels,
       std::vector<std::vector<std::vector<uint32_t>>> upper_links,
       std::vector<NodeMvccTs> node_mvcc, std::vector<std::string> pk_keys);
@@ -298,12 +395,20 @@ class HnswGraph {
 
   [[nodiscard]] uint32_t SampleNodeLevel(uint32_t node_id) const noexcept;
   [[nodiscard]] float NodePairDistance(uint32_t a, uint32_t b) const noexcept;
-  [[nodiscard]] uint32_t GreedySearchLayer(const float* norm_query,
-                                           bool query_zero_norm, uint32_t ep,
+  [[nodiscard]] uint32_t GreedySearchLayer(const HnswQueryView& query,
+                                           uint32_t ep,
                                            uint32_t level) const noexcept;
+  [[nodiscard]] uint32_t GreedySearchLayerFromNode(
+      uint32_t query_node_id, uint32_t ep, uint32_t level) const noexcept;
   [[nodiscard]] std::vector<DistNode> SearchLayerForInsert(
-      const float* norm_query, bool query_zero_norm, uint32_t ep, uint32_t ef,
+      const HnswQueryView& query, uint32_t ep, uint32_t ef,
       uint32_t level) const;
+  [[nodiscard]] std::vector<DistNode> SearchLayerForInsertFromNode(
+      uint32_t query_node_id, uint32_t ep, uint32_t ef, uint32_t level) const;
+  void LinkInsertedNode(uint32_t new_id, uint32_t new_level,
+                        const HnswQueryView* query_opt);
+  void InsertFromExistingNode(const HnswGraph& src, uint32_t old_id,
+                              uint64_t insert_ts);
   [[nodiscard]] std::vector<uint32_t> SelectNeighborsHeuristic(
       const std::vector<DistNode>& candidates, uint32_t max_conn) const;
   void SetNeighbors(uint32_t node_id, uint32_t level,
@@ -312,6 +417,8 @@ class HnswGraph {
 
   uint16_t dim_ = 0;
   VectorDistanceMetric metric_ = VectorDistanceMetric::L2;
+  HnswVectorEncoding encoding_ = HnswVectorEncoding::FLOAT32_RAW;
+  size_t bq_words_per_vec_ = 0;
   uint16_t m_ = 16;
   uint16_t m_max0_ = 32;
   uint16_t ef_construction_ = 64;
@@ -323,8 +430,13 @@ class HnswGraph {
   uint64_t live_count_ = 0;
   uint64_t deleted_count_ = 0;
 
-  // Core flat contiguous graph arrays.
+  // Core flat contiguous graph arrays (strictly one vector storage variant is
+  // populated based on `encoding_`).
   std::vector<float> vectors_;
+  std::vector<uint16_t> fp16_vectors_;
+  std::vector<vector_quant::Sq8Header> sq8_headers_;
+  std::vector<uint8_t> sq8_codes_;
+  std::vector<uint64_t> bq_words_;
   std::vector<uint8_t> is_zero_norm_;
   std::vector<uint32_t> level0_links_;
   std::vector<uint32_t> node_levels_;

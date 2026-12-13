@@ -434,6 +434,7 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   manifest.m = spec_.m;
   manifest.ef_construction = spec_.ef_construction;
   manifest.metric = spec_.metric;
+  manifest.encoding = EncodingFromQuantization(spec_.quantization);
   if (Status st = hnsw_format::SaveManifest(artifact_dir_, manifest);
       !st.ok()) {
     std::error_code ec;

@@ -26,12 +26,6 @@
 
 namespace rocksql {
 
-// Vector payload encoding tag inside `.hnsw` headers (reserved for future
-// quantization such as FP16/SQ8/PQ without breaking existing files).
-enum class HnswVectorEncoding : uint8_t {
-  FLOAT32_RAW = 0,
-};
-
 // Persisted manifest state stored in `<artifact_dir>/manifest.bin`.
 struct VectorIndexManifest {
   uint64_t artifact_id = 0;
@@ -47,6 +41,7 @@ struct VectorIndexManifest {
   uint16_t m = 16;
   uint16_t ef_construction = 64;
   VectorDistanceMetric metric = VectorDistanceMetric::L2;
+  HnswVectorEncoding encoding = HnswVectorEncoding::FLOAT32_RAW;
 
   bool operator==(const VectorIndexManifest&) const = default;
 };

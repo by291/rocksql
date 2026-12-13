@@ -255,7 +255,8 @@ Result<HnswGraph> VectorIndexManager::BuildGraphFromSnapshot(
   }
   const uint32_t proj[1] = {col_idx};
 
-  HnswGraph graph(dim, spec.metric, spec.m, spec.ef_construction);
+  HnswGraph graph(dim, spec.metric, spec.m, spec.ef_construction,
+                  EncodingFromQuantization(spec.quantization));
   auto iter = storage_->NewStorageIterator(prefix, snapshot_ts, prefix,
                                            prefix_end, kOlapScanReadOptions);
   if (iter == nullptr) {
@@ -426,9 +427,11 @@ Status VectorIndexManager::RecoverOnOpen() {
     auto man_res = hnsw_format::LoadManifest(dir);
     if (man_res.ok()) {
       const VectorIndexManifest& man = man_res.value();
-      const bool meta_ok =
-          (man.artifact_id == spec.artifact_id && man.dim == item.dim &&
-           man.metric == spec.metric && man.active_gen > 0);
+      const HnswVectorEncoding expected_enc =
+          EncodingFromQuantization(spec.quantization);
+      const bool meta_ok = (man.artifact_id == spec.artifact_id &&
+                            man.dim == item.dim && man.metric == spec.metric &&
+                            man.encoding == expected_enc && man.active_gen > 0);
       const bool history_ok = (man.applied_ts >= recovered_ts) ||
                               (man.applied_ts + 1u >= history_low);
 
@@ -436,7 +439,8 @@ Status VectorIndexManager::RecoverOnOpen() {
         auto snap_res = hnsw_format::LoadGraphFromFile(
             hnsw_format::GraphFilePath(dir, man.active_gen));
         if (snap_res.ok() && snap_res.value().applied_ts == man.applied_ts &&
-            snap_res.value().artifact_id == man.artifact_id) {
+            snap_res.value().artifact_id == man.artifact_id &&
+            snap_res.value().graph.encoding() == expected_enc) {
           graph_ptr = std::make_shared<const HnswGraph>(
               std::move(snap_res.value().graph));
           applied_ts = man.applied_ts;
@@ -479,6 +483,7 @@ Status VectorIndexManager::RecoverOnOpen() {
       man.m = spec.m;
       man.ef_construction = spec.ef_construction;
       man.metric = spec.metric;
+      man.encoding = EncodingFromQuantization(spec.quantization);
       if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
         return st;
       }
@@ -589,6 +594,7 @@ Status VectorIndexManager::PrebuildIndexSnapshotToDir(
   man.m = spec.m;
   man.ef_construction = spec.ef_construction;
   man.metric = spec.metric;
+  man.encoding = EncodingFromQuantization(spec.quantization);
   if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
     cleanup_dir();
     return st;
@@ -776,6 +782,7 @@ Status VectorIndexManager::OnTableCommitted(
     man.m = idx.hnsw_spec->m;
     man.ef_construction = idx.hnsw_spec->ef_construction;
     man.metric = idx.hnsw_spec->metric;
+    man.encoding = EncodingFromQuantization(idx.hnsw_spec->quantization);
     if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
       return st;
     }
@@ -964,6 +971,7 @@ Status VectorIndexManager::RebuildIndexFromCurrentSnapshot(
   man.m = idx->hnsw_spec().m;
   man.ef_construction = idx->hnsw_spec().ef_construction;
   man.metric = idx->hnsw_spec().metric;
+  man.encoding = EncodingFromQuantization(idx->hnsw_spec().quantization);
   if (Status st = hnsw_format::SaveManifest(idx->artifact_dir(), man);
       !st.ok()) {
     std::error_code rm_ec;
