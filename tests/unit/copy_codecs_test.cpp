@@ -475,5 +475,337 @@ TEST(CopyCodecsTest, XlsxWriteAndReadRoundTripTypesDatesAndStreamingStdin) {
   EXPECT_FALSE(fs::exists(stage_path));
 }
 
+// Pure-C++ minimal uncompressed (STORE) ZIP archive writer so unit tests can
+// craft arbitrary OOXML `.xlsx` payloads without including `<zip.h>`.
+std::string BuildStoreZip(
+    const std::vector<std::pair<std::string, std::string>>& entries) {
+  auto crc32 = [](std::string_view data) -> uint32_t {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (unsigned char b : data) {
+      crc ^= b;
+      for (int i = 0; i < 8; ++i) {
+        crc = (crc >> 1u) ^ (0xEDB88320u & (0u - (crc & 1u)));
+      }
+    }
+    return ~crc;
+  };
+  auto push_u16 = [](std::string* out, uint16_t v) {
+    out->push_back(static_cast<char>(v & 0xFFu));
+    out->push_back(static_cast<char>((v >> 8u) & 0xFFu));
+  };
+  auto push_u32 = [](std::string* out, uint32_t v) {
+    out->push_back(static_cast<char>(v & 0xFFu));
+    out->push_back(static_cast<char>((v >> 8u) & 0xFFu));
+    out->push_back(static_cast<char>((v >> 16u) & 0xFFu));
+    out->push_back(static_cast<char>((v >> 24u) & 0xFFu));
+  };
+
+  std::string out;
+  std::string cd;
+  for (const auto& [name, content] : entries) {
+    const uint32_t off = static_cast<uint32_t>(out.size());
+    const uint32_t crc = crc32(content);
+    const uint32_t sz = static_cast<uint32_t>(content.size());
+    const uint16_t nlen = static_cast<uint16_t>(name.size());
+
+    // Local file header
+    push_u32(&out, 0x04034B50u);
+    push_u16(&out, 20u);
+    push_u16(&out, 0u);
+    push_u16(&out, 0u);  // STORE
+    push_u16(&out, 0u);
+    push_u16(&out, 0u);
+    push_u32(&out, crc);
+    push_u32(&out, sz);
+    push_u32(&out, sz);
+    push_u16(&out, nlen);
+    push_u16(&out, 0u);
+    out.append(name);
+    out.append(content);
+
+    // Central directory header
+    push_u32(&cd, 0x02014B50u);
+    push_u16(&cd, 20u);
+    push_u16(&cd, 20u);
+    push_u16(&cd, 0u);
+    push_u16(&cd, 0u);
+    push_u16(&cd, 0u);
+    push_u16(&cd, 0u);
+    push_u32(&cd, crc);
+    push_u32(&cd, sz);
+    push_u32(&cd, sz);
+    push_u16(&cd, nlen);
+    push_u16(&cd, 0u);
+    push_u16(&cd, 0u);
+    push_u16(&cd, 0u);
+    push_u16(&cd, 0u);
+    push_u32(&cd, 0u);
+    push_u32(&cd, off);
+    cd.append(name);
+  }
+
+  const uint32_t cd_off = static_cast<uint32_t>(out.size());
+  const uint32_t cd_sz = static_cast<uint32_t>(cd.size());
+  out.append(cd);
+
+  // End of central directory record
+  push_u32(&out, 0x06054B50u);
+  push_u16(&out, 0u);
+  push_u16(&out, 0u);
+  push_u16(&out, static_cast<uint16_t>(entries.size()));
+  push_u16(&out, static_cast<uint16_t>(entries.size()));
+  push_u32(&out, cd_sz);
+  push_u32(&out, cd_off);
+  push_u16(&out, 0u);
+  return out;
+}
+
+TEST(CopyCodecsTest, AdversarialCsvTextSandboxAndXlsxEdgeCases) {
+  const auto tz = UtcTimeZone();
+
+  // 1. C1: Malformed quoted CSV at EOF without trailing `\n` under
+  //    `ON_ERROR 'ignore'` must skip cleanly without emitting a corrupted row.
+  {
+    const std::vector<CopyColumnSpec> cols = {
+        {"id", LogicalType{TypeId::INT4}, false},
+        {"txt", LogicalType{TypeId::TEXT}, false},
+    };
+    CopyOptions opts;
+    opts.format = CopyFormat::CSV;
+    opts.delimiter = ',';
+    opts.on_error = CopyOnError::IGNORE;
+    auto reader = CreateTextOrCsvReader(cols, opts, tz.get());
+    std::vector<ParsedCopyRow> rows;
+    const CopyRowCallback cb = [&](ParsedCopyRow&& r) {
+      rows.push_back(std::move(r));
+      return Status::Ok();
+    };
+    ASSERT_TRUE(reader->Feed("1,\"ok\"\n2,\"bad\"trailing_no_nl", cb).ok());
+    ASSERT_TRUE(reader->Finish(cb).ok());
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].values[0].GetInt4(), 1);
+    EXPECT_EQ(reader->rows_skipped(), 1u);
+  }
+
+  // 2. I2: Custom backslash-containing `NULL '\NULL'` TEXT round-trip and
+  //    rejection of `DELIMITER '\'` in TEXT mode.
+  {
+    ast::CopyStmt bad_delim;
+    bad_delim.is_from = true;
+    bad_delim.options.push_back(ast::CopyOption{
+        .name = "delimiter",
+        .kind = ast::CopyOption::ValueKind::STRING,
+        .str_val = "\\",
+    });
+    auto opts_res = ParseCopyOptions(bad_delim);
+    EXPECT_FALSE(opts_res.ok());
+    EXPECT_EQ(opts_res.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+    const std::vector<CopyColumnSpec> cols = {
+        {"id", LogicalType{TypeId::INT4}, false},
+        {"note", LogicalType{TypeId::TEXT}, false},
+    };
+    CopyOptions opts;
+    opts.format = CopyFormat::TEXT;
+    opts.null_str = "\\NULL";
+    auto writer = CreateTextOrCsvWriter(cols, opts, tz.get());
+    std::string wire;
+    const std::vector<Value> r1 = {Value::MakeInt4(1),
+                                   Value::Null(LogicalType{TypeId::TEXT})};
+    const std::vector<Value> r2 = {Value::MakeInt4(2), Value::MakeText("ok")};
+    ASSERT_TRUE(writer->WriteRow(r1, &wire).ok());
+    ASSERT_TRUE(writer->WriteRow(r2, &wire).ok());
+
+    auto reader = CreateTextOrCsvReader(cols, opts, tz.get());
+    std::vector<ParsedCopyRow> out;
+    const CopyRowCallback cb = [&](ParsedCopyRow&& r) {
+      out.push_back(std::move(r));
+      return Status::Ok();
+    };
+    ASSERT_TRUE(reader->Feed(wire, cb).ok());
+    ASSERT_TRUE(reader->Finish(cb).ok());
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_TRUE(out[0].values[1].IsNull());
+    EXPECT_EQ(out[1].values[1].GetText(), "ok");
+  }
+
+  // 3. I9: `COPY TO` dangling symlink escape blocked (`42501`).
+  {
+    ScopedTempDir tmp("copy_dangling_symlink");
+    const fs::path sandbox = tmp.path / "box";
+    fs::create_directories(sandbox);
+    const fs::path outside_target = tmp.path / "nonexistent_outside.csv";
+    const fs::path dangling_link = sandbox / "dangling.csv";
+    std::error_code ec;
+    fs::create_symlink(outside_target, dangling_link, ec);
+    if (!ec) {
+      auto res =
+          ResolveAndValidateCopyPath(sandbox.string(), dangling_link.string(),
+                                     /*is_from=*/false);
+      EXPECT_FALSE(res.ok());
+      EXPECT_EQ(res.status().sql_state(), SqlState::INSUFFICIENT_PRIVILEGE);
+    }
+  }
+
+  // 4. XLSX sharedStrings + rich text `<r><t>` + `<rPh>` skipping +
+  //    `date1904="1"` + `t="d"` ISO date + sparse cells (`A1`, `C1`).
+  {
+    ScopedTempDir tmp("xlsx_shared_1904");
+    const fs::path zpath = tmp.path / "shared1904.xlsx";
+    const std::string zip_bytes = BuildStoreZip({
+        {"xl/workbook.xml",
+         "<?xml version=\"1.0\"?><workbook>"
+         "<workbookPr date1904=\"1\"/>"
+         "<sheets><sheet name=\"S1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"
+         "</workbook>"},
+        {"xl/_rels/workbook.xml.rels",
+         "<?xml version=\"1.0\"?><Relationships>"
+         "<Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/>"
+         "</Relationships>"},
+        {"xl/styles.xml",
+         "<?xml version=\"1.0\"?><styleSheet>"
+         "<cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf "
+         "numFmtId=\"14\"/></cellXfs>"
+         "</styleSheet>"},
+        {"xl/sharedStrings.xml",
+         "<?xml version=\"1.0\"?><sst>"
+         "<si><r><t>Hel</t></r><r><t>lo</t></r><rPh><t>IGNORED</t></rPh></si>"
+         "</sst>"},
+        {"xl/worksheets/sheet1.xml",
+         "<?xml version=\"1.0\"?><worksheet><sheetData>"
+         "<row r=\"1\">"
+         "<c r=\"A1\" t=\"s\"><v>0</v></c>"
+         "<c r=\"C1\" s=\"1\" t=\"n\"><v>35064</v></c>"
+         "<c r=\"D1\" t=\"d\"><v>2026-07-04</v></c>"
+         "</row>"
+         "</sheetData></worksheet>"},
+    });
+    {
+      std::ofstream ofs(zpath, std::ios::binary);
+      ofs.write(zip_bytes.data(),
+                static_cast<std::streamsize>(zip_bytes.size()));
+    }
+
+    const std::vector<CopyColumnSpec> cols = {
+        {"s", LogicalType{TypeId::TEXT}, false},
+        {"skipped_b", LogicalType{TypeId::TEXT}, false},
+        {"d1904", LogicalType{TypeId::DATE}, false},
+        {"iso_d", LogicalType{TypeId::DATE}, false},
+    };
+    CopyOptions opts;
+    opts.format = CopyFormat::XLSX;
+    opts.header = CopyHeaderMode::NONE;
+    auto reader = CreateXlsxReaderFromFile(zpath, cols, opts, tz.get(),
+                                           64ULL * 1024ULL * 1024ULL);
+    std::vector<ParsedCopyRow> rows;
+    const CopyRowCallback cb = [&](ParsedCopyRow&& r) {
+      rows.push_back(std::move(r));
+      return Status::Ok();
+    };
+    ASSERT_TRUE(reader->Finish(cb).ok());
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].values[0].GetText(), "Hello");
+    EXPECT_TRUE(rows[0].values[1].IsNull());
+    EXPECT_EQ(rows[0].values[2].ToPgText(), "2000-01-01");
+    EXPECT_EQ(rows[0].values[3].ToPgText(), "2026-07-04");
+  }
+
+  // 5. C2, C5, I3: XLSX defenses — extreme serial date (`1e30`), `r="ZZZZ1"`
+  //    overflow without large alloc, `<!ENTITY>` DTD injection, zip-slip `../`,
+  //    and malformed `styles.xml` error propagation.
+  {
+    ScopedTempDir tmp("xlsx_defenses");
+    const std::vector<CopyColumnSpec> cols = {
+        {"d", LogicalType{TypeId::DATE}, false},
+    };
+    CopyOptions opts;
+    opts.format = CopyFormat::XLSX;
+    opts.header = CopyHeaderMode::NONE;
+    const CopyRowCallback noop_cb = [](ParsedCopyRow&&) {
+      return Status::Ok();
+    };
+
+    auto run_zip =
+        [&](const std::string& name,
+            const std::vector<std::pair<std::string, std::string>>& entries)
+        -> Status {
+      const fs::path p = tmp.path / name;
+      const std::string zb = BuildStoreZip(entries);
+      std::ofstream ofs(p, std::ios::binary);
+      ofs.write(zb.data(), static_cast<std::streamsize>(zb.size()));
+      ofs.close();
+      auto reader =
+          CreateXlsxReaderFromFile(p, cols, opts, tz.get(), 1024ULL * 1024ULL);
+      return reader->Finish(noop_cb);
+    };
+
+    const std::string std_wb =
+        "<?xml version=\"1.0\"?><workbook><sheets>"
+        "<sheet name=\"S1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+    const std::string std_rels =
+        "<?xml version=\"1.0\"?><Relationships>"
+        "<Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/>"
+        "</Relationships>";
+    const std::string date_styles =
+        "<?xml version=\"1.0\"?><styleSheet>"
+        "<cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf "
+        "numFmtId=\"14\"/></cellXfs>"
+        "</styleSheet>";
+
+    // C2: 1e30 serial date rejected cleanly without UB.
+    Status st = run_zip(
+        "huge_date.xlsx",
+        {{"xl/workbook.xml", std_wb},
+         {"xl/_rels/workbook.xml.rels", std_rels},
+         {"xl/styles.xml", date_styles},
+         {"xl/worksheets/sheet1.xml",
+          "<?xml version=\"1.0\"?><worksheet><sheetData>"
+          "<row r=\"1\"><c r=\"A1\" s=\"1\" t=\"n\"><v>1e30</v></c></row>"
+          "</sheetData></worksheet>"}});
+    EXPECT_EQ(st.sql_state(), SqlState::DATETIME_FIELD_OVERFLOW);
+
+    // C5a: `r="ZZZZ1"` rejected in O(1) RAM.
+    st = run_zip("zzzz.xlsx",
+                 {{"xl/workbook.xml", std_wb},
+                  {"xl/_rels/workbook.xml.rels", std_rels},
+                  {"xl/worksheets/sheet1.xml",
+                   "<?xml version=\"1.0\"?><worksheet><sheetData>"
+                   "<row r=\"1\"><c r=\"ZZZZ1\" t=\"n\"><v>1</v></c></row>"
+                   "</sheetData></worksheet>"}});
+    EXPECT_EQ(st.sql_state(), SqlState::BAD_COPY_FILE_FORMAT);
+
+    // C5b: `<!ENTITY>` DTD declaration rejected immediately.
+    st = run_zip(
+        "dtd.xlsx",
+        {{"xl/workbook.xml",
+          "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY lol \"aaaa\">]>"
+          "<workbook><sheets><sheet name=\"S1\" sheetId=\"1\" r:id=\"rId1\"/>"
+          "</sheets></workbook>"},
+         {"xl/_rels/workbook.xml.rels", std_rels},
+         {"xl/worksheets/sheet1.xml",
+          "<?xml version=\"1.0\"?><worksheet><sheetData/></worksheet>"}});
+    EXPECT_EQ(st.sql_state(), SqlState::BAD_COPY_FILE_FORMAT);
+
+    // Zip-slip `../` relationship target rejected.
+    st = run_zip("zipslip.xlsx",
+                 {{"xl/workbook.xml", std_wb},
+                  {"xl/_rels/workbook.xml.rels",
+                   "<?xml version=\"1.0\"?><Relationships>"
+                   "<Relationship Id=\"rId1\" Target=\"../../etc/passwd\"/>"
+                   "</Relationships>"}});
+    EXPECT_EQ(st.sql_state(), SqlState::BAD_COPY_FILE_FORMAT);
+
+    // I3: Malformed `xl/styles.xml` propagates error instead of being swallowed.
+    st = run_zip(
+        "bad_styles.xlsx",
+        {{"xl/workbook.xml", std_wb},
+         {"xl/_rels/workbook.xml.rels", std_rels},
+         {"xl/styles.xml", "<styleSheet><broken"},
+         {"xl/worksheets/sheet1.xml",
+          "<?xml version=\"1.0\"?><worksheet><sheetData/></worksheet>"}});
+    EXPECT_EQ(st.sql_state(), SqlState::BAD_COPY_FILE_FORMAT);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql::copy

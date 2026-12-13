@@ -416,6 +416,9 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
         "transaction block");
   }
   if (!stmt.filename.has_value() && !allow_wire_stdin) {
+    if (session->txn_state_ == Session::TxnState::IN_TXN) {
+      session->txn_state_ = Session::TxnState::FAILED_TXN;
+    }
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "COPY ... FROM STDIN requires the PostgreSQL wire protocol");
@@ -817,6 +820,16 @@ class CopyOutBatchSink final : public ResultBatchSink {
     return !error_out_->ok() || out_buf_->size() >= kCopyIoChunkBytes;
   }
 
+  // Bound per-slice row count so wide rows (e.g. multi-KiB TEXT/JSONB) check
+  // `ShouldYieldBatch()` frequently instead of buffering an entire 1,024-row
+  // `DataChunk` before yielding.
+  [[nodiscard]] size_t MaxRowsRemaining() const noexcept override {
+    if (!error_out_->ok() || out_buf_->size() >= kCopyIoChunkBytes) {
+      return 0;
+    }
+    return (out_buf_->size() >= kCopyIoChunkBytes / 2u) ? 1u : 16u;
+  }
+
  private:
   CopyRowWriter* writer_ = nullptr;
   std::string* out_buf_ = nullptr;
@@ -893,8 +906,26 @@ struct CopyOutSession::Impl {
              KV("elapsed_ms", LogFixed2{elapsed_ms}));
   }
 
-  // Pulls one streaming step into `out_buf`; sets `*out_done = true` when the
-  // underlying query stream reaches EOF and commits cleanly.
+  // Commits the underlying streaming query transaction scope strictly AFTER
+  // output encoding/flushing/file-rename succeeds so `COPY (DML ... RETURNING)
+  // TO` never commits prematurely on export I/O errors.
+  Status CommitStreamIfNeeded() {
+    if (stream_state == nullptr) {
+      return Status::Ok();
+    }
+    std::unique_ptr<Session::StreamingQueryState> owned =
+        std::move(stream_state);
+    auto fin_res = session->FinishStreamingState(owned.get());
+    owned.reset();
+    if (!fin_res.ok()) {
+      return fin_res.status();
+    }
+    return Status::Ok();
+  }
+
+  // Pulls one streaming step into `out_buf`; sets `*out_done = true` when all
+  // query rows are drained (closing the executor iterator while keeping the
+  // transaction scope open for atomic commit after export finalization).
   Status PullRowsIntoBuffer(std::string* out_buf, bool* out_done) {
     *out_done = false;
     if (query_finished) {
@@ -936,13 +967,15 @@ struct CopyOutSession::Impl {
       return Status::Ok();
     }
 
-    std::unique_ptr<Session::StreamingQueryState> owned =
-        std::move(stream_state);
-    auto fin_res = session->FinishStreamingState(owned.get());
-    owned.reset();
-    if (!fin_res.ok()) {
-      return fin_res.status();
+    // Close the executor iterator immediately while deferring transaction
+    // commit until `CommitStreamIfNeeded()`.
+    if (stream_state->executor != nullptr) {
+      stream_state->executor->CloseStream();
+      stream_state->executor.reset();
     }
+    stream_state->current_chunk.Clear();
+    stream_state->chunk_cursor = 0;
+    stream_state->stream_exhausted = true;
     query_finished = true;
     *out_done = true;
     return Status::Ok();
@@ -984,15 +1017,33 @@ struct CopyOutSession::Impl {
         xlsx_sealed_for_stdout = true;
       }
 
+      if (session->activity() != nullptr) {
+        if (Status cancel_st = session->activity()->CheckCancelled();
+            !cancel_st.ok()) {
+          Abort(was_in_explicit_txn);
+          return cancel_st;
+        }
+      }
+
       out_bytes->resize(kCopyIoChunkBytes);
       xlsx_read_stream.read(out_bytes->data(),
                             static_cast<std::streamsize>(kCopyIoChunkBytes));
+      if (xlsx_read_stream.bad()) {
+        Abort(was_in_explicit_txn);
+        return Status::Error(SqlState::IO_ERROR,
+                             "I/O error reading sealed temporary XLSX stream");
+      }
       const std::streamsize n = xlsx_read_stream.gcount();
       out_bytes->resize(static_cast<size_t>(n));
       bytes_out += static_cast<uint64_t>(n);
 
       if (n > 0) {
         return false;
+      }
+
+      if (Status commit_st = CommitStreamIfNeeded(); !commit_st.ok()) {
+        Abort(was_in_explicit_txn);
+        return commit_st;
       }
 
       finished_or_aborted = true;
@@ -1025,6 +1076,10 @@ struct CopyOutSession::Impl {
       if (Status st = writer->Finish(out_bytes); !st.ok()) {
         Abort(was_in_explicit_txn);
         return st;
+      }
+      if (Status commit_st = CommitStreamIfNeeded(); !commit_st.ok()) {
+        Abort(was_in_explicit_txn);
+        return commit_st;
       }
       bytes_out += out_bytes->size();
       writer.reset();
@@ -1077,6 +1132,14 @@ struct CopyOutSession::Impl {
                               target_file_path->string(), ec.message());
       }
       temp_file_path.clear();
+
+      if (Status commit_st = CommitStreamIfNeeded(); !commit_st.ok()) {
+        std::error_code rm_ec;
+        fs::remove(*target_file_path, rm_ec);
+        Abort(was_in_explicit_txn);
+        return commit_st;
+      }
+
       finished_or_aborted = true;
       CleanupTempFiles();
       ReleaseActiveCounter();
@@ -1159,6 +1222,13 @@ struct CopyOutSession::Impl {
     }
     temp_file_path.clear();
 
+    if (Status commit_st = CommitStreamIfNeeded(); !commit_st.ok()) {
+      std::error_code rm_ec;
+      fs::remove(*target_file_path, rm_ec);
+      Abort(was_in_explicit_txn);
+      return commit_st;
+    }
+
     finished_or_aborted = true;
     ReleaseActiveCounter();
     RecordStatsAndLog();
@@ -1217,6 +1287,9 @@ Result<std::unique_ptr<CopyOutSession>> CopyOutSession::Open(
         "transaction block");
   }
   if (!stmt.filename.has_value() && !allow_wire_stdout) {
+    if (session->txn_state_ == Session::TxnState::IN_TXN) {
+      session->txn_state_ = Session::TxnState::FAILED_TXN;
+    }
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "COPY ... TO STDOUT requires the PostgreSQL wire protocol");
@@ -1272,7 +1345,7 @@ Result<std::unique_ptr<CopyOutSession>> CopyOutSession::Open(
         rel.ok()) {
       if (rel.value().kind == ResolvedRelationKind::VIEW) {
         return fail_early(Status::Errorf(
-            SqlState::WRONG_OBJECT_TYPE,
+            SqlState::FEATURE_NOT_SUPPORTED,
             "cannot copy from view \"{}\"; use COPY (SELECT * FROM {}) TO ...",
             stmt.table_name, stmt.table_name));
       }

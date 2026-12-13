@@ -127,6 +127,11 @@ Result<Value> ConvertJsonbNodeToValue(const jsonb::JsonbNode& node,
           }
           coords.push_back(f);
         }
+        if (coords.size() > std::numeric_limits<uint16_t>::max()) {
+          return Status::Error(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "VECTOR dimension exceeds maximum supported size");
+        }
         const uint16_t dim = static_cast<uint16_t>(coords.size());
         auto enc = vector_codec::EncodeFloats(coords);
         if (!enc.ok()) {

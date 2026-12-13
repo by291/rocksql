@@ -179,31 +179,26 @@ class CopyTextReader final : public CopyRowReader {
     }
 
     std::vector<std::string> fields;
-    std::vector<bool> had_escape;
+    std::vector<bool> is_null_field;
     fields.reserve(columns_.size());
-    had_escape.reserve(columns_.size());
+    is_null_field.reserve(columns_.size());
 
     std::string cur;
-    bool cur_escaped = false;
+    size_t field_start = 0;
     for (size_t i = 0; i < line.size(); ++i) {
       const char ch = line[i];
       if (ch == options_.delimiter) {
+        const std::string_view raw_span =
+            line.substr(field_start, i - field_start);
+        const bool is_null = (raw_span == options_.null_str);
         fields.push_back(std::move(cur));
-        had_escape.push_back(cur_escaped);
+        is_null_field.push_back(is_null);
         cur.clear();
-        cur_escaped = false;
+        field_start = i + 1u;
         continue;
       }
       if (ch == '\\' && i + 1 < line.size()) {
         const char next = line[i + 1];
-        if (options_.null_str == "\\N" && cur.empty() && !cur_escaped &&
-            next == 'N' &&
-            (i + 2 == line.size() || line[i + 2] == options_.delimiter)) {
-          cur = "\\N";
-          ++i;
-          continue;
-        }
-        cur_escaped = true;
         ++i;
         switch (next) {
           case 'b':
@@ -260,8 +255,10 @@ class CopyTextReader final : public CopyRowReader {
         cur.push_back(ch);
       }
     }
+    const std::string_view last_raw =
+        line.substr(field_start, line.size() - field_start);
     fields.push_back(std::move(cur));
-    had_escape.push_back(cur_escaped);
+    is_null_field.push_back(last_raw == options_.null_str);
 
     if (fields.size() != columns_.size()) {
       if (options_.on_error == CopyOnError::IGNORE) {
@@ -278,7 +275,7 @@ class CopyTextReader final : public CopyRowReader {
     row.use_default.assign(columns_.size(), false);
 
     for (size_t c = 0; c < columns_.size(); ++c) {
-      if (!had_escape[c] && fields[c] == options_.null_str) {
+      if (is_null_field[c]) {
         row.values.push_back(Value::Null(columns_[c].type));
         continue;
       }
@@ -361,6 +358,11 @@ class CopyCsvReader final : public CopyRowReader {
                             row_no_ + 1);
     }
 
+    if (state_ == State::ERROR_SKIP_TO_EOL) {
+      ResetRowState();
+      return Status::Ok();
+    }
+
     if (state_ == State::AFTER_CR) {
       state_ = State::START_ROW;
       return EmitCurrentRow(on_row);
@@ -417,6 +419,11 @@ class CopyCsvReader final : public CopyRowReader {
           ResetRowState();
         }
         continue;
+      }
+
+      if (state_ == State::ERROR_SKIP_TO_EOL) {
+        ResetRowState();
+        return Status::Ok();
       }
 
       if (state_ == State::AFTER_CR) {

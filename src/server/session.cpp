@@ -1159,7 +1159,17 @@ Status Session::FeedCopyInChunk(std::string_view bytes) {
     return Status::Error(SqlState::PROTOCOL_VIOLATION,
                          "no active COPY FROM STDIN session");
   }
-  return active_copy_in_->FeedChunk(bytes);
+  Status st = active_copy_in_->FeedChunk(bytes);
+  if (!st.ok()) {
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - active_copy_started_at_)
+            .count();
+    const std::string_view proto =
+        active_copy_from_simple_stream_ ? "simple" : "extended";
+    LogQueryError(proto, active_copy_sql_, last_txn_id_, st, elapsed_ms);
+  }
+  return st;
 }
 
 Result<QueryResult> Session::FinishCopyIn() {

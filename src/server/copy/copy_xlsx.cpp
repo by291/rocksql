@@ -122,8 +122,10 @@ Result<std::string> NormalizeWorkbookTargetPath(std::string_view raw_target) {
 }
 
 // Parses Excel column letters from a cell coordinate (`"A1"` -> 0, `"Z12"` ->
-// 25, `"AA5"` -> 26). Returns `std::nullopt` if `ref` does not start with
-// ASCII letters.
+// 25, `"AA5"` -> 26, capped at Excel's `XFD` = 16,383). Returns `std::nullopt`
+// if `ref` does not start with valid ASCII letters or exceeds Excel's limit.
+constexpr size_t kMaxExcelColumnIndex = 16383u;  // XFD (16,384 columns)
+
 std::optional<size_t> ParseExcelColumnIndex(std::string_view ref) noexcept {
   size_t col = 0;
   size_t digits = 0;
@@ -137,11 +139,11 @@ std::optional<size_t> ParseExcelColumnIndex(std::string_view ref) noexcept {
     } else {
       break;
     }
-    if (digits > 4u) {
+    if (digits > 3u) {
       return std::nullopt;
     }
   }
-  if (digits == 0 || col == 0) {
+  if (digits == 0 || col == 0 || (col - 1u) > kMaxExcelColumnIndex) {
     return std::nullopt;
   }
   return col - 1u;
@@ -244,8 +246,15 @@ bool ExcelSerialToPgDateTime(double serial, bool date1904, int32_t* out_pg_days,
   if (!std::isfinite(serial)) {
     return false;
   }
-  double day_floor = std::floor(serial);
-  double frac = serial - day_floor;
+  const double day_floor = std::floor(serial);
+  // Guard strictly BEFORE `static_cast<int64_t>(day_floor)` and `pg_days *
+  // kUsecsPerDay` to prevent both float-to-int and signed `int64_t` overflow UB
+  // (`100'000'000 * 86'400'000'000 = 8.64e18 < INT64_MAX = 9.22e18`).
+  constexpr double kMaxSafeSerialDays = 100'000'000.0;
+  if (day_floor < -kMaxSafeSerialDays || day_floor > kMaxSafeSerialDays) {
+    return false;
+  }
+  const double frac = serial - day_floor;
   int64_t day = static_cast<int64_t>(day_floor);
   int64_t usec_in_day = static_cast<int64_t>(
       std::llround(frac * static_cast<double>(kUsecsPerDay)));
@@ -275,6 +284,11 @@ bool ExcelSerialToPgDateTime(double serial, bool date1904, int32_t* out_pg_days,
     *out_pg_days = static_cast<int32_t>(pg_days);
   }
   if (out_pg_usec != nullptr) {
+    constexpr int64_t kMaxUsecDays =
+        (std::numeric_limits<int64_t>::max() / kUsecsPerDay) - 1LL;
+    if (pg_days < -kMaxUsecDays || pg_days > kMaxUsecDays) {
+      return false;
+    }
     *out_pg_usec = pg_days * kUsecsPerDay + usec_in_day;
   }
   return true;
@@ -360,6 +374,26 @@ Status ParseZipXmlEntry(zip_t* za, const std::string& entry_name,
   return Status::Ok();
 }
 
+// Registers an `expat` entity-declaration callback that immediately aborts
+// parsing on any XML `<!ENTITY>` / DTD declaration, preventing billion-laughs
+// entity expansion amplification inside crafted `.xlsx` XML entries.
+template <typename StateT>
+void InstallAntiEntityGuard(XML_Parser parser) noexcept {
+  XML_SetEntityDeclHandler(
+      parser, [](void* ud, const XML_Char* /*entity_name*/, int /*is_param*/,
+                 const XML_Char* /*value*/, int /*value_len*/,
+                 const XML_Char* /*base*/, const XML_Char* /*sys_id*/,
+                 const XML_Char* /*pub_id*/, const XML_Char* /*notation*/) {
+        auto* st = static_cast<StateT*>(ud);
+        if (st->error.ok()) {
+          st->error = Status::Error(
+              SqlState::BAD_COPY_FILE_FORMAT,
+              "XML DTD entity declarations are not permitted in XLSX input");
+        }
+        XML_StopParser(st->parser, XML_FALSE);
+      });
+}
+
 // -----------------------------------------------------------------------------
 // Workbook, Relationships, Styles & SharedStrings SAX Parsers
 // -----------------------------------------------------------------------------
@@ -375,18 +409,25 @@ struct WorkbookMeta {
 };
 
 Result<WorkbookMeta> ParseWorkbookXml(zip_t* za, uint64_t* budget) {
-  WorkbookMeta meta;
+  struct WorkbookState {
+    WorkbookMeta meta;
+    XML_Parser parser = nullptr;
+    Status error = Status::Ok();
+  } state;
+
   UniqueXmlParser parser(XML_ParserCreate(nullptr));
-  XML_SetUserData(parser.get(), &meta);
+  state.parser = parser.get();
+  XML_SetUserData(parser.get(), &state);
+  InstallAntiEntityGuard<WorkbookState>(parser.get());
   XML_SetStartElementHandler(
       parser.get(), [](void* ud, const XML_Char* name, const XML_Char** atts) {
-        auto* m = static_cast<WorkbookMeta*>(ud);
+        auto* st = static_cast<WorkbookState*>(ud);
         const std::string_view local = LocalXmlName(name);
         if (local == "workbookPr") {
           if (auto d1904 = FindXmlAttr(atts, "date1904");
               d1904.has_value() &&
               (*d1904 == "1" || AsciiEqualsIgnoreCase(*d1904, "true"))) {
-            m->date1904 = true;
+            st->meta.date1904 = true;
           }
         } else if (local == "sheet") {
           WorkbookSheetInfo info;
@@ -397,57 +438,68 @@ Result<WorkbookMeta> ParseWorkbookXml(zip_t* za, uint64_t* budget) {
             info.rel_id = std::string(*rid);
           }
           if (!info.rel_id.empty()) {
-            m->sheets.push_back(std::move(info));
+            st->meta.sheets.push_back(std::move(info));
           }
         }
       });
 
   if (Status st = ParseZipXmlEntry(za, "xl/workbook.xml", parser.get(), budget,
-                                   nullptr);
+                                   &state.error);
       !st.ok()) {
     return st;
   }
-  return meta;
+  return state.meta;
 }
 
 Result<std::unordered_map<std::string, std::string>> ParseWorkbookRelsXml(
     zip_t* za, uint64_t* budget) {
-  std::unordered_map<std::string, std::string> rels;
+  struct RelsState {
+    std::unordered_map<std::string, std::string> rels;
+    XML_Parser parser = nullptr;
+    Status error = Status::Ok();
+  } state;
+
   UniqueXmlParser parser(XML_ParserCreate(nullptr));
-  XML_SetUserData(parser.get(), &rels);
-  XML_SetStartElementHandler(parser.get(), [](void* ud, const XML_Char* name,
-                                              const XML_Char** atts) {
-    auto* map = static_cast<std::unordered_map<std::string, std::string>*>(ud);
-    if (LocalXmlName(name) == "Relationship") {
-      auto id = FindXmlAttr(atts, "Id");
-      auto target = FindXmlAttr(atts, "Target");
-      if (id.has_value() && target.has_value()) {
-        map->emplace(std::string(*id), std::string(*target));
-      }
-    }
-  });
+  state.parser = parser.get();
+  XML_SetUserData(parser.get(), &state);
+  InstallAntiEntityGuard<RelsState>(parser.get());
+  XML_SetStartElementHandler(
+      parser.get(), [](void* ud, const XML_Char* name, const XML_Char** atts) {
+        auto* st = static_cast<RelsState*>(ud);
+        if (LocalXmlName(name) == "Relationship") {
+          auto id = FindXmlAttr(atts, "Id");
+          auto target = FindXmlAttr(atts, "Target");
+          if (id.has_value() && target.has_value()) {
+            st->rels.emplace(std::string(*id), std::string(*target));
+          }
+        }
+      });
 
   if (Status st = ParseZipXmlEntry(za, "xl/_rels/workbook.xml.rels",
-                                   parser.get(), budget, nullptr);
+                                   parser.get(), budget, &state.error);
       !st.ok()) {
     return st;
   }
-  return rels;
+  return state.rels;
 }
 
-std::vector<bool> ParseStylesDateTable(zip_t* za, uint64_t* budget) {
+Result<std::vector<bool>> ParseStylesDateTable(zip_t* za, uint64_t* budget) {
   if (zip_name_locate(za, "xl/styles.xml", 0) < 0) {
-    return {};
+    return std::vector<bool>{};
   }
 
   struct StyleState {
     std::unordered_map<int, bool> custom_numfmt_is_date;
     bool in_cell_xfs = false;
     std::vector<bool> xf_is_date;
+    XML_Parser parser = nullptr;
+    Status error = Status::Ok();
   } state;
 
   UniqueXmlParser parser(XML_ParserCreate(nullptr));
+  state.parser = parser.get();
   XML_SetUserData(parser.get(), &state);
+  InstallAntiEntityGuard<StyleState>(parser.get());
   XML_SetStartElementHandler(parser.get(), [](void* ud, const XML_Char* name,
                                               const XML_Char** atts) {
     auto* st = static_cast<StyleState*>(ud);
@@ -490,9 +542,10 @@ std::vector<bool> ParseStylesDateTable(zip_t* za, uint64_t* budget) {
     }
   });
 
-  if (!ParseZipXmlEntry(za, "xl/styles.xml", parser.get(), budget, nullptr)
-           .ok()) {
-    return {};
+  if (Status st = ParseZipXmlEntry(za, "xl/styles.xml", parser.get(), budget,
+                                   &state.error);
+      !st.ok()) {
+    return st;
   }
   return state.xf_is_date;
 }
@@ -522,6 +575,7 @@ Result<std::vector<std::string>> ParseSharedStringsXml(zip_t* za,
   UniqueXmlParser parser(XML_ParserCreate(nullptr));
   state.parser = parser.get();
   XML_SetUserData(parser.get(), &state);
+  InstallAntiEntityGuard<SharedState>(parser.get());
   XML_SetStartElementHandler(
       parser.get(), [](void* ud, const XML_Char* name, const XML_Char** /*a*/) {
         auto* st = static_cast<SharedState*>(ud);
@@ -740,7 +794,7 @@ class CopyXlsxReader final : public CopyRowReader {
     if (!own_staging_file_ || bytes.empty()) {
       return Status::Ok();
     }
-    if (staged_bytes_ + bytes.size() > max_xlsx_bytes_) {
+    if (bytes.size() > max_xlsx_bytes_ - staged_bytes_) {
       return Status::Errorf(
           SqlState::OUT_OF_MEMORY,
           "XLSX COPY input exceeds --copy-max-xlsx-bytes limit ({} bytes)",
@@ -768,7 +822,12 @@ class CopyXlsxReader final : public CopyRowReader {
     if (own_staging_file_) {
       if (staging_out_.is_open()) {
         staging_out_.flush();
+        const bool flush_ok = staging_out_.good();
         staging_out_.close();
+        if (!flush_ok) {
+          return Status::Error(SqlState::IO_ERROR,
+                               "failed flushing temporary XLSX staging file");
+        }
       }
       if (staged_bytes_ == 0) {
         return Status::Error(SqlState::BAD_COPY_FILE_FORMAT,
@@ -848,8 +907,11 @@ class CopyXlsxReader final : public CopyRowReader {
       return target_res.status();
     }
 
-    const std::vector<bool> xf_is_date =
-        ParseStylesDateTable(za.get(), &xml_budget);
+    auto styles_res = ParseStylesDateTable(za.get(), &xml_budget);
+    if (!styles_res.ok()) {
+      return styles_res.status();
+    }
+    const std::vector<bool> xf_is_date = std::move(styles_res).value();
     auto ss_res = ParseSharedStringsXml(za.get(), &xml_budget, max_xlsx_bytes_);
     if (!ss_res.ok()) {
       return ss_res.status();
@@ -870,8 +932,11 @@ class CopyXlsxReader final : public CopyRowReader {
       bool in_v = false;
       bool in_is = false;
       bool in_t = false;
+      bool in_rph = false;
       size_t next_col_idx = 0;
       size_t cur_col_idx = 0;
+      bool cur_col_overflow = false;
+      size_t max_col_count_seen = 0;
       std::string cur_cell_type;
       bool cur_cell_is_date = false;
       std::string cur_text;
@@ -889,6 +954,7 @@ class CopyXlsxReader final : public CopyRowReader {
     UniqueXmlParser parser(XML_ParserCreate(nullptr));
     st.parser = parser.get();
     XML_SetUserData(parser.get(), &st);
+    InstallAntiEntityGuard<SheetStreamState>(parser.get());
 
     XML_SetStartElementHandler(parser.get(), [](void* ud, const XML_Char* name,
                                                 const XML_Char** atts) {
@@ -900,16 +966,19 @@ class CopyXlsxReader final : public CopyRowReader {
       if (local == "row") {
         s->in_row = true;
         s->next_col_idx = 0;
+        s->max_col_count_seen = 0;
         s->row_cells.clear();
       } else if (local == "c" && s->in_row) {
         s->in_cell = true;
+        s->cur_col_overflow = false;
         s->cur_text.clear();
         if (auto r = FindXmlAttr(atts, "r"); r.has_value()) {
           if (auto parsed_col = ParseExcelColumnIndex(*r);
               parsed_col.has_value()) {
             s->cur_col_idx = *parsed_col;
           } else {
-            s->cur_col_idx = s->next_col_idx;
+            s->cur_col_overflow = true;
+            s->cur_col_idx = kMaxExcelColumnIndex + 1u;
           }
         } else {
           s->cur_col_idx = s->next_col_idx;
@@ -937,8 +1006,11 @@ class CopyXlsxReader final : public CopyRowReader {
         s->cur_text.clear();
       } else if (local == "is" && s->in_cell) {
         s->in_is = true;
+        s->in_rph = false;
         s->cur_text.clear();
-      } else if (local == "t" && s->in_is) {
+      } else if (local == "rPh" && s->in_is) {
+        s->in_rph = true;
+      } else if (local == "t" && s->in_is && !s->in_rph) {
         s->in_t = true;
       }
     });
@@ -947,7 +1019,16 @@ class CopyXlsxReader final : public CopyRowReader {
         parser.get(), [](void* ud, const XML_Char* data, int len) {
           auto* s = static_cast<SheetStreamState*>(ud);
           if ((s->in_v || s->in_t) && len > 0 && s->error.ok()) {
-            s->cur_text.append(data, static_cast<size_t>(len));
+            const size_t add = static_cast<size_t>(len);
+            if (add > s->owner->max_xlsx_bytes_ ||
+                s->cur_text.size() > s->owner->max_xlsx_bytes_ - add) {
+              s->error = Status::Error(
+                  SqlState::OUT_OF_MEMORY,
+                  "XLSX cell text exceeds --copy-max-xlsx-bytes limit");
+              XML_StopParser(s->parser, XML_FALSE);
+              return;
+            }
+            s->cur_text.append(data, add);
           }
         });
 
@@ -961,8 +1042,11 @@ class CopyXlsxReader final : public CopyRowReader {
         s->in_v = false;
       } else if (local == "t") {
         s->in_t = false;
+      } else if (local == "rPh") {
+        s->in_rph = false;
       } else if (local == "is") {
         s->in_is = false;
+        s->in_rph = false;
       } else if (local == "c" && s->in_cell) {
         s->in_cell = false;
         RawXlsxCell cell;
@@ -981,7 +1065,7 @@ class CopyXlsxReader final : public CopyRowReader {
             cell.text = "invalid shared string index";
           }
         } else if (s->cur_cell_type == "inlineStr" ||
-                   s->cur_cell_type == "str") {
+                   s->cur_cell_type == "str" || s->cur_cell_type == "d") {
           cell.kind = XlsxCellKind::STRING;
           cell.text = std::move(s->cur_text);
         } else if (s->cur_cell_type == "b") {
@@ -998,10 +1082,22 @@ class CopyXlsxReader final : public CopyRowReader {
         }
 
         if (cell.kind != XlsxCellKind::EMPTY) {
-          if (s->cur_col_idx >= s->row_cells.size()) {
-            s->row_cells.resize(s->cur_col_idx + 1u);
+          const size_t expected_cols = s->owner->columns_.size();
+          if (s->cur_col_overflow || s->cur_col_idx >= expected_cols) {
+            // Track column overflow in O(1) RAM without resizing `row_cells`
+            // past `expected_cols` (prevents `r="ZZZZ1"` vector amplification).
+            s->max_col_count_seen =
+                std::max(s->max_col_count_seen,
+                         s->cur_col_overflow ? (kMaxExcelColumnIndex + 2u)
+                                             : (s->cur_col_idx + 1u));
+          } else {
+            if (s->cur_col_idx >= s->row_cells.size()) {
+              s->row_cells.resize(s->cur_col_idx + 1u);
+            }
+            s->row_cells[s->cur_col_idx] = std::move(cell);
+            s->max_col_count_seen =
+                std::max(s->max_col_count_seen, s->cur_col_idx + 1u);
           }
-          s->row_cells[s->cur_col_idx] = std::move(cell);
         }
       } else if (local == "row" && s->in_row) {
         s->in_row = false;
@@ -1010,7 +1106,9 @@ class CopyXlsxReader final : public CopyRowReader {
                s->row_cells.back().kind == XlsxCellKind::EMPTY) {
           s->row_cells.pop_back();
         }
-        if (s->row_cells.empty()) {
+        const size_t effective_col_count =
+            std::max(s->row_cells.size(), s->max_col_count_seen);
+        if (effective_col_count == 0) {
           return;
         }
 
@@ -1019,6 +1117,15 @@ class CopyXlsxReader final : public CopyRowReader {
             !s->header_consumed) {
           s->header_consumed = true;
           if (s->owner->options_.header == CopyHeaderMode::MATCH) {
+            if (effective_col_count != s->owner->columns_.size()) {
+              s->error = Status::Errorf(SqlState::BAD_COPY_FILE_FORMAT,
+                                        "COPY HEADER MATCH failed: header has "
+                                        "{} columns, expected {}",
+                                        effective_col_count,
+                                        s->owner->columns_.size());
+              XML_StopParser(s->parser, XML_FALSE);
+              return;
+            }
             std::vector<std::string> hdrs;
             hdrs.reserve(s->row_cells.size());
             for (const RawXlsxCell& c : s->row_cells) {
@@ -1034,7 +1141,7 @@ class CopyXlsxReader final : public CopyRowReader {
         }
 
         const size_t ncols = s->owner->columns_.size();
-        if (s->row_cells.size() > ncols) {
+        if (effective_col_count > ncols) {
           if (s->owner->options_.on_error == CopyOnError::IGNORE) {
             ++s->owner->rows_skipped_;
             return;
@@ -1042,7 +1149,7 @@ class CopyXlsxReader final : public CopyRowReader {
           s->error = Status::Errorf(
               SqlState::BAD_COPY_FILE_FORMAT,
               "COPY XLSX row {}: has {} columns, expected at most {}",
-              s->row_no, s->row_cells.size(), ncols);
+              s->row_no, effective_col_count, ncols);
           XML_StopParser(s->parser, XML_FALSE);
           return;
         }
@@ -1258,7 +1365,7 @@ class CopyXlsxWriter final : public CopyRowWriter {
           row_buf_.append("<c r=\"");
           row_buf_.append(coord);
           row_buf_.append("\" s=\"3\" t=\"n\"><v>");
-          row_buf_.append(fmt::format("{:.10f}", serial));
+          row_buf_.append(fmt::format("{:.12f}", serial));
           row_buf_.append("</v></c>");
           break;
         }
@@ -1271,7 +1378,7 @@ class CopyXlsxWriter final : public CopyRowWriter {
             row_buf_.append("<c r=\"");
             row_buf_.append(coord);
             row_buf_.append("\" s=\"3\" t=\"n\"><v>");
-            row_buf_.append(fmt::format("{:.10f}", serial));
+            row_buf_.append(fmt::format("{:.12f}", serial));
             row_buf_.append("</v></c>");
           } else {
             AppendInlineStringCell(coord, val.ToPgText(tz_));

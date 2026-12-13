@@ -1222,7 +1222,7 @@ bool Session::IsPreparedStatementCopy(std::string_view stmt_name) const {
 
 bool Session::IsPortalCopy(std::string_view portal_name) const {
   auto it = portals_.find(std::string(portal_name));
-  if (it == portals_.end() || it->second.is_empty ||
+  if (it == portals_.end() || it->second.is_empty || it->second.executed ||
       it->second.parsed_ast == nullptr ||
       it->second.parsed_ast->kind != ast::StmtKind::COPY) {
     return false;

@@ -293,10 +293,11 @@ Result<CopyOptions> ParseCopyOptions(const ast::CopyStmt& stmt) {
             "COPY delimiter must be a single one-byte character");
       }
       const char d = opt.str_val[0];
-      if (d == '\r' || d == '\n') {
+      if (d == '\r' || d == '\n' || d == '\0' ||
+          static_cast<unsigned char>(d) >= 0x80u) {
         return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                             "COPY delimiter cannot be newline or carriage "
-                             "return");
+                             "COPY delimiter must be a single ASCII character "
+                             "other than newline, carriage return, or NUL");
       }
       out.delimiter = d;
       continue;
@@ -475,6 +476,11 @@ Result<CopyOptions> ParseCopyOptions(const ast::CopyStmt& stmt) {
   // Pass 3: cross-option format compatibility checks.
   if (out.format == CopyFormat::CSV && !escape_specified) {
     out.escape = out.quote;
+  }
+
+  if (out.format == CopyFormat::TEXT && out.delimiter == '\\') {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "COPY delimiter cannot be \"\\\"");
   }
 
   if (out.format != CopyFormat::CSV) {

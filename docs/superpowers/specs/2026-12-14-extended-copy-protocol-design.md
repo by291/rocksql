@@ -214,7 +214,7 @@ struct CopyStmt final : Statement {
    - `uint64_t copy_max_xlsx_bytes = 128u * 1024u * 1024u;` (128 MiB cap on staged `.xlsx` / `sharedStrings.xml` / zip-bomb uncompressed read guard).
 2. **CLI & Env (`src/server/cli_config.cpp`)**:
    - `--copy-dir <path>` / `ROCKSQL_COPY_DIR`
-   - `--copy-max-xlsx-mb <uint>` / `ROCKSQL_COPY_MAX_XLSX_MB`
+   - `--copy-max-xlsx-bytes <size>` / `ROCKSQL_COPY_MAX_XLSX_BYTES`
 3. **Path Validation (`ResolveAndValidateCopyPath`)**:
    - Rejects `is_program == true` → `0A000 FEATURE_NOT_SUPPORTED`.
    - If `copy_allowed_dir.empty()` → `42501 INSUFFICIENT_PRIVILEGE` (`"server-side COPY to/from file is disabled; use COPY ... FROM STDIN / TO STDOUT (e.g. psql \\copy) or configure --copy-dir"`).

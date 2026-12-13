@@ -331,10 +331,10 @@ TEST_F(CopyIntegrationTest, QueryExportsPointPlanReturningAndRejections) {
   EXPECT_EQ(r.command_tag, "COPY 1");
   EXPECT_EQ(ReadFile(ret_csv), "4,900\n");
 
-  // `COPY view_name TO` rejected with `42809`
+  // `COPY view_name TO` rejected with `0A000` (matching PostgreSQL & spec)
   Status st = ExecErr(*sess, fmt::format("COPY v_orders TO '{}'",
                                          (copy_dir_ / "v.csv").string()));
-  EXPECT_EQ(st.sql_state(), SqlState::WRONG_OBJECT_TYPE);
+  EXPECT_EQ(st.sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 
   // Non-`RETURNING` DML rejected with `0A000`
   st = ExecErr(*sess,
@@ -442,10 +442,16 @@ TEST_F(CopyIntegrationTest,
   EXPECT_EQ(st.sql_state(), SqlState::READ_ONLY_SQL_TRANSACTION);
   ExecOk(*sess, "ROLLBACK;");
 
-  // 4. Constraint enforcement (`PK`, `CHECK`, `FK`).
+  // 4. Constraint enforcement (`PK`, `CHECK`, `FK`) — including verification
+  //    that `ON_ERROR 'ignore'` STILL aborts on constraint violations (PG 17).
   const fs::path dup_pk = copy_dir_ / "dup_pk.csv";
   WriteFile(dup_pk, "1,1,100\n");
   st = ExecErr(*sess, fmt::format("COPY child FROM '{}'", dup_pk.string()));
+  EXPECT_EQ(st.sql_state(), SqlState::UNIQUE_VIOLATION);
+
+  st = ExecErr(*sess,
+               fmt::format("COPY child FROM '{}' WITH (ON_ERROR 'ignore')",
+                           dup_pk.string()));
   EXPECT_EQ(st.sql_state(), SqlState::UNIQUE_VIOLATION);
 
   const fs::path bad_chk = copy_dir_ / "bad_chk.csv";
@@ -457,6 +463,19 @@ TEST_F(CopyIntegrationTest,
   WriteFile(bad_fk, "11,999,5\n");
   st = ExecErr(*sess, fmt::format("COPY child FROM '{}'", bad_fk.string()));
   EXPECT_EQ(st.sql_state(), SqlState::FOREIGN_KEY_VIOLATION);
+
+  // 5. `COPY (SELECT pg_notify(...)) TO` publishes notifications on autocommit.
+  auto listener = db_->CreateSession();
+  ExecOk(*listener, "LISTEN copy_done_ch;");
+  const fs::path notify_out = copy_dir_ / "notify.csv";
+  ExecOk(
+      *sess,
+      fmt::format("COPY (SELECT pg_notify('copy_done_ch', 'exported')) TO '{}'",
+                  notify_out.string()));
+  const auto notes = listener->DrainPendingNotifications();
+  ASSERT_EQ(notes.size(), 1u);
+  EXPECT_EQ(notes[0].channel, "copy_done_ch");
+  EXPECT_EQ(notes[0].payload, "exported");
 }
 
 TEST_F(CopyIntegrationTest,

@@ -4182,5 +4182,109 @@ TEST(AsioServerTest, CopyWireExtendedQueryWithPipelinedFlushAndSync) {
   srv.join();
 }
 
+TEST(AsioServerTest,
+     CopyWireEdgeCasesSyncInCopyStrayFramesExtendedErrorAndWideRowSplit) {
+  ScopedTempDir tmp("copy_wire_edges");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/8);
+
+  SocketPairGuard sp;
+  std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 9505); });
+
+  SendStartupV3(sp.fds[0], "copy_edge_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  SendSimpleQuery(sp.fds[0],
+                  "CREATE TABLE wide_t (id INT4 PRIMARY KEY, body TEXT);");
+  char status = '\0';
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+
+  // 1. Stray CopyData ('d') outside COPY mode returns 08P01 + ReadyForQuery.
+  SendCopyDataFrame(sp.fds[0], "stray");
+  WirePacket pkt;
+  std::string err_code;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'E') {
+      err_code = DecodeErrorFields(pkt.body)['C'];
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_EQ(err_code, "08P01");
+  EXPECT_EQ(status, 'I');
+
+  // 2. `SyncMsg` ('S') arriving inside COPY IN is ignored cleanly per PG
+  //    `copyfromparse.c`, and wide row (> 64 KiB) imports & exports in
+  //    bounded `<= 64 KiB` `CopyData` ('d') frames.
+  SendSimpleQuery(sp.fds[0], "COPY wide_t FROM STDIN WITH (FORMAT csv);");
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'G');
+  const std::string huge_body(150000u, 'W');
+  SendSyncFrame(sp.fds[0]);
+  SendCopyDataFrame(sp.fds[0], "1," + huge_body + "\n");
+  SendCopyDoneFrame(sp.fds[0]);
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+  EXPECT_EQ(status, 'I');
+
+  // Export wide row and verify EVERY `'d'` frame is `<= 65536` bytes.
+  SendSimpleQuery(sp.fds[0], "COPY wide_t TO STDOUT WITH (FORMAT csv);");
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'H');
+  size_t copy_data_frames = 0;
+  size_t total_out_bytes = 0;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'd') {
+      ++copy_data_frames;
+      EXPECT_LE(pkt.body.size(), 65536u);
+      total_out_bytes += pkt.body.size();
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_GE(copy_data_frames, 3u);
+  EXPECT_EQ(total_out_bytes, huge_body.size() + 3u);
+  EXPECT_EQ(status, 'I');
+
+  // 3. Extended Query COPY IN error emits `ErrorResponse` WITHOUT `'Z'`,
+  //    and subsequent `Sync` emits `'Z'`.
+  SendParseFrame(sp.fds[0], "s_bad", "COPY wide_t FROM STDIN WITH (FORMAT csv)",
+                 {});
+  SendBindFrame(sp.fds[0], "p_bad", "s_bad", {}, {}, {});
+  SendExecuteFrame(sp.fds[0], "p_bad", 0);
+  SendFlushFrame(sp.fds[0]);
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'G') {
+      break;
+    }
+  }
+  SendCopyDataFrame(sp.fds[0], "not_an_int,abc\n");
+  SendCopyDoneFrame(sp.fds[0]);
+  SendFlushFrame(sp.fds[0]);
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'E');
+  EXPECT_EQ(DecodeErrorFields(pkt.body)['C'], "22P02");
+
+  // Only AFTER sending `Sync` does `ReadyForQuery` arrive!
+  SendSyncFrame(sp.fds[0]);
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'Z');
+  EXPECT_EQ(static_cast<char>(pkt.body[0]), 'I');
+
+  SendTerminate(sp.fds[0]);
+  srv.join();
+}
+
 }  // namespace
 }  // namespace rocksql

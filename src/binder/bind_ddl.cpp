@@ -2138,8 +2138,7 @@ Result<std::unique_ptr<BoundExpr>> BindTableRowPredicateExpr(
   if (Status st = binder_detail::AddRelationBinding(
           &ctx,
           binder_detail::TableBinding{table.schema_name, table.table_name, "",
-                                      std::move(cols),
-                                      AllocateTableIndex()});
+                                      std::move(cols), AllocateTableIndex()});
       !st.ok()) {
     return st;
   }

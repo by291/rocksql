@@ -1027,6 +1027,10 @@ asio::awaitable<PgConnection::SimpleStmtOutcome> PgConnection::RunCopyInLoop(
     auto msg_res = co_await ReadNextMessage();
     if (!msg_res.ok()) {
       co_await abort_copy(/*fail_in_txn=*/false, "io_error");
+      if (session_->activity() && session_->activity()->IsTerminated()) {
+        co_await EmitTerminationFatalAndAbort();
+        co_return SimpleStmtOutcome::DISCONNECT;
+      }
       disconnect_reason_ = (stop_requested_ != nullptr &&
                             stop_requested_->load(std::memory_order_acquire))
                                ? "shutdown"
@@ -1172,6 +1176,11 @@ asio::awaitable<PgConnection::SimpleStmtOutcome> PgConnection::RunCopyOutLoop(
       disconnect_reason_ = "shutdown";
       co_return SimpleStmtOutcome::DISCONNECT;
     }
+    if (session_->activity() && session_->activity()->IsTerminated()) {
+      co_await abort_copy(/*fail_in_txn=*/false);
+      co_await EmitTerminationFatalAndAbort();
+      co_return SimpleStmtOutcome::DISCONNECT;
+    }
 
     chunk_bytes.clear();
     command_tag.clear();
@@ -1191,8 +1200,15 @@ asio::awaitable<PgConnection::SimpleStmtOutcome> PgConnection::RunCopyOutLoop(
       co_return co_await finish_copy_error(pull_res.status());
     }
 
-    if (!chunk_bytes.empty()) {
-      wire_async::AppendCopyData(*stream_, chunk_bytes);
+    // Split outbound payload into bounded `<= 64 KiB` `CopyData` ('d') frames
+    // so wide rows never emit oversized PG v3 frames or stall TCP backpressure.
+    constexpr size_t kMaxCopyDataFrameBytes = 64u * 1024u;
+    for (size_t off = 0; off < chunk_bytes.size();
+         off += kMaxCopyDataFrameBytes) {
+      const size_t n =
+          std::min(kMaxCopyDataFrameBytes, chunk_bytes.size() - off);
+      wire_async::AppendCopyData(*stream_,
+                                 std::string_view(chunk_bytes).substr(off, n));
       if (!(co_await stream_->Flush()).ok()) {
         co_await abort_copy(/*fail_in_txn=*/false);
         disconnect_reason_ = "io_error";
