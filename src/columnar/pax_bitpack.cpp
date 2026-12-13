@@ -99,8 +99,6 @@ void AppendFixedElement(const PaxRawColumnSlice& slice, uint32_t local_idx,
   }
 }
 
-// Decodes a single fixed-width element from little-endian bytes `p` into
-
 void BitPackU64(std::span<const uint64_t> values, uint8_t bit_width,
                 std::string* out) {
   assert(bit_width <= 64u);

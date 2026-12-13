@@ -46,6 +46,8 @@ bool ParseSignedIndex(std::string_view sv, int64_t* out) noexcept {
   return true;
 }
 
+// Zero-DOM PostgreSQL `jsonb_contains` distinguishing top-level vs nested
+// context (`'[1, "a"]' @> '1'` is true at top level, while `'{"a":[1]}' @>
 // '{"a":1}'` and `'[[1]]' @> '1'` are false).
 bool BinaryContainsImpl(std::string_view lhs, std::string_view rhs,
                         bool top_level) noexcept {

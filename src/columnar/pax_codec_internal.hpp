@@ -127,8 +127,6 @@ constexpr size_t kMaxMiniBlockUncompressedBytes = 256u * 1024u * 1024u;
   return static_cast<UInt128>(lo) | (static_cast<UInt128>(hi) << 64u);
 }
 
-// Serializes a single non-NULL fixed-width element from `slice` at `local_idx`
-
 // -----------------------------------------------------------------------------
 // Tight Bit-Packing Primitives (`0..64` bits via `UInt128` Accumulator)
 // -----------------------------------------------------------------------------
@@ -332,6 +330,8 @@ void BitUnpackStream(const uint8_t* src, size_t avail_bytes, size_t count,
 
 void AppendU128Le(std::string* out, UInt128 v);
 
+// Serializes a single non-NULL fixed-width element from `slice` at `local_idx`
+// into canonical little-endian bytes appended onto `out`.
 void AppendFixedElement(const PaxRawColumnSlice& slice, uint32_t local_idx,
                         std::string* out);
 
@@ -357,7 +357,7 @@ struct ParsedVarlenPlain {
 };
 
 // Validates a `PLAIN` varlen section `[offsets[count+1] | flat_bytes]` starting
-
+// at `data[0..avail]` and sets `*consumed_bytes` to its exact byte span.
 [[nodiscard]] Status ParseVarlenPlain(const uint8_t* data, size_t avail,
                                       uint32_t count, ParsedVarlenPlain* out,
                                       size_t* consumed_bytes);

@@ -131,6 +131,7 @@ Status ScanChunkedSpan(std::string_view buf, size_t* off,
   }
 }
 
+// Encodes a Binary JSONB slice directly into MemComparable ascending bytes
 // with zero DOM allocation.
 void EncodeBinaryAscRec(std::string_view bin, std::string* out) {
   if (bin.empty()) {

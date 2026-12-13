@@ -302,7 +302,7 @@ struct Raw16Hash {
 }
 
 // -----------------------------------------------------------------------------
-// Protobuf Enum Mapping Helpers (Confined to `pax_codec.cpp`)
+// Protobuf Enum Mapping Helpers (Confined to `pax_encoder.cpp`)
 // -----------------------------------------------------------------------------
 
 pb::PaxEncodingPb ToPbEncoding(PaxEncoding enc) noexcept {

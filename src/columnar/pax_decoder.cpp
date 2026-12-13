@@ -29,6 +29,8 @@
 namespace rocksql {
 namespace {
 
+// Decodes a single fixed-width element from little-endian bytes `p` into
+// `TypeTraits<Tid>::VectorStorageType` for hoisted typed decode loops.
 template <TypeId Tid>
 [[nodiscard]] inline typename TypeTraits<Tid>::VectorStorageType DecodeFixedAt(
     const uint8_t* p) noexcept {

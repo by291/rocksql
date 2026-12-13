@@ -372,9 +372,10 @@ def main() -> int:
             "(base -> types -> obs -> res -> vector; subdirs strictly {base,types,vector})"
         )
 
-    # 2e. `<rocksdb/...>` is strictly isolated inside `storage/rocks_engine.cpp`,
-    #     `storage/storage_perf.cpp`, and test-only `storage/rocks_engine_test_access.hpp`,
-    #     and `src/` must never include `storage/rocks_engine_test_access.hpp`.
+    # 2e. `<rocksdb/...>` is strictly isolated inside `storage/rocks_engine{,_io,_range}.cpp`,
+    #     `storage/storage_perf.cpp`, private `storage/rocks_engine_internal.hpp`, and
+    #     test-only `storage/rocks_engine_test_access.hpp`, and `src/` outside
+    #     `storage/rocks_engine.cpp` must never include `storage/rocks_engine_test_access.hpp`.
     #     `src/execution/` must also never include `storage/rocks_engine.hpp`.
     rocksdb_cpp_leaks = sorted(
         cpp
@@ -1817,11 +1818,16 @@ def main() -> int:
         for rel, incs in memo_local.items():
             if hdr in incs and rel != hdr and not owner_re.fullmatch(rel):
                 core_private_leaks.append(f"src/{rel} -> {hdr}")
-        for path in test_paths:
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            local_incs, _ = parse_includes(path)
-            if hdr in local_incs:
-                core_private_leaks.append(f"{rel} -> {hdr}")
+        for extra_root in (REPO_ROOT / "tests", REPO_ROOT / "benchmarks"):
+            if not extra_root.exists():
+                continue
+            for path in sorted(extra_root.rglob("*")):
+                if not path.is_file() or path.suffix not in {".hpp", ".cpp", ".h", ".cc"}:
+                    continue
+                rel = path.relative_to(REPO_ROOT).as_posix()
+                local_incs, sys_incs = parse_includes(path)
+                if hdr in local_incs or hdr in sys_incs:
+                    core_private_leaks.append(f"{rel} -> {hdr}")
     core_private_leaks.sort()
 
     if core_private_leaks:
