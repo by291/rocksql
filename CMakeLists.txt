@@ -1016,5 +1016,6 @@ if(ROCKSQL_RUN_CLANG_TIDY AND ROCKSQL_CLANG_TIDY)
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     COMMENT "Running parallel clang-tidy across all src/**/*.cpp translation units"
     USES_TERMINAL
+    VERBATIM
   )
 endif()

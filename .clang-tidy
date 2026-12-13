@@ -62,6 +62,8 @@ FormatStyle: file
 CheckOptions:
   - key: bugprone-assert-side-effect.CheckFunctionCalls
     value: 'false'
+  - key: bugprone-unused-return-value.AllowCastToVoid
+    value: 'true'
   - key: performance-for-range-copy.WarnOnAllAutoCopies
     value: 'false'
   - key: readability-inconsistent-declaration-parameter-name.Strict
