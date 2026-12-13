@@ -22,6 +22,8 @@
 #include <sys/socket.h>
 #include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>
+#include <asio/error.hpp>
+#include <asio/socket_base.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 
@@ -959,6 +961,22 @@ asio::awaitable<Status> BufferedAsyncStream::FlushIfAboveThreshold() {
   co_return co_await Flush();
 }
 
+asio::awaitable<WaitReadableStatus> BufferedAsyncStream::WaitReadable() {
+  if (HasBufferedInput()) {
+    co_return WaitReadableStatus::READY;
+  }
+
+  auto [ec] =
+      co_await stream_->async_wait(asio::socket_base::wait_read, kAsTuple);
+  if (!ec) {
+    co_return WaitReadableStatus::READY;
+  }
+  if (ec == asio::error::operation_aborted) {
+    co_return WaitReadableStatus::CANCELLED;
+  }
+  co_return WaitReadableStatus::ERROR;
+}
+
 void BufferedAsyncStream::CancelSocket() noexcept {
   if (stream_) {
     asio::error_code ec;
@@ -1027,6 +1045,17 @@ void AppendErrorResponse(BufferedAsyncStream& stream, const Status& err) {
 
 void AppendFatalErrorResponse(BufferedAsyncStream& stream, const Status& err) {
   AppendErrorResponseToBuffer(&stream.write_buf(), err, "FATAL");
+}
+
+void AppendNotificationResponse(BufferedAsyncStream& stream,
+                                uint32_t sender_pid, std::string_view channel,
+                                std::string_view payload) {
+  PacketBuffer& buf = stream.write_buf();
+  const size_t f = buf.BeginFrame('A');
+  buf.AppendInt32(static_cast<int32_t>(sender_pid));
+  buf.AppendCString(channel);
+  buf.AppendCString(payload);
+  buf.FinishFrame(f);
 }
 
 void AppendReadyForQuery(BufferedAsyncStream& stream, char txn_status) {

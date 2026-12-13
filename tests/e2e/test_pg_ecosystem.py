@@ -1605,5 +1605,139 @@ def test_native_bm25_fulltext_and_hybrid_rrf_psql_and_psycopg(
         conn.execute("DROP TABLE hybrid_docs")
 
 
+def test_native_listen_notify_async_push_psql_and_psycopg(
+    server: RockSqlServer,
+) -> None:
+    """Verify native transactional LISTEN/NOTIFY async push via psycopg3, psql, and demo."""
+    import subprocess
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+
+    # 1. Setup test table for commit-before-notify MVCC visibility verification.
+    with server.connect(autocommit=True) as setup:
+        setup.execute("DROP TABLE IF EXISTS e2e_notify_jobs")
+        setup.execute(
+            "CREATE TABLE e2e_notify_jobs (id INT PRIMARY KEY, body TEXT)"
+        )
+
+    # 2. Real-time async push to an idle psycopg3 listener WITHOUT client polling,
+    #    combined with commit-before-notify MVCC row visibility & savepoint rollback.
+    with (
+        server.connect(autocommit=True) as listener,
+        server.connect(autocommit=True) as publisher,
+    ):
+        pub_pid = publisher.info.backend_pid
+        listener.execute("LISTEN job_events")
+        assert listener.execute(
+            "SELECT * FROM pg_listening_channels()"
+        ).fetchall() == [("job_events",)]
+
+        def publish_txn() -> None:
+            time.sleep(0.08)
+            # Rolled-back transaction must NEVER notify.
+            publisher.execute("BEGIN")
+            publisher.execute("NOTIFY job_events, 'must-not-deliver'")
+            publisher.execute("ROLLBACK")
+
+            # Savepoint rollback cancels inner notify, outer commit delivers
+            # both the committed row and parameterized `pg_notify` payload.
+            publisher.execute("BEGIN")
+            publisher.execute(
+                "INSERT INTO e2e_notify_jobs VALUES (101, 'committed-payload')"
+            )
+            publisher.execute("SAVEPOINT sp1")
+            publisher.execute("NOTIFY job_events, 'rolled-back-sp'")
+            publisher.execute("ROLLBACK TO SAVEPOINT sp1")
+            res = publisher.execute(
+                "SELECT pg_notify(%t, %t)", ("job_events", "job:101")
+            ).fetchone()
+            assert res == ("",)
+            publisher.execute("COMMIT")
+
+        t = threading.Thread(target=publish_txn, daemon=True)
+        t.start()
+
+        received = []
+        for notif in listener.notifies(timeout=3.0, stop_after=1):
+            received.append(notif)
+        t.join(timeout=3.0)
+
+        assert len(received) == 1
+        assert received[0].pid == pub_pid
+        assert received[0].channel == "job_events"
+        assert received[0].payload == "job:101"
+
+        # Commit-before-notify MVCC visibility: row 101 is immediately visible.
+        assert listener.execute(
+            "SELECT id, body FROM e2e_notify_jobs WHERE id = 101"
+        ).fetchall() == [(101, "committed-payload")]
+
+        # Live telemetry virtual catalog view `pg_catalog.rocksql_notify_stats`.
+        stats = listener.execute(
+            "SELECT active_channels, active_listeners, total_published, "
+            "total_delivered, total_dropped "
+            "FROM pg_catalog.rocksql_notify_stats"
+        ).fetchone()
+        assert stats is not None
+        assert stats[0] >= 1  # active_channels
+        assert stats[1] >= 1  # active_listeners
+        assert stats[2] >= 1  # total_published
+        assert stats[3] >= 1  # total_delivered
+        assert stats[4] == 0  # total_dropped
+
+        # `UNLISTEN *` removes all subscriptions cleanly.
+        listener.execute("UNLISTEN *")
+        assert (
+            listener.execute(
+                "SELECT * FROM pg_listening_channels()"
+            ).fetchall()
+            == []
+        )
+
+    # 3. Verify `psql` renders PostgreSQL's native `Asynchronous notification`
+    #    banner when a self-notification arrives before `ReadyForQuery`.
+    rc_psql, out_psql = server.run_psql(
+        "LISTEN psql_ch;\nNOTIFY psql_ch, 'hello_from_psql';\n",
+        aligned=True,
+    )
+    assert rc_psql == 0, out_psql
+    assert 'Asynchronous notification "psql_ch"' in out_psql, out_psql
+    assert "hello_from_psql" in out_psql, out_psql
+
+    # 4. Run the user-facing `examples/11_listen_notify_pubsub.py` showcase live
+    #    against this server to guarantee zero example regressions.
+    demo_path = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "11_listen_notify_pubsub.py"
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(demo_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(server.port),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"11_listen_notify_pubsub.py failed:\nSTDOUT:\n{proc.stdout}\n"
+        f"STDERR:\n{proc.stderr}"
+    )
+    assert "ALL DEMOS PASSED" in proc.stdout, proc.stdout
+
+    # 5. Cleanup.
+    with server.connect(autocommit=True) as cleanup:
+        cleanup.execute("DROP TABLE IF EXISTS e2e_notify_jobs")
+
+
+
 
 

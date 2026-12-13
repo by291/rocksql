@@ -147,6 +147,24 @@ class PgConnection {
   // rollback), keeping wire drivers (`psql`/`psycopg`/JDBC) synchronized.
   [[nodiscard]] asio::awaitable<bool> SyncReportedTimeZone();
 
+  // Drains queued `LISTEN / NOTIFY` messages and appends PostgreSQL v3
+  // `NotificationResponse` ('A') frames to `stream_->write_buf()` strictly
+  // when the session is `IDLE`.
+  void AppendPendingNotificationsIfIdle();
+
+  // Appends queued `'A'` frames (when `txn_status == 'I'`) strictly BEFORE
+  // `ReadyForQuery` ('Z') into `stream_->write_buf()`.
+  void AppendNotificationsAndReadyForQuery(char txn_status);
+
+  // Appends queued `'A'` frames (when `txn_status == 'I'`) + `ReadyForQuery`
+  // ('Z') and flushes if `write_buf_` exceeds the outbound threshold.
+  [[nodiscard]] asio::awaitable<bool> SendNotificationsAndReadyForQuery(
+      char txn_status);
+
+  // Drains queued `'A'` frames (when `IDLE`) and flushes immediately to the
+  // socket so idle listeners receive notifications in real time.
+  [[nodiscard]] asio::awaitable<bool> FlushPendingNotificationsIfIdle();
+
   // Checks after a `scheduler_` operation whether `25P03` (idle-in-txn
   // timeout) or `57P01` / `activity_->IsTerminated()` (administrator terminate)
   // occurred. If so, offloads any open transaction abort to `scheduler_`

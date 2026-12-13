@@ -3387,5 +3387,272 @@ TEST(AsioServerTest, PgServerUnixSocketSunPathOverflowRollback) {
   EXPECT_TRUE(CanBindLoopbackTcpPort(free_port));
 }
 
+// -----------------------------------------------------------------------------
+// Native Transactional LISTEN / NOTIFY Wire Push Tests
+// -----------------------------------------------------------------------------
+
+namespace {
+
+struct DecodedNotificationFrame {
+  uint32_t sender_pid = 0;
+  std::string channel;
+  std::string payload;
+};
+
+DecodedNotificationFrame DecodeNotificationBody(
+    const std::vector<uint8_t>& body) {
+  DecodedNotificationFrame out;
+  if (body.size() < 6u) {
+    return out;
+  }
+  out.sender_pid = ReadBeU32(body.data());
+  const auto* ch_start = reinterpret_cast<const char*>(body.data() + 4u);
+  const auto* end = reinterpret_cast<const char*>(body.data() + body.size());
+  const auto* ch_nul = std::find(ch_start, end, '\0');
+  if (ch_nul == end) {
+    return out;
+  }
+  out.channel.assign(ch_start, ch_nul);
+
+  const auto* pay_start = ch_nul + 1;
+  const auto* pay_nul = std::find(pay_start, end, '\0');
+  out.payload.assign(pay_start, pay_nul);
+  return out;
+}
+
+bool WaitReadableWithinMs(int fd, int timeout_ms) {
+  struct pollfd pfd{};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  const int rc = ::poll(&pfd, 1, timeout_ms);
+  return rc > 0 && (pfd.revents & POLLIN) != 0;
+}
+
+}  // namespace
+
+TEST(AsioServerTest, ListenNotifyIdleAsyncPushWithoutClientTraffic) {
+  ScopedTempDir tmp("listen_notify_idle_push");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/16);
+
+  SocketPairGuard listener_sp;
+  std::thread listener_srv([&]() {
+    server.ServeClientFdForTest(listener_sp.fds[1], /*backend_pid=*/9101);
+  });
+
+  SendStartupV3(listener_sp.fds[0], "listener_user");
+  DrainHandshakeCaptureKey(listener_sp.fds[0], nullptr, nullptr);
+
+  // Subscribe and return to IDLE.
+  SendSimpleQuery(listener_sp.fds[0], "LISTEN orders");
+  char txn_status = '\0';
+  DrainQueryCheckingNoError(listener_sp.fds[0], &txn_status);
+  EXPECT_EQ(txn_status, 'I');
+
+  // Give the listener coroutine a brief moment to enter `WaitReadable()`, then
+  // publish from an independent session WITHOUT sending any client traffic on
+  // `listener_sp`.
+  auto publisher = db->CreateSession(
+      SessionInitInfo{/*conn_id=*/9102, /*secret_key=*/0, "pub", "rocksql",
+                      "pub_app", "127.0.0.1", "UTC"});
+  ASSERT_TRUE(publisher->Execute("NOTIFY orders, 'order-42'").ok());
+
+  ASSERT_TRUE(WaitReadableWithinMs(listener_sp.fds[0], /*timeout_ms=*/2000))
+      << "idle listener did not receive async NotificationResponse ('A') frame";
+
+  WirePacket pkt;
+  ASSERT_TRUE(TryReadBackendPacket(listener_sp.fds[0], &pkt));
+  EXPECT_EQ(pkt.type, 'A');
+  const DecodedNotificationFrame notif = DecodeNotificationBody(pkt.body);
+  EXPECT_EQ(notif.sender_pid, 9102u);
+  EXPECT_EQ(notif.channel, "orders");
+  EXPECT_EQ(notif.payload, "order-42");
+
+  // Confirm connection remains fully healthy after async push.
+  SendSimpleQuery(listener_sp.fds[0], "SELECT 7");
+  DrainQueryCheckingNoError(listener_sp.fds[0], &txn_status);
+  EXPECT_EQ(txn_status, 'I');
+
+  SendTerminate(listener_sp.fds[0]);
+  listener_srv.join();
+}
+
+TEST(AsioServerTest,
+     ListenNotifyInTransactionDefersUntilCommitBeforeReadyForQuery) {
+  ScopedTempDir tmp("listen_notify_in_txn_defer");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/16);
+
+  SocketPairGuard listener_sp;
+  std::thread listener_srv([&]() {
+    server.ServeClientFdForTest(listener_sp.fds[1], /*backend_pid=*/9201);
+  });
+
+  SendStartupV3(listener_sp.fds[0], "listener_user");
+  DrainHandshakeCaptureKey(listener_sp.fds[0], nullptr, nullptr);
+
+  SendSimpleQuery(listener_sp.fds[0], "LISTEN events");
+  char txn_status = '\0';
+  DrainQueryCheckingNoError(listener_sp.fds[0], &txn_status);
+  EXPECT_EQ(txn_status, 'I');
+
+  // Enter an explicit transaction.
+  SendSimpleQuery(listener_sp.fds[0], "BEGIN");
+  DrainQueryCheckingNoError(listener_sp.fds[0], &txn_status);
+  EXPECT_EQ(txn_status, 'T');
+
+  // Publish while listener is in-transaction: NO `'A'` frame may arrive yet.
+  auto publisher = db->CreateSession(
+      SessionInitInfo{/*conn_id=*/9202, /*secret_key=*/0, "pub", "rocksql",
+                      "pub_app", "127.0.0.1", "UTC"});
+  ASSERT_TRUE(publisher->Execute("NOTIFY events, 'while-in-txn'").ok());
+  EXPECT_FALSE(WaitReadableWithinMs(listener_sp.fds[0], /*timeout_ms=*/60))
+      << "server must NOT emit 'A' frames while listener is in-transaction";
+
+  // Commit must emit 'C' (COMMIT), then 'A' (NotificationResponse), then
+  // 'Z' ('I') in strict PostgreSQL wire order.
+  SendSimpleQuery(listener_sp.fds[0], "COMMIT");
+  std::vector<char> frame_types;
+  DecodedNotificationFrame received;
+  char commit_ready_status = '\0';
+  while (true) {
+    WirePacket pkt;
+    ASSERT_TRUE(TryReadBackendPacket(listener_sp.fds[0], &pkt));
+    frame_types.push_back(pkt.type);
+    if (pkt.type == 'A') {
+      received = DecodeNotificationBody(pkt.body);
+    } else if (pkt.type == 'Z') {
+      ASSERT_EQ(pkt.body.size(), 1u);
+      commit_ready_status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+
+  ASSERT_EQ(frame_types, (std::vector<char>{'C', 'A', 'Z'}));
+  EXPECT_EQ(commit_ready_status, 'I');
+  EXPECT_EQ(received.sender_pid, 9202u);
+  EXPECT_EQ(received.channel, "events");
+  EXPECT_EQ(received.payload, "while-in-txn");
+
+  SendTerminate(listener_sp.fds[0]);
+  listener_srv.join();
+}
+
+TEST(AsioServerTest, ListenNotifyConcurrentOversizedQueryNoWireDesync) {
+  ScopedTempDir tmp("listen_notify_oversized_concurrent");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/16);
+
+  SocketPairGuard listener_sp;
+  std::thread listener_srv([&]() {
+    server.ServeClientFdForTest(listener_sp.fds[1], /*backend_pid=*/9301);
+  });
+
+  SendStartupV3(listener_sp.fds[0], "oversized_user");
+  DrainHandshakeCaptureKey(listener_sp.fds[0], nullptr, nullptr);
+
+  SendSimpleQuery(listener_sp.fds[0], "LISTEN burst");
+  char txn_status = '\0';
+  DrainQueryCheckingNoError(listener_sp.fds[0], &txn_status);
+  EXPECT_EQ(txn_status, 'I');
+
+  // Fire continuous notifications from a background publisher thread while the
+  // listener sends oversized `> 12 KiB` Simple Queries (exceeding `8 KiB`
+  // `BufferedAsyncStream::kReadBufferBytes`) to prove `WaitReadable()` wakeups
+  // NEVER cancel `ReadMessage()` mid-frame.
+  constexpr int kTotalNotifs = 60;
+  std::atomic<bool> start_burst{false};
+  std::thread pub_thread([&]() {
+    auto pub = db->CreateSession(
+        SessionInitInfo{/*conn_id=*/9302, /*secret_key=*/0, "pub", "rocksql",
+                        "burst_pub", "127.0.0.1", "UTC"});
+    while (!start_burst.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < kTotalNotifs; ++i) {
+      const auto res =
+          pub->Execute("NOTIFY burst, 'msg-" + std::to_string(i) + "'");
+      EXPECT_TRUE(res.ok()) << res.status().message();
+      if (i % 5 == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+  });
+
+  const std::string big_literal(12000, 'X');
+  const std::string oversized_sql = "SELECT '" + big_literal + "'";
+
+  start_burst.store(true, std::memory_order_release);
+
+  int notifs_seen = 0;
+  for (int q = 0; q < 6; ++q) {
+    SendSimpleQuery(listener_sp.fds[0], oversized_sql);
+    std::string returned_val;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(listener_sp.fds[0], &pkt));
+      if (pkt.type == 'A') {
+        const DecodedNotificationFrame nf = DecodeNotificationBody(pkt.body);
+        EXPECT_EQ(nf.sender_pid, 9302u);
+        EXPECT_EQ(nf.channel, "burst");
+        ++notifs_seen;
+      } else if (pkt.type == 'D') {
+        auto vals = DecodeDataRowValues(pkt.body);
+        ASSERT_EQ(vals.size(), 1u);
+        ASSERT_TRUE(vals[0].has_value());
+        returned_val = *vals[0];
+      } else if (pkt.type == 'E') {
+        auto fields = DecodeErrorFields(pkt.body);
+        FAIL() << "unexpected wire error during oversized query #" << q << ": ["
+               << fields['C'] << "] " << fields['M'];
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        EXPECT_EQ(static_cast<char>(pkt.body[0]), 'I');
+        break;
+      }
+    }
+    EXPECT_EQ(returned_val, big_literal);
+  }
+
+  pub_thread.join();
+
+  // Drain any remaining asynchronous `'A'` frames pushed after the last query.
+  while (notifs_seen < kTotalNotifs &&
+         WaitReadableWithinMs(listener_sp.fds[0], /*timeout_ms=*/2000)) {
+    WirePacket pkt;
+    ASSERT_TRUE(TryReadBackendPacket(listener_sp.fds[0], &pkt));
+    ASSERT_EQ(pkt.type, 'A');
+    const DecodedNotificationFrame nf = DecodeNotificationBody(pkt.body);
+    EXPECT_EQ(nf.sender_pid, 9302u);
+    EXPECT_EQ(nf.channel, "burst");
+    ++notifs_seen;
+  }
+  EXPECT_EQ(notifs_seen, kTotalNotifs);
+
+  SendTerminate(listener_sp.fds[0]);
+  listener_srv.join();
+}
+
 }  // namespace
 }  // namespace rocksql

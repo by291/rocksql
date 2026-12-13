@@ -55,6 +55,7 @@
 #include "common/base/scope_exit.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/logging.hpp"
+#include "common/notification_broker.hpp"
 #include "common/session_activity.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -193,6 +194,8 @@ struct IdleTimerState {
   uint64_t timer_gen = 0;
   bool timer_armed = false;
   bool waiting_for_read = false;
+  bool waiting_for_notify = false;
+  bool woken_for_notify = false;
   bool timed_out = false;
   bool closed = false;
 };
@@ -602,21 +605,50 @@ asio::awaitable<void> PgConnection::Serve(
       });
     }
 
-    // Clear the terminate callback and cancel `idle_state->timer` BEFORE
-    // destroying `conn.session_` so no concurrent `TerminateByPid()` can
-    // invoke a stale wakeup hook and no 300s idle timer keeps `io_ctx_` alive
-    // past connection exit. On normal exit we offload `session_.reset()` onto
-    // `scheduler` (`L0_TXN_CONTROL`) so `io_thread_` never blocks on RocksDB /
-    // `LockManager` / spill teardown; `cleanup_session` stays as a fallback
-    // backstop if an exception unwinds the coroutine early.
+    // Post an idle-only wakeup onto the connection's reactor executor so
+    // committed `NOTIFY` / `pg_notify` messages wake an `IDLE` listener parked
+    // in `WaitReadable()` and push `'A'` frames immediately without ever
+    // cancelling an in-flight multi-chunk `ReadMessage()`.
+    if (auto* notify_state = conn.session_->notify_state();
+        notify_state != nullptr) {
+      auto mailbox = notify_state->mailbox();
+      notify_state->SetWakeupCallback(
+          [exec, weak_stream, idle_state, mailbox = std::move(mailbox)]() {
+            asio::post(exec, [weak_stream, idle_state, mailbox]() noexcept {
+              if (idle_state->closed || !idle_state->waiting_for_notify ||
+                  !mailbox || !mailbox->HasPending()) {
+                return;
+              }
+              if (auto s = weak_stream.lock()) {
+                idle_state->woken_for_notify = true;
+                s->CancelSocket();
+              }
+            });
+          });
+    }
+
+    // Clear the terminate and notify callbacks and cancel `idle_state->timer`
+    // BEFORE destroying `conn.session_` so no concurrent `TerminateByPid()` or
+    // `NotificationBroker::Publish()` can invoke a stale wakeup hook and no
+    // 300s idle timer keeps `io_ctx_` alive past connection exit. On normal
+    // exit we offload `session_.reset()` onto `scheduler` (`L0_TXN_CONTROL`)
+    // so `io_thread_` never blocks on RocksDB / `LockManager` / spill teardown;
+    // `cleanup_session` stays as a fallback backstop if an exception unwinds
+    // the coroutine early.
     {
       ScopeExit cleanup_session([&conn, idle_state]() noexcept {
         idle_state->closed = true;
+        idle_state->waiting_for_notify = false;
         try {
           idle_state->timer.cancel();
         } catch (...) {}
-        if (conn.session_ && conn.session_->activity()) {
-          conn.session_->activity()->ClearTerminateCallback();
+        if (conn.session_) {
+          if (conn.session_->activity()) {
+            conn.session_->activity()->ClearTerminateCallback();
+          }
+          if (conn.session_->notify_state() != nullptr) {
+            conn.session_->notify_state()->ClearWakeupCallback();
+          }
         }
         conn.session_.reset();
       });
@@ -665,6 +697,71 @@ asio::awaitable<void> PgConnection::Serve(
             conn.session_->activity()->IsTerminated()) {
           co_await conn.EmitTerminationFatalAndAbort();
           break;
+        }
+
+        // Idle async `LISTEN / NOTIFY` delivery: when the session is `IDLE`
+        // with no unread bytes buffered, park in a zero-byte `WaitReadable()`
+        // probe BEFORE entering `ReadMessage()`. A `NotificationBroker` wakeup
+        // cancels ONLY `WaitReadable()` (never `ReadMessage()`, avoiding any
+        // mid-frame TCP desynchronization on oversized `> 8 KiB` queries).
+        if (conn.session_->txn_state() == Session::TxnState::IDLE &&
+            !conn.stream_->HasBufferedInput()) {
+          if (conn.session_->HasPendingNotifications()) {
+            if (!co_await conn.FlushPendingNotificationsIfIdle()) {
+              conn.disconnect_reason_ =
+                  stop_requested.load(std::memory_order_acquire) ? "shutdown"
+                                                                 : "io_error";
+              break;
+            }
+            continue;
+          }
+
+          idle_state->woken_for_notify = false;
+          idle_state->waiting_for_notify = true;
+          // Re-check after arming to close the window between the initial
+          // `HasPendingNotifications()` check and entering `WaitReadable()`.
+          if (conn.session_->HasPendingNotifications()) {
+            idle_state->waiting_for_notify = false;
+            if (!co_await conn.FlushPendingNotificationsIfIdle()) {
+              conn.disconnect_reason_ =
+                  stop_requested.load(std::memory_order_acquire) ? "shutdown"
+                                                                 : "io_error";
+              break;
+            }
+            continue;
+          }
+
+          const wire_async::WaitReadableStatus wait_st =
+              co_await conn.stream_->WaitReadable();
+          idle_state->waiting_for_notify = false;
+
+          if (stop_requested.load(std::memory_order_acquire)) {
+            conn.disconnect_reason_ = "shutdown";
+            break;
+          }
+          if (conn.session_->activity() &&
+              conn.session_->activity()->IsTerminated()) {
+            co_await conn.EmitTerminationFatalAndAbort();
+            break;
+          }
+          if (wait_st == wire_async::WaitReadableStatus::CANCELLED) {
+            if (idle_state->woken_for_notify) {
+              idle_state->woken_for_notify = false;
+              if (!co_await conn.FlushPendingNotificationsIfIdle()) {
+                conn.disconnect_reason_ =
+                    stop_requested.load(std::memory_order_acquire) ? "shutdown"
+                                                                   : "io_error";
+                break;
+              }
+              continue;
+            }
+            conn.disconnect_reason_ = "io_error";
+            break;
+          }
+          if (wait_st == wire_async::WaitReadableStatus::ERROR) {
+            conn.disconnect_reason_ = "io_error";
+            break;
+          }
         }
 
         const uint64_t idle_timeout_ms =
@@ -741,8 +838,13 @@ asio::awaitable<void> PgConnection::Serve(
       // unlink, MDL/row lock release, and SessionRegistry unregister) onto
       // `L0_TXN_CONTROL` so `io_thread_` stays strictly non-blocking.
       if (conn.session_) {
+        idle_state->closed = true;
+        idle_state->waiting_for_notify = false;
         if (conn.session_->activity()) {
           conn.session_->activity()->ClearTerminateCallback();
+        }
+        if (conn.session_->notify_state() != nullptr) {
+          conn.session_->notify_state()->ClearWakeupCallback();
         }
         std::unique_ptr<Session> dying_session = std::move(conn.session_);
         co_await RunControlCleanupOnScheduler(
@@ -769,6 +871,38 @@ asio::awaitable<void> PgConnection::Serve(
   }
 }
 
+void PgConnection::AppendPendingNotificationsIfIdle() {
+  if (!session_ || session_->txn_state() != Session::TxnState::IDLE ||
+      !session_->HasPendingNotifications()) {
+    return;
+  }
+  const auto notifications = session_->DrainPendingNotifications();
+  for (const auto& notif : notifications) {
+    wire_async::AppendNotificationResponse(*stream_, notif.sender_pid,
+                                           notif.channel, notif.payload);
+  }
+}
+
+void PgConnection::AppendNotificationsAndReadyForQuery(char txn_status) {
+  // PostgreSQL wire contract: deliver queued `NotificationResponse` ('A')
+  // frames strictly when idle (`'I'`) and strictly BEFORE `ReadyForQuery` ('Z').
+  if (txn_status == 'I') {
+    AppendPendingNotificationsIfIdle();
+  }
+  wire_async::AppendReadyForQuery(*stream_, txn_status);
+}
+
+asio::awaitable<bool> PgConnection::SendNotificationsAndReadyForQuery(
+    char txn_status) {
+  AppendNotificationsAndReadyForQuery(txn_status);
+  co_return (co_await stream_->FlushIfAboveThreshold()).ok();
+}
+
+asio::awaitable<bool> PgConnection::FlushPendingNotificationsIfIdle() {
+  AppendPendingNotificationsIfIdle();
+  co_return (co_await stream_->Flush()).ok();
+}
+
 asio::awaitable<bool> PgConnection::EmitExtendedError(const Status& err) {
   in_extended_error_ = true;
   if (!co_await SyncReportedTimeZone()) {
@@ -784,9 +918,8 @@ asio::awaitable<bool> PgConnection::EmitSimpleErrorAndReady(const Status& err) {
   if (!(co_await wire_async::SendErrorResponse(*stream_, err)).ok()) {
     co_return false;
   }
-  co_return (co_await wire_async::SendReadyForQuery(
-                 *stream_, session_->TransactionStatusChar()))
-      .ok();
+  co_return co_await SendNotificationsAndReadyForQuery(
+      session_->TransactionStatusChar());
 }
 
 asio::awaitable<PgConnection::SimpleStmtOutcome>
@@ -1155,8 +1288,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
     wire_async::AppendErrorResponse(*stream_, hop_res.status());
     session_->Sync();
     in_extended_error_ = false;
-    wire_async::AppendReadyForQuery(*stream_,
-                                    session_->TransactionStatusChar());
+    AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
     co_return (co_await stream_->FlushIfAboveThreshold()).ok();
   }
 
@@ -1184,7 +1316,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
     }
     wire_async::AppendErrorResponse(*stream_, res.error);
     in_extended_error_ = false;
-    wire_async::AppendReadyForQuery(*stream_, res.txn_status);
+    AppendNotificationsAndReadyForQuery(res.txn_status);
     co_return (co_await stream_->FlushIfAboveThreshold()).ok();
   }
 
@@ -1202,20 +1334,20 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
     if (!co_await SyncReportedTimeZone()) {
       co_return false;
     }
-    wire_async::AppendReadyForQuery(*stream_, res.txn_status);
+    AppendNotificationsAndReadyForQuery(res.txn_status);
     co_return (co_await stream_->FlushIfAboveThreshold()).ok();
   }
 
   if (res.batch_status.finished) {
     // Fast single-batch completion: sync `TimeZone` strictly BEFORE the final
-    // `CommandComplete` frame, then coalesce `'D'...'C'` + `'Z'` into
+    // `CommandComplete` frame, then coalesce `'D'...'C'` + `'A'*` + `'Z'` into
     // `write_buf_` so the entire pipeline goes out in 1 `async_write` syscall.
     if (!co_await SyncReportedTimeZone()) {
       co_return false;
     }
     const std::string first_wire_bytes = first_sink.TakeWireBytes();
     wire_async::AppendRawBytes(*stream_, first_wire_bytes);
-    wire_async::AppendReadyForQuery(*stream_, res.txn_status);
+    AppendNotificationsAndReadyForQuery(res.txn_status);
     co_return (co_await stream_->FlushIfAboveThreshold()).ok();
   }
 
@@ -1258,8 +1390,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
       wire_async::AppendErrorResponse(*stream_, batch_res.status());
       session_->Sync();
       in_extended_error_ = false;
-      wire_async::AppendReadyForQuery(*stream_,
-                                      session_->TransactionStatusChar());
+      AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
       co_return (co_await stream_->FlushIfAboveThreshold()).ok();
     }
 
@@ -1275,8 +1406,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
 
     if (status.finished) {
       session_->Sync();
-      wire_async::AppendReadyForQuery(*stream_,
-                                      session_->TransactionStatusChar());
+      AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
       co_return (co_await stream_->FlushIfAboveThreshold()).ok();
     }
 
@@ -1525,7 +1655,7 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
   const char txn_status = session_->TransactionStatusChar();
   RSQL_LOG(SQL, TRACE, "wire_sync", KV("conn_id", conn_id_),
            KV("txn_state", txn_status));
-  co_return (co_await wire_async::SendReadyForQuery(*stream_, txn_status)).ok();
+  co_return co_await SendNotificationsAndReadyForQuery(txn_status);
 }
 
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
@@ -1617,9 +1747,8 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     }
   }
 
-  co_return (co_await wire_async::SendReadyForQuery(
-                 *stream_, session_->TransactionStatusChar()))
-      .ok();
+  co_return co_await SendNotificationsAndReadyForQuery(
+      session_->TransactionStatusChar());
 }
 
 asio::awaitable<bool> PgConnection::Handle(const UnknownMsg& msg) {
@@ -1633,9 +1762,8 @@ asio::awaitable<bool> PgConnection::Handle(const UnknownMsg& msg) {
   if (!(co_await wire_async::SendErrorResponse(*stream_, unsupported)).ok()) {
     co_return false;
   }
-  co_return (co_await wire_async::SendReadyForQuery(
-                 *stream_, session_->TransactionStatusChar()))
-      .ok();
+  co_return co_await SendNotificationsAndReadyForQuery(
+      session_->TransactionStatusChar());
 }
 
 }  // namespace rocksql

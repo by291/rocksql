@@ -57,6 +57,13 @@ struct alignas(128) WireIoCounters {
   std::atomic<uint64_t> fused_pipeline_hops{0};
 };
 
+// Outcome of a zero-byte socket readability wait (`WaitReadable()`).
+enum class WaitReadableStatus : uint8_t {
+  READY,      // Bytes are already buffered or the socket is readable / EOF.
+  CANCELLED,  // Cancelled via `CancelSocket()` (notify wakeup, terminate, stop).
+  ERROR,      // Non-cancel socket error.
+};
+
 // Unified buffered async stream wrapping `AsyncStream` with an `8 KiB` inbound
 // read buffer and an `8 KiB` outbound write buffer.
 class BufferedAsyncStream {
@@ -126,7 +133,15 @@ class BufferedAsyncStream {
   // Flushes `write_buf_` iff `write_buf_.size() >= kWriteFlushThresholdBytes`.
   [[nodiscard]] asio::awaitable<Status> FlushIfAboveThreshold();
 
-  // Cancels any in-flight async socket operation (used by `TerminateCallback`).
+  // Waits without consuming any bytes until `read_buf_` is non-empty or the
+  // underlying socket becomes readable (or is cancelled). Used strictly while
+  // the session is `IDLE` so asynchronous `NotificationResponse` ('A') wakeups
+  // can cancel the wait and flush `'A'` frames without ever cancelling a
+  // multi-chunk `ReadMessage()` mid-frame.
+  [[nodiscard]] asio::awaitable<WaitReadableStatus> WaitReadable();
+
+  // Cancels any in-flight async socket operation (used by `TerminateCallback`
+  // and `LISTEN / NOTIFY` idle wakeups).
   void CancelSocket() noexcept;
 
   [[nodiscard]] const std::shared_ptr<AsyncStream>& raw_stream()
@@ -179,6 +194,9 @@ void AppendNoData(BufferedAsyncStream& stream);
 void AppendEmptyQueryResponse(BufferedAsyncStream& stream);
 void AppendErrorResponse(BufferedAsyncStream& stream, const Status& err);
 void AppendFatalErrorResponse(BufferedAsyncStream& stream, const Status& err);
+void AppendNotificationResponse(BufferedAsyncStream& stream,
+                                uint32_t sender_pid, std::string_view channel,
+                                std::string_view payload);
 void AppendReadyForQuery(BufferedAsyncStream& stream, char txn_status = 'I');
 
 // -----------------------------------------------------------------------------
