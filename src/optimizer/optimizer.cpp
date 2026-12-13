@@ -50,12 +50,12 @@
 
 #include "common/flight_recorder.hpp"
 #include "common/logging.hpp"
-#include "optimizer/constraint_rewrites.hpp"
-#include "optimizer/equivalence_class.hpp"
-#include "optimizer/expr_properties.hpp"
+#include "optimizer/rewrites/constraint_rewrites.hpp"
+#include "optimizer/analysis/equivalence_class.hpp"
+#include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "optimizer/outer_join_simplify.hpp"
-#include "optimizer/partitioned_topn.hpp"
+#include "optimizer/rewrites/outer_join_simplify.hpp"
+#include "optimizer/rewrites/partitioned_topn.hpp"
 
 namespace rocksql {
 namespace {

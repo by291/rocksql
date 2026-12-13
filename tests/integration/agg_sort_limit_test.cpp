@@ -30,7 +30,7 @@
 #include "execution/pipeline.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
-#include "planner/explain.hpp"
+#include "plan/explain.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"

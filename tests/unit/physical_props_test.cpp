@@ -18,8 +18,8 @@
 #include "catalog/catalog.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "optimizer/physical_properties.hpp"
-#include "planner/logical_plan.hpp"
+#include "optimizer/analysis/physical_properties.hpp"
+#include "optimizer/logical_plan.hpp"
 
 namespace rocksql {
 namespace {

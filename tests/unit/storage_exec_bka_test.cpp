@@ -36,7 +36,7 @@
 #include "execution/pipeline.hpp"
 #include "execution/runtime_filter.hpp"
 #include "execution/tuple_utils.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"

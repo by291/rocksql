@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-#include "planner/physical_expr_visitor.hpp"
+#include "plan/physical_expr_visitor.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/runtime_filter.hpp"
 #include "txn/txn.hpp"

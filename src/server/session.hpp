@@ -87,7 +87,7 @@
 #include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer_context.hpp"
-#include "planner/logical_plan.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/metadata_lock_planner.hpp"
 #include "server/plan_cache_manager.hpp"

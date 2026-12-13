@@ -17,7 +17,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/logging.hpp"
-#include "optimizer/cost_model.hpp"
+#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "storage/key_codec.hpp"
 

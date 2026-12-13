@@ -73,7 +73,7 @@ set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
 )
 
 # =============================================================================
-# Full-Stack Acyclic Static Library DAG (14 Libraries, 0 SCCs)
+# Full-Stack Acyclic Static Library DAG (13 Libraries, 0 SCCs)
 # =============================================================================
 #   rocksql_common          (base, types, vector, logging/scheduler/memory/spill;
 #                            PUBLIC: fmt, spdlog, xxHash, unordered_dense;
@@ -84,13 +84,13 @@ set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
 #                 └── rocksql_catalog (PRIVATE: protobuf)
 #                       ├── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
 #                       └── rocksql_function (metadata + type-level resolve + eval)
-#                             ├── rocksql_physical_plan
+#                             ├── rocksql_plan (pure binder-free Physical Plan IR)
 #                             │     └── rocksql_execution (+ rocksql_columnar)
 #                             └── rocksql_binder (+ rocksql_parser)
-#                                   └── rocksql_planner (+ rocksql_physical_plan)
-#                                         └── rocksql_optimizer
-#                                               └── rocksql_ddl (+ rocksql_execution)
-#                                                     └── rocksql_server (PRIVATE: CLI11, asio)
+#                                   └── rocksql_optimizer (+ rocksql_plan; unified
+#                                         logical planning, RBO/CBO & physical lowering)
+#                                         └── rocksql_ddl (+ rocksql_execution)
+#                                               └── rocksql_server (PRIVATE: CLI11, asio)
 
 # 1. `rocksql_common`: Shared engine foundation — stateless base/types,
 #    vectorized containers, observability, memory/scheduler governance & spill.
@@ -328,18 +328,18 @@ target_link_libraries(rocksql_binder
     rocksql_function
 )
 
-# 9. `rocksql_physical_plan`: Binder-free physical IR (`PhysicalExpr`,
-#     `PhysicalPlanNode`, `plan_types`, `const_eval`, `explain`). Strictly
-#     acyclic over `rocksql_catalog` and `rocksql_function` with zero `binder/`,
-#     `parser/`, or `logical_plan` dependencies.
-add_library(rocksql_physical_plan STATIC
-  src/planner/const_eval.cpp
-  src/planner/explain.cpp
-  src/planner/physical_expr.cpp
-  src/planner/physical_plan.cpp
+# 9. `rocksql_plan`: Pure binder-free Physical Plan IR (`PhysicalExpr`,
+#    `PhysicalPlanNode`, `plan_types`, `point_plan`, `const_eval`, `explain`).
+#    Strictly acyclic over `rocksql_catalog` and `rocksql_function` with zero
+#    `binder/`, `parser/`, or `optimizer/` dependencies.
+add_library(rocksql_plan STATIC
+  src/plan/const_eval.cpp
+  src/plan/explain.cpp
+  src/plan/physical_expr.cpp
+  src/plan/physical_plan.cpp
 )
-target_compile_options(rocksql_physical_plan PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_physical_plan
+target_compile_options(rocksql_plan PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_plan
   PUBLIC
     rocksql_catalog
     rocksql_function
@@ -347,8 +347,8 @@ target_link_libraries(rocksql_physical_plan
 
 # 10. `rocksql_execution`: Vectorized expression engine, physical operators,
 #     pipeline scheduler, unified scans, FK enforcer, and stats analyzer. Links
-#     strictly `rocksql_physical_plan` + `rocksql_columnar` (zero `binder/`,
-#     `parser/`, `planner/logical_plan`, or `optimizer/`).
+#     strictly `rocksql_plan` + `rocksql_columnar` (zero `binder/`, `parser/`,
+#     or `optimizer/`).
 add_library(rocksql_execution STATIC
   src/execution/expression_executor.cpp
   src/execution/expr/numeric_ops.cpp
@@ -416,67 +416,59 @@ add_library(rocksql_execution STATIC
 target_compile_options(rocksql_execution PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_execution
   PUBLIC
-    rocksql_physical_plan
+    rocksql_plan
     rocksql_columnar
 )
 
-# 11. `rocksql_planner`: Bound AST -> `LogicalPlanNode` lowering (`LogicalPlanner`).
-add_library(rocksql_planner STATIC
-  src/planner/logical_planner.cpp
-)
-target_compile_options(rocksql_planner PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_planner
-  PUBLIC
-    rocksql_binder
-    rocksql_physical_plan
-)
-
-# 12. `rocksql_optimizer`: Logical RBO/CBO, selectivity & cost models, physical
-#     lowering (`BoundExpr` -> `PhysicalExpr`), and top-level `Planner` facade.
+# 11. `rocksql_optimizer`: Unified logical planning (`LogicalPlanner`), logical
+#     RBO/CBO, selectivity & cost models, physical lowering (`BoundExpr` ->
+#     `PhysicalExpr`), point planning, and top-level `Planner` facade.
 add_library(rocksql_optimizer STATIC
-  src/optimizer/physical_expr_lowering.cpp
-  src/optimizer/physical_planner.cpp
-  src/optimizer/point_planner.cpp
+  src/optimizer/logical_planner.cpp
   src/optimizer/optimizer.cpp
-  src/optimizer/expr_properties.cpp
-  src/optimizer/value_domain.cpp
-  src/optimizer/constant_folding.cpp
-  src/optimizer/outer_join_simplify.cpp
-  src/optimizer/predicate_pushdown.cpp
-  src/optimizer/equivalence_class.cpp
-  src/optimizer/index_selection.cpp
-  src/optimizer/inlj_selection.cpp
-  src/optimizer/in_list_rewrite.cpp
-  src/optimizer/constraint_rewrites.cpp
-  src/optimizer/eager_aggregation.cpp
-  src/optimizer/partitioned_topn.cpp
-  src/optimizer/cte_cost_optimizer.cpp
-  src/optimizer/column_pruning.cpp
-  src/optimizer/cost_model_logical.cpp
-  src/optimizer/cost_model_physical.cpp
-  src/optimizer/logical_properties.cpp
-  src/optimizer/selectivity_scalar.cpp
-  src/optimizer/selectivity_extended.cpp
-  src/optimizer/selectivity_join_index.cpp
+  src/optimizer/point_planner.cpp
   src/optimizer/psp_dispatcher.cpp
-  src/optimizer/physical_properties.cpp
-  src/optimizer/physical_optimizer.cpp
-  src/optimizer/physical_join_lowering.cpp
-  src/optimizer/physical_ordered_agg.cpp
-  src/optimizer/runtime_filter_pushdown.cpp
-  src/optimizer/join_hypergraph.cpp
-  src/optimizer/join_order.cpp
-  src/optimizer/param_substitution.cpp
-  src/optimizer/correl_analysis.cpp
-  src/optimizer/subquery_decorrelate.cpp
+  src/optimizer/analysis/correl_analysis.cpp
+  src/optimizer/analysis/equivalence_class.cpp
+  src/optimizer/analysis/expr_properties.cpp
+  src/optimizer/analysis/logical_properties.cpp
+  src/optimizer/analysis/physical_properties.cpp
+  src/optimizer/analysis/value_domain.cpp
+  src/optimizer/rewrites/column_pruning.cpp
+  src/optimizer/rewrites/constant_folding.cpp
+  src/optimizer/rewrites/constraint_rewrites.cpp
+  src/optimizer/rewrites/cte_cost_optimizer.cpp
+  src/optimizer/rewrites/eager_aggregation.cpp
+  src/optimizer/rewrites/in_list_rewrite.cpp
+  src/optimizer/rewrites/outer_join_simplify.cpp
+  src/optimizer/rewrites/param_substitution.cpp
+  src/optimizer/rewrites/partitioned_topn.cpp
+  src/optimizer/rewrites/predicate_pushdown.cpp
+  src/optimizer/rewrites/runtime_filter_pushdown.cpp
+  src/optimizer/rewrites/subquery_decorrelate.cpp
+  src/optimizer/cbo/cost_model_logical.cpp
+  src/optimizer/cbo/cost_model_physical.cpp
+  src/optimizer/cbo/join_hypergraph.cpp
+  src/optimizer/cbo/join_order.cpp
+  src/optimizer/cbo/selectivity_extended.cpp
+  src/optimizer/cbo/selectivity_join_index.cpp
+  src/optimizer/cbo/selectivity_scalar.cpp
+  src/optimizer/physical/index_selection.cpp
+  src/optimizer/physical/inlj_selection.cpp
+  src/optimizer/physical/physical_expr_lowering.cpp
+  src/optimizer/physical/physical_join_lowering.cpp
+  src/optimizer/physical/physical_optimizer.cpp
+  src/optimizer/physical/physical_ordered_agg.cpp
+  src/optimizer/physical/physical_planner.cpp
 )
 target_compile_options(rocksql_optimizer PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_optimizer
   PUBLIC
-    rocksql_planner
+    rocksql_binder
+    rocksql_plan
 )
 
-# 13. `rocksql_ddl`: Transactional DDL & ALTER TABLE backfill/validation engine.
+# 12. `rocksql_ddl`: Transactional DDL & ALTER TABLE backfill/validation engine.
 add_library(rocksql_ddl STATIC
   src/ddl/ddl_executor.cpp
   src/ddl/alter_table_executor.cpp
@@ -488,7 +480,7 @@ target_link_libraries(rocksql_ddl
     rocksql_execution
 )
 
-# 14. `rocksql_server`: Embedded `Database`/`Session`, plan cache, MDL, GUC,
+# 13. `rocksql_server`: Embedded `Database`/`Session`, plan cache, MDL, GUC,
 #     resource scheduling, CLI config, and PostgreSQL v3 wire server.
 add_library(rocksql_server STATIC
   src/server/cli_config.cpp

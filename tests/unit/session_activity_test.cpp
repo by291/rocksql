@@ -28,7 +28,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "function/function_registry.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/lock_manager.hpp"

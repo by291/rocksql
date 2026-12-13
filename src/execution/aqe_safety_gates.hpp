@@ -11,8 +11,8 @@
 // =============================================================================
 
 #include "execution/exec_context.hpp"
-#include "planner/physical_expr.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_expr.hpp"
+#include "plan/physical_plan.hpp"
 
 namespace rocksql {
 class Transaction;

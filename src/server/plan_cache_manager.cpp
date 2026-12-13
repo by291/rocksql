@@ -41,8 +41,8 @@
 #include "optimizer/point_planner.hpp"
 #include "parser/ast.hpp"
 #include "parser/ast_visitor.hpp"
-#include "planner/physical_expr_visitor.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_expr_visitor.hpp"
+#include "plan/physical_plan.hpp"
 #include "server/session_internal.hpp"
 #include "txn/txn.hpp"
 

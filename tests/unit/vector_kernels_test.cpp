@@ -30,7 +30,7 @@
 #include "execution/expr/expr_internal.hpp"
 #include "execution/expr/vector_kernels.hpp"
 #include "execution/expression_executor.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql {
 namespace {

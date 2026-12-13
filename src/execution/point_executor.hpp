@@ -18,7 +18,7 @@
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
-#include "planner/point_plan.hpp"
+#include "plan/point_plan.hpp"
 
 namespace rocksql {
 

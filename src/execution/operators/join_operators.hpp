@@ -39,8 +39,8 @@
 #include "execution/operator_base.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/runtime_filter.hpp"
-#include "planner/physical_expr.hpp"
-#include "planner/plan_types.hpp"
+#include "plan/physical_expr.hpp"
+#include "plan/plan_types.hpp"
 
 namespace rocksql {
 

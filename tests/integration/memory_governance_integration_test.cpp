@@ -40,7 +40,7 @@
 #include "execution/stats/stats_analyzer.hpp"
 #include "execution/tuple_utils.hpp"
 #include "function/function_registry.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn.hpp"

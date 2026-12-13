@@ -44,9 +44,9 @@
 #include "execution/scan/table_scan_session.hpp"
 #include "execution/tuple_utils.hpp"
 #include "function/table_function.hpp"
-#include "planner/physical_expr.hpp"
-#include "planner/physical_plan.hpp"
-#include "planner/plan_types.hpp"
+#include "plan/physical_expr.hpp"
+#include "plan/physical_plan.hpp"
+#include "plan/plan_types.hpp"
 #include "storage/scan_options.hpp"
 
 namespace rocksql {

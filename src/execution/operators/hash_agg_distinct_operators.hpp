@@ -26,7 +26,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operator_base.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql {
 

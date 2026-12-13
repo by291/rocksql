@@ -48,7 +48,7 @@
 #include "execution/operators/window_setop_operators.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_plan.hpp"
 
 namespace rocksql {
 namespace {

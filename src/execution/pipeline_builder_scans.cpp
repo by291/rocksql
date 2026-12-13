@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "planner/physical_expr_visitor.hpp"
+#include "plan/physical_expr_visitor.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/tuple_utils.hpp"
 

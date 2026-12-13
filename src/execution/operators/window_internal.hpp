@@ -35,7 +35,7 @@
 #include "common/vector/tuple_data_collection.hpp"
 #include "execution/exec_context.hpp"
 #include "function/aggregate_function.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql::window_detail {
 

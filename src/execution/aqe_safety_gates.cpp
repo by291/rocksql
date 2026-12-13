@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "planner/physical_expr_visitor.hpp"
+#include "plan/physical_expr_visitor.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql::aqe_detail {

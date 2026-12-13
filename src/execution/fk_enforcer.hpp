@@ -53,7 +53,7 @@
 #include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql {
 

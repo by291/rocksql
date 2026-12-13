@@ -31,8 +31,8 @@
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
-#include "planner/explain.hpp"
-#include "planner/logical_plan.hpp"
+#include "plan/explain.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

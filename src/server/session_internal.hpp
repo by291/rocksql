@@ -35,7 +35,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/ast.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_plan.hpp"
 #include "server/session.hpp"
 #include "server/txn_statement_scope.hpp"
 #include "txn/txn.hpp"

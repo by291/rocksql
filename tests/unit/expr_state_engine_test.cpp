@@ -42,7 +42,7 @@
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql {
 namespace {

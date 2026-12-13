@@ -1,0 +1,104 @@
+#pragma once
+
+// =============================================================================
+// optimizer/physical_optimizer_internal.hpp — Internal Physical Lowering API
+// =============================================================================
+//
+// Private to `src/optimizer/physical_optimizer.cpp`,
+// `src/optimizer/physical_join_lowering.cpp`,
+// `src/optimizer/physical_ordered_agg.cpp`, and
+// `src/optimizer/runtime_filter_pushdown.cpp`.
+// =============================================================================
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string_view>
+
+#include "common/base/status.hpp"
+#include "optimizer/physical/physical_lowering_helpers.hpp"
+#include "optimizer/analysis/physical_properties.hpp"
+#include "optimizer/logical_plan.hpp"
+#include "plan/physical_plan.hpp"
+
+namespace rocksql::physical_opt_detail {
+
+// Lowered physical subtree paired with its bottom-up `PhysicalProperties`
+// expressed in the corresponding `LogicalPlanNode::bindings` space.
+struct LoweredPlan {
+  std::unique_ptr<PhysicalPlanNode> node;
+  PhysicalProperties props;
+};
+
+// Core recursive logical -> physical lowering helpers (defined in
+// `physical_optimizer.cpp`).
+//
+// `zero_output_cols` is `true` strictly when the immediate parent consumes zero
+// output columns from `logical` (e.g. `COUNT(*)` or a constant-only
+// `Projection`), enabling zero-column covering/multi-index lowering when
+// `required_order` is empty and no residual predicate remains.
+[[nodiscard]] Result<LoweredPlan> LowerLogicalNode(
+    const LogicalPlanNode& logical, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
+
+[[nodiscard]] Result<LoweredPlan> LowerSingleChild(
+    const LogicalPlanNode& logical, std::string_view node_label,
+    const OrderSpec& required_order, std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
+
+[[nodiscard]] double ComputeEffectiveOrderedCost(
+    const PhysicalPlanNode& node, bool satisfies_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] bool SubtreeContainsJoin(const LogicalPlanNode* node) noexcept;
+
+[[nodiscard]] size_t CountPhysicalSeqScans(
+    const PhysicalPlanNode* node) noexcept;
+
+// Retroactively marks leaf `SEQ_SCAN` / `INDEX_SCAN` nodes beneath unary
+// order-preserving streaming chains (including `INDEX_NESTED_LOOP_JOIN` outer
+// inputs) as `preserve_order = true` when a parent (`StreamAgg`,
+// `SortedDistinct`, `MergeJoin`, `IndexNestedLoopJoin`) relies on native order.
+void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
+
+// Five-way join algorithm selection (`HashJoin` / `MergeJoin` / `RangeJoin` /
+// `IndexNestedLoopJoin` / `NestedLoopJoin`), defined in
+// `physical_join_lowering.cpp`.
+[[nodiscard]] Result<LoweredPlan> LowerJoinNode(
+    const LogicalJoin& join, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+// Ordered aggregate (`StreamAgg` vs `HashAgg`, `Index-Only MIN/MAX`) and
+// `SortedDistinct` selection, defined in `physical_ordered_agg.cpp`.
+[[nodiscard]] Result<LoweredPlan> OptimizeAggregateNode(
+    const LogicalAggregate& agg, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] Result<LoweredPlan> OptimizeDistinctNode(
+    const LogicalDistinct& dist, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+// Post-lowering HashJoin -> probe-scan Runtime Bloom/MinMax Filter pushdown,
+// defined in `runtime_filter_pushdown.cpp`.
+void AttachRuntimeFilters(PhysicalPlanNode* root);
+
+// Read-only Runtime Filter scan + hash-probe savings estimator for a candidate
+// physical `HashJoin` orientation (`build_node` -> `probe_node`), reusing the
+// exact probe-key tracer and `ShouldSkipRuntimeFilterForTarget` filter used by
+// `AttachRuntimeFilters`. Defined in `runtime_filter_pushdown.cpp`.
+[[nodiscard]] double EstimatePhysicalHashJoinRfSavings(
+    JoinType phys_join_type, bool output_build_first, bool spilled,
+    const PhysicalPlanNode& build_node, const PhysicalPlanNode& probe_node,
+    const std::vector<std::unique_ptr<BoundExpr>>& build_keys,
+    const std::vector<std::unique_ptr<BoundExpr>>& probe_keys,
+    const planner_detail::SlotMap& probe_slots,
+    const std::vector<bool>& null_safe_keys,
+    const LogicalColumnStatMap& build_stats,
+    const LogicalColumnStatMap& probe_stats, const OptimizerContext& ctx);
+
+}  // namespace rocksql::physical_opt_detail

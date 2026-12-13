@@ -28,7 +28,7 @@
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
 #include "optimizer/planner.hpp"
-#include "planner/logical_plan.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"

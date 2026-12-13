@@ -39,7 +39,7 @@
 #include "catalog/catalog.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/scan/columnar_scan_session.hpp"
-#include "planner/physical_expr_visitor.hpp"
+#include "plan/physical_expr_visitor.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 

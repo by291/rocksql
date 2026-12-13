@@ -40,7 +40,7 @@
 #include "common/base/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator_base.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_plan.hpp"
 
 namespace rocksql {
 

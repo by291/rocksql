@@ -29,7 +29,7 @@
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"

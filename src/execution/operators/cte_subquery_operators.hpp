@@ -34,8 +34,8 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operator_base.hpp"
-#include "planner/physical_expr.hpp"
-#include "planner/plan_types.hpp"
+#include "plan/physical_expr.hpp"
+#include "plan/plan_types.hpp"
 
 namespace rocksql {
 

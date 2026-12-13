@@ -34,7 +34,7 @@
 #include "common/cooperative_scheduler.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/tuple_utils.hpp"
-#include "planner/physical_expr_visitor.hpp"
+#include "plan/physical_expr_visitor.hpp"
 
 namespace rocksql {
 

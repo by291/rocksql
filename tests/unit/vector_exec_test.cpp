@@ -23,7 +23,7 @@
 #include "common/vector/type_traits.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/scan_operators.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 using namespace rocksql;
 

@@ -24,9 +24,9 @@
 #include "catalog_test_helpers.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "optimizer/cost_model.hpp"
-#include "planner/explain.hpp"
-#include "planner/logical_plan.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "plan/explain.hpp"
+#include "optimizer/logical_plan.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {

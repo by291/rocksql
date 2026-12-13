@@ -48,7 +48,7 @@
 #include "parser/ast.hpp"
 #include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"

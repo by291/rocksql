@@ -45,7 +45,7 @@
 #include "optimizer/planner.hpp"
 #include "optimizer/psp_dispatcher.hpp"
 #include "parser/ast.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"

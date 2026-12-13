@@ -30,7 +30,7 @@
 #include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
-#include "planner/const_eval.hpp"
+#include "plan/const_eval.hpp"
 #include "storage/rocks_engine.hpp"
 
 using namespace rocksql;

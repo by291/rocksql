@@ -52,7 +52,7 @@
 #include "common/vector/validity_mask.hpp"
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql {
 namespace {

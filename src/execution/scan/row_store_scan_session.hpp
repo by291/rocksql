@@ -40,7 +40,7 @@
 #include "execution/scan/range_split.hpp"
 #include "execution/scan/table_scan_session.hpp"
 #include "execution/tuple_utils.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 #include "storage/scan_options.hpp"
 
 namespace rocksql {

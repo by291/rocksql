@@ -13,7 +13,7 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
-#include "planner/physical_expr_visitor.hpp"
+#include "plan/physical_expr_visitor.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 #include "txn/txn.hpp"

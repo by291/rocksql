@@ -31,7 +31,7 @@
 
 #include "common/base/status.hpp"
 #include "execution/pipeline.hpp"
-#include "planner/physical_plan.hpp"
+#include "plan/physical_plan.hpp"
 
 namespace rocksql {
 

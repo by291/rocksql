@@ -29,7 +29,7 @@ DOMAIN_MODULES = {
     "parser",
     "binder",
     "function",
-    "planner",
+    "plan",
     "optimizer",
     "execution",
     "ddl",
@@ -1055,7 +1055,7 @@ def main() -> int:
         "catalog",
         "function",
         "binder",
-        "planner",
+        "plan",
         "optimizer",
         "execution",
         "ddl",
@@ -1079,7 +1079,7 @@ def main() -> int:
             for inc in (memo_sys.get(rel, set()) | memo_local.get(rel, set()))
         )
     )
-    binder_forbidden = {"planner", "optimizer", "execution", "ddl", "server"}
+    binder_forbidden = {"plan", "optimizer", "execution", "ddl", "server"}
     binder_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
@@ -1145,52 +1145,23 @@ def main() -> int:
             "isolation + value_internal.hpp privacy enforced"
         )
 
-    # 2v. Physical-plan & execution compile firewall:
+    # 2v. Pure Plan IR (`src/plan/`) & execution compile firewall:
+    #     - Retired `src/planner/` directory must not exist on disk.
     #     - `src/execution/`: zero transitive includes of `binder/`, `parser/`,
-    #       `optimizer/`, `ddl/`, `server/`, or logical planner headers
-    #       (`planner/{logical_plan,logical_plan_visitor,logical_planner}.hpp`).
-    #     - `src/planner/`: zero transitive includes of `optimizer/`,
-    #       `execution/`, `ddl/`, or `server/`.
-    #     - `rocksql_physical_plan` files (`planner/{plan_types,physical_expr,
-    #       physical_expr_visitor,physical_plan,explain,const_eval}.{hpp,cpp}`):
-    #       zero transitive includes of `binder/`, `parser/`, logical planner
-    #       headers, `optimizer/`, `execution/`, `ddl/`, or `server/`.
-    logical_planner_headers = {
-        "planner/logical_plan.hpp",
-        "planner/logical_plan_visitor.hpp",
-        "planner/logical_planner.hpp",
-    }
+    #       `optimizer/`, `ddl/`, or `server/`.
+    #     - `src/plan/` (`rocksql_plan`): zero transitive includes of `binder/`,
+    #       `parser/`, `optimizer/`, `execution/`, `ddl/`, or `server/`.
+    retired_planner_exists = (SRC_ROOT / "planner").exists()
     exec_forbidden_mods = {"binder", "parser", "optimizer", "ddl", "server"}
     exec_firewall_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
         if rel.startswith("execution/")
         for inc in incs
-        if module_of(inc) in exec_forbidden_mods or inc in logical_planner_headers
+        if module_of(inc) in exec_forbidden_mods
     )
 
-    planner_forbidden_mods = {"optimizer", "execution", "ddl", "server"}
-    planner_firewall_leaks = sorted(
-        f"{rel} -> {inc}"
-        for rel, incs in memo_local.items()
-        if rel.startswith("planner/")
-        for inc in incs
-        if module_of(inc) in planner_forbidden_mods
-    )
-
-    physical_plan_files = {
-        "planner/plan_types.hpp",
-        "planner/physical_expr.hpp",
-        "planner/physical_expr.cpp",
-        "planner/physical_expr_visitor.hpp",
-        "planner/physical_plan.hpp",
-        "planner/physical_plan.cpp",
-        "planner/explain.hpp",
-        "planner/explain.cpp",
-        "planner/const_eval.hpp",
-        "planner/const_eval.cpp",
-    }
-    phys_plan_forbidden_mods = {
+    plan_forbidden_mods = {
         "binder",
         "parser",
         "optimizer",
@@ -1198,30 +1169,29 @@ def main() -> int:
         "ddl",
         "server",
     }
-    phys_plan_firewall_leaks = sorted(
+    plan_firewall_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
-        if rel in physical_plan_files
+        if rel.startswith("plan/")
         for inc in incs
-        if module_of(inc) in phys_plan_forbidden_mods
-        or inc in logical_planner_headers
+        if module_of(inc) in plan_forbidden_mods
     )
 
-    if exec_firewall_leaks or planner_firewall_leaks or phys_plan_firewall_leaks:
+    if retired_planner_exists or exec_firewall_leaks or plan_firewall_leaks:
         failures.append(
-            "Physical-plan / execution firewall (Rule 2v) violations: "
-            f"execution={exec_firewall_leaks}, planner={planner_firewall_leaks}, "
-            f"physical_plan={phys_plan_firewall_leaks}"
+            "Plan IR / execution firewall (Rule 2v) violations: "
+            f"retired_planner_dir={retired_planner_exists}, "
+            f"execution={exec_firewall_leaks}, plan={plan_firewall_leaks}"
         )
         print(
-            "  [FAIL] Rule 2v physical-plan/execution firewall violations: "
-            f"execution={exec_firewall_leaks}, planner={planner_firewall_leaks}, "
-            f"physical_plan={phys_plan_firewall_leaks}"
+            "  [FAIL] Rule 2v plan/execution firewall violations: "
+            f"retired_planner_dir={retired_planner_exists}, "
+            f"execution={exec_firewall_leaks}, plan={plan_firewall_leaks}"
         )
     else:
         print(
-            "  [OK]   execution/, planner/, and rocksql_physical_plan compile "
-            "firewall enforced (zero binder/parser/optimizer/logical_plan leaks)"
+            "  [OK]   src/plan/ (pure binder-free IR) and src/execution/ compile "
+            "firewall enforced (src/planner/ retired; zero binder/parser/optimizer leaks)"
         )
 
     # 2w. Test hygiene & subsystem unit-binary header isolation:
@@ -1296,7 +1266,7 @@ def main() -> int:
                 "function",
                 "parser",
                 "binder",
-                "planner",
+                "plan",
                 "optimizer",
                 "execution",
                 "ddl",
@@ -1307,7 +1277,7 @@ def main() -> int:
         ),
         "rocksql_execution_tests": (
             {"parser", "binder", "optimizer", "ddl", "server"},
-            logical_planner_headers,
+            set(),
             True,
         ),
         "rocksql_frontend_opt_tests": (
@@ -1431,8 +1401,8 @@ def main() -> int:
     #       `src/optimizer/` (all optimizer hash containers stay unified on
     #       `ankerl::unordered_dense`).
     opt_private_headers = {
-        "optimizer/value_domain.hpp",
-        "optimizer/expr_properties.hpp",
+        "optimizer/analysis/value_domain.hpp",
+        "optimizer/analysis/expr_properties.hpp",
     }
     opt_private_leaks = sorted(
         f"{rel} -> {inc}"
@@ -1479,8 +1449,8 @@ def main() -> int:
             retired_opt_hits.append(rel)
 
         if rel not in {
-            "optimizer/expr_properties.hpp",
-            "optimizer/expr_properties.cpp",
+            "optimizer/analysis/expr_properties.hpp",
+            "optimizer/analysis/expr_properties.cpp",
         }:
             for match in dup_walker_def_re.finditer(code):
                 dup_walker_hits.append(f"{rel}: {match.group(0).strip()}")
@@ -1547,9 +1517,9 @@ def main() -> int:
     storage_access_path_defs: list[str] = []
 
     phys_lowering_tus = {
-        "optimizer/physical_optimizer.cpp",
-        "optimizer/physical_join_lowering.cpp",
-        "optimizer/physical_ordered_agg.cpp",
+        "optimizer/physical/physical_optimizer.cpp",
+        "optimizer/physical/physical_join_lowering.cpp",
+        "optimizer/physical/physical_ordered_agg.cpp",
     }
 
     for path in sorted(SRC_ROOT.rglob("*")):
@@ -1578,7 +1548,7 @@ def main() -> int:
         retired_cost_hits
         or posthoc_est_hits
         or storage_format_defs != ["storage/storage_access.hpp"]
-        or storage_access_path_defs != ["planner/plan_types.hpp"]
+        or storage_access_path_defs != ["plan/plan_types.hpp"]
     ):
         failures.append(
             "Cost-model hygiene / HTAP access-path firewall (Rule 2y) "
@@ -2015,7 +1985,7 @@ def main() -> int:
         "parser",
         "binder",
         "function",
-        "planner",
+        "plan",
         "optimizer",
         "execution",
         "ddl",

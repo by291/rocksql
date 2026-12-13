@@ -37,7 +37,7 @@
 #include "execution/expr/expr_internal.hpp"
 #include "execution/expr/vector_kernels.hpp"
 #include "execution/tuple_utils.hpp"
-#include "planner/const_eval.hpp"
+#include "plan/const_eval.hpp"
 
 namespace rocksql {
 namespace {

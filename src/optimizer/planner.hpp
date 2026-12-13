@@ -19,8 +19,8 @@
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
 #include "optimizer/optimizer_context.hpp"
-#include "planner/logical_plan.hpp"
-#include "planner/physical_plan.hpp"
+#include "optimizer/logical_plan.hpp"
+#include "plan/physical_plan.hpp"
 
 namespace rocksql {
 

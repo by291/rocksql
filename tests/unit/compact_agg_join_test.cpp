@@ -37,7 +37,7 @@
 #include "execution/operator.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/pipeline.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql {
 namespace {

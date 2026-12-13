@@ -24,9 +24,9 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "optimizer/cost_model.hpp"
+#include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
-#include "planner/physical_expr.hpp"
+#include "plan/physical_expr.hpp"
 
 namespace rocksql::optimizer_detail {
 

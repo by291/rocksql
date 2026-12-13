@@ -24,10 +24,10 @@
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
-#include "optimizer/expr_properties.hpp"
+#include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "optimizer/physical_expr_lowering.hpp"
-#include "optimizer/physical_lowering_helpers.hpp"
+#include "optimizer/physical/physical_expr_lowering.hpp"
+#include "optimizer/physical/physical_lowering_helpers.hpp"
 
 namespace rocksql {
 namespace {
