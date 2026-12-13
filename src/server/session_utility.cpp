@@ -99,6 +99,7 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.activity = activity_.get();
   ctx.session_registry = (db_ != nullptr) ? db_->session_registry() : nullptr;
   ctx.seq_state = &seq_state_;
+  ctx.notify_state = notify_state_.get();
   ctx.memory_pool = (db_ != nullptr) ? db_->memory_pool() : nullptr;
   ctx.spill_engine = (db_ != nullptr) ? db_->spill_engine() : nullptr;
   ctx.scheduler = (db_ != nullptr) ? db_->scheduler() : nullptr;
@@ -820,12 +821,18 @@ Result<QueryResult> Session::ExecuteExplain(
   }
 
   ExecContext effective_ctx = BuildExecContext(exec_ctx);
+  if (notify_state_ != nullptr) {
+    notify_state_->BeginStatement();
+  }
 
   double elapsed_ms = 0.0;
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       physical_plan, run_txn, catalog, /*collect_telemetry=*/true,
       &effective_ctx, &elapsed_ms, /*discard_results=*/true);
   if (!exec_res.ok()) {
+    if (notify_state_ != nullptr) {
+      notify_state_->RollbackStatement();
+    }
     if (owned_txn) {
       txn_mgr->Abort(owned_txn.get());
     }
@@ -837,9 +844,17 @@ Result<QueryResult> Session::ExecuteExplain(
             txn_mgr->Commit(owned_txn.get(),
                             /*participant=*/nullptr, activity_.get());
         !commit_st.ok()) {
+      if (notify_state_ != nullptr) {
+        notify_state_->RollbackStatement();
+      }
       txn_mgr->Abort(owned_txn.get());
       return commit_st;
     }
+    if (notify_state_ != nullptr) {
+      notify_state_->OnCommit();
+    }
+  } else if (notify_state_ != nullptr) {
+    notify_state_->CommitStatement();
   }
 
   const std::string plan_text =

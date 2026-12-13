@@ -80,6 +80,7 @@
 
 #include "common/base/status.hpp"
 #include "common/memory_pool.hpp"
+#include "common/notification_broker.hpp"
 #include "common/session_activity.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
@@ -296,6 +297,24 @@ class Session {
   Session& operator=(const Session&) = delete;
   Session(Session&&) = delete;
   Session& operator=(Session&&) = delete;
+
+  // Per-session `LISTEN / NOTIFY` pub/sub state & delivery mailbox accessors
+  // (shared by `PgConnection` for async `'A'` wire delivery and embedded C++
+  // callers).
+  [[nodiscard]] SessionNotifyState* notify_state() noexcept {
+    return notify_state_.get();
+  }
+  [[nodiscard]] const SessionNotifyState* notify_state() const noexcept {
+    return notify_state_.get();
+  }
+  [[nodiscard]] bool HasPendingNotifications() const noexcept {
+    return notify_state_ != nullptr && notify_state_->HasPendingNotifications();
+  }
+  [[nodiscard]] std::vector<NotificationEvent> DrainPendingNotifications() {
+    return (notify_state_ != nullptr)
+               ? notify_state_->DrainPendingNotifications()
+               : std::vector<NotificationEvent>{};
+  }
 
   // Parses and executes zero or more semicolon-separated SQL statements.
   // Empty or semicolon-only SQL yields an empty vector without altering
@@ -730,6 +749,9 @@ class Session {
   // Per-session `currval()` / `lastval()` sequence cache (persists across
   // transaction boundaries for the lifetime of this connection).
   SessionSequenceState seq_state_;
+
+  // Per-session transactional `LISTEN / NOTIFY` staging & delivery mailbox.
+  std::unique_ptr<SessionNotifyState> notify_state_;
 
   void RemovePreparedFromPlanCacheLru(PreparedStatement* entry) noexcept;
   void ErasePreparedStatement(const std::string& stmt_name) noexcept;

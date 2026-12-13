@@ -29,6 +29,7 @@
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
 #include "common/engine_telemetry.hpp"
+#include "common/notification_broker.hpp"
 #include "common/session_activity.hpp"
 #include "common/spill_engine.hpp"
 #include "txn/mvcc_gc.hpp"
@@ -139,6 +140,9 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] SessionRegistry* session_registry() const noexcept {
     return session_registry_.get();
   }
+  [[nodiscard]] NotificationBroker* notification_broker() const noexcept {
+    return notify_broker_.get();
+  }
   [[nodiscard]] Catalog* catalog() const noexcept { return catalog_.get(); }
   [[nodiscard]] ColumnarManager* columnar_manager() const noexcept {
     return columnar_manager_.get();
@@ -194,6 +198,7 @@ class Database final : public EngineTelemetryProvider {
       const override;
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTextIndexStats()
       const override;
+  [[nodiscard]] NotifyStatsSnapshot GetNotifyStats() const override;
 
  private:
   Database(DbConfig config, std::string spill_dir,
@@ -203,6 +208,7 @@ class Database final : public EngineTelemetryProvider {
            std::unique_ptr<SpillEngine> spill_engine,
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<SessionRegistry> session_registry,
+           std::unique_ptr<NotificationBroker> notify_broker,
            std::unique_ptr<Catalog> catalog,
            std::unique_ptr<ColumnarManager> columnar_manager,
            std::unique_ptr<VectorIndexManager> vector_index_manager,
@@ -235,6 +241,7 @@ class Database final : public EngineTelemetryProvider {
   std::unique_ptr<SpillEngine> spill_engine_;
   std::unique_ptr<TxnManager> txn_manager_;
   std::unique_ptr<SessionRegistry> session_registry_;
+  std::unique_ptr<NotificationBroker> notify_broker_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<ColumnarManager> columnar_manager_;
   std::unique_ptr<VectorIndexManager> vector_index_manager_;

@@ -828,6 +828,7 @@ if(BUILD_TESTING)
     tests/integration/vector_sql_test.cpp
     tests/integration/vector_search_integration_test.cpp
     tests/integration/bm25_hybrid_search_integration_test.cpp
+    tests/integration/listen_notify_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE

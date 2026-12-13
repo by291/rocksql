@@ -27,7 +27,11 @@ TxnStatementScope::TxnStatementScope(Session* session, Mode mode,
       txn_(txn),
       owned_txn_(std::move(owned_txn)),
       commit_catalog_(commit_catalog),
-      armed_(txn != nullptr) {}
+      armed_(txn != nullptr) {
+  if (armed_ && session_ != nullptr && session_->notify_state_ != nullptr) {
+    session_->notify_state_->BeginStatement();
+  }
+}
 
 TxnStatementScope::~TxnStatementScope() noexcept {
   Abort(/*fail_in_txn=*/false);
@@ -492,6 +496,9 @@ Status TxnStatementScope::Commit() {
 
   if (Status stmt_st = raw_txn->CommitStatement(); !stmt_st.ok()) {
     raw_txn->RollbackStatement();
+    if (sess != nullptr && sess->notify_state_ != nullptr) {
+      sess->notify_state_->RollbackStatement();
+    }
     if (is_idle && local_owned) {
       if (txn_mgr != nullptr) {
         txn_mgr->Abort(local_owned.get());
@@ -517,6 +524,9 @@ Status TxnStatementScope::Commit() {
     if (Status commit_st =
             txn_mgr->Commit(local_owned.get(), catalog, activity);
         !commit_st.ok()) {
+      if (sess != nullptr && sess->notify_state_ != nullptr) {
+        sess->notify_state_->RollbackStatement();
+      }
       txn_mgr->Abort(local_owned.get());
       local_owned.reset();
       if (activity != nullptr) {
@@ -532,6 +542,11 @@ Status TxnStatementScope::Commit() {
     if (activity != nullptr) {
       activity->OnTransactionEnd();
     }
+    if (sess != nullptr && sess->notify_state_ != nullptr) {
+      sess->notify_state_->OnCommit();
+    }
+  } else if (sess != nullptr && sess->notify_state_ != nullptr) {
+    sess->notify_state_->CommitStatement();
   }
 
   return Status::Ok();
@@ -551,6 +566,9 @@ void TxnStatementScope::Abort(bool fail_in_txn) noexcept {
   txn_ = nullptr;
 
   raw_txn->RollbackStatement();
+  if (sess != nullptr && sess->notify_state_ != nullptr) {
+    sess->notify_state_->RollbackStatement();
+  }
 
   if (is_idle && local_owned) {
     if (sess != nullptr && sess->db_ != nullptr &&

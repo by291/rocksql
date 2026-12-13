@@ -210,6 +210,7 @@ bool IsLockFreeTableRef(const ast::TableRef& tr,
   // waiting on MDL or `DEFERRABLE`.
   return tr.schema_name == "pg_catalog" &&
          (tr.table_name == "pg_stat_activity" || tr.table_name == "pg_locks" ||
+          tr.table_name == "rocksql_notify_stats" ||
           tr.table_name == "rocksql_log_stats" ||
           tr.table_name == "rocksql_flight_recorder");
 }
@@ -488,6 +489,8 @@ Session::Session(Database* db, SessionInitInfo init)
   if (db_ != nullptr && db_->session_registry() != nullptr) {
     db_->session_registry()->Register(activity_);
   }
+  notify_state_ = std::make_unique<SessionNotifyState>(
+      conn_id_, (db_ != nullptr) ? db_->notification_broker() : nullptr);
 }
 
 CatalogView Session::MakeCatalogView(Transaction* txn) const noexcept {
@@ -531,6 +534,9 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   }
   if (effective_ctx.services.seq_state == nullptr) {
     effective_ctx.services.seq_state = &seq_state_;
+  }
+  if (effective_ctx.services.notify_state == nullptr) {
+    effective_ctx.services.notify_state = notify_state_.get();
   }
   if (effective_ctx.services.memory_pool == nullptr && db_ != nullptr) {
     effective_ctx.services.memory_pool = db_->memory_pool();
@@ -731,9 +737,13 @@ Result<QueryResult> Session::ExecuteShowGuc(
 
 Session::~Session() {
   // Always abort & destroy any uncommitted catalog overlay BEFORE
-  // `TxnManager::Abort()` releases MDL/row locks in `LockManager`, and
-  // unregister from `SessionRegistry` ONLY AFTER locks are released cleanly.
+  // `TxnManager::Abort()` releases MDL/row locks in `LockManager`, unregister
+  // from `NotificationBroker`, and unregister from `SessionRegistry` ONLY AFTER
+  // locks are released cleanly.
   AbortAndResetExplicitTxn("disconnect");
+  if (notify_state_ != nullptr) {
+    notify_state_->Shutdown();
+  }
   if (db_ != nullptr && db_->session_registry() != nullptr &&
       activity_ != nullptr) {
     db_->session_registry()->Unregister(activity_->pid());
@@ -1114,9 +1124,13 @@ void Session::AbortAndResetExplicitTxn(std::string_view reason) {
     active_txn_.reset();
   }
 
-  // Restore transactional GUC & session-default snapshots captured at `BEGIN`
-  // so aborted transactions leave zero leaked GUC or characteristic mutations.
+  // Restore transactional GUC, session-default, and `LISTEN / NOTIFY` staging
+  // snapshots captured at `BEGIN` so aborted transactions leave zero leaked
+  // mutations or phantom notifications.
   config_.OnRollback();
+  if (notify_state_ != nullptr) {
+    notify_state_->OnRollback();
+  }
   SyncApplicationName();
 
   txn_state_ = TxnState::IDLE;
@@ -1143,6 +1157,9 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
   active_txn_ = std::move(txn);
   txn_state_ = TxnState::IN_TXN;
   config_.OnBegin();
+  if (notify_state_ != nullptr) {
+    notify_state_->OnBegin();
+  }
   last_txn_id_ = active_txn_->txn_id();
   SyncActivityTxnState();
 
@@ -1216,6 +1233,10 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
   // keeping the target savepoint's snapshot alive so repeated `ROLLBACK TO`
   // calls remain idempotent.
   config_.OnRollbackToSavepoint(*target_idx);
+  if (notify_state_ != nullptr) {
+    notify_state_->OnRollbackToSavepoint(*target_idx);
+    assert(notify_state_->savepoint_depth() == active_txn_->savepoint_depth());
+  }
   SyncApplicationName();
   assert(config_.savepoint_depth() == active_txn_->savepoint_depth());
 
@@ -1472,6 +1493,9 @@ Result<QueryResult> Session::ExecuteInIdleState(
     active_txn_ = std::move(txn);
     txn_state_ = TxnState::IN_TXN;
     config_.OnBegin();
+    if (notify_state_ != nullptr) {
+      notify_state_->OnBegin();
+    }
     last_txn_id_ = active_txn_->txn_id();
     SyncActivityTxnState();
 
@@ -1543,6 +1567,46 @@ Result<QueryResult> Session::ExecuteInIdleState(
 
   if (stmt.kind == ast::StmtKind::SHOW_GUC) {
     return ExecuteShowGuc(static_cast<const ast::ShowGucStmt&>(stmt));
+  }
+
+  if (stmt.kind == ast::StmtKind::LISTEN) {
+    const auto& listen_stmt = static_cast<const ast::ListenStmt&>(stmt);
+    if (Status st = ValidateNotifyChannel(listen_stmt.channel); !st.ok()) {
+      return st;
+    }
+    if (notify_state_ != nullptr) {
+      notify_state_->StageOrApplyListen(listen_stmt.channel);
+    }
+    return QueryResult{.command_tag = "LISTEN"};
+  }
+
+  if (stmt.kind == ast::StmtKind::UNLISTEN) {
+    const auto& unlisten_stmt = static_cast<const ast::UnlistenStmt&>(stmt);
+    if (!unlisten_stmt.unlisten_all) {
+      if (Status st = ValidateNotifyChannel(unlisten_stmt.channel); !st.ok()) {
+        return st;
+      }
+    }
+    if (notify_state_ != nullptr) {
+      notify_state_->StageOrApplyUnlisten(unlisten_stmt.channel,
+                                          unlisten_stmt.unlisten_all);
+    }
+    return QueryResult{.command_tag = "UNLISTEN"};
+  }
+
+  if (stmt.kind == ast::StmtKind::NOTIFY) {
+    const auto& notify_stmt = static_cast<const ast::NotifyStmt&>(stmt);
+    if (Status st = ValidateNotifyChannel(notify_stmt.channel); !st.ok()) {
+      return st;
+    }
+    if (Status st = ValidateNotifyPayload(notify_stmt.payload); !st.ok()) {
+      return st;
+    }
+    if (notify_state_ != nullptr) {
+      notify_state_->StageOrApplyNotify(notify_stmt.channel,
+                                        notify_stmt.payload);
+    }
+    return QueryResult{.command_tag = "NOTIFY"};
   }
 
   // ---------------------------------------------------------------------------
@@ -1720,9 +1784,14 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
     active_txn_.reset();
 
-    // Commit persists `SET` mutations into `session` and discards `SET LOCAL`
-    // overrides (`effective = session`), syncing `application_name` live.
+    // Commit persists `SET` mutations into `session`, discards `SET LOCAL`
+    // overrides (`effective = session`), and commits staged `LISTEN / NOTIFY`
+    // ops strictly AFTER RocksDB MVCC commit succeeds so awakened listeners
+    // immediately observe all committed writes.
     config_.OnCommit();
+    if (notify_state_ != nullptr) {
+      notify_state_->OnCommit();
+    }
     SyncApplicationName();
     portals_.clear();
 
@@ -1766,8 +1835,15 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     // `active_txn_`'s savepoint stack so `ROLLBACK TO` restores pre-savepoint
     // defaults, GUCs, and DDLs.
     config_.OnSavepoint();
+    if (notify_state_ != nullptr) {
+      notify_state_->OnSavepoint();
+    }
     active_txn_->Savepoint(sp_stmt.name);
     assert(config_.savepoint_depth() == active_txn_->savepoint_depth());
+    if (notify_state_ != nullptr) {
+      assert(notify_state_->savepoint_depth() ==
+             active_txn_->savepoint_depth());
+    }
 
     RSQL_LOG(TXN, DEBUG, "txn_savepoint", KV("conn_id", conn_id_),
              KV("txn_id", active_txn_->txn_id()), KV("savepoint", sp_stmt.name),
@@ -1799,6 +1875,11 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     // so changes made inside the released savepoint persist into the enclosing
     // scope.
     config_.OnReleaseSavepoint(*target_idx);
+    if (notify_state_ != nullptr) {
+      notify_state_->OnReleaseSavepoint(*target_idx);
+      assert(notify_state_->savepoint_depth() ==
+             active_txn_->savepoint_depth());
+    }
     assert(config_.savepoint_depth() == active_txn_->savepoint_depth());
 
     // Clamp surviving portals' depths down to `target_idx` so rolling back a
@@ -1852,6 +1933,48 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
       return FailInTxn(show_res.status());
     }
     return show_res;
+  }
+
+  // Transactional `LISTEN` / `UNLISTEN` / `NOTIFY` inside `IN_TXN` (permitted
+  // in `READ ONLY` transactions, staged until `COMMIT`, and savepoint-aware).
+  if (stmt.kind == ast::StmtKind::LISTEN) {
+    const auto& listen_stmt = static_cast<const ast::ListenStmt&>(stmt);
+    if (Status st = ValidateNotifyChannel(listen_stmt.channel); !st.ok()) {
+      return FailInTxn(std::move(st));
+    }
+    if (notify_state_ != nullptr) {
+      notify_state_->StageOrApplyListen(listen_stmt.channel);
+    }
+    return QueryResult{.command_tag = "LISTEN"};
+  }
+
+  if (stmt.kind == ast::StmtKind::UNLISTEN) {
+    const auto& unlisten_stmt = static_cast<const ast::UnlistenStmt&>(stmt);
+    if (!unlisten_stmt.unlisten_all) {
+      if (Status st = ValidateNotifyChannel(unlisten_stmt.channel); !st.ok()) {
+        return FailInTxn(std::move(st));
+      }
+    }
+    if (notify_state_ != nullptr) {
+      notify_state_->StageOrApplyUnlisten(unlisten_stmt.channel,
+                                          unlisten_stmt.unlisten_all);
+    }
+    return QueryResult{.command_tag = "UNLISTEN"};
+  }
+
+  if (stmt.kind == ast::StmtKind::NOTIFY) {
+    const auto& notify_stmt = static_cast<const ast::NotifyStmt&>(stmt);
+    if (Status st = ValidateNotifyChannel(notify_stmt.channel); !st.ok()) {
+      return FailInTxn(std::move(st));
+    }
+    if (Status st = ValidateNotifyPayload(notify_stmt.payload); !st.ok()) {
+      return FailInTxn(std::move(st));
+    }
+    if (notify_state_ != nullptr) {
+      notify_state_->StageOrApplyNotify(notify_stmt.channel,
+                                        notify_stmt.payload);
+    }
+    return QueryResult{.command_tag = "NOTIFY"};
   }
 
   // ---------------------------------------------------------------------------

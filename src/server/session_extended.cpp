@@ -299,6 +299,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 
   if (entry.parsed_ast->kind == ast::StmtKind::SET_GUC ||
       entry.parsed_ast->kind == ast::StmtKind::SHOW_GUC ||
+      entry.parsed_ast->kind == ast::StmtKind::LISTEN ||
+      entry.parsed_ast->kind == ast::StmtKind::UNLISTEN ||
+      entry.parsed_ast->kind == ast::StmtKind::NOTIFY ||
       entry.parsed_ast->kind == ast::StmtKind::ALTER_TABLE ||
       entry.parsed_ast->kind == ast::StmtKind::CREATE_TABLE_AS) {
     for (size_t i = 0; i < param_hints.size(); ++i) {

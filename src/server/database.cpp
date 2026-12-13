@@ -38,6 +38,7 @@ Database::Database(
     std::unique_ptr<SpillEngine> spill_engine,
     std::unique_ptr<TxnManager> txn_manager,
     std::unique_ptr<SessionRegistry> session_registry,
+    std::unique_ptr<NotificationBroker> notify_broker,
     std::unique_ptr<Catalog> catalog,
     std::unique_ptr<ColumnarManager> columnar_manager,
     std::unique_ptr<VectorIndexManager> vector_index_manager,
@@ -52,6 +53,7 @@ Database::Database(
       spill_engine_(std::move(spill_engine)),
       txn_manager_(std::move(txn_manager)),
       session_registry_(std::move(session_registry)),
+      notify_broker_(std::move(notify_broker)),
       catalog_(std::move(catalog)),
       columnar_manager_(std::move(columnar_manager)),
       vector_index_manager_(std::move(vector_index_manager)),
@@ -465,6 +467,10 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   // `pg_catalog.pg_stat_activity` and `pg_catalog.pg_locks` scans always
   // resolve live subsystem pointers safely.
   auto session_registry = std::make_unique<SessionRegistry>();
+  NotificationBrokerConfig notify_cfg;
+  notify_cfg.max_mailbox_messages = normalized.notify_mailbox_max_messages;
+  notify_cfg.max_mailbox_bytes = normalized.notify_mailbox_max_bytes;
+  auto notify_broker = std::make_unique<NotificationBroker>(notify_cfg);
   catalog->SetSessionRegistry(session_registry.get());
   catalog->SetLockManager(txn_manager->lock_manager());
   catalog->SetSsiManager(txn_manager->ssi_manager());
@@ -695,9 +701,10 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   auto db = std::unique_ptr<Database>(new Database(
       normalized, spill_dir, block_cache_min_bytes, block_cache_max_bytes,
       std::move(engine), std::move(memory_pool), std::move(spill_engine),
-      std::move(txn_manager), std::move(session_registry), std::move(catalog),
-      std::move(columnar_manager), std::move(vector_index_manager),
-      std::move(text_index_manager), std::move(resource_scheduler)));
+      std::move(txn_manager), std::move(session_registry),
+      std::move(notify_broker), std::move(catalog), std::move(columnar_manager),
+      std::move(vector_index_manager), std::move(text_index_manager),
+      std::move(resource_scheduler)));
   db->catalog_->SetTelemetryProvider(db.get());
 
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
@@ -940,6 +947,23 @@ std::vector<TextIndexTelemetryRow> Database::GetTextIndexStats() const {
     return {};
   }
   return text_index_manager_->GetTelemetryRows();
+}
+
+NotifyStatsSnapshot Database::GetNotifyStats() const {
+  NotifyStatsSnapshot snap;
+  if (notify_broker_ == nullptr) {
+    return snap;
+  }
+  const NotifyBrokerStats st = notify_broker_->SnapshotStats();
+  snap.active_listeners = st.active_listeners;
+  snap.active_channels = st.active_channels;
+  snap.total_subscriptions = st.total_subscriptions;
+  snap.pending_notifications = st.pending_notifications;
+  snap.pending_bytes = st.pending_bytes;
+  snap.total_published = st.total_published;
+  snap.total_delivered = st.total_delivered;
+  snap.total_dropped = st.total_dropped;
+  return snap;
 }
 
 bool Database::EmitHealthSummaryNow(bool force) {
