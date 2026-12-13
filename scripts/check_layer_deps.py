@@ -236,14 +236,13 @@ def main() -> int:
     # 2. Enforce specific compile-firewall invariants.
     print("\nCompile-firewall invariants:")
 
-    # 2a. `parser/ast.hpp` must stay decoupled from storage/txn/catalog/rocksdb.
-    ast_forbidden = {
-        "txn/txn.hpp",
-        "txn/lock_manager.hpp",
-        "txn/spill_store.hpp",
-        "catalog/catalog.hpp",
-    }
-    ast_hits = sorted(ast_forbidden & memo_local.get("parser/ast.hpp", set()))
+    # 2a. `parser/ast.hpp` must stay strictly decoupled from storage/txn/catalog/rocksdb.
+    ast_forbidden_mods = {"storage", "txn", "catalog"}
+    ast_hits = sorted(
+        inc
+        for inc in memo_local.get("parser/ast.hpp", set())
+        if module_of(inc) in ast_forbidden_mods
+    )
     ast_rocks = sorted(
         inc for inc in memo_sys.get("parser/ast.hpp", set()) if inc.startswith("rocksdb/")
     )
@@ -253,7 +252,7 @@ def main() -> int:
         )
         print(f"  [FAIL] parser/ast.hpp leaks: {ast_hits + ast_rocks}")
     else:
-        print("  [OK]   parser/ast.hpp has zero txn/catalog/rocksdb transitive includes")
+        print("  [OK]   parser/ast.hpp has zero storage/txn/catalog/rocksdb transitive includes")
 
     # 2b. `execution/perf_profiler.hpp` must never pull `<rocksdb/...>`.
     perf_rocks = sorted(
@@ -392,8 +391,9 @@ def main() -> int:
     else:
         print("  [OK]   zero nlohmann-json includes across src/ and tests/")
 
-    # 2h. Removed dead headers must not reappear in includes.
+    # 2h. Removed dead headers must not reappear in includes or on disk.
     dead_headers = {
+        "catalog/ddl_types.hpp",
         "common/shared_gate.hpp",
         "execution/memory_manager.hpp",
         "optimizer/const_eval.hpp",
@@ -402,6 +402,7 @@ def main() -> int:
         "server/stats_analyzer.hpp",
         "server/worker_pool.hpp",
         "server/wire/worker_pool.hpp",
+        "txn/txn_types.hpp",
     }
     dead_refs = [
         f"{rel} -> {inc}"
@@ -409,11 +410,16 @@ def main() -> int:
         for inc in incs
         if inc in dead_headers
     ]
-    if dead_refs:
-        failures.append(f"Deleted legacy headers still included by: {dead_refs}")
-        print(f"  [FAIL] deleted headers still referenced: {dead_refs}")
+    dead_files = sorted(
+        hdr for hdr in dead_headers if (SRC_ROOT / hdr).exists()
+    )
+    if dead_refs or dead_files:
+        failures.append(
+            f"Deleted legacy headers still present: refs={dead_refs}, files={dead_files}"
+        )
+        print(f"  [FAIL] deleted headers still present: refs={dead_refs}, files={dead_files}")
     else:
-        print("  [OK]   zero references to deleted dead headers")
+        print("  [OK]   zero references or leftover files for deleted dead headers")
 
     # 2i. `src/ddl/` and `src/execution/stats/` module isolation:
     #     - `src/ddl/` must have ZERO transitive `server/` or PG wire includes.
@@ -853,6 +859,9 @@ def main() -> int:
         if module_of(inc) in DOMAIN_MODULES and module_of(inc) not in {"common", "function"}
     )
     parser_forbidden = {
+        "storage",
+        "txn",
+        "catalog",
         "function",
         "binder",
         "planner",

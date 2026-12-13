@@ -23,7 +23,7 @@
 #include "function/table_function.hpp"
 #include "parser/ast.hpp"
 #include "txn/lock_mode.hpp"
-#include "txn/txn_types.hpp"
+#include "common/base/sql_enums.hpp"
 
 namespace rocksql {
 

@@ -56,7 +56,7 @@
 #include "storage/row_codec.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/lock_mode.hpp"
-#include "txn/txn_types.hpp"
+#include "common/base/sql_enums.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {

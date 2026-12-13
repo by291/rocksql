@@ -53,7 +53,7 @@
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
 #include "common/status.hpp"
-#include "txn/txn_types.hpp"
+#include "common/base/sql_enums.hpp"
 
 namespace rocksql {
 

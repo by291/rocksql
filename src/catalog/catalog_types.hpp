@@ -34,7 +34,7 @@
 
 #include <ankerl/unordered_dense.h>
 
-#include "catalog/ddl_types.hpp"
+#include "common/base/sql_enums.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "storage/key_codec.hpp"

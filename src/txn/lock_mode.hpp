@@ -4,56 +4,23 @@
 // txn/lock_mode.hpp — Row Lock & PostgreSQL 6-Mode MDL Conflict Algebra
 // =============================================================================
 //
-// Lightweight leaf header defining lock strength enums, wait policies,
-// resource categories, and the constexpr PostgreSQL 6-mode conflict/dominance/
-// lattice-join matrix so upstream layers (`parser`, `binder`, `planner`,
-// `server/mdl`) never pull in `txn/lock_manager.hpp` (mutexes, CVs, hash maps).
+// Lightweight leaf header defining the constexpr PostgreSQL 6-mode
+// conflict/dominance/lattice-join matrix, resource categories, and acquisition
+// outcomes over the shared lock strength enums in `common/base/sql_enums.hpp`,
+// so upstream layers (`binder`, `planner`, `server/mdl`) never pull in
+// `txn/lock_manager.hpp` (mutexes, CVs, hash maps).
 //
 // Dependency Invariant:
-//   Depends ONLY on C++ standard library headers.
+//   Depends ONLY on `common/base/sql_enums.hpp` and C++ standard library
+//   headers.
 // =============================================================================
 
 #include <array>
 #include <cstdint>
 
+#include "common/base/sql_enums.hpp"
+
 namespace rocksql {
-
-// Row-level and PostgreSQL-compatible 6-mode metadata lock strength.
-//
-// `TUPLE` row locks restrict themselves to `SHARE` (`ACCESS_SHARE`) and
-// `EXCLUSIVE` (`ACCESS_EXCLUSIVE`), whose conflict bitmasks reproduce the exact
-// 2-mode row-lock compatibility matrix.
-enum class RowLockMode : uint8_t {
-  ACCESS_SHARE = 1,            // PG AccessShareLock       (TUPLE: ShareLock)
-  ROW_EXCLUSIVE = 2,           // PG RowExclusiveLock      (DML target/FK child)
-  SHARE_UPDATE_EXCLUSIVE = 3,  // PG ShareUpdateExclusiveLock (ANALYZE/STATS)
-  SHARE_LOCK = 4,              // PG ShareLock             (self-compatible)
-  SHARE_ROW_EXCLUSIVE = 5,     // PG ShareRowExclusiveLock (CREATE INDEX/FK)
-  ACCESS_EXCLUSIVE = 6,        // PG AccessExclusiveLock   (TUPLE: ExclusiveLock)
-
-  // Backward-compatible aliases for TUPLE row locks and 2-mode callers.
-  SHARE = ACCESS_SHARE,
-  EXCLUSIVE = ACCESS_EXCLUSIVE,
-};
-
-// Returns the canonical PostgreSQL lock mode name for structured diagnostics.
-[[nodiscard]] constexpr const char* RowLockModeName(RowLockMode mode) noexcept {
-  switch (mode) {
-    case RowLockMode::ACCESS_SHARE:
-      return "AccessShareLock";
-    case RowLockMode::ROW_EXCLUSIVE:
-      return "RowExclusiveLock";
-    case RowLockMode::SHARE_UPDATE_EXCLUSIVE:
-      return "ShareUpdateExclusiveLock";
-    case RowLockMode::SHARE_LOCK:
-      return "ShareLock";
-    case RowLockMode::SHARE_ROW_EXCLUSIVE:
-      return "ShareRowExclusiveLock";
-    case RowLockMode::ACCESS_EXCLUSIVE:
-      return "AccessExclusiveLock";
-  }
-  return "UnknownLock";
-}
 
 // Returns the single bitmask bit representing `mode` (bits 1..6 fit in uint8_t).
 [[nodiscard]] constexpr uint8_t LockModeBit(RowLockMode mode) noexcept {
@@ -146,13 +113,6 @@ enum class LockResourceKind : uint8_t {
   TUPLE = 0,
   RELATION = 1,
   OBJECT = 2,
-};
-
-// PostgreSQL lock wait conflict policy for row-level lock acquisition.
-enum class LockWaitPolicy : uint8_t {
-  BLOCK = 0,
-  NOWAIT = 1,
-  SKIP_LOCKED = 2,
 };
 
 // Outcome returned by `LockManager::Acquire` and `Transaction::AcquireRowLock`.

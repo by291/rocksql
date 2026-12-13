@@ -66,12 +66,10 @@
 #include <utility>
 #include <vector>
 
-#include "catalog/ddl_types.hpp"
+#include "common/base/sql_enums.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "parser/ast_enums.hpp"
-#include "txn/lock_mode.hpp"
-#include "txn/txn_types.hpp"
 
 namespace rocksql::ast {
 

@@ -32,7 +32,7 @@
 #include "common/session_activity.hpp"
 #include "common/timezone.hpp"
 #include "optimizer/optimizer_context.hpp"
-#include "txn/txn_types.hpp"
+#include "common/base/sql_enums.hpp"
 
 namespace rocksql {
 
