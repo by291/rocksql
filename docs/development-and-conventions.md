@@ -135,21 +135,6 @@ cmake --preset default -DROCKSQL_ENABLE_CLANG_TIDY=ON
 clangd --check=src/plan/physical_plan.cpp
 ```
 
-### 2.3 GitHub Actions CI (`.github/workflows/ci.yml`)
-
-`.github/workflows/ci.yml` runs on `push` to `main`, all `pull_request`s (with PR concurrency auto-canceling superseded runs), and manual `workflow_dispatch`, using 3-tier caching (`vcpkg` binary cache via `files` + `actions/cache@v4`, per-platform `ccache`, and `pip` wheel cache) and a two-stage job-level fan-out DAG:
-
-- **Stage 1 (parallel on trigger)**:
-  1. `firewall` (`ubuntu-26.04`): runs `python3 scripts/check_layer_deps.py`.
-  2. `format` (`macos-26`): runs `clang-format --dry-run --Werror` across `src/`, `tests/`, and `benchmarks/`.
-  3. `build` (`ubuntu-26.04` default GCC and `macos-26` default Apple Clang in parallel): restores `vcpkg` binary cache, immediately saves it after CMake configure (`if: always()`), builds `all` + `rocksql_benchmarks` with `ccache`, and uploads lean per-suite artifacts (`unit-core`, `unit-engine`, `integration`, `slt`, `server`).
-- **Stage 2 (parallel fan-out after `build` across `tidy` + 6 dedicated test runners per OS; each test runner executes serially with zero cross-test CPU contention)**:
-  1. `tidy` (`macos-26`): restores the warm macOS `vcpkg` binary cache populated by `build` (zero duplicate vcpkg builds), generates protobuf headers via `rocksql_protos`, and runs `cmake --build build --target tidy` with `-DROCKSQL_CLANG_TIDY_WERROR=ON`.
-  2. `test-unit`: 2 balanced shards (`core`: `storage_txn` + `execution` + `frontend_opt`; `engine`: `server_wire` + `engine_unit`).
-  3. `test-integration`: 2 GoogleTest shards (`GTEST_TOTAL_SHARDS=2`).
-  4. `test-slt`: `sqllogictest_suite`.
-  5. `test-e2e`: `rocksql-server` + `psql` + `pytest -v tests/e2e/`.
-
 ---
 
 ## 3. `SIGKILL` Crash-Recovery Harness & HTAP Benchmarks
