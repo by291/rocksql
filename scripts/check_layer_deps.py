@@ -1772,6 +1772,10 @@ def main() -> int:
                 r"ddl_schema_view_type|ddl_commit)\.cpp"
             ),
         ),
+        (
+            "txn/txn_manager_internal.hpp",
+            re.compile(r"txn/txn_(?:manager|commit_pipeline|commit_barrier)\.cpp"),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:
