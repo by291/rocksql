@@ -62,7 +62,7 @@ Result<std::unique_ptr<BoundExpr>> DummyScalarBind(
 Status DummyScalarEval(LogicalType /*return_type*/,
                        const std::vector<Vector>& /*arg_vecs*/,
                        bool /*all_const*/, size_t /*count*/, Vector* /*out*/,
-                       const ExecContext* /*ctx*/) {
+                       const FunctionContext* /*ctx*/) {
   return Status::Ok();
 }
 
@@ -107,13 +107,12 @@ Result<std::unique_ptr<TableFuncState>> DummyTableInit(
     const TableFunction& /*self*/, const std::vector<Value>& /*evaluated_args*/,
     const TableFuncBindData* /*bind_data*/,
     const std::vector<LogicalType>& /*output_types*/,
-    const ExecContext* /*ctx*/) {
+    const FunctionContext* /*ctx*/) {
   return std::make_unique<TableFuncState>();
 }
 
-Result<SourceResult> DummyTableScan(TableFuncState* /*state*/,
-                                    DataChunk* /*chunk*/) {
-  return SourceResult::FINISHED;
+Result<bool> DummyTableScan(TableFuncState* /*state*/, DataChunk* /*chunk*/) {
+  return false;
 }
 
 ScalarFunction MakeValidScalar(std::string_view name,
@@ -768,7 +767,7 @@ TEST(AggTableRegistryTest,
                     const std::vector<Value>& evaluated_args,
                     const TableFuncBindData* /*bind_data*/,
                     const std::vector<LogicalType>& /*output_types*/,
-                    const ExecContext* /*ctx*/)
+                    const FunctionContext* /*ctx*/)
       -> Result<std::unique_ptr<TableFuncState>> {
     auto st = std::make_unique<PairState>();
     st->limit =
@@ -779,10 +778,10 @@ TEST(AggTableRegistryTest,
   };
 
   auto scan_fn = [](TableFuncState* base_state,
-                    DataChunk* chunk) -> Result<SourceResult> {
+                    DataChunk* chunk) -> Result<bool> {
     auto* st = static_cast<PairState*>(base_state);
     if (st->next > st->limit) {
-      return SourceResult::FINISHED;
+      return false;
     }
 
     size_t count = 0;
@@ -794,8 +793,7 @@ TEST(AggTableRegistryTest,
       ++count;
     }
     chunk->SetCardinality(count);
-    return (count > 0) ? SourceResult::HAVE_MORE_OUTPUT
-                       : SourceResult::FINISHED;
+    return count > 0;
   };
 
   TableFunction custom_tvf{
@@ -902,7 +900,7 @@ TEST(AggTableRegistryTest,
                       const std::vector<Value>& /*evaluated_args*/,
                       const TableFuncBindData* /*bind_data*/,
                       const std::vector<LogicalType>& /*output_types*/,
-                      const ExecContext* /*ctx*/)
+                      const FunctionContext* /*ctx*/)
       -> Result<std::unique_ptr<TableFuncState>> {
     return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, "bad init");
   };
@@ -910,14 +908,14 @@ TEST(AggTableRegistryTest,
                       const std::vector<Value>& /*evaluated_args*/,
                       const TableFuncBindData* /*bind_data*/,
                       const std::vector<LogicalType>& /*output_types*/,
-                      const ExecContext* /*ctx*/)
+                      const FunctionContext* /*ctx*/)
       -> Result<std::unique_ptr<TableFuncState>> {
     return std::unique_ptr<TableFuncState>{nullptr};
   };
   auto counting_scan = [](TableFuncState* /*state*/,
-                          DataChunk* /*chunk*/) -> Result<SourceResult> {
+                          DataChunk* /*chunk*/) -> Result<bool> {
     ++scan_calls;
-    return SourceResult::FINISHED;
+    return false;
   };
 
   const std::vector<LogicalType> out_types{LogicalType{TypeId::INT4}};

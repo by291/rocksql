@@ -147,4 +147,12 @@ class ExpressionExecutor {
   bool has_pruned_state_ = false;
 };
 
+namespace execution {
+
+// Idempotent, thread-safe entry point installing the `ExpressionExecutor`-
+// backed constant-folding callback (`SetDefaultConstEvalFn`) once per process.
+void EnsureConstEvalRegistered();
+
+}  // namespace execution
+
 }  // namespace rocksql

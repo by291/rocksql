@@ -140,8 +140,12 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
       evaluated_args.push_back(vec.GetValue(0));
     }
 
+    const FunctionContext fctx =
+        (exec_ctx_ != nullptr) ? exec_ctx_->AsFunctionContext()
+                               : FunctionContext{};
     auto state_res = func_->init(*func_, evaluated_args, bind_data_.get(),
-                                 output_types_, exec_ctx_);
+                                 output_types_,
+                                 (exec_ctx_ != nullptr) ? &fctx : nullptr);
     if (!state_res.ok()) {
       init_error_ = state_res.status();
       return *init_error_;
@@ -159,13 +163,17 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
   }
 
   auto res = func_->scan(state_.get(), chunk);
-  if (res.ok() && chunk->size() > 0 && exec_ctx_ != nullptr &&
+  if (!res.ok()) {
+    return res.status();
+  }
+
+  if (res.value() && chunk->size() > 0 && exec_ctx_ != nullptr &&
       exec_ctx_->state.workload_budget != nullptr) {
     exec_ctx_->state.workload_budget->OnBatchCheckpoint(
         chunk->size(), /*spilled_now=*/false, &budget_last_clock_ns_,
         &budget_chunk_counter_);
   }
-  return res;
+  return res.value() ? SourceResult::HAVE_MORE_OUTPUT : SourceResult::FINISHED;
 }
 
 // -----------------------------------------------------------------------------

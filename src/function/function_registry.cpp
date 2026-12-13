@@ -71,10 +71,10 @@ Status FunctionRegistry::TryRegisterScalarImpl(ScalarFunction fn,
                           "ScalarFunction arity range invalid for '{}'",
                           fn.name);
   }
-  if (require_callbacks && fn.bind == nullptr) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "ScalarFunction::bind must not be null for '{}'",
-                          fn.name);
+  if (require_callbacks && fn.bind == nullptr && fn.resolve == nullptr) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "ScalarFunction::resolve/bind must not both be null for '{}'", fn.name);
   }
   if (require_callbacks && fn.eval == nullptr) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -249,10 +249,11 @@ Status FunctionRegistry::TryRegisterAggregateImpl(AggregateFunction fn,
           "AggregateFunction::state_align must be a power of two for '{}'",
           fn.name);
     }
-    if (fn.bind == nullptr) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "AggregateFunction::bind must not be null for '{}'",
-                            fn.name);
+    if (fn.bind == nullptr && fn.resolve == nullptr) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "AggregateFunction::resolve/bind must not both be null for '{}'",
+          fn.name);
     }
     if (fn.init == nullptr) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -458,10 +459,11 @@ Status FunctionRegistry::TryRegisterTableImpl(TableFunction fn,
   }
 
   if (require_callbacks) {
-    if (fn.bind == nullptr) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "TableFunction::bind must not be null for '{}'",
-                            fn.name);
+    if (fn.bind == nullptr && fn.resolve == nullptr) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "TableFunction::resolve/bind must not both be null for '{}'",
+          fn.name);
     }
     if (fn.init == nullptr) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,

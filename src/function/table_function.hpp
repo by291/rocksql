@@ -26,6 +26,7 @@
 
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
+#include "function/function_bind.hpp"
 
 namespace rocksql {
 
@@ -37,9 +38,8 @@ namespace binder_detail {
 struct BindContext;
 }  // namespace binder_detail
 
-enum class SourceResult;
 struct BoundExpr;
-struct ExecContext;
+struct FunctionContext;
 struct TableFunction;
 class DataChunk;
 class Value;
@@ -77,15 +77,27 @@ struct TableFuncBindResult {
   std::shared_ptr<const TableFuncBindData> bind_data;
 };
 
+// AST-free resolution output returned by `TableFunction::resolve`.
+struct TableFuncResolveResult {
+  std::vector<TableFuncColumn> columns;
+  std::vector<BoundArgAction> arg_actions;
+  std::shared_ptr<const TableFuncBindData> bind_data;
+};
+
 // -----------------------------------------------------------------------------
-// Bind, Init & Batch-Scan Callback Signatures
+// Bind, Resolve, Init & Batch-Scan Callback Signatures
 // -----------------------------------------------------------------------------
 
-// Validates and binds argument expressions in `tf.args`, resolves the output
-// column schema, and optionally attaches immutable `bind_data`.
+// Transitional legacy bind callback (removed once table functions migrate to
+// `resolve`).
 using TableFuncBindFn = Result<TableFuncBindResult> (*)(
     const TableFunction& self, const ast::TableFuncExpr& tf,
     const binder_detail::BindContext& ctx);
+
+// AST-free table function signature & output-schema resolver invoked by
+// `Binder`.
+using TableFuncResolveFn = Result<TableFuncResolveResult> (*)(
+    const TableFunction& self, const FunctionBindInput& input);
 
 // Initializes a streaming `TableFuncState` from once-evaluated argument values.
 // Must return a non-null `TableFuncState` whenever `Status::Ok()` is returned;
@@ -94,20 +106,21 @@ using TableFuncBindFn = Result<TableFuncBindResult> (*)(
 using TableFuncInitFn = Result<std::unique_ptr<TableFuncState>> (*)(
     const TableFunction& self, const std::vector<Value>& evaluated_args,
     const TableFuncBindData* bind_data,
-    const std::vector<LogicalType>& output_types, const ExecContext* ctx);
+    const std::vector<LogicalType>& output_types, const FunctionContext* ctx);
 
 // Populates the next batch (up to `kStandardVectorSize` rows) into `chunk`,
-// returning `SourceResult::HAVE_MORE_OUTPUT` when `chunk->size() > 0` or
-// `SourceResult::FINISHED` once exhausted.
-using TableFuncScanFn = Result<SourceResult> (*)(TableFuncState* state,
-                                                 DataChunk* chunk);
+// returning `true` when `chunk->size() > 0` (more output produced) or `false`
+// once exhausted. Decoupled from `execution/operator_base.hpp`'s `SourceResult`.
+using TableFuncScanFn = Result<bool> (*)(TableFuncState* state,
+                                         DataChunk* chunk);
 
 // -----------------------------------------------------------------------------
 // Table-Valued Function Descriptor
 // -----------------------------------------------------------------------------
 
 // Immutable descriptor pairing a built-in table-valued function's identity,
-// aliases, arity bounds, binder callback, and streaming execution callbacks.
+// aliases, arity bounds, binder/resolver callback, and streaming execution
+// callbacks.
 //
 // Lifetime requirement: `name` and every entry in `aliases` are non-owning
 // `std::string_view`s and must refer to static / process-lifetime lowercase
@@ -124,8 +137,15 @@ struct TableFunction {
   size_t min_args = 0;
   size_t max_args = 0;
 
-  // Non-null bind, init, and batch-scan callbacks.
+  // Transitional legacy bind callback (removed once table functions migrate to
+  // `resolve`).
   TableFuncBindFn bind = nullptr;
+
+  // Optional pre-bind argument hint callback and AST-free schema resolver.
+  FuncArgHintFn arg_hint = nullptr;
+  TableFuncResolveFn resolve = nullptr;
+
+  // Non-null init and batch-scan callbacks.
   TableFuncInitFn init = nullptr;
   TableFuncScanFn scan = nullptr;
 };

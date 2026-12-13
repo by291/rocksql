@@ -964,7 +964,9 @@ def main() -> int:
 
     # 2u. Function, Parser, Binder & Optimizer modular isolation:
     #     - `src/function/`: zero transitive includes outside
-    #       `{common/base, common/types, common/observability, function}`.
+    #       `{common/*, storage, txn, catalog, function}`, and zero `<rocksdb/...>`
+    #       or `<asio/...>` includes (completely decoupled from parser, binder,
+    #       planner, optimizer, execution, ddl, server).
     #     - `src/parser/`: zero transitive includes outside
     #       `{common/base, common/types, parser}`, and `<pg_query.h>` strictly
     #       confined to `src/parser/`.
@@ -974,13 +976,22 @@ def main() -> int:
     #     - `common/types/value_internal.hpp` strictly private to
     #       `src/common/types/value*.cpp`.
     #     - Zero references to deleted `execution/memory_manager.hpp` in `tests/`.
+    function_allowed_mods = {
+        "common/observability",
+        "common/resource",
+        "common/vector",
+        "storage",
+        "txn",
+        "catalog",
+        "function",
+    }
     function_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
         if rel.startswith("function/")
         for inc in incs
         if module_of(inc) in DOMAIN_MODULES
-        and module_of(inc) not in {"common/observability", "function"}
+        and module_of(inc) not in function_allowed_mods
     )
     parser_forbidden = {
         "common/observability",

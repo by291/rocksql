@@ -14,7 +14,6 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
-#include "execution/operator_base.hpp"
 #include "function/function_registry.hpp"
 #include "function/table_function.hpp"
 
@@ -37,7 +36,7 @@ Result<std::unique_ptr<TableFuncState>> InitGenerateSeries(
     const TableFunction& /*self*/, const std::vector<Value>& evaluated_args,
     const TableFuncBindData* /*bind_data*/,
     const std::vector<LogicalType>& output_types,
-    const ExecContext* /*ctx*/) {
+    const FunctionContext* /*ctx*/) {
   if (evaluated_args.size() < 2 || evaluated_args.size() > 3 ||
       output_types.size() != 1) {
     return Status::Error(
@@ -77,11 +76,10 @@ Result<std::unique_ptr<TableFuncState>> InitGenerateSeries(
   return state;
 }
 
-Result<SourceResult> ScanGenerateSeries(TableFuncState* base_state,
-                                        DataChunk* chunk) {
+Result<bool> ScanGenerateSeries(TableFuncState* base_state, DataChunk* chunk) {
   auto* state = static_cast<GenerateSeriesState*>(base_state);
   if (state == nullptr || state->empty) {
-    return SourceResult::FINISHED;
+    return false;
   }
 
   size_t emitted = 0;
@@ -104,8 +102,7 @@ Result<SourceResult> ScanGenerateSeries(TableFuncState* base_state,
   }
 
   chunk->SetCardinality(emitted);
-  return (emitted > 0) ? SourceResult::HAVE_MORE_OUTPUT
-                       : SourceResult::FINISHED;
+  return emitted > 0;
 }
 
 // -----------------------------------------------------------------------------
@@ -121,7 +118,7 @@ Result<std::unique_ptr<TableFuncState>> InitUnnest(
     const TableFunction& /*self*/, const std::vector<Value>& evaluated_args,
     const TableFuncBindData* /*bind_data*/,
     const std::vector<LogicalType>& output_types,
-    const ExecContext* /*ctx*/) {
+    const FunctionContext* /*ctx*/) {
   if (evaluated_args.size() != 1 || output_types.size() != 1) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "unnest: invalid argument or output column count");
@@ -138,10 +135,10 @@ Result<std::unique_ptr<TableFuncState>> InitUnnest(
   return state;
 }
 
-Result<SourceResult> ScanUnnest(TableFuncState* base_state, DataChunk* chunk) {
+Result<bool> ScanUnnest(TableFuncState* base_state, DataChunk* chunk) {
   auto* state = static_cast<UnnestState*>(base_state);
   if (state == nullptr || state->cursor >= state->elems.size()) {
-    return SourceResult::FINISHED;
+    return false;
   }
 
   const size_t avail = state->elems.size() - state->cursor;
@@ -152,7 +149,7 @@ Result<SourceResult> ScanUnnest(TableFuncState* base_state, DataChunk* chunk) {
   }
   state->cursor += take;
   chunk->SetCardinality(take);
-  return SourceResult::HAVE_MORE_OUTPUT;
+  return true;
 }
 
 }  // namespace

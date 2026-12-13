@@ -23,6 +23,7 @@
 
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
+#include "function/function_bind.hpp"
 
 namespace rocksql {
 
@@ -35,7 +36,7 @@ struct BindContext;
 }  // namespace binder_detail
 
 struct BoundExpr;
-struct ExecContext;
+struct FunctionContext;
 struct ScalarFunction;
 class Vector;
 
@@ -82,14 +83,14 @@ using ScalarFuncBindFn = Result<std::unique_ptr<BoundExpr>> (*)(
 
 // Evaluates a scalar function across `count` rows whose argument expressions
 // have already been evaluated into `arg_vecs`.
-// Passing `return_type` directly decouples all scalar kernels from both
-// `BoundExpr` and `PhysicalExpr`.
+// Passing `return_type` and `FunctionContext` decouples all scalar evaluators
+// from `BoundExpr`, `PhysicalExpr`, and `ExecContext`.
 // When `all_const` is true, each argument vector is `VectorType::CONSTANT` and
 // the evaluator should emit a single `VectorType::CONSTANT` result when valid.
 using ScalarFuncEvalFn = Status (*)(LogicalType return_type,
                                     const std::vector<Vector>& arg_vecs,
                                     bool all_const, size_t count, Vector* out,
-                                    const ExecContext* ctx);
+                                    const FunctionContext* ctx);
 
 // -----------------------------------------------------------------------------
 // Scalar Function Descriptor
@@ -116,8 +117,14 @@ struct ScalarFunction {
   // Controls stateless RBO constant-folding eligibility.
   FunctionVolatility volatility = FunctionVolatility::IMMUTABLE;
 
-  // Non-null bind callback invoked by `Binder` on matching SQL calls.
+  // Transitional legacy bind callback (removed once all categories migrate to
+  // `resolve`).
   ScalarFuncBindFn bind = nullptr;
+
+  // Optional pre-bind argument hint callback and AST-free type resolution
+  // callback invoked by `Binder::BindFuncCall`.
+  FuncArgHintFn arg_hint = nullptr;
+  ScalarFuncResolveFn resolve = nullptr;
 
   // Non-null vectorized chunk evaluator invoked by `ExpressionExecutor`.
   ScalarFuncEvalFn eval = nullptr;

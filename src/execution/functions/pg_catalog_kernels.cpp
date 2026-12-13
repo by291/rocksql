@@ -43,7 +43,7 @@ template <auto RowFn>
 Status RunVolatileRowLoop(LogicalType return_type,
                           const std::vector<Vector>& arg_vecs,
                           bool /*all_const*/, size_t count, Vector* out,
-                          const ExecContext* ctx) {
+                          const FunctionContext* ctx) {
   out->Reset(count);
   for (size_t i = 0; i < count; ++i) {
     Status st = RowFn(return_type, arg_vecs, i, out, i, ctx);
@@ -57,8 +57,8 @@ Status RunVolatileRowLoop(LogicalType return_type,
 Status EvalCurrentSchemaRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                            const ExecContext* ctx) {
-  if (ctx == nullptr || ctx->services.catalog == nullptr) {
+                            const FunctionContext* ctx) {
+  if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "current_schema requires ExecContext::catalog");
   }
@@ -79,12 +79,12 @@ Status EvalCurrentSchemaRow(LogicalType /*return_type*/,
 Status EvalCurrentSchemasRow(LogicalType /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
-                             const ExecContext* ctx) {
+                             const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
-  if (ctx == nullptr || ctx->services.catalog == nullptr) {
+  if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "current_schemas requires ExecContext::catalog");
   }
@@ -108,7 +108,7 @@ Status EvalCurrentSchemasRow(LogicalType /*return_type*/,
 Status EvalPgGetUserByIdRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
+                            const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -121,12 +121,12 @@ Status EvalPgGetUserByIdRow(LogicalType /*return_type*/,
 Status EvalPgTableIsVisibleRow(LogicalType /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
-                               const ExecContext* ctx) {
+                               const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
-  if (ctx == nullptr || ctx->services.catalog == nullptr) {
+  if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "pg_table_is_visible requires ExecContext::catalog");
   }
@@ -139,7 +139,7 @@ Status EvalPgTableIsVisibleRow(LogicalType /*return_type*/,
 
 Status EvalFormatTypeRow(LogicalType /*return_type*/,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
-                         Vector* dst, size_t out_idx, const ExecContext* ctx) {
+                         Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -157,7 +157,7 @@ Status EvalFormatTypeRow(LogicalType /*return_type*/,
 Status EvalPgGetExprRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
-                        const ExecContext* /*ctx*/) {
+                        const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
       (arg_vecs.size() >= 3 && arg_vecs[2].IsNull(in_idx))) {
     dst->SetNull(out_idx);
@@ -174,7 +174,7 @@ Status EvalPgGetExprRow(LogicalType /*return_type*/,
 Status EvalPgGetIndexDefRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
-                            const ExecContext* ctx) {
+                            const FunctionContext* ctx) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -182,7 +182,7 @@ Status EvalPgGetIndexDefRow(LogicalType /*return_type*/,
     }
   }
 
-  if (ctx == nullptr || ctx->services.catalog == nullptr) {
+  if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "pg_get_indexdef requires ExecContext::catalog");
   }
@@ -203,7 +203,7 @@ Status EvalPgGetIndexDefRow(LogicalType /*return_type*/,
 Status EvalPgGetConstraintDefRow(LogicalType /*return_type*/,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
-                                 const ExecContext* ctx) {
+                                 const FunctionContext* ctx) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -211,7 +211,7 @@ Status EvalPgGetConstraintDefRow(LogicalType /*return_type*/,
     }
   }
 
-  if (ctx == nullptr || ctx->services.catalog == nullptr) {
+  if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "pg_get_constraintdef requires ExecContext::catalog");
   }
@@ -230,14 +230,14 @@ Status EvalPgGetConstraintDefRow(LogicalType /*return_type*/,
 Status EvalPgGetViewDefRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
-                           const ExecContext* ctx) {
+                           const FunctionContext* ctx) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
       return Status::Ok();
     }
   }
-  if (ctx == nullptr || ctx->services.catalog == nullptr) {
+  if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "pg_get_viewdef requires ExecContext::catalog");
   }
@@ -344,7 +344,7 @@ Status EvalPgGetViewDefRow(LogicalType /*return_type*/,
 Status EvalPgPartitionAncestorsRow(LogicalType /*return_type*/,
                                    const std::vector<Vector>& arg_vecs,
                                    size_t in_idx, Vector* dst, size_t out_idx,
-                                   const ExecContext* /*ctx*/) {
+                                   const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -359,13 +359,13 @@ Status EvalPgPartitionAncestorsRow(LogicalType /*return_type*/,
 Status EvalPgRelationIsPublishableRow(LogicalType /*return_type*/,
                                       const std::vector<Vector>& arg_vecs,
                                       size_t in_idx, Vector* dst,
-                                      size_t out_idx, const ExecContext* ctx) {
+                                      size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
 
-  if (ctx == nullptr || ctx->services.catalog == nullptr) {
+  if (ctx == nullptr || ctx->catalog == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "pg_relation_is_publishable requires ExecContext::catalog");
@@ -380,10 +380,10 @@ Status EvalPgRelationIsPublishableRow(LogicalType /*return_type*/,
 Status EvalPgBackendPidRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& /*arg_vecs*/,
                            size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                           const ExecContext* ctx) {
+                           const FunctionContext* ctx) {
   const int32_t pid =
-      (ctx != nullptr && ctx->services.activity != nullptr)
-          ? static_cast<int32_t>(ctx->services.activity->pid())
+      (ctx != nullptr && ctx->activity != nullptr)
+          ? static_cast<int32_t>(ctx->activity->pid())
           : 0;
   dst->SetInt4(out_idx, pid);
   return Status::Ok();
@@ -392,7 +392,7 @@ Status EvalPgBackendPidRow(LogicalType /*return_type*/,
 Status EvalPgCancelBackendRow(LogicalType /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
-                              const ExecContext* ctx) {
+                              const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -401,8 +401,8 @@ Status EvalPgCancelBackendRow(LogicalType /*return_type*/,
   const int32_t target_pid = arg_vecs[0].GetInt4(in_idx);
   const bool cancelled =
       (target_pid > 0 && ctx != nullptr &&
-       ctx->services.session_registry != nullptr)
-          ? ctx->services.session_registry->CancelByPid(
+       ctx->session_registry != nullptr)
+          ? ctx->session_registry->CancelByPid(
                 static_cast<uint32_t>(target_pid))
           : false;
   dst->SetBool(out_idx, cancelled);
@@ -412,7 +412,7 @@ Status EvalPgCancelBackendRow(LogicalType /*return_type*/,
 Status EvalPgTerminateBackendRow(LogicalType /*return_type*/,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
-                                 const ExecContext* ctx) {
+                                 const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -421,8 +421,8 @@ Status EvalPgTerminateBackendRow(LogicalType /*return_type*/,
   const int32_t target_pid = arg_vecs[0].GetInt4(in_idx);
   const bool terminated =
       (target_pid > 0 && ctx != nullptr &&
-       ctx->services.session_registry != nullptr)
-          ? ctx->services.session_registry->TerminateByPid(
+       ctx->session_registry != nullptr)
+          ? ctx->session_registry->TerminateByPid(
                 static_cast<uint32_t>(target_pid))
           : false;
   dst->SetBool(out_idx, terminated);
@@ -431,7 +431,7 @@ Status EvalPgTerminateBackendRow(LogicalType /*return_type*/,
 
 Status EvalPgSleepRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
-                      Vector* dst, size_t out_idx, const ExecContext* ctx) {
+                      Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -471,8 +471,8 @@ Status EvalPgSleepRow(LogicalType /*return_type*/,
   // Zero-polling OS condition-variable wait when wired to `SessionActivity`:
   // wakes instantaneously on `CancelRequest`, `pg_cancel_backend`,
   // `pg_terminate_backend`, server shutdown, or `statement_timeout`.
-  if (ctx != nullptr && ctx->services.activity != nullptr) {
-    Status st = ctx->services.activity->SleepUntilInterruptible(wake_at);
+  if (ctx != nullptr && ctx->activity != nullptr) {
+    Status st = ctx->activity->SleepUntilInterruptible(wake_at);
     if (!st.ok()) {
       return st;
     }
@@ -487,7 +487,7 @@ Status EvalPgSleepRow(LogicalType /*return_type*/,
 Status EvalRocksqlDumpDiagnosticsRow(LogicalType /*return_type*/,
                                      const std::vector<Vector>& arg_vecs,
                                      size_t in_idx, Vector* dst, size_t out_idx,
-                                     const ExecContext* /*ctx*/) {
+                                     const FunctionContext* /*ctx*/) {
   size_t max_events = 100;
   if (!arg_vecs.empty()) {
     if (arg_vecs[0].IsNull(in_idx)) {

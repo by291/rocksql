@@ -79,18 +79,18 @@ set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
 #                            PUBLIC: fmt, spdlog, xxHash, unordered_dense;
 #                            PRIVATE: simdjson, re2, lz4, zstd)
 #     ├── rocksql_parser    (PRIVATE: libpg-query)
-#     ├── rocksql_function
 #     └── rocksql_storage   (PRIVATE: RocksDB)
 #           └── rocksql_txn
 #                 └── rocksql_catalog (PRIVATE: protobuf)
 #                       ├── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
-#                       ├── rocksql_physical_plan (+ rocksql_function)
-#                       │     └── rocksql_execution (+ rocksql_columnar)
-#                       └── rocksql_binder (+ rocksql_parser, rocksql_function)
-#                             └── rocksql_planner (+ rocksql_physical_plan)
-#                                   └── rocksql_optimizer
-#                                         └── rocksql_ddl (+ rocksql_execution)
-#                                               └── rocksql_server (PRIVATE: CLI11, asio)
+#                       └── rocksql_function (metadata + type-level resolve + eval)
+#                             ├── rocksql_physical_plan
+#                             │     └── rocksql_execution (+ rocksql_columnar)
+#                             └── rocksql_binder (+ rocksql_parser)
+#                                   └── rocksql_planner (+ rocksql_physical_plan)
+#                                         └── rocksql_optimizer
+#                                               └── rocksql_ddl (+ rocksql_execution)
+#                                                     └── rocksql_server (PRIVATE: CLI11, asio)
 
 # 1. `rocksql_common`: Shared engine foundation — stateless base/types,
 #    vectorized containers, observability, memory/scheduler governance & spill.
@@ -260,16 +260,20 @@ target_link_libraries(rocksql_columnar
     zstd::libzstd
 )
 
-# 7. `rocksql_function`: Pure built-in function metadata descriptors and
-#    `FunctionRegistry` singleton (strictly acyclic over `rocksql_common`).
+# 7. `rocksql_function`: Self-contained built-in SQL function registry,
+#    execution-free `FunctionContext`, AST-free signature resolvers, and
+#    vectorized evaluators (strictly acyclic over `rocksql_catalog` and
+#    `rocksql_common`, zero parser/binder/planner/optimizer/execution deps).
 add_library(rocksql_function STATIC
   src/function/builtin_function_metadata.cpp
+  src/function/eval_helpers.cpp
+  src/function/function_bind.cpp
   src/function/function_registry.cpp
 )
 target_compile_options(rocksql_function PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_function
   PUBLIC
-    rocksql_common
+    rocksql_catalog
 )
 
 # 9. `rocksql_binder`: SQL name/type resolver, bound IR, and built-in function

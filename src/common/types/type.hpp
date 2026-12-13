@@ -315,6 +315,13 @@ struct StructTypeInfo final : ExtraTypeInfo {
 //   - Incompatible pairs -> `INVALID`.
 [[nodiscard]] LogicalType CommonSuperType(LogicalType a, LogicalType b);
 
+// Checks whether a value of type `src` can be implicitly assigned into a
+// column, struct field, or target slot of type `dst` (matching PostgreSQL
+// assignment coercion rules and rejecting distinct named composite OIDs unless
+// explicitly cast).
+[[nodiscard]] bool IsAssignmentCoercible(const LogicalType& src,
+                                         const LogicalType& dst) noexcept;
+
 // Returns the default non-NULL byte width estimate for `type` when column
 // statistics are absent or `ColumnStats::avg_width <= 0`. Lives in `common/`
 // so both `execution/stats/` and `optimizer/` share one canonical table without

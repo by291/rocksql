@@ -841,7 +841,7 @@ std::atomic<uint64_t> g_volatile_calls{0};
 
 Status EvalPureF(LogicalType /*return_type*/,
                  const std::vector<Vector>& arg_vecs, bool all_const,
-                 size_t count, Vector* out, const ExecContext* /*ctx*/) {
+                 size_t count, Vector* out, const FunctionContext* /*ctx*/) {
   g_pure_f_calls.fetch_add(1, std::memory_order_relaxed);
   if (all_const) {
     if (arg_vecs[0].IsNull(0)) {
@@ -864,7 +864,7 @@ Status EvalPureF(LogicalType /*return_type*/,
 
 Status EvalPureG(LogicalType /*return_type*/,
                  const std::vector<Vector>& arg_vecs, bool all_const,
-                 size_t count, Vector* out, const ExecContext* /*ctx*/) {
+                 size_t count, Vector* out, const FunctionContext* /*ctx*/) {
   g_pure_g_calls.fetch_add(1, std::memory_order_relaxed);
   if (all_const) {
     if (arg_vecs[0].IsNull(0)) {
@@ -887,7 +887,8 @@ Status EvalPureG(LogicalType /*return_type*/,
 
 Status EvalVolatileV(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, bool /*all_const*/,
-                     size_t count, Vector* out, const ExecContext* /*ctx*/) {
+                     size_t count, Vector* out,
+                     const FunctionContext* /*ctx*/) {
   const uint64_t call_id =
       g_volatile_calls.fetch_add(1, std::memory_order_relaxed) + 1;
   out->Reset(count);
@@ -903,16 +904,40 @@ Status EvalVolatileV(LogicalType /*return_type*/,
 }
 
 const ScalarFunction kTestPureF{
-    "test_pure_f", "TEST_PURE_F", {}, 1, 1, FunctionVolatility::IMMUTABLE,
-    nullptr,       &EvalPureF,    false, true};
+    .name = "test_pure_f",
+    .explain_name = "TEST_PURE_F",
+    .aliases = {},
+    .min_args = 1,
+    .max_args = 1,
+    .volatility = FunctionVolatility::IMMUTABLE,
+    .eval = &EvalPureF,
+    .is_internal = false,
+    .is_strict = true,
+};
 
 const ScalarFunction kTestPureG{
-    "test_pure_g", "TEST_PURE_G", {}, 1, 1, FunctionVolatility::IMMUTABLE,
-    nullptr,       &EvalPureG,    false, true};
+    .name = "test_pure_g",
+    .explain_name = "TEST_PURE_G",
+    .aliases = {},
+    .min_args = 1,
+    .max_args = 1,
+    .volatility = FunctionVolatility::IMMUTABLE,
+    .eval = &EvalPureG,
+    .is_internal = false,
+    .is_strict = true,
+};
 
 const ScalarFunction kTestVolatileV{
-    "test_volatile_v", "TEST_VOLATILE_V", {}, 1, 1, FunctionVolatility::VOLATILE,
-    nullptr,           &EvalVolatileV,    false, false};
+    .name = "test_volatile_v",
+    .explain_name = "TEST_VOLATILE_V",
+    .aliases = {},
+    .min_args = 1,
+    .max_args = 1,
+    .volatility = FunctionVolatility::VOLATILE,
+    .eval = &EvalVolatileV,
+    .is_internal = false,
+    .is_strict = false,
+};
 
 std::unique_ptr<PhysicalExpr> MakeColI8(size_t idx) {
   return std::make_unique<PhysicalColumnRefExpr>(idx, LogicalType{TypeId::INT8});

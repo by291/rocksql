@@ -152,7 +152,7 @@ Result<Int128> AdjustNumericDecimal(Int128 raw, uint8_t in_s, int32_t target_s,
 // Extracts an integer constant value from a bound expression if it is a simple
 Status EvalAbsRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
-                  Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                  Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   const Vector& arg_vec = arg_vecs[0];
   if (arg_vec.IsNull(in_idx)) {
     dst->SetNull(out_idx);
@@ -223,7 +223,7 @@ template <DecimalRoundMode Mode>
 Status EvalRoundingRow(LogicalType return_type,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
-                       const ExecContext* /*ctx*/) {
+                       const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -284,7 +284,7 @@ Status EvalRoundingRow(LogicalType return_type,
 // -----------------------------------------------------------------------------
 Status EvalSignRow(LogicalType /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
-                   Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -314,7 +314,7 @@ Status EvalSignRow(LogicalType /*return_type*/,
 // -----------------------------------------------------------------------------
 Status EvalModRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
-                  Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                  Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -374,7 +374,7 @@ Status EvalModRow(LogicalType /*return_type*/,
 // -----------------------------------------------------------------------------
 Status EvalPowerRow(LogicalType /*return_type*/,
                     const std::vector<Vector>& arg_vecs, size_t in_idx,
-                    Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                    Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -406,7 +406,7 @@ Status EvalPowerRow(LogicalType /*return_type*/,
 
 Status EvalSqrtRow(LogicalType /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
-                   Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -424,7 +424,7 @@ Status EvalSqrtRow(LogicalType /*return_type*/,
 
 Status EvalExpRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
-                  Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                  Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -443,7 +443,7 @@ Status EvalExpRow(LogicalType /*return_type*/,
 
 Status EvalLnRow(LogicalType /*return_type*/,
                  const std::vector<Vector>& arg_vecs, size_t in_idx,
-                 Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                 Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -465,7 +465,7 @@ Status EvalLnRow(LogicalType /*return_type*/,
 
 Status EvalLogRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
-                  Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                  Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -514,7 +514,7 @@ template <bool IsGreatest>
 Status EvalGreatestOrLeastRow(LogicalType /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
-                              const ExecContext* /*ctx*/) {
+                              const FunctionContext* /*ctx*/) {
   std::optional<Value> best;
   for (const Vector& vec : arg_vecs) {
     if (vec.IsNull(in_idx)) {
@@ -544,7 +544,7 @@ Status EvalGreatestOrLeastRow(LogicalType /*return_type*/,
 // -----------------------------------------------------------------------------
 Status EvalRandomRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& /*arg_vecs*/, size_t /*in_idx*/,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   thread_local std::mt19937_64 rng(std::random_device{}());
   thread_local std::uniform_real_distribution<double> dist(0.0, 1.0);
   dst->SetFloat8(out_idx, dist(rng));

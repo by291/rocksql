@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,6 +38,7 @@
 #include "execution/expr/vector_kernels.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 #include "execution/tuple_utils.hpp"
+#include "planner/const_eval.hpp"
 
 namespace rocksql {
 namespace {
@@ -2570,8 +2572,10 @@ Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
         all_const = false;
       }
 
+      const FunctionContext fctx =
+          (ctx != nullptr) ? ctx->AsFunctionContext() : FunctionContext{};
       return sf.func->eval(sf.return_type, state->child_vecs, all_const, count,
-                           out, ctx);
+                           out, (ctx != nullptr) ? &fctx : nullptr);
     }
 
     case PhysicalExprKind::SUBQUERY: {
@@ -3217,15 +3221,55 @@ ExpressionExecutor::BatchScope& ExpressionExecutor::BatchScope::operator=(
 }
 
 ExpressionExecutor::ExpressionExecutor(const ExecContext* ctx) : ctx_(ctx) {
+  execution::EnsureConstEvalRegistered();
   execution::EnsureBuiltinFunctionKernelsRegistered();
 }
 
 ExpressionExecutor::ExpressionExecutor(const PhysicalExpr& expr,
                                        const ExecContext* ctx)
     : ctx_(ctx) {
+  execution::EnsureConstEvalRegistered();
   execution::EnsureBuiltinFunctionKernelsRegistered();
   AddExpression(expr);
 }
+
+namespace execution {
+
+namespace {
+
+// Bridges `optimizer/constant_folding.cpp` to `ExpressionExecutor::Evaluate`
+// via `rocksql_physical_plan` without any `optimizer -> execution` edge.
+Result<Value> ExpressionExecutorConstEval(const PhysicalExpr& expr,
+                                          const std::vector<Value>* params,
+                                          const TimeZoneSpec* tz) {
+  DataChunk one_row;
+  one_row.Initialize(std::vector<LogicalType>{}, 1);
+  one_row.SetCardinality(1);
+
+  Vector out(expr.return_type, 1);
+  ExecContext ctx;
+  ctx.config.params = params;
+  if (tz != nullptr) {
+    ctx.config.timezone = std::make_shared<TimeZoneSpec>(*tz);
+  }
+
+  Status st = ExpressionExecutor::Evaluate(expr, one_row, &out, &ctx);
+  if (!st.ok()) {
+    return st;
+  }
+  return out.GetValue(0);
+}
+
+}  // namespace
+
+void EnsureConstEvalRegistered() {
+  static std::once_flag kConstEvalOnce;
+  std::call_once(kConstEvalOnce, []() {
+    SetDefaultConstEvalFn(&ExpressionExecutorConstEval);
+  });
+}
+
+}  // namespace execution
 
 ExpressionExecutor::~ExpressionExecutor() {
   assert(!in_batch_scope_ &&

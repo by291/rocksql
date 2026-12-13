@@ -52,7 +52,7 @@ template <bool ToLower>
 Status EvalTextCaseFoldRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
-                           const ExecContext* /*ctx*/) {
+                           const FunctionContext* /*ctx*/) {
   const Vector& arg_vec = arg_vecs[0];
   if (arg_vec.IsNull(in_idx)) {
     dst->SetNull(out_idx);
@@ -73,7 +73,7 @@ Status EvalTextCaseFoldRow(LogicalType /*return_type*/,
 
 Status EvalInitcapRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
-                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                      Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -105,7 +105,7 @@ Status EvalInitcapRow(LogicalType /*return_type*/,
 // -----------------------------------------------------------------------------
 Status EvalLengthRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   const Vector& arg_vec = arg_vecs[0];
   if (arg_vec.IsNull(in_idx)) {
     dst->SetNull(out_idx);
@@ -145,7 +145,7 @@ Status EvalLengthRow(LogicalType /*return_type*/,
 Status EvalOctetLengthRow(LogicalType /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
-                          const ExecContext* /*ctx*/) {
+                          const FunctionContext* /*ctx*/) {
   const Vector& arg_vec = arg_vecs[0];
   if (arg_vec.IsNull(in_idx)) {
     dst->SetNull(out_idx);
@@ -204,7 +204,7 @@ Status ComputePgSliceBounds(int64_t total_units, int32_t start1, bool has_len,
 template <bool IsSubstringSql>
 Status EvalSubstrRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -287,7 +287,7 @@ bool ContainsUtf8Char(const std::vector<std::string_view>& char_set,
 template <bool TrimLeft, bool TrimRight>
 Status EvalTrimRow(LogicalType /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
-                   Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -341,7 +341,7 @@ Status EvalTrimRow(LogicalType /*return_type*/,
 // -----------------------------------------------------------------------------
 Status EvalReplaceRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
-                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                      Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -382,7 +382,7 @@ Status EvalReplaceRow(LogicalType /*return_type*/,
 Status EvalSplitPartRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
-                        const ExecContext* /*ctx*/) {
+                        const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -436,7 +436,7 @@ template <bool FromLeft>
 Status EvalLeftRightRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
-                        const ExecContext* /*ctx*/) {
+                        const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -464,7 +464,7 @@ Status EvalLeftRightRow(LogicalType /*return_type*/,
 template <bool PadLeft>
 Status EvalPadRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
-                  Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                  Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -539,7 +539,7 @@ Status EvalPadRow(LogicalType /*return_type*/,
 
 Status EvalRepeatRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -569,7 +569,7 @@ Status EvalRepeatRow(LogicalType /*return_type*/,
 
 Status EvalReverseRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
-                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                      Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -593,7 +593,7 @@ Status EvalReverseRow(LogicalType /*return_type*/,
 // -----------------------------------------------------------------------------
 Status EvalStrposRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -632,7 +632,7 @@ Status EvalStrposRow(LogicalType /*return_type*/,
 template <bool WithSeparator>
 Status EvalConcatRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* ctx) {
+                     Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   std::string_view sep;
   size_t start_arg = 0;
 
@@ -670,7 +670,7 @@ Status EvalConcatRow(LogicalType /*return_type*/,
 // -----------------------------------------------------------------------------
 Status EvalSubstringVec(LogicalType return_type,
                         const std::vector<Vector>& arg_vecs, bool all_const,
-                        size_t count, Vector* out, const ExecContext* ctx) {
+                        size_t count, Vector* out, const FunctionContext* ctx) {
   if (!(arg_vecs.size() == 2 && arg_vecs[1].type().id == TypeId::TEXT)) {
     return RunScalarRowLoop<&EvalSubstrRow<true>>(return_type, arg_vecs,
                                                   all_const, count, out, ctx);
@@ -772,7 +772,7 @@ Status ParseRegexpReplaceFlags(std::string_view flags, bool* out_global,
 Status EvalRegexpReplaceVec(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, bool all_const,
                             size_t count, Vector* out,
-                            const ExecContext* /*ctx*/) {
+                            const FunctionContext* /*ctx*/) {
   if (count == 0) {
     out->Reset(0);
     return Status::Ok();
@@ -869,7 +869,7 @@ Status EvalRegexpReplaceVec(LogicalType /*return_type*/,
 // -----------------------------------------------------------------------------
 Status EvalGetByteRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
-                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                      Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -889,7 +889,7 @@ Status EvalGetByteRow(LogicalType /*return_type*/,
 }
 Status EvalSetByteRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
-                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                      Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -1139,7 +1139,7 @@ std::string NormalizeFormatName(std::string_view fmt) {
 }
 Status EvalEncodeRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -1162,7 +1162,7 @@ Status EvalEncodeRow(LogicalType /*return_type*/,
 }
 Status EvalDecodeRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -1212,7 +1212,7 @@ void FillCryptoRandomBytes(uint8_t* dst, size_t len) {
 Status EvalGenRandomUuidRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
+                            const FunctionContext* /*ctx*/) {
   PgUuid uuid{};
   FillCryptoRandomBytes(uuid.bytes.data(), uuid.bytes.size());
 

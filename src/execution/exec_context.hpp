@@ -35,6 +35,7 @@
 #include "common/types/timezone.hpp"
 #include "common/types/value.hpp"
 #include "common/workload_budget.hpp"
+#include "function/function_context.hpp"
 
 namespace rocksql {
 
@@ -99,27 +100,10 @@ struct SubqueryExecCache {
       uncorrelated_results;
 };
 
-// Per-session sequence state backing PostgreSQL `currval()` and `lastval()`.
-//
-// Lifetime & Semantics:
-//   - Owned by `Session` and persists across transaction boundaries (including
-//     `COMMIT` and `ROLLBACK`) for the entire lifetime of the connection.
-//   - Isolated per session so concurrent sessions calling `nextval()` on the
-//     same sequence observe their own last-returned values in `currval()` and
-//     `lastval()`.
-struct SessionSequenceState {
-  // Maps `seq_id` -> most recent value returned by `nextval()` / `setval()`
-  // in this session.
-  std::unordered_map<uint32_t, int64_t> last_values;
-
-  // Most recent value returned by `nextval()` / `setval()` for ANY sequence in
-  // this session (`std::nullopt` until the first sequence call -> `55000`).
-  std::optional<int64_t> last_val;
-};
-
 // Non-owning database and session service handles threaded into execution.
 // Callers must keep all non-null pointed-to services alive for the duration of
 // statement execution.
+// (`SessionSequenceState` is defined in `function/function_context.hpp`.)
 struct EngineServices {
   Catalog* catalog = nullptr;
   ColumnarManager* columnar_manager = nullptr;
@@ -267,6 +251,24 @@ struct ExecContext {
             ? std::span<const std::string>(*config.search_path)
             : CatalogReadContext::DefaultSearchPath();
     return rocksql::CatalogView(services.catalog, config.txn, sp);
+  }
+
+  // Projects this `ExecContext` into a lightweight execution-free
+  // `FunctionContext` view for built-in scalar and table-valued evaluators.
+  [[nodiscard]] FunctionContext AsFunctionContext() const noexcept {
+    FunctionContext fctx;
+    fctx.catalog = services.catalog;
+    fctx.txn = config.txn;
+    fctx.timezone =
+        (config.timezone != nullptr) ? config.timezone.get() : nullptr;
+    fctx.search_path =
+        (config.search_path != nullptr) ? config.search_path.get() : nullptr;
+    fctx.seq_state = services.seq_state;
+    fctx.activity = services.activity;
+    fctx.session_registry = services.session_registry;
+    fctx.txn_start_pg_usecs = config.txn_start_pg_usecs;
+    fctx.stmt_start_pg_usecs = config.stmt_start_pg_usecs;
+    return fctx;
   }
 
   // Returns the current runtime MLFQ workload tier (defaults to `L0_OLTP`).

@@ -30,6 +30,7 @@
 
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
+#include "function/function_bind.hpp"
 
 namespace rocksql {
 
@@ -203,8 +204,13 @@ struct AggregateFunction {
   size_t state_size = 0;
   size_t state_align = 1;
 
-  // Non-null bind and execution lifecycle callbacks.
+  // Transitional legacy bind callback (removed once aggregates migrate to
+  // `resolve`), plus optional AST-free pre-bind hint and resolver callbacks.
   AggFuncBindFn bind = nullptr;
+  FuncArgHintFn arg_hint = nullptr;
+  AggFuncResolveFn resolve = nullptr;
+
+  // Non-null execution lifecycle callbacks.
   AggStateInitFn init = nullptr;
   AggStateUpdateFn update = nullptr;
   AggStateCombineFn combine = nullptr;

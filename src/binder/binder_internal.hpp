@@ -311,11 +311,9 @@ struct ViewExpandState {
 [[nodiscard]] bool IsExplicitCastSupported(LogicalType src,
                                            LogicalType dst) noexcept;
 
-// Checks whether a value of type `src` can be implicitly assigned into a
-// column/variable of type `dst` (matching PostgreSQL assignment coercion rules,
-// rejecting distinct named composite OIDs unless explicitly cast).
-[[nodiscard]] bool IsAssignmentCoercible(const LogicalType& src,
-                                         const LogicalType& dst) noexcept;
+// Re-exported from `common/types/type.hpp` so binder callers keep unqualified
+// `binder_detail::IsAssignmentCoercible(...)` access.
+using rocksql::IsAssignmentCoercible;
 
 // Builds a bound `__struct_field(base, field_idx)` scalar function call for
 // extracting field `field_idx` of type `field_type` from a `STRUCT` expression.

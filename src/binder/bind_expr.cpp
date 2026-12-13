@@ -1898,49 +1898,6 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
   }
 }
 
-bool IsAssignmentCoercible(const LogicalType& src,
-                           const LogicalType& dst) noexcept {
-  if (src == dst || src.id == TypeId::SQL_NULL) {
-    return true;
-  }
-  if (src.IsNumeric() && dst.IsNumeric()) {
-    return true;
-  }
-  auto is_dt_point = [](TypeId t) noexcept {
-    return t == TypeId::DATE || t == TypeId::TIMESTAMP ||
-           t == TypeId::TIMESTAMPTZ;
-  };
-  if (is_dt_point(src.id) && is_dt_point(dst.id)) {
-    return true;
-  }
-  if (dst.id == TypeId::TEXT) {
-    return true;
-  }
-  if (src.id == TypeId::ARRAY && dst.id == TypeId::ARRAY) {
-    return IsAssignmentCoercible(src.ArrayElemType(), dst.ArrayElemType());
-  }
-  if (src.id == TypeId::STRUCT && dst.id == TypeId::STRUCT) {
-    const auto* si = src.GetStructInfo();
-    const auto* di = dst.GetStructInfo();
-    if (si == nullptr || di == nullptr ||
-        si->fields.size() != di->fields.size()) {
-      return false;
-    }
-    // Two distinct named composite types require an explicit cast (`42804`).
-    if (si->type_oid != 0 && di->type_oid != 0 &&
-        si->type_oid != di->type_oid) {
-      return false;
-    }
-    for (size_t i = 0; i < si->fields.size(); ++i) {
-      if (!IsAssignmentCoercible(si->fields[i].type, di->fields[i].type)) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return false;
-}
-
 Result<std::unique_ptr<BoundExpr>> MakeStructFieldExpr(
     std::unique_ptr<BoundExpr> base, uint32_t field_idx,
     LogicalType field_type) {

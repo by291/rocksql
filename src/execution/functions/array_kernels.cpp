@@ -236,7 +236,7 @@ void FlattenArrayToString(const Value& arr_val, std::string_view delim,
 // -----------------------------------------------------------------------------
 Status EvalMakeArray(LogicalType return_type,
                      const std::vector<Vector>& arg_vecs, bool all_const,
-                     size_t count, Vector* out, const ExecContext* /*ctx*/) {
+                     size_t count, Vector* out, const FunctionContext* /*ctx*/) {
   const size_t n_elems = arg_vecs.size();
   if (all_const) {
     std::vector<Value> elems;
@@ -267,7 +267,7 @@ Status EvalMakeArray(LogicalType return_type,
 
 Status EvalMakeStruct(LogicalType return_type,
                       const std::vector<Vector>& arg_vecs, bool all_const,
-                      size_t count, Vector* out, const ExecContext* /*ctx*/) {
+                      size_t count, Vector* out, const FunctionContext* /*ctx*/) {
   const size_t n_fields = arg_vecs.size();
   if (all_const) {
     std::vector<Value> fields;
@@ -293,7 +293,7 @@ Status EvalMakeStruct(LogicalType return_type,
 }
 Status EvalStructField(LogicalType /*return_type*/,
                        const std::vector<Vector>& arg_vecs, bool all_const,
-                       size_t count, Vector* out, const ExecContext* /*ctx*/) {
+                       size_t count, Vector* out, const FunctionContext* /*ctx*/) {
   if (arg_vecs.size() != 2 || arg_vecs[1].IsNull(0)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "__struct_field: invalid arguments");
@@ -326,7 +326,7 @@ Status EvalStructField(LogicalType /*return_type*/,
 Status EvalArraySubscriptRow(LogicalType return_type,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
-                             const ExecContext* ctx) {
+                             const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -385,7 +385,7 @@ Status EvalArraySubscriptRow(LogicalType return_type,
 Status EvalArraySliceRow(LogicalType return_type,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
                          Vector* dst, size_t out_idx,
-                         const ExecContext* /*ctx*/) {
+                         const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -423,7 +423,7 @@ template <bool IsAll>
 Status EvalArrayQuantifiedRow(LogicalType /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
-                              const ExecContext* ctx) {
+                              const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[2].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -537,7 +537,7 @@ template <bool ReturnLower>
 Status EvalArrayDimLengthRow(LogicalType /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
-                             const ExecContext* /*ctx*/) {
+                             const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -571,7 +571,7 @@ Status EvalArrayDimLengthRow(LogicalType /*return_type*/,
 Status EvalCardinalityRow(LogicalType /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
-                          const ExecContext* /*ctx*/) {
+                          const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -588,7 +588,7 @@ Status EvalCardinalityRow(LogicalType /*return_type*/,
 Status EvalArrayNdimsRow(LogicalType /*return_type*/,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
                          Vector* dst, size_t out_idx,
-                         const ExecContext* /*ctx*/) {
+                         const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -613,7 +613,7 @@ Status EvalArrayNdimsRow(LogicalType /*return_type*/,
 Status EvalArrayDimsRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
-                        const ExecContext* /*ctx*/) {
+                        const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -644,7 +644,7 @@ Status EvalArrayDimsRow(LogicalType /*return_type*/,
 Status EvalArrayToStringRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
-                            const ExecContext* ctx) {
+                            const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -694,7 +694,7 @@ Status EvalArrayToStringRow(LogicalType /*return_type*/,
 Status EvalStringToArrayRow(LogicalType return_type,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
+                            const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -768,7 +768,7 @@ template <bool IsPrepend>
 Status EvalArrayAppendPrependRow(LogicalType return_type,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
-                                 const ExecContext* /*ctx*/) {
+                                 const FunctionContext* /*ctx*/) {
   const size_t arr_idx = IsPrepend ? 1 : 0;
   const size_t elem_idx = IsPrepend ? 0 : 1;
 
@@ -798,7 +798,7 @@ Status EvalArrayAppendPrependRow(LogicalType return_type,
 Status EvalArrayCatRow(LogicalType return_type,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
-                       const ExecContext* /*ctx*/) {
+                       const FunctionContext* /*ctx*/) {
   const bool a_null = arg_vecs[0].IsNull(in_idx);
   const bool b_null = arg_vecs[1].IsNull(in_idx);
   if (a_null && b_null) {
@@ -831,7 +831,7 @@ Status EvalArrayCatRow(LogicalType return_type,
 Status EvalArrayPositionRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
+                            const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) ||
       (arg_vecs.size() == 3 && arg_vecs[2].IsNull(in_idx))) {
     dst->SetNull(out_idx);
@@ -860,7 +860,7 @@ Status EvalArrayPositionRow(LogicalType /*return_type*/,
 Status EvalArrayPositionsRow(LogicalType return_type,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
-                             const ExecContext* /*ctx*/) {
+                             const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -882,7 +882,7 @@ Status EvalArrayPositionsRow(LogicalType return_type,
 Status EvalArrayRemoveRow(LogicalType return_type,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
-                          const ExecContext* /*ctx*/) {
+                          const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -902,7 +902,7 @@ Status EvalArrayRemoveRow(LogicalType return_type,
 Status EvalArrayReplaceRow(LogicalType return_type,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
-                           const ExecContext* /*ctx*/) {
+                           const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -923,7 +923,7 @@ Status EvalArrayReplaceRow(LogicalType return_type,
 Status EvalArrayFillRow(LogicalType return_type,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
-                        const ExecContext* /*ctx*/) {
+                        const FunctionContext* /*ctx*/) {
   if (arg_vecs[1].IsNull(in_idx)) {
     return Status::Error(SqlState::NULL_VALUE_NOT_ALLOWED,
                          "dimension array must not be null");
@@ -964,7 +964,7 @@ Status EvalArrayFillRow(LogicalType return_type,
 Status EvalTrimArrayRow(LogicalType return_type,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
-                        const ExecContext* /*ctx*/) {
+                        const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -996,7 +996,7 @@ template <ArraySetPredKind Kind>
 Status EvalArraySetPredRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
-                           const ExecContext* /*ctx*/) {
+                           const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();

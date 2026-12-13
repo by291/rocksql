@@ -172,23 +172,23 @@ Result<int64_t> ComposeCheckedTimestamp(int64_t year, unsigned month,
   }
   return total;
 }
-int64_t ReadTxnStartUsecs(const ExecContext* ctx) noexcept {
-  if (ctx != nullptr && ctx->config.txn_start_pg_usecs != 0) {
-    return ctx->config.txn_start_pg_usecs;
+int64_t ReadTxnStartUsecs(const FunctionContext* ctx) noexcept {
+  if (ctx != nullptr && ctx->txn_start_pg_usecs != 0) {
+    return ctx->txn_start_pg_usecs;
   }
   return datetime_utils::CurrentUtcPgUsecs();
 }
 
-int64_t ReadStmtStartUsecs(const ExecContext* ctx) noexcept {
-  if (ctx != nullptr && ctx->config.stmt_start_pg_usecs != 0) {
-    return ctx->config.stmt_start_pg_usecs;
+int64_t ReadStmtStartUsecs(const FunctionContext* ctx) noexcept {
+  if (ctx != nullptr && ctx->stmt_start_pg_usecs != 0) {
+    return ctx->stmt_start_pg_usecs;
   }
   return ReadTxnStartUsecs(ctx);
 }
 
 Status EvalNowRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
-                  Vector* dst, size_t out_idx, const ExecContext* ctx) {
+                  Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   int64_t utc_usecs = ReadTxnStartUsecs(ctx);
   if (!arg_vecs.empty()) {
     if (arg_vecs[0].IsNull(in_idx)) {
@@ -209,7 +209,7 @@ Status EvalNowRow(LogicalType /*return_type*/,
 Status EvalStatementTimestampRow(LogicalType /*return_type*/,
                                  const std::vector<Vector>& /*arg_vecs*/,
                                  size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                                 const ExecContext* ctx) {
+                                 const FunctionContext* ctx) {
   dst->SetTimestampTz(out_idx, ReadStmtStartUsecs(ctx));
   return Status::Ok();
 }
@@ -217,7 +217,7 @@ Status EvalStatementTimestampRow(LogicalType /*return_type*/,
 Status EvalClockTimestampRow(LogicalType /*return_type*/,
                              const std::vector<Vector>& /*arg_vecs*/,
                              size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                             const ExecContext* /*ctx*/) {
+                             const FunctionContext* /*ctx*/) {
   dst->SetTimestampTz(out_idx, datetime_utils::CurrentUtcPgUsecs());
   return Status::Ok();
 }
@@ -225,7 +225,7 @@ Status EvalClockTimestampRow(LogicalType /*return_type*/,
 Status EvalCurrentDateRow(LogicalType /*return_type*/,
                           const std::vector<Vector>& /*arg_vecs*/,
                           size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                          const ExecContext* ctx) {
+                          const FunctionContext* ctx) {
   const int64_t utc_usecs = ReadTxnStartUsecs(ctx);
   const TimeZoneSpec* tz =
       (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
@@ -240,7 +240,7 @@ Status EvalCurrentDateRow(LogicalType /*return_type*/,
 Status EvalLocalTimestampRow(LogicalType /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
-                             const ExecContext* ctx) {
+                             const FunctionContext* ctx) {
   const int64_t utc_usecs = ReadTxnStartUsecs(ctx);
   const TimeZoneSpec* tz =
       (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
@@ -269,7 +269,7 @@ Status EvalLocalTimestampRow(LogicalType /*return_type*/,
 Status EvalTimezoneRow(LogicalType /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
-                       const ExecContext* /*ctx*/) {
+                       const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -467,7 +467,7 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
 
 Status EvalExtractRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
-                      Vector* dst, size_t out_idx, const ExecContext* ctx) {
+                      Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -674,7 +674,7 @@ Result<PgInterval> TruncateInterval(std::string_view field,
 Status EvalDateTruncRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
-                        const ExecContext* ctx) {
+                        const FunctionContext* ctx) {
   for (const Vector& vec : arg_vecs) {
     if (vec.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -800,7 +800,7 @@ PgInterval ComputeSymbolicAge(const DecomposedTimestamp& a,
 
 Status EvalAgeRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
-                  Vector* dst, size_t out_idx, const ExecContext* ctx) {
+                  Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   for (const Vector& vec : arg_vecs) {
     if (vec.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -851,7 +851,7 @@ Status EvalAgeRow(LogicalType /*return_type*/,
 Status EvalMakeDateRow(LogicalType /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
-                       const ExecContext* /*ctx*/) {
+                       const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -936,7 +936,7 @@ template <bool WithTz>
 Status EvalMakeTimestampRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
-                            const ExecContext* ctx) {
+                            const FunctionContext* ctx) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -976,7 +976,7 @@ Status EvalMakeTimestampRow(LogicalType /*return_type*/,
 Status EvalMakeIntervalRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
-                           const ExecContext* /*ctx*/) {
+                           const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -1388,7 +1388,7 @@ std::string FormatIntervalToChar(std::string_view pattern,
 
 Status EvalToCharRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* ctx) {
+                     Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();

@@ -19,7 +19,7 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/vector/vector.hpp"
-#include "execution/exec_context.hpp"
+#include "function/function_context.hpp"
 #include "function/scalar_function.hpp"
 
 namespace rocksql::function_detail {
@@ -31,7 +31,7 @@ namespace rocksql::function_detail {
 template <auto RowFn>
 Status RunScalarRowLoop(LogicalType return_type,
                         const std::vector<Vector>& arg_vecs, bool all_const,
-                        size_t count, Vector* out, const ExecContext* ctx) {
+                        size_t count, Vector* out, const FunctionContext* ctx) {
   if (all_const) {
     Vector tmp(out->type(), 1);
     Status st = RowFn(return_type, arg_vecs, 0, &tmp, 0, ctx);
@@ -58,7 +58,7 @@ Status RunScalarRowLoop(LogicalType return_type,
 [[nodiscard]] Status EvalAlwaysNullRow(LogicalType return_type,
                                        const std::vector<Vector>& arg_vecs,
                                        size_t in_idx, Vector* dst,
-                                       size_t out_idx, const ExecContext* ctx);
+                                       size_t out_idx, const FunctionContext* ctx);
 
 // Row evaluator that writes a compile-time constant `TEXT` literal (used by
 // zero-argument session metadata functions).
@@ -66,7 +66,7 @@ template <const std::string_view& Literal>
 Status EvalConstMetadataRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
+                            const FunctionContext* /*ctx*/) {
   dst->SetText(out_idx, Literal);
   return Status::Ok();
 }
