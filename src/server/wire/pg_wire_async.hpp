@@ -204,6 +204,13 @@ void AppendFatalErrorResponse(BufferedAsyncStream& stream, const Status& err);
 void AppendNotificationResponse(BufferedAsyncStream& stream,
                                 uint32_t sender_pid, std::string_view channel,
                                 std::string_view payload);
+void AppendCopyInResponse(BufferedAsyncStream& stream, uint8_t overall_format,
+                          uint16_t num_cols);
+void AppendCopyOutResponse(BufferedAsyncStream& stream, uint8_t overall_format,
+                           uint16_t num_cols);
+void AppendCopyData(BufferedAsyncStream& stream, std::string_view payload);
+void AppendCopyDone(BufferedAsyncStream& stream);
+void AppendCommandComplete(BufferedAsyncStream& stream, std::string_view tag);
 void AppendReadyForQuery(BufferedAsyncStream& stream, char txn_status = 'I');
 
 // -----------------------------------------------------------------------------

@@ -3731,5 +3731,456 @@ TEST(AsioServerTest, ListenNotifyConcurrentPublishDuringDisconnectDoesNotUaf) {
   EXPECT_EQ(stats.pending_bytes, 0u);
 }
 
+void SendCopyDataFrame(int fd, std::string_view payload) {
+  const char tag = 'd';
+  const uint32_t net_len = htonl(static_cast<uint32_t>(4u + payload.size()));
+  WriteAll(fd, &tag, 1);
+  WriteAll(fd, &net_len, 4);
+  if (!payload.empty()) {
+    WriteAll(fd, payload.data(), payload.size());
+  }
+}
+
+void SendCopyDoneFrame(int fd) {
+  const char tag = 'c';
+  const uint32_t net_len = htonl(4u);
+  WriteAll(fd, &tag, 1);
+  WriteAll(fd, &net_len, 4);
+}
+
+void SendCopyFailFrame(int fd, std::string_view reason) {
+  const char tag = 'f';
+  const uint32_t net_len =
+      htonl(static_cast<uint32_t>(4u + reason.size() + 1u));
+  WriteAll(fd, &tag, 1);
+  WriteAll(fd, &net_len, 4);
+  if (!reason.empty()) {
+    WriteAll(fd, reason.data(), reason.size());
+  }
+  const char nul = '\0';
+  WriteAll(fd, &nul, 1);
+}
+
+void SendFlushFrame(int fd) {
+  const char tag = 'H';
+  const uint32_t net_len = htonl(4u);
+  WriteAll(fd, &tag, 1);
+  WriteAll(fd, &net_len, 4);
+}
+
+TEST(AsioServerTest,
+     CopyWireTextCsvJsonlAndBinaryXlsxRoundTripWithOversizedFrames) {
+  ScopedTempDir tmp("copy_wire_roundtrip");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/8);
+
+  SocketPairGuard sp;
+  std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 9501); });
+
+  SendStartupV3(sp.fds[0], "copy_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  SendSimpleQuery(sp.fds[0],
+                  "CREATE TABLE items (id INT4 PRIMARY KEY, name TEXT);");
+  char status = '\0';
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+  ASSERT_EQ(status, 'I');
+
+  // 1. COPY IN CSV with an oversized (> 16 KiB) single CopyData frame to
+  //    exercise `ReadOversizedMessageBody('d')`.
+  SendSimpleQuery(sp.fds[0],
+                  "COPY items FROM STDIN WITH (FORMAT csv, HEADER true);");
+  WirePacket pkt;
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'G');
+  ASSERT_EQ(pkt.body.size(), 1u + 2u + 2u * 2u);
+  EXPECT_EQ(pkt.body[0], 0u);  // overall text format
+  EXPECT_EQ(pkt.body[2], 2u);  // 2 columns
+
+  std::string big_csv = "id,name\n";
+  for (int i = 1; i <= 400; ++i) {
+    big_csv += std::to_string(i) + ",item_" + std::string(40, 'x') + "_" +
+               std::to_string(i) + "\n";
+  }
+  ASSERT_GT(big_csv.size(), 16384u);
+  SendCopyDataFrame(sp.fds[0], big_csv);
+  SendCopyDoneFrame(sp.fds[0]);
+
+  std::string cmd_tag;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'C') {
+      cmd_tag.assign(reinterpret_cast<const char*>(pkt.body.data()),
+                     pkt.body.size() - 1u);
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    } else {
+      ADD_FAILURE() << "Unexpected packet type: " << pkt.type;
+    }
+  }
+  EXPECT_EQ(cmd_tag, "COPY 400");
+  EXPECT_EQ(status, 'I');
+
+  // 2. COPY OUT binary XLSX (`overall_format = 1` + all per-col codes = 1).
+  SendSimpleQuery(
+      sp.fds[0],
+      "COPY (SELECT id, name FROM items WHERE id <= 5 ORDER BY id) TO STDOUT "
+      "WITH (FORMAT xlsx, SHEET 'Top5');");
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'H');
+  ASSERT_EQ(pkt.body.size(), 1u + 2u + 2u * 2u);
+  EXPECT_EQ(pkt.body[0], 1u);  // binary wire format
+  EXPECT_EQ(pkt.body[4], 1u);  // col 0 binary
+  EXPECT_EQ(pkt.body[6], 1u);  // col 1 binary
+
+  std::string xlsx_bytes;
+  bool saw_copy_done = false;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'd') {
+      xlsx_bytes.append(reinterpret_cast<const char*>(pkt.body.data()),
+                        pkt.body.size());
+    } else if (pkt.type == 'c') {
+      saw_copy_done = true;
+    } else if (pkt.type == 'C') {
+      cmd_tag.assign(reinterpret_cast<const char*>(pkt.body.data()),
+                     pkt.body.size() - 1u);
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_copy_done);
+  EXPECT_EQ(cmd_tag, "COPY 5");
+  EXPECT_EQ(status, 'I');
+  ASSERT_GE(xlsx_bytes.size(), 4u);
+  EXPECT_EQ(xlsx_bytes.substr(0, 2), "PK");  // valid ZIP/XLSX magic
+
+  // 3. Re-import the exact binary XLSX bytes into a second table via STDIN.
+  SendSimpleQuery(sp.fds[0],
+                  "CREATE TABLE items2 (id INT4 PRIMARY KEY, name TEXT);");
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+
+  SendSimpleQuery(sp.fds[0],
+                  "COPY items2 FROM STDIN WITH (FORMAT xlsx, SHEET 'Top5');");
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'G');
+  EXPECT_EQ(pkt.body[0], 1u);
+  SendCopyDataFrame(sp.fds[0], xlsx_bytes);
+  SendCopyDoneFrame(sp.fds[0]);
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'C') {
+      cmd_tag.assign(reinterpret_cast<const char*>(pkt.body.data()),
+                     pkt.body.size() - 1u);
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_EQ(cmd_tag, "COPY 5");
+  EXPECT_EQ(status, 'I');
+
+  SendTerminate(sp.fds[0]);
+  srv.join();
+
+  auto check = db->CreateSession()->Execute("SELECT count(*) FROM items2;");
+  ASSERT_TRUE(check.ok());
+  EXPECT_EQ(check.value().back().rows[0][0].GetInt8(), 5);
+}
+
+TEST(AsioServerTest, CopyWireInErrorDrainsRemainingDataAndCopyFailRollbacks) {
+  ScopedTempDir tmp("copy_wire_error_drain");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/8);
+
+  SocketPairGuard sp;
+  std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 9502); });
+
+  SendStartupV3(sp.fds[0], "copy_err_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  SendSimpleQuery(sp.fds[0], "CREATE TABLE t (id INT4 PRIMARY KEY, v INT4);");
+  char status = '\0';
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+
+  // 1. Mid-stream parse error in chunk 1; client still sends chunk 2 + CopyDone
+  //    before reading the error. Server must drain chunk 2 without desync.
+  SendSimpleQuery(sp.fds[0], "COPY t FROM STDIN WITH (FORMAT csv);");
+  WirePacket pkt;
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'G');
+
+  SendCopyDataFrame(sp.fds[0], "1,not_an_int\n");
+  SendCopyDataFrame(sp.fds[0], "2,200\n3,300\n");
+  SendCopyDoneFrame(sp.fds[0]);
+
+  std::string sqlstate;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'E') {
+      auto fields = DecodeErrorFields(pkt.body);
+      sqlstate = fields['C'];
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_EQ(sqlstate, "22P02");
+  EXPECT_EQ(status, 'I');
+
+  // Connection remains cleanly synchronized for follow-up queries.
+  SendSimpleQuery(sp.fds[0], "SELECT count(*) FROM t;");
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+  EXPECT_EQ(status, 'I');
+
+  // 2. Client `CopyFail` ('f') inside explicit `BEGIN` aborts the COPY and
+  //    transitions the transaction to `FAILED_TXN` ('E').
+  SendSimpleQuery(sp.fds[0], "BEGIN;");
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+  ASSERT_EQ(status, 'T');
+
+  SendSimpleQuery(sp.fds[0], "COPY t FROM STDIN WITH (FORMAT csv);");
+  ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+  ASSERT_EQ(pkt.type, 'G');
+  SendCopyDataFrame(sp.fds[0], "1,10\n");
+  SendCopyFailFrame(sp.fds[0], "client canceled upload");
+
+  sqlstate.clear();
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'E') {
+      auto fields = DecodeErrorFields(pkt.body);
+      sqlstate = fields['C'];
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_EQ(sqlstate, "57014");
+  EXPECT_EQ(status, 'E');
+
+  SendSimpleQuery(sp.fds[0], "ROLLBACK;");
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+  EXPECT_EQ(status, 'I');
+
+  SendTerminate(sp.fds[0]);
+  srv.join();
+
+  auto check = db->CreateSession()->Execute("SELECT count(*) FROM t;");
+  ASSERT_TRUE(check.ok());
+  EXPECT_EQ(check.value().back().rows[0][0].GetInt8(), 0);
+}
+
+TEST(AsioServerTest,
+     CopyWireOutStreamingMidStreamErrorAndMultiStmtSimpleQuery) {
+  ScopedTempDir tmp("copy_wire_multistmt");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/8);
+
+  SocketPairGuard sp;
+  std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 9503); });
+
+  SendStartupV3(sp.fds[0], "copy_multi_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  SendSimpleQuery(sp.fds[0], "CREATE TABLE m (id INT4 PRIMARY KEY);");
+  char status = '\0';
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+
+  // 1. Multi-statement Simple Query script with COPY IN in the middle must NOT
+  //    emit an intermediate `ReadyForQuery` ('Z') before trailing statements!
+  SendSimpleQuery(
+      sp.fds[0],
+      "BEGIN; COPY m FROM STDIN WITH (FORMAT csv); SELECT count(*) FROM m; "
+      "COMMIT;");
+  WirePacket pkt;
+  std::vector<std::string> tags;
+  int ready_count = 0;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'G') {
+      SendCopyDataFrame(sp.fds[0], "1\n2\n3\n");
+      SendCopyDoneFrame(sp.fds[0]);
+    } else if (pkt.type == 'C') {
+      tags.emplace_back(reinterpret_cast<const char*>(pkt.body.data()),
+                        pkt.body.size() - 1u);
+    } else if (pkt.type == 'Z') {
+      ++ready_count;
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_EQ(ready_count, 1);
+  EXPECT_EQ(status, 'I');
+  ASSERT_EQ(tags.size(), 4u);
+  EXPECT_EQ(tags[0], "BEGIN");
+  EXPECT_EQ(tags[1], "COPY 3");
+  EXPECT_EQ(tags[2], "SELECT 1");
+  EXPECT_EQ(tags[3], "COMMIT");
+
+  // 2. Mid-stream COPY OUT runtime error (`1 / 0` on row 2): emits `'H'`,
+  //    then `'E'` (`22012`) WITHOUT `'c'`, followed by `'Z'`.
+  SendSimpleQuery(
+      sp.fds[0],
+      "COPY (SELECT id, 1 / (id - 2) FROM m ORDER BY id) TO STDOUT;");
+  bool saw_h = false;
+  bool saw_c = false;
+  std::string err_code;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'H') {
+      saw_h = true;
+    } else if (pkt.type == 'c') {
+      saw_c = true;
+    } else if (pkt.type == 'E') {
+      err_code = DecodeErrorFields(pkt.body)['C'];
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_h);
+  EXPECT_FALSE(saw_c);
+  EXPECT_EQ(err_code, "22012");
+  EXPECT_EQ(status, 'I');
+
+  SendTerminate(sp.fds[0]);
+  srv.join();
+}
+
+TEST(AsioServerTest, CopyWireExtendedQueryWithPipelinedFlushAndSync) {
+  ScopedTempDir tmp("copy_wire_extended");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  PgServer server(db.get(), "127.0.0.1", 0, /*worker_threads=*/2,
+                  /*max_connections=*/8);
+
+  SocketPairGuard sp;
+  std::thread srv([&]() { server.ServeClientFdForTest(sp.fds[1], 9504); });
+
+  SendStartupV3(sp.fds[0], "copy_ext_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  SendSimpleQuery(sp.fds[0],
+                  "CREATE TABLE ext_t (id INT4 PRIMARY KEY, v TEXT);");
+  char status = '\0';
+  DrainQueryCheckingNoError(sp.fds[0], &status);
+
+  // 1. Extended Query COPY IN: `Parse + Bind + Execute + Flush`, then
+  //    `CopyData + CopyDone + Sync`.
+  SendParseFrame(sp.fds[0], "", "COPY ext_t FROM STDIN WITH (FORMAT jsonl)",
+                 {});
+  SendBindFrame(sp.fds[0], "", "", {}, {}, {});
+  SendExecuteFrame(sp.fds[0], "", 0);
+  SendFlushFrame(sp.fds[0]);
+
+  WirePacket pkt;
+  bool saw_1 = false;
+  bool saw_2 = false;
+  bool saw_g = false;
+  while (!saw_g) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == '1') {
+      saw_1 = true;
+    } else if (pkt.type == '2') {
+      saw_2 = true;
+    } else if (pkt.type == 'G') {
+      saw_g = true;
+    } else {
+      ADD_FAILURE() << "Unexpected frame before 'G': " << pkt.type;
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_1);
+  EXPECT_TRUE(saw_2);
+  EXPECT_TRUE(saw_g);
+
+  SendCopyDataFrame(sp.fds[0],
+                    "{\"id\":1,\"v\":\"a\"}\n{\"id\":2,\"v\":\"b\"}\n");
+  SendCopyDoneFrame(sp.fds[0]);
+  SendSyncFrame(sp.fds[0]);
+
+  std::string cmd_tag;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'C') {
+      cmd_tag.assign(reinterpret_cast<const char*>(pkt.body.data()),
+                     pkt.body.size() - 1u);
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_EQ(cmd_tag, "COPY 2");
+  EXPECT_EQ(status, 'I');
+
+  // 2. Extended Query COPY OUT: pipelined `Parse + Bind + Execute + Sync`
+  //    (verifies `Handle(BindMsg)` skips `ExecuteFusedBindExecuteSync`!).
+  SendParseFrame(sp.fds[0], "s_out",
+                 "COPY (SELECT id, v FROM ext_t ORDER BY id) TO STDOUT WITH "
+                 "(FORMAT csv)",
+                 {});
+  SendBindFrame(sp.fds[0], "p_out", "s_out", {}, {}, {});
+  SendExecuteFrame(sp.fds[0], "p_out", 0);
+  SendSyncFrame(sp.fds[0]);
+
+  bool saw_h = false;
+  bool saw_c = false;
+  std::string out_csv;
+  while (true) {
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'H') {
+      saw_h = true;
+    } else if (pkt.type == 'd') {
+      out_csv.append(reinterpret_cast<const char*>(pkt.body.data()),
+                     pkt.body.size());
+    } else if (pkt.type == 'c') {
+      saw_c = true;
+    } else if (pkt.type == 'C') {
+      cmd_tag.assign(reinterpret_cast<const char*>(pkt.body.data()),
+                     pkt.body.size() - 1u);
+    } else if (pkt.type == 'Z') {
+      status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_h);
+  EXPECT_TRUE(saw_c);
+  EXPECT_EQ(out_csv, "1,a\n2,b\n");
+  EXPECT_EQ(cmd_tag, "COPY 2");
+  EXPECT_EQ(status, 'I');
+
+  SendTerminate(sp.fds[0]);
+  srv.join();
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -102,7 +102,7 @@ class PgConnection {
   PgConnection(
       std::shared_ptr<wire_async::BufferedAsyncStream> stream, uint32_t conn_id,
       std::string peer_addr, std::unique_ptr<Session> session,
-      CooperativeScheduler& scheduler,
+      CooperativeScheduler& scheduler, const std::atomic<bool>& stop_requested,
       std::shared_ptr<InflightWireTaskTracker> inflight_tracker,
       std::shared_ptr<wire_async::WireIoCounters> io_counters) noexcept;
 
@@ -135,12 +135,25 @@ class PgConnection {
     DISCONNECT,
   };
 
-  // Drains a single Simple Query statement (non-streaming result or streaming
-  // `RowDescription` + batches) shared identically by statement #1 (with its
-  // pre-pulled single-hop batch) and statements #2..N.
+  // Drains a single Simple Query statement (non-streaming result, streaming
+  // `RowDescription` + batches, or wire `COPY IN`/`COPY OUT` sub-protocol)
+  // shared identically by statement #1 and statements #2..N.
   [[nodiscard]] asio::awaitable<SimpleStmtOutcome> DrainSimpleStatement(
       const SimpleStatementStart& stmt, std::string first_wire_bytes,
       StreamBatchStatus first_status, bool has_pre_pulled_first_batch);
+
+  // Reads the next frontend message, draining `lookahead_` strictly before
+  // reading from `stream_`.
+  [[nodiscard]] asio::awaitable<Result<FrontendMessage>> ReadNextMessage();
+
+  // Executes the PostgreSQL v3 `COPY IN` (`'G'` -> `'d'*` -> `'c'|'f'`) and
+  // `COPY OUT` (`'H'` -> `'d'*` -> `'c'`) sub-protocol loops for both Simple
+  // Query (`is_extended == false`) and Extended Query (`is_extended == true`).
+  // Never emits `ReadyForQuery` ('Z') on success; callers control `'Z'`.
+  [[nodiscard]] asio::awaitable<SimpleStmtOutcome> RunCopyInLoop(
+      const copy::CopyStartInfo& info, bool is_extended);
+  [[nodiscard]] asio::awaitable<SimpleStmtOutcome> RunCopyOutLoop(
+      const copy::CopyStartInfo& info, bool is_extended);
 
   // Emits `ParameterStatus('TimeZone', ...)` ('S') whenever `session_`'s
   // effective `TimeZone` changed (via `SET`, `RESET`, `ROLLBACK`, or savepoint
@@ -205,6 +218,9 @@ class PgConnection {
   [[nodiscard]] asio::awaitable<bool> Handle(const CloseMsg& msg);
   [[nodiscard]] asio::awaitable<bool> Handle(const FlushMsg& msg);
   [[nodiscard]] asio::awaitable<bool> Handle(const SyncMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const CopyDataMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const CopyDoneMsg& msg);
+  [[nodiscard]] asio::awaitable<bool> Handle(const CopyFailMsg& msg);
   [[nodiscard]] asio::awaitable<bool> Handle(const UnknownMsg& msg);
 
   // Attempts to execute a buffered pipelined
@@ -218,6 +234,7 @@ class PgConnection {
   std::string peer_addr_;
   std::unique_ptr<Session> session_;
   CooperativeScheduler& scheduler_;
+  const std::atomic<bool>* stop_requested_ = nullptr;
   std::shared_ptr<InflightWireTaskTracker> inflight_tracker_;
   std::shared_ptr<wire_async::WireIoCounters> io_counters_;
   std::deque<Result<FrontendMessage>> lookahead_;

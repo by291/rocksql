@@ -1738,3 +1738,198 @@ def test_native_listen_notify_async_push_psql_and_psycopg(
         cleanup.execute("DROP TABLE IF EXISTS e2e_notify_jobs")
 
 
+def test_extended_copy_protocol_text_csv_jsonl_xlsx(
+    server: RockSqlServer, tmp_path: Path
+) -> None:
+    """Verify live psql \\copy and psycopg3 cur.copy() for TEXT, CSV, JSONL, and XLSX."""
+    import io
+    import json
+    import subprocess
+    import sys
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from pathlib import Path
+
+    with server.connect(autocommit=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS e2e_copy_items")
+        conn.execute("DROP TABLE IF EXISTS e2e_copy_roundtrip")
+        conn.execute(
+            "CREATE TABLE e2e_copy_items ("
+            "  id INT PRIMARY KEY,"
+            "  name TEXT,"
+            "  price NUMERIC(10, 2),"
+            "  sale_date DATE,"
+            "  active BOOLEAN"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE e2e_copy_roundtrip ("
+            "  id INT PRIMARY KEY,"
+            "  name TEXT,"
+            "  price NUMERIC(10, 2),"
+            "  sale_date DATE,"
+            "  active BOOLEAN"
+            ")"
+        )
+
+        # 1. Server-side file COPY is disabled by default (SQLSTATE 42501).
+        blocked_file = tmp_path / "blocked.csv"
+        with pytest.raises(psycopg.errors.InsufficientPrivilege) as priv_exc:
+            conn.execute(f"COPY e2e_copy_items TO '{blocked_file}'")
+        assert priv_exc.value.sqlstate == "42501"
+
+        # 2. psycopg3 `cur.copy()` streaming CSV IN (with HEADER + ON_ERROR 'ignore'
+        #    + WHERE) and JSONL OUT.
+        with conn.cursor() as cur:
+            with cur.copy(
+                "COPY e2e_copy_items FROM STDIN "
+                "WITH (FORMAT csv, HEADER true, ON_ERROR 'ignore') "
+                "WHERE price >= 10.00"
+            ) as copy:
+                copy.write(
+                    "id,name,price,sale_date,active\n"
+                    "1,Alpha,99.95,2026-06-15,true\n"
+                    "bad_id,Broken,12.00,2026-06-15,true\n"
+                    "2,Cheap,5.00,2026-06-16,false\n"
+                    "3,\"Beta, Inc.\",250.00,2026-06-17,false\n"
+                )
+        assert conn.execute(
+            "SELECT id, name, price::text, sale_date::text, active "
+            "FROM e2e_copy_items ORDER BY id"
+        ).fetchall() == [
+            (1, "Alpha", "99.95", "2026-06-15", True),
+            (3, "Beta, Inc.", "250.00", "2026-06-17", False),
+        ]
+
+        # JSONL export via psycopg3 `cur.copy()`.
+        jsonl_chunks: list[bytes] = []
+        with conn.cursor() as cur:
+            with cur.copy(
+                "COPY (SELECT id, name, active FROM e2e_copy_items ORDER BY id) "
+                "TO STDOUT WITH (FORMAT jsonl)"
+            ) as copy:
+                for chunk in copy:
+                    jsonl_chunks.append(bytes(chunk))
+        parsed_jsonl = [
+            json.loads(line)
+            for line in b"".join(jsonl_chunks).decode("utf-8").splitlines()
+        ]
+        assert parsed_jsonl == [
+            {"id": 1, "name": "Alpha", "active": True},
+            {"id": 3, "name": "Beta, Inc.", "active": False},
+        ]
+
+        # 3. Binary Excel `.xlsx` COPY OUT + COPY IN via psycopg3 `cur.copy()`!
+        xlsx_chunks: list[bytes] = []
+        with conn.cursor() as cur:
+            with cur.copy(
+                "COPY (SELECT id, name, price, sale_date, active "
+                "FROM e2e_copy_items ORDER BY id) "
+                "TO STDOUT WITH (FORMAT xlsx, HEADER true, SHEET 'Orders')"
+            ) as copy:
+                for chunk in copy:
+                    xlsx_chunks.append(bytes(chunk))
+        xlsx_bytes = b"".join(xlsx_chunks)
+        assert xlsx_bytes[:2] == b"PK"
+
+        with zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r") as zf:
+            wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
+            sheets = [
+                el.attrib.get("name")
+                for el in wb_xml.iter()
+                if el.tag.endswith("}sheet")
+            ]
+            assert sheets == ["Orders"]
+
+        with conn.cursor() as cur:
+            with cur.copy(
+                "COPY e2e_copy_roundtrip FROM STDIN "
+                "WITH (FORMAT xlsx, HEADER true, SHEET 'Orders')"
+            ) as copy:
+                copy.write(xlsx_bytes)
+        assert conn.execute(
+            "SELECT id, name, price::text, sale_date::text, active "
+            "FROM e2e_copy_roundtrip ORDER BY id"
+        ).fetchall() == [
+            (1, "Alpha", "99.95", "2026-06-15", True),
+            (3, "Beta, Inc.", "250.00", "2026-06-17", False),
+        ]
+
+        # 4. Transactional COPY IN rollback via psycopg3.
+        with server.connect(autocommit=False) as tx_conn:
+            with tx_conn.cursor() as cur:
+                with cur.copy(
+                    "COPY e2e_copy_roundtrip FROM STDIN WITH (FORMAT csv)"
+                ) as copy:
+                    copy.write("99,Temp,1.00,2026-01-01,true\n")
+            assert tx_conn.execute(
+                "SELECT count(*) FROM e2e_copy_roundtrip"
+            ).fetchone() == (3,)
+            tx_conn.rollback()
+        assert conn.execute(
+            "SELECT count(*) FROM e2e_copy_roundtrip"
+        ).fetchone() == (2,)
+
+    # 5. Live `psql \copy` for TEXT, CSV, JSONL, AND native binary `.xlsx`!
+    psql_csv = tmp_path / "psql_out.csv"
+    psql_xlsx = tmp_path / "psql_out.xlsx"
+    psql_script = (
+        f"\\copy (SELECT id, name, price, sale_date, active FROM e2e_copy_items ORDER BY id) "
+        f"TO '{psql_csv}' WITH (FORMAT csv, HEADER true)\n"
+        f"\\copy (SELECT id, name, price, sale_date, active FROM e2e_copy_items ORDER BY id) "
+        f"TO '{psql_xlsx}' WITH (FORMAT xlsx, HEADER true, SHEET 'PsqlSheet')\n"
+        f"DELETE FROM e2e_copy_roundtrip;\n"
+        f"\\copy e2e_copy_roundtrip FROM '{psql_xlsx}' "
+        f"WITH (FORMAT xlsx, HEADER true, SHEET 'PsqlSheet')\n"
+        f"SELECT count(*) FROM e2e_copy_roundtrip;\n"
+    )
+    rc_psql, out_psql = server.run_psql(psql_script, aligned=False)
+    assert rc_psql == 0, out_psql
+    assert psql_csv.exists() and "Beta, Inc." in psql_csv.read_text(encoding="utf-8")
+    assert psql_xlsx.exists() and psql_xlsx.read_bytes()[:2] == b"PK"
+    assert "COPY 2" in out_psql, out_psql
+    assert "2" in out_psql.splitlines()[-1], out_psql
+
+    # 6. Run the user-facing `examples/12_copy_csv_jsonl_excel.py` demo live.
+    demo_path = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "12_copy_csv_jsonl_excel.py"
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(demo_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(server.port),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"12_copy_csv_jsonl_excel.py failed:\nSTDOUT:\n{proc.stdout}\n"
+        f"STDERR:\n{proc.stderr}"
+    )
+    assert "ALL DEMOS PASSED" in proc.stdout, proc.stdout
+
+    # 7. Verify telemetry & clean up.
+    with server.connect(autocommit=True) as cleanup:
+        stats = cleanup.execute(
+            "SELECT total_copy_in, total_copy_out, total_rows_imported, "
+            "total_rows_exported, total_rows_skipped, active_copy_sessions "
+            "FROM pg_catalog.rocksql_copy_stats"
+        ).fetchone()
+        assert stats is not None
+        assert stats[0] >= 5
+        assert stats[1] >= 5
+        assert stats[4] >= 2
+        assert stats[5] == 0
+        cleanup.execute("DROP TABLE IF EXISTS e2e_copy_items")
+        cleanup.execute("DROP TABLE IF EXISTS e2e_copy_roundtrip")
+
+
+

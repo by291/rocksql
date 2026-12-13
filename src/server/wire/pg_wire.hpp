@@ -112,6 +112,20 @@ struct FlushMsg {};
 // `'S'` Extended Query Sync message (empty payload).
 struct SyncMsg {};
 
+// `'d'` Frontend-to-backend COPY stream data payload.
+struct CopyDataMsg {
+  std::string data;
+};
+
+// `'c'` Frontend-to-backend COPY stream end marker (empty payload).
+struct CopyDoneMsg {};
+
+// `'f'` Frontend-to-backend COPY abort marker carrying a NUL-terminated error
+// description from the client.
+struct CopyFailMsg {
+  std::string reason;
+};
+
 // `'X'` Client Terminate message.
 struct TerminateMsg {};
 
@@ -124,8 +138,8 @@ struct UnknownMsg {
 // Type-safe sum type representing one decoded post-startup frontend message.
 using FrontendMessage =
     std::variant<EofMsg, SimpleQueryMsg, ParseMsg, BindMsg, DescribeMsg,
-                 ExecuteMsg, CloseMsg, FlushMsg, SyncMsg, TerminateMsg,
-                 UnknownMsg>;
+                 ExecuteMsg, CloseMsg, FlushMsg, SyncMsg, CopyDataMsg,
+                 CopyDoneMsg, CopyFailMsg, TerminateMsg, UnknownMsg>;
 
 // -----------------------------------------------------------------------------
 // Stateless PostgreSQL v3 Wire Protocol Codec

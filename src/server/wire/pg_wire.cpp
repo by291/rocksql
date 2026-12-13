@@ -50,7 +50,6 @@
 namespace rocksql {
 namespace {
 
-using wire_detail::AppendCommandComplete;
 using wire_detail::AppendDataRow;
 using wire_detail::IoError;
 using wire_detail::PacketBuffer;
@@ -488,6 +487,26 @@ Result<FrontendMessage> DecodeFrontendFrame(char msg_type,
                              : FrontendMessage{SyncMsg{}};
   }
 
+  if (msg_type == 'd') {
+    return FrontendMessage{CopyDataMsg{std::string(payload)}};
+  }
+
+  if (msg_type == 'c') {
+    if (!payload.empty()) {
+      return Status::Error(SqlState::PROTOCOL_VIOLATION,
+                           "unexpected payload in PostgreSQL CopyDone message");
+    }
+    return FrontendMessage{CopyDoneMsg{}};
+  }
+
+  if (msg_type == 'f') {
+    std::string reason(payload);
+    if (!reason.empty() && reason.back() == '\0') {
+      reason.pop_back();
+    }
+    return FrontendMessage{CopyFailMsg{std::move(reason)}};
+  }
+
   if (msg_type == 'X') {
     return FrontendMessage{TerminateMsg{}};
   }
@@ -549,6 +568,43 @@ asio::awaitable<Result<FrontendMessage>> ReadOversizedMessageBody(
     }
     co_return (msg_type == 'H') ? FrontendMessage{FlushMsg{}}
                                 : FrontendMessage{SyncMsg{}};
+  }
+
+  if (msg_type == 'd') {
+    std::string data(body_len, '\0');
+    if (body_len > 0) {
+      if (Status st = co_await stream.ReadExact(data.data(), body_len);
+          !st.ok()) {
+        co_return st;
+      }
+    }
+    co_return FrontendMessage{CopyDataMsg{std::move(data)}};
+  }
+
+  if (msg_type == 'c') {
+    if (body_len > 0) {
+      if (Status st = co_await stream.DrainBytes(body_len); !st.ok()) {
+        co_return st;
+      }
+      co_return Status::Error(
+          SqlState::PROTOCOL_VIOLATION,
+          "unexpected payload in PostgreSQL CopyDone message");
+    }
+    co_return FrontendMessage{CopyDoneMsg{}};
+  }
+
+  if (msg_type == 'f') {
+    std::string reason(body_len, '\0');
+    if (body_len > 0) {
+      if (Status st = co_await stream.ReadExact(reason.data(), body_len);
+          !st.ok()) {
+        co_return st;
+      }
+    }
+    if (!reason.empty() && reason.back() == '\0') {
+      reason.pop_back();
+    }
+    co_return FrontendMessage{CopyFailMsg{std::move(reason)}};
   }
 
   if (body_len > 0) {
@@ -1073,6 +1129,47 @@ void AppendNotificationResponse(BufferedAsyncStream& stream,
   buf.FinishFrame(f);
 }
 
+void AppendCopyInResponse(BufferedAsyncStream& stream, uint8_t overall_format,
+                          uint16_t num_cols) {
+  PacketBuffer& buf = stream.write_buf();
+  const size_t f = buf.BeginFrame('G');
+  buf.AppendByte(static_cast<char>(overall_format));
+  buf.AppendUInt16(num_cols);
+  for (uint16_t i = 0; i < num_cols; ++i) {
+    buf.AppendInt16(static_cast<int16_t>(overall_format));
+  }
+  buf.FinishFrame(f);
+}
+
+void AppendCopyOutResponse(BufferedAsyncStream& stream, uint8_t overall_format,
+                           uint16_t num_cols) {
+  PacketBuffer& buf = stream.write_buf();
+  const size_t f = buf.BeginFrame('H');
+  buf.AppendByte(static_cast<char>(overall_format));
+  buf.AppendUInt16(num_cols);
+  for (uint16_t i = 0; i < num_cols; ++i) {
+    buf.AppendInt16(static_cast<int16_t>(overall_format));
+  }
+  buf.FinishFrame(f);
+}
+
+void AppendCopyData(BufferedAsyncStream& stream, std::string_view payload) {
+  PacketBuffer& buf = stream.write_buf();
+  const size_t f = buf.BeginFrame('d');
+  if (!payload.empty()) {
+    buf.AppendBytes(payload);
+  }
+  buf.FinishFrame(f);
+}
+
+void AppendCopyDone(BufferedAsyncStream& stream) {
+  AppendEmptyFrameToBuffer(&stream.write_buf(), 'c');
+}
+
+void AppendCommandComplete(BufferedAsyncStream& stream, std::string_view tag) {
+  wire_detail::AppendCommandComplete(&stream.write_buf(), tag);
+}
+
 void AppendReadyForQuery(BufferedAsyncStream& stream, char txn_status) {
   AppendReadyForQueryToBuffer(&stream.write_buf(), txn_status);
 }
@@ -1263,7 +1360,7 @@ asio::awaitable<Status> SendQueryResult(BufferedAsyncStream& stream,
     }
   }
 
-  AppendCommandComplete(&buf, res.command_tag);
+  wire_detail::AppendCommandComplete(&buf, res.command_tag);
   co_return co_await stream.FlushIfAboveThreshold();
 }
 
