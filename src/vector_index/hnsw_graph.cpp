@@ -877,10 +877,10 @@ Result<HnswGraph> HnswGraph::FromDeserialized(
                          "HnswGraph::FromDeserialized vector payload mismatch");
   }
 
-  if (n > 0 && entry_point >= n) {
+  if (n > 0 && (entry_point >= n || max_level < 0 || max_level > 64)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "HnswGraph::FromDeserialized entry_point out of "
-                         "bounds");
+                         "HnswGraph::FromDeserialized entry_point or max_level "
+                         "out of bounds");
   }
 
   // Validate neighbor bounds so corrupted files can never cause out-of-bounds

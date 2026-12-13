@@ -496,6 +496,11 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
     applied_ts_.store(compact_ts, std::memory_order_release);
     active_gen_.store(next_gen, std::memory_order_release);
     EvictFromMemory();
+    if (old_gen > 0) {
+      std::error_code ec;
+      std::filesystem::remove(
+          hnsw_format::GraphFilePath(artifact_dir_, old_gen), ec);
+    }
     return Status::Ok();
   }
 
@@ -510,31 +515,40 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
 }
 
 void VectorIndex::EvictFromMemory() noexcept {
-  VectorIndexState cur = state_.load(std::memory_order_acquire);
-  for (;;) {
-    if (cur == VectorIndexState::DROPPING) {
-      return;
-    }
-    if (cur == VectorIndexState::EVICTED) {
-      break;
-    }
-    if (state_.compare_exchange_weak(cur, VectorIndexState::EVICTED,
-                                     std::memory_order_acq_rel,
-                                     std::memory_order_acquire)) {
-      break;
-    }
-  }
-
+  // Hold `mu_` across the state transition AND buffer cleanup so a concurrent
+  // `TryBeginReload()` / `InstallReloadedGraph()` can NEVER observe `EVICTED`,
+  // install a fresh `READY` graph, and then have `EvictFromMemory()` wipe that
+  // freshly reloaded graph out from under `READY`!
+  bool evicted = false;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
+    VectorIndexState cur = state_.load(std::memory_order_acquire);
+    for (;;) {
+      if (cur == VectorIndexState::DROPPING ||
+          cur == VectorIndexState::RELOADING) {
+        return;
+      }
+      if (cur == VectorIndexState::EVICTED) {
+        break;
+      }
+      if (state_.compare_exchange_weak(cur, VectorIndexState::EVICTED,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+        break;
+      }
+    }
+
     const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
     graph_.reset();
     delta_.Clear();
     tracked_graph_bytes_ = 0;
     tracked_delta_bytes_ = 0;
     ReleaseTrackedBytesLocked(total);
+    evicted = true;
   }
-  NotifyWaiters();
+  if (evicted) {
+    NotifyWaiters();
+  }
 }
 
 bool VectorIndex::TryBeginReload() noexcept {
@@ -600,9 +614,25 @@ bool VectorIndex::InstallReloadedGraph(
                std::memory_order_relaxed)) {}
 
     reload_backoff_until_ns_.store(0u, std::memory_order_release);
-    reload_count_.fetch_add(1u, std::memory_order_relaxed);
     last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
-    state_.store(VectorIndexState::READY, std::memory_order_release);
+
+    // CAS `RELOADING -> READY` so a concurrent `MarkDroppingAndClose()`
+    // storing `DROPPING` before blocking on `sync_mu_` can NEVER be
+    // resurrected back to `READY`!
+    VectorIndexState expected = VectorIndexState::RELOADING;
+    if (!state_.compare_exchange_strong(expected, VectorIndexState::READY,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+      sub_.Close();
+      const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
+      graph_.reset();
+      delta_.Clear();
+      tracked_graph_bytes_ = 0;
+      tracked_delta_bytes_ = 0;
+      ReleaseTrackedBytesLocked(total);
+      return false;
+    }
+    reload_count_.fetch_add(1u, std::memory_order_relaxed);
   }
   NotifyWaiters();
   return true;
@@ -666,8 +696,24 @@ bool VectorIndex::InstallResyncedGraph(
            !min_visible_snapshot_ts_.compare_exchange_weak(
                cur_min, new_min_visible_snapshot_ts, std::memory_order_release,
                std::memory_order_relaxed)) {}
-    state_.store(VectorIndexState::READY, std::memory_order_release);
     last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+
+    // CAS loop to `READY` that refuses to overwrite a concurrent `DROPPING`.
+    VectorIndexState cur_st = state_.load(std::memory_order_acquire);
+    while (cur_st != VectorIndexState::DROPPING &&
+           !state_.compare_exchange_weak(cur_st, VectorIndexState::READY,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {}
+    if (cur_st == VectorIndexState::DROPPING) {
+      sub_.Close();
+      const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
+      graph_.reset();
+      delta_.Clear();
+      tracked_graph_bytes_ = 0;
+      tracked_delta_bytes_ = 0;
+      ReleaseTrackedBytesLocked(total);
+      return false;
+    }
   }
   NotifyWaiters();
   return true;

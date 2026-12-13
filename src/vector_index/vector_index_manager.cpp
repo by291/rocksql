@@ -216,14 +216,24 @@ bool VectorIndexManager::TryReserveWithLruEviction(uint64_t bytes,
         cand->tracked_bytes() == 0) {
       continue;
     }
+    // Try-lock `sync_mutex()` so LRU eviction never stalls on an in-flight
+    // `CompactAndCheckpoint()` and never races on `.hnsw` / `manifest.bin`
+    // files if a query immediately reloads the evicted index.
+    std::unique_lock<std::mutex> slk(cand->sync_mutex(), std::try_to_lock);
+    if (!slk.owns_lock() || cand->state() != VectorIndexState::READY ||
+        cand->tracked_bytes() == 0) {
+      continue;
+    }
     // Checkpoint dirty deltas before evicting so disk stays fresh if possible.
     if (cand->IsDirty()) {
-      std::lock_guard<std::mutex> slk(cand->sync_mutex());
       const uint64_t gc_low =
           (storage_ != nullptr) ? storage_->FullHistoryTsLow() : 0u;
       (void)cand->CompactAndCheckpoint(gc_low, /*force=*/true);
     }
     cand->EvictFromMemory();
+    if (cand->state() == VectorIndexState::EVICTED) {
+      cand->subscription().Close();
+    }
     if (memory_pool_->ReserveVectorIndex(bytes)) {
       return true;
     }
@@ -1076,7 +1086,11 @@ Status VectorIndexManager::SyncOneIndex(
   }
   if (st == VectorIndexState::EVICTED) {
     std::lock_guard<std::mutex> slk(idx->sync_mutex());
-    idx->subscription().Close();
+    // Re-check under `sync_mutex()` so we NEVER close a freshly reloaded
+    // `READY` index's live `ChangeStream::Subscription`!
+    if (idx->state() == VectorIndexState::EVICTED) {
+      idx->subscription().Close();
+    }
     return Status::Ok();
   }
 
@@ -1246,6 +1260,10 @@ void VectorIndexManager::ReloadOneIndex(
   ChangeStream::Subscription new_sub = (cs != nullptr)
                                            ? cs->Subscribe({table->table_id})
                                            : ChangeStream::Subscription{};
+  if (cs != nullptr && !new_sub.is_open()) {
+    idx->AbortReloadToEvicted(/*backoff_ns=*/0);
+    return;
+  }
   struct SubGuard {
     ChangeStream::Subscription* sub = nullptr;
     ~SubGuard() noexcept {
@@ -1365,9 +1383,9 @@ void VectorIndexManager::ReloadOneIndex(
     disk_gen = next_gen;
   }
 
-  // Anti-thrash memory-cap guard: if this single graph alone exceeds the total
-  // `VECTOR_INDEX` budget limit, abort immediately with backoff WITHOUT
-  // evicting sibling resident indexes.
+  // Anti-thrash memory-cap pre-check: if the graph alone exceeds the total
+  // `VECTOR_INDEX` budget limit, abort immediately without scanning delta tail
+  // or evicting sibling resident indexes.
   const uint64_t graph_bytes = graph_ptr->EstimatedMemoryBytes();
   const uint64_t budget_limit =
       (memory_pool_ != nullptr) ? memory_pool_->VectorIndexLimitBytes() : 0u;
@@ -1379,24 +1397,10 @@ void VectorIndexManager::ReloadOneIndex(
     return;
   }
 
-  if (!TryReserveWithLruEviction(graph_bytes, idx->index_id())) {
-    idx->AbortReloadToEvicted(kReloadFailBackoffNs);
-    return;
-  }
-
-  struct BytesGuard {
-    RootMemoryPool* pool = nullptr;
-    uint64_t bytes = 0;
-    ~BytesGuard() noexcept {
-      if (pool != nullptr && bytes > 0) {
-        pool->ReleaseVectorIndex(bytes);
-      }
-    }
-  } bytes_guard{memory_pool_, graph_bytes};
-
   // Off-lock Zero-WAL tail replay `(disk_applied_ts, recovered_ts]` into a
-  // local `VectorDeltaStore` so concurrent queries never observe a partially
-  // replayed graph.
+  // local `VectorDeltaStore` BEFORE reserving/evicting siblings so a large
+  // tail delta that pushes `graph_bytes + delta_bytes > budget_limit` aborts
+  // cleanly without evicting any resident sibling index.
   VectorDeltaStore local_delta;
   if (disk_applied_ts < recovered_ts) {
     if (Status st = ReplayDeltaTailIntoDeltaStore(
@@ -1409,17 +1413,29 @@ void VectorIndexManager::ReloadOneIndex(
   }
 
   const uint64_t delta_bytes = local_delta.EstimatedMemoryBytes();
-  if (delta_bytes > 0) {
-    if (budget_limit > 0 && graph_bytes + delta_bytes > budget_limit) {
-      idx->AbortReloadToEvicted(kReloadFailBackoffNs);
-      return;
-    }
-    if (!TryReserveWithLruEviction(delta_bytes, idx->index_id())) {
-      idx->AbortReloadToEvicted(kReloadFailBackoffNs);
-      return;
-    }
-    bytes_guard.bytes += delta_bytes;
+  const uint64_t total_bytes = graph_bytes + delta_bytes;
+  if (budget_limit > 0 && total_bytes > budget_limit) {
+    RSQL_LOG(OPS, WARN, "vector_index_reload_exceeds_budget",
+             KV("index_id", idx->index_id()), KV("graph_bytes", graph_bytes),
+             KV("delta_bytes", delta_bytes), KV("limit_bytes", budget_limit));
+    idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+    return;
   }
+
+  if (!TryReserveWithLruEviction(total_bytes, idx->index_id())) {
+    idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+    return;
+  }
+
+  struct BytesGuard {
+    RootMemoryPool* pool = nullptr;
+    uint64_t bytes = 0;
+    ~BytesGuard() noexcept {
+      if (pool != nullptr && bytes > 0) {
+        pool->ReleaseVectorIndex(bytes);
+      }
+    }
+  } bytes_guard{memory_pool_, total_bytes};
 
   // Hand ownership of reserved bytes and `new_sub` atomically to `VectorIndex`.
   bytes_guard.bytes = 0;

@@ -32,8 +32,9 @@ namespace {
   const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127;
   uint32_t mant = bits & 0x007FFFFFu;
 
-  if (exp < -24) {
-    // Underflows past smallest binary16 subnormal (`2^-24`).
+  if (exp < -25) {
+    // Strictly below half the smallest binary16 subnormal (`2^-25`); rounds to
+    // signed zero.
     return static_cast<uint16_t>(sign);
   }
 
@@ -136,8 +137,11 @@ void EncodeFp16(const float* src, uint16_t* dst, size_t dim) noexcept {
 #if defined(ROCKSQL_QUANT_SIMD_NEON) && defined(__ARM_FP16_FORMAT_IEEE)
   const float32x4_t vmax = vdupq_n_f32(kFp16MaxFinite);
   const float32x4_t vmin = vdupq_n_f32(-kFp16MaxFinite);
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
   for (; i + 4u <= dim; i += 4u) {
     float32x4_t v = vld1q_f32(src + i);
+    // Replace any NaN lane with `0.0f` to match `FloatToFp16Portable` exactly.
+    v = vbslq_f32(vceqq_f32(v, v), v, vzero);
     v = vminq_f32(vmaxq_f32(v, vmin), vmax);
     const float16x4_t h = vcvt_f16_f32(v);
     vst1_u16(dst + i, vreinterpret_u16_f16(h));
@@ -147,6 +151,7 @@ void EncodeFp16(const float* src, uint16_t* dst, size_t dim) noexcept {
   const __m256 vmin = _mm256_set1_ps(-kFp16MaxFinite);
   for (; i + 8u <= dim; i += 8u) {
     __m256 v = _mm256_loadu_ps(src + i);
+    v = _mm256_and_ps(v, _mm256_cmp_ps(v, v, _CMP_ORD_Q));
     v = _mm256_min_ps(_mm256_max_ps(v, vmin), vmax);
     const __m128i h =
         _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -377,27 +382,35 @@ void EncodeSq8(const float* src, uint8_t* codes, size_t dim,
     max_v = std::max(max_v, src[i]);
   }
 
-  const float span = max_v - min_v;
-  if (!(span > 0.0f)) {
-    // Constant vector: every code is `0`, `scale = 0`, exact reconstruction!
+  constexpr double kMaxFloat =
+      static_cast<double>(std::numeric_limits<float>::max());
+  const double span = static_cast<double>(max_v) - static_cast<double>(min_v);
+  const float scale = static_cast<float>(span / 255.0);
+  if (!(span > 0.0) || !std::isfinite(span) || !(scale > 0.0f) ||
+      !std::isfinite(scale)) {
+    // Constant or subnormal-span vector: every code is `0`, `scale = 0`.
     std::memset(codes, 0, dim);
-    hdr->min_val = min_v;
+    hdr->min_val = std::isfinite(min_v) ? min_v : 0.0f;
     hdr->scale = 0.0f;
     hdr->sum_q = 0.0f;
-    hdr->norm_sq = static_cast<float>(static_cast<double>(dim) *
-                                      static_cast<double>(min_v) *
-                                      static_cast<double>(min_v));
+    const double raw_norm_sq = static_cast<double>(dim) *
+                               static_cast<double>(hdr->min_val) *
+                               static_cast<double>(hdr->min_val);
+    hdr->norm_sq = static_cast<float>(std::min(raw_norm_sq, kMaxFloat));
     return;
   }
 
-  const float scale = span / 255.0f;
-  const float inv_scale = 255.0f / span;
+  const double inv_span_255 = 255.0 / span;
   uint64_t sum_q_int = 0;
   double norm_sq_acc = 0.0;
 
   for (size_t i = 0; i < dim; ++i) {
-    const float normalized = (src[i] - min_v) * inv_scale;
-    const long rounded = std::lround(std::clamp(normalized, 0.0f, 255.0f));
+    const double normalized =
+        (static_cast<double>(src[i]) - static_cast<double>(min_v)) *
+        inv_span_255;
+    const double clamped =
+        std::isfinite(normalized) ? std::clamp(normalized, 0.0, 255.0) : 0.0;
+    const long rounded = std::lround(clamped);
     const auto code = static_cast<uint8_t>(std::clamp(rounded, 0L, 255L));
     codes[i] = code;
     sum_q_int += code;
@@ -409,7 +422,7 @@ void EncodeSq8(const float* src, uint8_t* codes, size_t dim,
   hdr->min_val = min_v;
   hdr->scale = scale;
   hdr->sum_q = static_cast<float>(sum_q_int);
-  hdr->norm_sq = static_cast<float>(norm_sq_acc);
+  hdr->norm_sq = static_cast<float>(std::min(norm_sq_acc, kMaxFloat));
 }
 
 float SumFloats(const float* q, size_t dim) noexcept {
@@ -575,7 +588,7 @@ uint64_t DotU8U8(const uint8_t* a, const uint8_t* b, size_t dim) noexcept {
     acc = vpadalq_u16(acc, prod_lo);
     acc = vpadalq_u16(acc, prod_hi);
   }
-  sum = static_cast<uint64_t>(vaddvq_u32(acc));
+  sum = vaddvq_u64(vpaddlq_u32(acc));
 #elif defined(ROCKSQL_QUANT_SIMD_AVX2)
   __m256i acc = _mm256_setzero_si256();
   for (; i + 16u <= dim; i += 16u) {
@@ -614,8 +627,32 @@ float InnerProductSq8Sq8(const uint8_t* a, const Sq8Header& ha,
 float L2DistanceSqSq8Sq8(const uint8_t* a, const Sq8Header& ha,
                          const uint8_t* b, const Sq8Header& hb,
                          size_t dim) noexcept {
-  const float dot = InnerProductSq8Sq8(a, ha, b, hb, dim);
-  return std::max(0.0f, ha.norm_sq + hb.norm_sq - 2.0f * dot);
+  // Use `double` intermediate arithmetic and fall back to direct difference
+  // accumulation if either header's `norm_sq` saturated at `FLT_MAX` so
+  // extreme finite SQL vectors never yield `NaN` (`Inf - Inf`).
+  constexpr float kSaturatedThreshold =
+      std::numeric_limits<float>::max() * 0.5f;
+  if (ha.norm_sq >= kSaturatedThreshold || hb.norm_sq >= kSaturatedThreshold) {
+    double sum = 0.0;
+    for (size_t i = 0; i < dim; ++i) {
+      const double ra = static_cast<double>(ha.min_val) +
+                        static_cast<double>(ha.scale) * a[i];
+      const double rb = static_cast<double>(hb.min_val) +
+                        static_cast<double>(hb.scale) * b[i];
+      const double diff = ra - rb;
+      sum += diff * diff;
+    }
+    return static_cast<float>(
+        std::min(sum, static_cast<double>(std::numeric_limits<float>::max())));
+  }
+
+  const double dot = static_cast<double>(InnerProductSq8Sq8(a, ha, b, hb, dim));
+  const double raw = static_cast<double>(ha.norm_sq) +
+                     static_cast<double>(hb.norm_sq) - 2.0 * dot;
+  if (!std::isfinite(raw)) {
+    return std::numeric_limits<float>::max();
+  }
+  return static_cast<float>(std::max(0.0, raw));
 }
 
 // =============================================================================

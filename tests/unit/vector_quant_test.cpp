@@ -166,5 +166,68 @@ TEST(VectorQuantTest, BinaryQuantPackingTrailingBitsAndHamming) {
   }
 }
 
+TEST(VectorQuantTest, ExtremeFiniteSq8AndFp16SubnormalNanParity) {
+  // 1. Valid finite extreme SQL vectors (`1e20f`, `±2e38f`, and subnormal
+  //    `1e-40f` span) must produce strictly finite `Sq8Header` fields and
+  //    finite symmetric L2 distances (never Inf/NaN).
+  {
+    const std::vector<float> huge = {1e20f, 0.0f, 0.0f, 0.0f};
+    std::vector<uint8_t> codes(4);
+    Sq8Header hdr{};
+    EncodeSq8(huge.data(), codes.data(), 4, &hdr);
+    EXPECT_TRUE(std::isfinite(hdr.min_val));
+    EXPECT_TRUE(std::isfinite(hdr.scale));
+    EXPECT_TRUE(std::isfinite(hdr.sum_q));
+    EXPECT_TRUE(std::isfinite(hdr.norm_sq));
+    const float self_l2 =
+        L2DistanceSqSq8Sq8(codes.data(), hdr, codes.data(), hdr, 4);
+    EXPECT_TRUE(std::isfinite(self_l2));
+    EXPECT_EQ(self_l2, 0.0f);
+  }
+  {
+    const std::vector<float> wide = {-2e38f, 2e38f, 0.0f, 1e38f};
+    std::vector<uint8_t> codes(4);
+    Sq8Header hdr{};
+    EncodeSq8(wide.data(), codes.data(), 4, &hdr);
+    EXPECT_TRUE(std::isfinite(hdr.min_val));
+    EXPECT_TRUE(std::isfinite(hdr.scale));
+    EXPECT_GT(hdr.scale, 0.0f);
+    EXPECT_TRUE(std::isfinite(hdr.norm_sq));
+    const float self_l2 =
+        L2DistanceSqSq8Sq8(codes.data(), hdr, codes.data(), hdr, 4);
+    EXPECT_TRUE(std::isfinite(self_l2));
+    EXPECT_EQ(self_l2, 0.0f);
+  }
+  {
+    // Subnormal span `< 255 * FLT_TRUE_MIN` (`~3.57e-43f`) underflows `scale`
+    // to `0.0f` and must be treated cleanly as a constant vector.
+    const std::vector<float> tiny = {0.0f, 1e-44f, 2e-44f, 3e-44f};
+    std::vector<uint8_t> codes(4, 0xFFu);
+    Sq8Header hdr{};
+    EncodeSq8(tiny.data(), codes.data(), 4, &hdr);
+    EXPECT_EQ(hdr.scale, 0.0f);
+    EXPECT_EQ(hdr.sum_q, 0.0f);
+    EXPECT_TRUE(std::isfinite(hdr.norm_sq));
+  }
+
+  // 2. FP16 SIMD lanes must agree bit-for-bit with portable scalar on
+  //    `2^-25 < |x| < 2^-24` subnormals (rounding to `0x0001`) and `NaN`
+  //    (mapped deterministically to `0x0000`).
+  const float subnorm_round_up = std::ldexp(1.5f, -25);  // 1.5 * 2^-25 -> 2^-24
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  const std::vector<float> edge = {
+      subnorm_round_up, -subnorm_round_up, nan_val, 1e9f,
+      subnorm_round_up, -subnorm_round_up, nan_val, -1e9f,
+      subnorm_round_up};
+  std::vector<uint16_t> simd_out(edge.size(), 0xFFFFu);
+  EncodeFp16(edge.data(), simd_out.data(), edge.size());
+  for (size_t i = 0; i < edge.size(); ++i) {
+    EXPECT_EQ(simd_out[i], FloatToFp16(edge[i])) << "lane=" << i;
+  }
+  EXPECT_EQ(simd_out[0], 0x0001u);
+  EXPECT_EQ(simd_out[1], 0x8001u);
+  EXPECT_EQ(simd_out[2], 0x0000u);
+}
+
 }  // namespace
 }  // namespace rocksql::vector_quant

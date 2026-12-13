@@ -616,6 +616,64 @@ TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
     EXPECT_FALSE(hnsw_format::LoadGraphFromFile(gpath).ok());
   }
 
+  // Verify extreme finite SQ8 vectors (`1e20f`, `±2e38f`) persist & reload
+  // cleanly without triggering `FromDeserialized` non-finite header rejection.
+  {
+    HnswGraph g_huge(4, VectorDistanceMetric::L2, 8, 32,
+                     HnswVectorEncoding::SQ8_PER_VECTOR);
+    ASSERT_TRUE(
+        g_huge.Insert("huge1", std::vector<float>{1e20f, 0.0f, 0.0f, 0.0f}, 1)
+            .ok());
+    ASSERT_TRUE(
+        g_huge
+            .Insert("huge2", std::vector<float>{-2e38f, 2e38f, 0.0f, 1e38f}, 2)
+            .ok());
+    const auto gpath = hnsw_format::GraphFilePath(base_dir / "sq8_extreme", 1);
+    ASSERT_TRUE(hnsw_format::SaveGraphToFile(gpath, g_huge, 101, 2).ok());
+    auto loaded = hnsw_format::LoadGraphFromFile(gpath);
+    ASSERT_TRUE(loaded.ok()) << loaded.status().message();
+    EXPECT_EQ(loaded.value().graph.live_count(), 2u);
+  }
+
+  // Verify `EvictFromMemory()` does NOT clobber `RELOADING` and
+  // `InstallReloadedGraph()` refuses to resurrect `DROPPING` with zero leaked
+  // `VECTOR_INDEX` bytes.
+  {
+    RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
+                        /*oltp_shield_bytes=*/4ULL << 20);
+    auto g0 = std::make_shared<HnswGraph>(4, VectorDistanceMetric::L2, 8, 32,
+                                          HnswVectorEncoding::SQ8_PER_VECTOR);
+    ASSERT_TRUE(g0->Insert("k1", std::vector<float>{1, 2, 3, 4}, 1).ok());
+    const uint64_t b0 = g0->EstimatedMemoryBytes();
+    ASSERT_TRUE(pool.ReserveVectorIndex(b0));
+
+    IndexCatalogEntry idx_entry(
+        /*iid=*/7, /*tid=*/1, "public", "idx_state", false,
+        {IndexColumnDef{0, false}}, 1, false, IndexAccessMethod::HNSW,
+        HnswIndexSpec{VectorDistanceMetric::L2, 8, 32, 7,
+                      VectorQuantization::SQ8});
+    VectorIndex vidx(/*table=*/nullptr, idx_entry, 4,
+                     std::filesystem::temp_directory_path(), &pool, g0, 1, 1,
+                     b0, ChangeStream::Subscription{});
+    vidx.EvictFromMemory();
+    EXPECT_EQ(vidx.state(), VectorIndexState::EVICTED);
+    ASSERT_TRUE(vidx.TryBeginReload());
+    EXPECT_EQ(vidx.state(), VectorIndexState::RELOADING);
+
+    // Concurrent eviction during active reload must be a safe no-op!
+    vidx.EvictFromMemory();
+    EXPECT_EQ(vidx.state(), VectorIndexState::RELOADING);
+
+    // Concurrent drop during reload must prevent resurrection and free bytes!
+    vidx.MarkDroppingAndClose();
+    EXPECT_EQ(vidx.state(), VectorIndexState::DROPPING);
+    ASSERT_TRUE(pool.ReserveVectorIndex(b0));
+    EXPECT_FALSE(vidx.InstallReloadedGraph(g0, VectorDeltaStore{}, 1, 1, 2, b0,
+                                           0, ChangeStream::Subscription{}, 0));
+    EXPECT_EQ(vidx.state(), VectorIndexState::DROPPING);
+    EXPECT_EQ(pool.VectorIndexBytes(), 0u);
+  }
+
   std::error_code ec;
   std::filesystem::remove_all(base_dir, ec);
 }
