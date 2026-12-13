@@ -511,6 +511,18 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropType(
     const ast::DropTypeStmt& stmt, const CatalogView& catalog);
 
+// Builds an AST-free `BoundArgInfo` descriptor from a bound expression and its
+// source AST node (used uniformly across scalar, aggregate, and TVF binding).
+[[nodiscard]] BoundArgInfo BuildBoundArgInfo(
+    const ast::Expr& ast_arg, const BoundExpr& bound,
+    std::string_view arg_name = {});
+
+// Applies per-argument coercion, `$n` parameter propagation, and constant
+// replacement directives returned by a function's `resolve` callback.
+[[nodiscard]] Status ApplyBoundArgActions(
+    std::vector<std::unique_ptr<BoundExpr>>* bound_args,
+    const std::vector<BoundArgAction>& actions, ParamBindState* params);
+
 // -----------------------------------------------------------------------------
 // DML Statement Binders (`src/binder/bind_dml.cpp`)
 // -----------------------------------------------------------------------------

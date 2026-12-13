@@ -138,9 +138,11 @@ struct FunctionBindResult {
 };
 
 // Optional pre-bind callback invoked by `Binder` before binding argument
-// `arg_idx` (out of `total_args`). `bound_so_far` contains descriptors for
-// arguments `0 .. arg_idx - 1` already bound; returns the contextual
-// `expected_type` hint to pass to `BindExpr` (`INVALID` / `SQL_NULL` = none).
+// `arg_idx` (out of `total_args`). `bound_so_far` is pre-sized to `total_args`
+// with every positional `arg_name` pre-populated; already-bound positions carry
+// their resolved `type` while not-yet-bound positions have `TypeId::INVALID`.
+// Returns the contextual `expected_type` hint to pass to `BindExpr` (`INVALID`
+// / `SQL_NULL` = none).
 using FuncArgHintFn = LogicalType (*)(
     size_t arg_idx, size_t total_args,
     const std::vector<BoundArgInfo>& bound_so_far, LogicalType expected_type);

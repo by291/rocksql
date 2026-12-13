@@ -138,6 +138,30 @@ std::optional<Value> TryExtractConstFromBound(const BoundExpr& expr) {
   return std::nullopt;
 }
 
+}  // namespace
+
+// Builds an AST-free `BoundArgInfo` descriptor from a bound expression and its
+// source AST node (shared by scalar, aggregate, and table-valued binding).
+BoundArgInfo BuildBoundArgInfo(const ast::Expr& ast_arg, const BoundExpr& bound,
+                               std::string_view arg_name) {
+  BoundArgInfo info;
+  info.type = bound.return_type;
+  info.is_string_literal = IsStringLiteral(ast_arg);
+  info.has_unresolved_param = ContainsUnresolvedParam(bound);
+
+  if (ast_arg.kind == ast::ExprKind::LITERAL) {
+    const auto& lit = static_cast<const ast::LiteralExpr&>(ast_arg);
+    if (!lit.value.IsNull()) {
+      info.const_value = lit.value;
+    }
+  } else {
+    info.const_value = TryExtractConstFromBound(bound);
+  }
+
+  info.arg_name = arg_name;
+  return info;
+}
+
 // Applies per-argument coercion, `$n` parameter propagation, and constant
 // replacement directives returned by a function's `resolve` callback.
 Status ApplyBoundArgActions(
@@ -174,6 +198,8 @@ Status ApplyBoundArgActions(
   return Status::Ok();
 }
 
+namespace {
+
 // Generic binder driver for any `ScalarFunction` with an AST-free `resolve`
 // callback (`src/function/builtins/`).
 Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
@@ -195,15 +221,20 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
                           fc.func_name, expected_str, nargs);
   }
 
-  std::vector<std::unique_ptr<BoundExpr>> bound_args;
-  bound_args.reserve(nargs);
+  std::vector<std::unique_ptr<BoundExpr>> bound_args(nargs);
 
   FunctionBindInput input;
   input.func_name = fc.func_name;
   input.expected_type = expected_type;
-  input.args.reserve(nargs);
-
+  input.args.resize(nargs);
   for (size_t i = 0; i < nargs; ++i) {
+    if (i < fc.arg_names.size()) {
+      input.args[i].arg_name = fc.arg_names[i];
+    }
+  }
+
+  for (size_t step = 0; step < nargs; ++step) {
+    const size_t i = fn.bind_args_reverse ? (nargs - 1 - step) : step;
     const LogicalType hint =
         (fn.arg_hint != nullptr)
             ? fn.arg_hint(i, nargs, input.args, expected_type)
@@ -215,26 +246,11 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
     }
 
     std::unique_ptr<BoundExpr> bound = std::move(arg_res.value());
-    BoundArgInfo info;
-    info.type = bound->return_type;
-    info.is_string_literal = IsStringLiteral(*fc.args[i]);
-    info.has_unresolved_param = ContainsUnresolvedParam(*bound);
-
-    if (fc.args[i]->kind == ast::ExprKind::LITERAL) {
-      const auto& lit = static_cast<const ast::LiteralExpr&>(*fc.args[i]);
-      if (!lit.value.IsNull()) {
-        info.const_value = lit.value;
-      }
-    } else {
-      info.const_value = TryExtractConstFromBound(*bound);
-    }
-
-    if (i < fc.arg_names.size()) {
-      info.arg_name = fc.arg_names[i];
-    }
-
-    input.args.push_back(std::move(info));
-    bound_args.push_back(std::move(bound));
+    const std::string_view arg_name =
+        (i < fc.arg_names.size()) ? std::string_view{fc.arg_names[i]}
+                                  : std::string_view{};
+    input.args[i] = BuildBoundArgInfo(*fc.args[i], *bound, arg_name);
+    bound_args[i] = std::move(bound);
   }
 
   auto resolved_res = fn.resolve(fn, input);
@@ -304,13 +320,17 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
   }
 
   BindContext arg_ctx = MakeAggArgContext(ctx);
-  std::vector<std::unique_ptr<BoundExpr>> bound_args;
-  bound_args.reserve(nargs);
+  std::vector<std::unique_ptr<BoundExpr>> bound_args(nargs);
 
   FunctionBindInput input;
   input.func_name = fc.func_name;
   input.expected_type = expected_type;
-  input.args.reserve(nargs);
+  input.args.resize(nargs);
+  for (size_t i = 0; i < nargs; ++i) {
+    if (i < fc.arg_names.size()) {
+      input.args[i].arg_name = fc.arg_names[i];
+    }
+  }
 
   for (size_t i = 0; i < nargs; ++i) {
     const LogicalType hint =
@@ -324,13 +344,11 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
     }
 
     std::unique_ptr<BoundExpr> bound = std::move(arg_res.value());
-    BoundArgInfo info;
-    info.type = bound->return_type;
-    info.is_string_literal = IsStringLiteral(*fc.args[i]);
-    info.has_unresolved_param = ContainsUnresolvedParam(*bound);
-
-    input.args.push_back(std::move(info));
-    bound_args.push_back(std::move(bound));
+    const std::string_view arg_name =
+        (i < fc.arg_names.size()) ? std::string_view{fc.arg_names[i]}
+                                  : std::string_view{};
+    input.args[i] = BuildBoundArgInfo(*fc.args[i], *bound, arg_name);
+    bound_args[i] = std::move(bound);
   }
 
   auto resolved_res = agg_fn.resolve(agg_fn, input);
@@ -619,7 +637,7 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
     }
     if (agg_res.value()->kind != BoundExprKind::AGGREGATE) {
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "AggregateFunction::bind returned non-aggregate");
+                           "BindAndResolveAggregate returned non-aggregate");
     }
     auto& ba = static_cast<BoundAggExpr&>(*agg_res.value());
     ret_type = ba.return_type;

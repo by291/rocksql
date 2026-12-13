@@ -802,6 +802,31 @@ TEST_F(ArrayStructTest, EdgeCasesAndRegressions) {
   check_untyped_param_query("SELECT array_replace($1, 2, 8)", "{1,2,3}",
                             "{1,8,3}");
 
+  // Reverse-order element hinting for `array_prepend(elem, arr)` matches
+  // `array_append(arr, elem)` for empty nested arrays and untyped `$1`.
+  EXPECT_EQ(
+      FormatRows(QueryOne(*s, "SELECT array_prepend(ARRAY[], ARRAY[ARRAY[1]])")),
+      (std::vector<std::vector<std::string>>{{"{{},{1}}"}}));
+  check_untyped_param_query("SELECT array_prepend(ARRAY[$1], ARRAY[ARRAY[1]])",
+                            "7", "{{7},{1}}");
+
+  // Contextual `STRUCT` field hinting into `struct_pack(k := v)` resolves
+  // empty arrays and untyped `$1` when target field names match.
+  ExecOk(*s, "CREATE TYPE rf_sp_rec AS (a INT, b INT[])");
+  ExecOk(*s, "CREATE TABLE rf_sp_t (s rf_sp_rec)");
+  ASSERT_TRUE(
+      s->Parse("rf_sp_ins",
+               "INSERT INTO rf_sp_t VALUES (struct_pack(a := $1, b := ARRAY[]))",
+               {0})
+          .ok());
+  ASSERT_TRUE(s->BindText("rf_sp_portal", "rf_sp_ins", {"42"}).ok());
+  ASSERT_TRUE(s->ExecutePortal("rf_sp_portal", 0).ok());
+  ASSERT_TRUE(s->ClosePortal("rf_sp_portal").ok());
+  ASSERT_TRUE(s->CloseStatement("rf_sp_ins").ok());
+  s->Sync();
+  EXPECT_EQ(FormatRows(QueryOne(*s, "SELECT (s).a, (s).b FROM rf_sp_t")),
+            (std::vector<std::vector<std::string>>{{"42", "{}"}}));
+
   // Symmetric relation vs composite-type name collision (`42P07`).
   ExecOk(*s, "CREATE TYPE rf_clash AS (a INT)");
   EXPECT_EQ(ExecError(*s, "CREATE TABLE rf_clash (id INT)"),

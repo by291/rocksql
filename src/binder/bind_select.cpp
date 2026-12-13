@@ -638,12 +638,11 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   auto invoke_table_bind =
       [fn, &tf](const BindContext& target_ctx) -> Result<BoundTableFuncOutcome> {
     const size_t nargs = tf.args.size();
-    std::vector<std::unique_ptr<BoundExpr>> bound_args;
-    bound_args.reserve(nargs);
+    std::vector<std::unique_ptr<BoundExpr>> bound_args(nargs);
 
     FunctionBindInput input;
     input.func_name = tf.func_name;
-    input.args.reserve(nargs);
+    input.args.resize(nargs);
 
     for (size_t i = 0; i < nargs; ++i) {
       const LogicalType hint =
@@ -657,13 +656,8 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
       }
 
       std::unique_ptr<BoundExpr> bound = std::move(arg_res.value());
-      BoundArgInfo info;
-      info.type = bound->return_type;
-      info.is_string_literal = IsStringLiteral(*tf.args[i]);
-      info.has_unresolved_param = ContainsUnresolvedParam(*bound);
-
-      input.args.push_back(std::move(info));
-      bound_args.push_back(std::move(bound));
+      input.args[i] = BuildBoundArgInfo(*tf.args[i], *bound);
+      bound_args[i] = std::move(bound);
     }
 
     auto resolved_res = fn->resolve(*fn, input);
@@ -672,27 +666,10 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
     }
     TableFuncResolveResult resolved = std::move(resolved_res.value());
 
-    if (!resolved.arg_actions.empty()) {
-      if (resolved.arg_actions.size() != bound_args.size()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "TableFuncResolveResult::arg_actions size mismatch");
-      }
-      for (size_t i = 0; i < resolved.arg_actions.size(); ++i) {
-        const BoundArgAction& act = resolved.arg_actions[i];
-        if (act.replace_const.has_value()) {
-          bound_args[i] =
-              std::make_unique<BoundConstantExpr>(*act.replace_const);
-          continue;
-        }
-        if (act.target_type.id != TypeId::INVALID &&
-            act.target_type.id != TypeId::SQL_NULL) {
-          if (act.propagate_param) {
-            PropagateParamType(bound_args[i].get(), act.target_type,
-                               target_ctx.params, act.allow_param_widen);
-          }
-          bound_args[i] = EnsureCast(std::move(bound_args[i]), act.target_type);
-        }
-      }
+    if (Status st = ApplyBoundArgActions(&bound_args, resolved.arg_actions,
+                                         target_ctx.params);
+        !st.ok()) {
+      return st;
     }
 
     BoundTableFuncOutcome out;

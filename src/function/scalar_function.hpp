@@ -111,6 +111,11 @@ struct ScalarFunction {
   // Non-null vectorized chunk evaluator invoked by `ExpressionExecutor`.
   ScalarFuncEvalFn eval = nullptr;
 
+  // When true, `Binder` binds arguments in reverse index order (`n - 1 .. 0`)
+  // so `arg_hint` for argument `0` can inspect already-bound later arguments
+  // (e.g. `array_prepend(elem, arr)` derives `elem` hint from `arr`).
+  bool bind_args_reverse = false;
+
   // Marks parser-synthesized internal helper operators (`__array_subscript`,
   // `__array_op_any`, `__array_op_all`) that cannot be invoked directly by name
   // in user SQL queries.

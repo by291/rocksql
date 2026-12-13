@@ -508,6 +508,18 @@ Status EvalStringToArrayRow(LogicalType return_type,
 //    array_remove, array_replace, array_fill, trim_array
 // -----------------------------------------------------------------------------
 
+// Hints argument 0 (`elem`) from already-bound argument 1 (`arr`) when
+// `array_prepend` runs with `bind_args_reverse = true`.
+LogicalType HintArrayPrepend(size_t arg_idx, size_t /*total_args*/,
+                             const std::vector<BoundArgInfo>& bound_so_far,
+                             LogicalType /*expected_type*/) noexcept {
+  if (arg_idx == 0 && bound_so_far.size() >= 2 &&
+      bound_so_far[1].type.id == TypeId::ARRAY) {
+    return bound_so_far[1].type.ArrayElemType();
+  }
+  return LogicalType{TypeId::SQL_NULL};
+}
+
 template <bool IsPrepend>
 Result<FunctionBindResult> ResolveArrayAppendPrepend(
     const ScalarFunction& /*self*/, const FunctionBindInput& input) {
@@ -1198,8 +1210,10 @@ void RegisterArrayFuncsBuiltins(FunctionRegistry& registry) {
       .min_args = 2,
       .max_args = 2,
       .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintArrayPrepend,
       .resolve = &ResolveArrayAppendPrepend<true>,
       .eval = &RunScalarRowLoop<&EvalArrayAppendPrependRow<true>>,
+      .bind_args_reverse = true,
   });
 
   registry.RegisterScalar(ScalarFunction{

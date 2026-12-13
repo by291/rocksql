@@ -134,6 +134,23 @@ Result<FunctionBindResult> ResolveMakeStruct(const ScalarFunction& /*self*/,
   };
 }
 
+LogicalType HintStructPack(size_t arg_idx, size_t total_args,
+                           const std::vector<BoundArgInfo>& bound_so_far,
+                           LogicalType expected_type) noexcept {
+  if (expected_type.id != TypeId::STRUCT) {
+    return LogicalType{TypeId::SQL_NULL};
+  }
+  const auto& hint_fields = expected_type.StructFields();
+  if (hint_fields.size() != total_args || arg_idx >= hint_fields.size() ||
+      arg_idx >= bound_so_far.size()) {
+    return LogicalType{TypeId::SQL_NULL};
+  }
+  if (hint_fields[arg_idx].name != bound_so_far[arg_idx].arg_name) {
+    return LogicalType{TypeId::SQL_NULL};
+  }
+  return hint_fields[arg_idx].type;
+}
+
 Result<FunctionBindResult> ResolveStructPack(const ScalarFunction& /*self*/,
                                              const FunctionBindInput& input) {
   if (input.args.empty()) {
@@ -360,6 +377,7 @@ void RegisterStructBuiltins(FunctionRegistry& registry) {
       .min_args = 1,
       .max_args = kUnlimitedArgs,
       .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintStructPack,
       .resolve = &ResolveStructPack,
       .eval = &EvalMakeStruct,
   });
