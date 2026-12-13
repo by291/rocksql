@@ -31,8 +31,8 @@
 #include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/vector.hpp"
 #include "storage/rocks_engine.hpp"
 
 using namespace rocksql;

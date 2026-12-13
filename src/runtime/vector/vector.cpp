@@ -2,7 +2,7 @@
 // runtime/vector.cpp — Columnar Vector, StringHeap & Slice Implementation
 // =============================================================================
 
-#include "runtime/vector.hpp"
+#include "runtime/vector/vector.hpp"
 
 #include <algorithm>
 #include <array>

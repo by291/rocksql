@@ -248,10 +248,10 @@ target_link_libraries(rocksql_parser
 # 6. `rocksql_runtime`: Columnar vector, DataChunk, SwissTable, RowLayout &
 #    TupleDataCollection runtime primitives (strictly acyclic over runtime_res).
 add_library(rocksql_runtime STATIC
-  src/runtime/chunk_utils.cpp
-  src/runtime/data_chunk.cpp
-  src/runtime/tuple_data_collection.cpp
-  src/runtime/vector.cpp
+  src/runtime/vector/chunk_utils.cpp
+  src/runtime/vector/data_chunk.cpp
+  src/runtime/vector/tuple_data_collection.cpp
+  src/runtime/vector/vector.cpp
 )
 target_compile_options(rocksql_runtime PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_runtime

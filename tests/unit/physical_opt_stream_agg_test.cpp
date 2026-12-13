@@ -31,7 +31,7 @@
 #include "catalog/catalog.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/stream_agg_distinct_operators.hpp"
 #include "execution/pipeline.hpp"

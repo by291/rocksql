@@ -21,9 +21,9 @@
 #include "runtime/resource/memory_pool.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/scan_operators.hpp"
-#include "runtime/chunk_utils.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/type_traits.hpp"
+#include "runtime/vector/chunk_utils.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/type_traits.hpp"
 
 using namespace rocksql;
 

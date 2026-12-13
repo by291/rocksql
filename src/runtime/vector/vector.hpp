@@ -43,8 +43,8 @@
 
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/type_traits.hpp"
-#include "runtime/validity_mask.hpp"
+#include "runtime/vector/type_traits.hpp"
+#include "runtime/vector/validity_mask.hpp"
 
 namespace rocksql {
 

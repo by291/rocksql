@@ -25,7 +25,7 @@
 
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 
 namespace rocksql {
 

@@ -40,7 +40,7 @@
 #include "execution/tuple_utils.hpp"
 #include "function/function_registry.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn.hpp"

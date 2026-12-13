@@ -33,9 +33,9 @@
 #include "execution/operator_base.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/plan_types.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/hash_table.hpp"
-#include "runtime/tuple_data_collection.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/hash_table.hpp"
+#include "runtime/vector/tuple_data_collection.hpp"
 
 namespace rocksql {
 

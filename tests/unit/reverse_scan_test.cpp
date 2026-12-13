@@ -18,7 +18,7 @@
 #include "catalog/catalog.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "optimizer/cost_model.hpp"
 #include "planner/logical_plan.hpp"

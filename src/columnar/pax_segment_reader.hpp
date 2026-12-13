@@ -34,7 +34,7 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/vector.hpp"
 
 namespace rocksql {
 

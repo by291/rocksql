@@ -21,7 +21,7 @@
 #include "runtime/resource/cooperative_scheduler.hpp"
 #include "runtime/observability/logging.hpp"
 #include "runtime/observability/session_activity.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 

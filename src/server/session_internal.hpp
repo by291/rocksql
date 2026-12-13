@@ -31,7 +31,7 @@
 
 #include "binder/bound_stmt.hpp"
 #include "common/base/status.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/ast.hpp"

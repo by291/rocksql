@@ -50,7 +50,7 @@
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
 #include "planner/point_plan.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"

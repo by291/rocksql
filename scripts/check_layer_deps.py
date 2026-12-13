@@ -121,7 +121,7 @@ def module_of(rel_path: str) -> str:
     if parts[0] == "runtime":
         if len(parts) >= 3 and parts[1] in {"observability", "resource", "vector"}:
             return f"runtime/{parts[1]}"
-        return "runtime/vector"
+        return "runtime/<unexpected>"
     return parts[0]
 
 
@@ -290,7 +290,7 @@ def main() -> int:
     common_flat_files = sorted(
         p.relative_to(SRC_ROOT).as_posix()
         for p in (SRC_ROOT / "common").iterdir()
-        if p.is_file()
+        if p.is_file() or p.name not in {"base", "types"}
     )
     for rel, incs in memo_local.items():
         if not rel.startswith("common/"):
@@ -896,14 +896,22 @@ def main() -> int:
             "runtime/vector",
         },
     }
+    runtime_unexpected_entries = sorted(
+        p.relative_to(SRC_ROOT).as_posix()
+        for p in (SRC_ROOT / "runtime").iterdir()
+        if p.is_file() or p.name not in {"observability", "resource", "vector"}
+    )
     runtime_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()
         if rel.startswith("runtime/")
         for inc in incs
-        if module_of(inc) in DOMAIN_MODULES
-        and module_of(inc) not in runtime_allowed_by_tier[module_of(rel)]
-    )
+        if module_of(rel) not in runtime_allowed_by_tier
+        or (
+            module_of(inc) in DOMAIN_MODULES
+            and module_of(inc) not in runtime_allowed_by_tier[module_of(rel)]
+        )
+    ) + [f"unexpected runtime entry: {e}" for e in runtime_unexpected_entries]
     function_leaks = sorted(
         f"{rel} -> {inc}"
         for rel, incs in memo_local.items()

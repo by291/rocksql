@@ -2,7 +2,7 @@
 // runtime/tuple_data_collection.cpp — Compact Row Layout & Block Tuple Store
 // =============================================================================
 
-#include "runtime/tuple_data_collection.hpp"
+#include "runtime/vector/tuple_data_collection.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -17,7 +17,7 @@
 #include "common/base/hash_utils.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/value_compare.hpp"
-#include "runtime/type_traits.hpp"
+#include "runtime/vector/type_traits.hpp"
 
 namespace rocksql {
 namespace {

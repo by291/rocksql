@@ -29,11 +29,11 @@
 
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "runtime/resource/memory_pool.hpp"
-#include "runtime/tuple_data_collection.hpp"
+#include "runtime/vector/tuple_data_collection.hpp"
 #include "execution/tuple_utils.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/vector.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 

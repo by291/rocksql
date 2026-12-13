@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "common/types/type.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/vector.hpp"
 
 namespace rocksql {
 

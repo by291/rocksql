@@ -33,7 +33,7 @@
 #include "execution/pipeline_driver.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/base/status.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/parser.hpp"
 #include "optimizer/planner.hpp"

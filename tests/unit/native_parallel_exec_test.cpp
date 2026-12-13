@@ -33,7 +33,7 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/cte_subquery_operators.hpp"

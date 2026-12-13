@@ -20,7 +20,7 @@
 #include "common/types/type.hpp"
 #include "execution/exec_context.hpp"
 #include "function/scalar_function.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/vector.hpp"
 
 namespace rocksql::function_detail {
 

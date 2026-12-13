@@ -21,7 +21,7 @@
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 
 namespace rocksql {
 

@@ -35,7 +35,7 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "execution/expr/expr_internal.hpp"
-#include "runtime/validity_mask.hpp"
+#include "runtime/vector/validity_mask.hpp"
 
 namespace rocksql::expr_detail {
 namespace {

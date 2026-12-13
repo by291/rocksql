@@ -45,7 +45,7 @@
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "parser/parser.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "server/database.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/plan_cache_manager.hpp"

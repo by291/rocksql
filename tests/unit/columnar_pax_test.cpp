@@ -31,8 +31,8 @@
 #include "runtime/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/vector.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

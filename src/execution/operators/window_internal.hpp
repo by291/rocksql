@@ -34,8 +34,8 @@
 #include "execution/exec_context.hpp"
 #include "function/aggregate_function.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/tuple_data_collection.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/tuple_data_collection.hpp"
 
 namespace rocksql::window_detail {
 

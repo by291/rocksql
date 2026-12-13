@@ -36,8 +36,8 @@
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "runtime/resource/workload_budget.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/vector.hpp"
 #include "storage/scan_options.hpp"
 
 namespace rocksql {

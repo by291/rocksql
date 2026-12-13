@@ -28,7 +28,7 @@
 #include "catalog/catalog.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "runtime/resource/memory_pool.hpp"
 #include "execution/operators/cte_subquery_operators.hpp"

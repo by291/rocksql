@@ -31,8 +31,8 @@
 #include "common/types/value_compare.hpp"
 #include "execution/exec_context.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/vector.hpp"
 
 namespace rocksql::expr_detail {
 

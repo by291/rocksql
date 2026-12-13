@@ -35,10 +35,10 @@
 
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/hash_table.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/hash_table.hpp"
 #include "runtime/resource/memory_pool.hpp"
-#include "runtime/tuple_data_collection.hpp"
+#include "runtime/vector/tuple_data_collection.hpp"
 #include "catalog/catalog_types.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/row_codec.hpp"

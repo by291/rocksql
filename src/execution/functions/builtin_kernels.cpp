@@ -13,8 +13,8 @@
 #include "function/function_registry.hpp"
 #include "planner/const_eval.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/vector.hpp"
 
 namespace rocksql::execution {
 

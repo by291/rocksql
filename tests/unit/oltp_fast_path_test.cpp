@@ -29,7 +29,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/parsed_expr_cache.hpp"
 #include "catalog/catalog.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 #include "execution/expression_executor.hpp"
 #include "common/types/value.hpp"
 #include "execution/aqe_safety_gates.hpp"

@@ -15,7 +15,7 @@
 #include "runtime/observability/logging.hpp"
 #include "common/base/scope_exit.hpp"
 #include "runtime/observability/session_activity.hpp"
-#include "runtime/type_traits.hpp"
+#include "runtime/vector/type_traits.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 

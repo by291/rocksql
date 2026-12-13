@@ -51,9 +51,9 @@
 #include "execution/expression_executor.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/data_chunk.hpp"
-#include "runtime/validity_mask.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/data_chunk.hpp"
+#include "runtime/vector/validity_mask.hpp"
+#include "runtime/vector/vector.hpp"
 
 namespace rocksql {
 namespace {

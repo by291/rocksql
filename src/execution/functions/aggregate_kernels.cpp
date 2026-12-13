@@ -27,7 +27,7 @@
 #include "common/types/value_compare.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
-#include "runtime/vector.hpp"
+#include "runtime/vector/vector.hpp"
 
 namespace rocksql::exec_function_detail {
 namespace {

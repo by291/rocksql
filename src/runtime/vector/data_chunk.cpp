@@ -2,7 +2,7 @@
 // runtime/data_chunk.cpp — DataChunk Batch Initialization & Slicing
 // =============================================================================
 
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 
 namespace rocksql {
 

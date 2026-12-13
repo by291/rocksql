@@ -16,7 +16,7 @@
 #include "execution/operator_base.hpp"
 #include "function/function_registry.hpp"
 #include "function/table_function.hpp"
-#include "runtime/data_chunk.hpp"
+#include "runtime/vector/data_chunk.hpp"
 
 namespace rocksql::exec_function_detail {
 namespace {
