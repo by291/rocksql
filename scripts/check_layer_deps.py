@@ -1518,6 +1518,8 @@ def main() -> int:
 
     phys_lowering_tus = {
         "optimizer/physical/physical_optimizer.cpp",
+        "optimizer/physical/physical_scan_candidates.cpp",
+        "optimizer/physical/physical_dml_lowering.cpp",
         "optimizer/physical/physical_join_lowering.cpp",
         "optimizer/physical/physical_ordered_agg.cpp",
     }
@@ -1816,6 +1818,14 @@ def main() -> int:
             "optimizer/cbo/join_order_internal.hpp",
             re.compile(r"optimizer/cbo/join_order_(?:pricing|dphyp)\.cpp"),
         ),
+        (
+            "optimizer/physical/physical_optimizer_internal.hpp",
+            re.compile(
+                r"optimizer/(?:physical/physical_(?:optimizer|scan_candidates|"
+                r"dml_lowering|join_lowering|ordered_agg)\.cpp|"
+                r"rewrites/runtime_filter_pushdown\.cpp)"
+            ),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:
@@ -1829,10 +1839,13 @@ def main() -> int:
                 if not path.is_file() or path.suffix not in {".hpp", ".cpp", ".h", ".cc"}:
                     continue
                 rel = path.relative_to(REPO_ROOT).as_posix()
-                # White-box kernel unit test intentionally tests `expr_internal.hpp`.
+                # White-box unit tests intentionally exercising private internal APIs.
                 if (
                     hdr == "execution/expr/expr_internal.hpp"
                     and rel == "tests/unit/vector_kernels_test.cpp"
+                ) or (
+                    hdr == "optimizer/physical/physical_optimizer_internal.hpp"
+                    and rel == "tests/unit/optimizer_test.cpp"
                 ):
                     continue
                 local_incs, sys_incs = parse_includes(path)

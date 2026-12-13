@@ -1,13 +1,15 @@
 #pragma once
 
 // =============================================================================
-// optimizer/physical_optimizer_internal.hpp — Internal Physical Lowering API
+// optimizer/physical/physical_optimizer_internal.hpp — Internal Lowering API
 // =============================================================================
 //
-// Private to `src/optimizer/physical_optimizer.cpp`,
-// `src/optimizer/physical_join_lowering.cpp`,
-// `src/optimizer/physical_ordered_agg.cpp`, and
-// `src/optimizer/runtime_filter_pushdown.cpp`.
+// Private to `src/optimizer/physical/physical_optimizer.cpp`,
+// `src/optimizer/physical/physical_scan_candidates.cpp`,
+// `src/optimizer/physical/physical_dml_lowering.cpp`,
+// `src/optimizer/physical/physical_join_lowering.cpp`,
+// `src/optimizer/physical/physical_ordered_agg.cpp`, and
+// `src/optimizer/rewrites/runtime_filter_pushdown.cpp`.
 // =============================================================================
 
 #include <cstddef>
@@ -16,9 +18,9 @@
 #include <string_view>
 
 #include "common/base/status.hpp"
-#include "optimizer/physical/physical_lowering_helpers.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
 #include "optimizer/logical_plan.hpp"
+#include "optimizer/physical/physical_lowering_helpers.hpp"
 #include "plan/physical_plan.hpp"
 
 namespace rocksql::physical_opt_detail {
@@ -62,6 +64,40 @@ struct LoweredPlan {
 // inputs) as `preserve_order = true` when a parent (`StreamAgg`,
 // `SortedDistinct`, `MergeJoin`, `IndexNestedLoopJoin`) relies on native order.
 void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
+
+// Unified leaf access-path search (`SeqScan` / `Columnar` / `IndexScan` /
+// `MultiIndexScan`), `SORT` elimination, and `LIMIT`/`TopN` fusion, defined
+// in `physical_scan_candidates.cpp`.
+[[nodiscard]] Result<LoweredPlan> LowerGetLeaf(
+    const LogicalGet& get, const LogicalFilter* enclosing_filter,
+    const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
+
+[[nodiscard]] Result<LoweredPlan> LowerSortNode(
+    const LogicalSort& sort, std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] Result<LoweredPlan> LowerLimitNode(
+    const LogicalLimit& lim, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
+
+// Row locking (`FOR UPDATE`/`SHARE` + EPQ) and DML (`INSERT`/`UPDATE`/`DELETE`)
+// lowering, defined in `physical_dml_lowering.cpp`.
+[[nodiscard]] Result<LoweredPlan> LowerLockRowsNode(
+    const LogicalLockRows& lr, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] Result<LoweredPlan> LowerInsertNode(
+    const LogicalInsert& ins, const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] Result<LoweredPlan> LowerUpdateNode(
+    const LogicalUpdate& upd, const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] Result<LoweredPlan> LowerDeleteNode(
+    const LogicalDelete& del, const planner_detail::LowerContext& lctx);
 
 // Five-way join algorithm selection (`HashJoin` / `MergeJoin` / `RangeJoin` /
 // `IndexNestedLoopJoin` / `NestedLoopJoin`), defined in

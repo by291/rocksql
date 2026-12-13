@@ -467,7 +467,9 @@ add_library(rocksql_optimizer STATIC
   src/optimizer/physical/inlj_selection.cpp
   src/optimizer/physical/physical_expr_lowering.cpp
   src/optimizer/physical/physical_join_lowering.cpp
+  src/optimizer/physical/physical_dml_lowering.cpp
   src/optimizer/physical/physical_optimizer.cpp
+  src/optimizer/physical/physical_scan_candidates.cpp
   src/optimizer/physical/physical_ordered_agg.cpp
   src/optimizer/physical/physical_planner.cpp
 )
