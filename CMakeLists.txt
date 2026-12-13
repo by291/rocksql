@@ -312,9 +312,11 @@ target_link_libraries(rocksql_function
 #    dispatch (strictly acyclic over catalog, parser, and self-contained function).
 add_library(rocksql_binder STATIC
   src/binder/binder.cpp
+  src/binder/bind_cte.cpp
   src/binder/bind_ddl.cpp
   src/binder/bind_dml.cpp
   src/binder/bind_expr.cpp
+  src/binder/bind_from_join.cpp
   src/binder/bind_functions.cpp
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp

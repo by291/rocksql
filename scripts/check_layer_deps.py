@@ -1795,6 +1795,10 @@ def main() -> int:
                 r"expr/[^/]+\.(?:cpp|hpp))"
             ),
         ),
+        (
+            "binder/binder_internal.hpp",
+            re.compile(r"binder/[^/]+\.cpp"),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:

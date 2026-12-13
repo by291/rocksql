@@ -434,6 +434,45 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     const ast::SelectStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, ViewExpandState* view_state = nullptr);
 
+// Returns true iff `sel` transitively contains a VOLATILE function call.
+[[nodiscard]] bool ContainsVolatileSelect(const BoundSelect& sel);
+
+// Binds output-column `ORDER BY` items and `LIMIT` / `OFFSET` for `UNION`,
+// standalone `VALUES`, and recursive CTE outer clauses.
+[[nodiscard]] Status BindSetOrderAndLimit(const ast::SelectStmt& stmt,
+                                          const BindContext& ctx,
+                                          BoundSelect* bound);
+
+// Resolves named `WINDOW` clause definitions with cycle/override validation.
+[[nodiscard]] Result<std::unordered_map<std::string, ResolvedWindowSpec>>
+ResolveNamedWindows(const std::vector<ast::WindowDef>& raw_windows);
+
+// Validates and binds `FOR UPDATE` / `FOR SHARE` row-locking clauses.
+[[nodiscard]] Status BindLockingClauses(
+    const std::vector<ast::LockingClause>& clauses, const BoundSelect& bound,
+    bool has_window_clause, std::vector<BoundRowLockTarget>* out_targets);
+
+// Builds output column descriptors and names for a derived subquery or CTE.
+[[nodiscard]] Result<
+    std::pair<std::vector<BoundRelationColumn>, std::vector<std::string>>>
+BuildSubqueryOutputColumns(const BoundSelect& sub,
+                           const std::vector<std::string>& col_aliases,
+                           std::string_view rel_label, bool is_cte);
+
+// Binds a CTE reference in `FROM`, handling both non-recursive and recursive
+// WorkTable bindings.
+[[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindCteReference(
+    const CteBindingEntry& entry, const std::string& raw_table_name,
+    const std::string& raw_alias, const CatalogView& catalog,
+    ParamBindState* params, const BindContext* parent_ctx,
+    BindContext* out_ctx, ViewExpandState* view_state);
+
+// Binds a persistent catalog table, view, or virtual `pg_catalog` table in `FROM`.
+[[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
+    const ast::TableRef& tr, const CatalogView& catalog, BindContext* out_ctx,
+    std::shared_ptr<const TableCatalogEntry>* out_base_tbl,
+    ViewExpandState* view_state);
+
 // Infers PostgreSQL's default output column name for a `SELECT` or `RETURNING`
 // target expression when no explicit `AS alias` is specified.
 [[nodiscard]] std::string InferOutputColumnName(const ast::TargetEntry& target);
