@@ -38,7 +38,7 @@ namespace binder_detail {
 Result<CreateSequenceRequest> BuildCreateSequenceRequest(
     const std::string& schema_name, const std::string& seq_name,
     bool if_not_exists, const ast::SequenceOptions& opts,
-    LogicalType default_type);
+    const LogicalType& default_type);
 
 Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     const ast::CreateTableStmt& stmt, const CatalogView& catalog) {
@@ -691,7 +691,7 @@ Result<std::unique_ptr<BoundStatement>> BindTruncate(
 Result<CreateSequenceRequest> BuildCreateSequenceRequest(
     const std::string& schema_name, const std::string& seq_name,
     bool if_not_exists, const ast::SequenceOptions& opts,
-    LogicalType default_type) {
+    const LogicalType& default_type) {
   CreateSequenceRequest req;
   req.schema_name = schema_name;
   req.seq_name = seq_name;
@@ -1642,7 +1642,7 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
 }
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindColumnDefaultExpr(
-    const ast::Expr& expr, LogicalType target_type,
+    const ast::Expr& expr, const LogicalType& target_type,
     const CatalogView& catalog) {
   BindContext empty_ctx;
   empty_ctx.allow_aggregates = false;
@@ -1895,7 +1895,7 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindAlterColumnUsingExpr(
     const TableCatalogEntry& table, uint32_t target_col_idx,
-    LogicalType new_type, const ast::Expr* using_expr,
+    const LogicalType& new_type, const ast::Expr* using_expr,
     const CatalogView& catalog) {
   const uint32_t user_cols =
       (table.has_hidden_rowid && !table.columns.empty())

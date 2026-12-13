@@ -9,8 +9,8 @@
 // storage shutdown.
 // =============================================================================
 
-#include <errno.h>
-#include <signal.h>
+#include <cerrno>
+#include <csignal>
 
 #include <csignal>
 #include <iostream>

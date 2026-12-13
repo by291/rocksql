@@ -186,7 +186,7 @@ Result<Int128> AdjustNumericDecimal(Int128 raw, uint8_t in_s, int32_t target_s,
 
 LogicalType HintNumericExpected(size_t /*arg_idx*/, size_t /*total_args*/,
                                 const std::vector<BoundArgInfo>& /*bound*/,
-                                LogicalType expected_type) noexcept {
+                                const LogicalType& expected_type) noexcept {
   return expected_type.IsNumeric() ? expected_type
                                    : LogicalType{TypeId::SQL_NULL};
 }
@@ -210,7 +210,7 @@ Result<FunctionBindResult> ResolveAbs(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalAbsRow(LogicalType /*return_type*/,
+Status EvalAbsRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   const Vector& arg_vec = arg_vecs[0];
@@ -282,7 +282,7 @@ Status EvalAbsRow(LogicalType /*return_type*/,
 
 LogicalType HintRoundingArgs(size_t arg_idx, size_t total_args,
                              const std::vector<BoundArgInfo>& /*bound*/,
-                             LogicalType expected_type) noexcept {
+                             const LogicalType& expected_type) noexcept {
   if (total_args == 2) {
     if (arg_idx == 0) {
       return LogicalType::Numeric(LogicalType::kMaxNumericPrecision,
@@ -419,7 +419,7 @@ Status EvalRoundingRow(LogicalType return_type,
   }
   if (in_type.id == TypeId::NUMERIC) {
     const LogicalType norm_in = NormalizeNumeric(in_type);
-    const LogicalType norm_out = NormalizeNumeric(return_type);
+    const LogicalType norm_out = NormalizeNumeric(std::move(return_type));
     const int32_t target_s =
         (arg_vecs.size() >= 2) ? arg_vecs[1].GetInt4(in_idx) : 0;
     auto res = AdjustNumericDecimal(arg_vecs[0].GetNumeric(in_idx),
@@ -467,7 +467,7 @@ Result<FunctionBindResult> ResolveSign(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalSignRow(LogicalType /*return_type*/,
+Status EvalSignRow(const LogicalType& /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx,
                    const FunctionContext* /*ctx*/) {
@@ -534,7 +534,7 @@ Result<FunctionBindResult> ResolveMod(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalModRow(LogicalType /*return_type*/,
+Status EvalModRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -622,7 +622,7 @@ Result<FunctionBindResult> ResolveFloatMathFunc(
   };
 }
 
-Status EvalPowerRow(LogicalType /*return_type*/,
+Status EvalPowerRow(const LogicalType& /*return_type*/,
                     const std::vector<Vector>& arg_vecs, size_t in_idx,
                     Vector* dst, size_t out_idx,
                     const FunctionContext* /*ctx*/) {
@@ -655,7 +655,7 @@ Status EvalPowerRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalSqrtRow(LogicalType /*return_type*/,
+Status EvalSqrtRow(const LogicalType& /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx,
                    const FunctionContext* /*ctx*/) {
@@ -674,7 +674,7 @@ Status EvalSqrtRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalExpRow(LogicalType /*return_type*/,
+Status EvalExpRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -693,7 +693,7 @@ Status EvalExpRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalLnRow(LogicalType /*return_type*/,
+Status EvalLnRow(const LogicalType& /*return_type*/,
                  const std::vector<Vector>& arg_vecs, size_t in_idx,
                  Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -715,7 +715,7 @@ Status EvalLnRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalLogRow(LogicalType /*return_type*/,
+Status EvalLogRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
@@ -764,7 +764,7 @@ Status EvalLogRow(LogicalType /*return_type*/,
 
 LogicalType HintForwardExpected(size_t /*arg_idx*/, size_t /*total_args*/,
                                 const std::vector<BoundArgInfo>& /*bound*/,
-                                LogicalType expected_type) noexcept {
+                                const LogicalType& expected_type) noexcept {
   return expected_type;
 }
 
@@ -781,7 +781,7 @@ Result<FunctionBindResult> ResolveGreatestOrLeast(
   if (!common_res.ok()) {
     return common_res.status();
   }
-  const LogicalType common = common_res.value();
+  const LogicalType& common = common_res.value();
 
   std::vector<BoundArgAction> actions;
   if (common.id != TypeId::SQL_NULL) {
@@ -803,7 +803,7 @@ Result<FunctionBindResult> ResolveGreatestOrLeast(
 }
 
 template <bool IsGreatest>
-Status EvalGreatestOrLeastRow(LogicalType /*return_type*/,
+Status EvalGreatestOrLeastRow(const LogicalType& /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const FunctionContext* /*ctx*/) {
@@ -847,7 +847,7 @@ Result<FunctionBindResult> ResolveRandom(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalRandomRow(LogicalType /*return_type*/,
+Status EvalRandomRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& /*arg_vecs*/, size_t /*in_idx*/,
                      Vector* dst, size_t out_idx,
                      const FunctionContext* /*ctx*/) {

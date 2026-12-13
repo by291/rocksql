@@ -616,8 +616,8 @@ Result<bool> Pipeline::TryInitParallelGather() {
     std::vector<PhysicalOperator*> op_ptrs;
     op_ptrs.reserve(operators_.size());
 
-    for (size_t j = 0; j < operators_.size(); ++j) {
-      auto cloned = operators_[j]->CloneForWorker();
+    for (const auto& j : operators_) {
+      auto cloned = j->CloneForWorker();
       if (cloned == nullptr) {
         for (uint32_t prev = 0; prev <= wid; ++prev) {
           ParallelGatherState::CloseWorkerSlot(&g->slots[prev]);

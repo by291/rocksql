@@ -159,7 +159,8 @@ std::string Value::ToPgText(const TimeZoneSpec* tz) const {
 // PostgreSQL Text Parsing (`Value::ParseFromText`)
 // -----------------------------------------------------------------------------
 
-Result<Value> Value::ParseFromText(LogicalType type, std::string_view text,
+Result<Value> Value::ParseFromText(const LogicalType& type,
+                                   std::string_view text,
                                    const TimeZoneSpec* tz) {
   switch (type.id) {
     case TypeId::BOOLEAN: {

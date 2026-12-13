@@ -45,7 +45,6 @@
 namespace rocksql {
 namespace physical_opt_detail {
 
-using optimizer_detail::ExprHasVolatileOrSubquery;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
 using planner_detail::LookupLogicalProps;

@@ -68,7 +68,7 @@ inline Status ValidateNativeArrayArg(std::string_view func_name,
 inline LogicalType HintArrayOfArg0(
     size_t arg_idx, size_t /*total_args*/,
     const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType /*expected_type*/) noexcept {
+    const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 1 && !bound_so_far.empty() &&
       bound_so_far[0].type.id == TypeId::ARRAY) {
     return bound_so_far[0].type;
@@ -78,9 +78,10 @@ inline LogicalType HintArrayOfArg0(
 
 // Hints arguments `>= 1` with argument 0's `ArrayElemType()` (used by
 // `array_append`, `array_positions`, `array_remove`, `array_replace`).
-inline LogicalType HintElemOfArg0(size_t arg_idx, size_t /*total_args*/,
-                                  const std::vector<BoundArgInfo>& bound_so_far,
-                                  LogicalType /*expected_type*/) noexcept {
+inline LogicalType HintElemOfArg0(
+    size_t arg_idx, size_t /*total_args*/,
+    const std::vector<BoundArgInfo>& bound_so_far,
+    const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx >= 1 && !bound_so_far.empty() &&
       bound_so_far[0].type.id == TypeId::ARRAY) {
     return bound_so_far[0].type.ArrayElemType();

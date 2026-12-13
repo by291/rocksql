@@ -237,7 +237,8 @@ struct VectorBuffer {
 class Vector {
  public:
   // Constructs a `FLAT` vector of `type` with `capacity` pre-allocated slots.
-  explicit Vector(LogicalType type, size_t capacity = kStandardVectorSize);
+  explicit Vector(const LogicalType& type,
+                  size_t capacity = kStandardVectorSize);
 
   // Constructs a `CONSTANT` vector broadcasting `constant_value` to all rows.
   explicit Vector(const Value& constant_value);

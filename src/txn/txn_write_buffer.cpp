@@ -124,8 +124,8 @@ class StmtEntryCursor {
                   std::map<std::string, WriteEntry, std::less<>>::iterator e)
         : it(b), end(e) {}
 
-    std::map<std::string, WriteEntry, std::less<>>::iterator it{};
-    std::map<std::string, WriteEntry, std::less<>>::iterator end{};
+    std::map<std::string, WriteEntry, std::less<>>::iterator it;
+    std::map<std::string, WriteEntry, std::less<>>::iterator end;
 
     [[nodiscard]] bool Valid() const noexcept override { return it != end; }
     [[nodiscard]] std::string_view Key() const noexcept override {
@@ -230,8 +230,8 @@ class StmtOverrideCursor {
         std::map<std::string, uint64_t, std::less<>>::const_iterator e)
         : it(b), end(e) {}
 
-    std::map<std::string, uint64_t, std::less<>>::const_iterator it{};
-    std::map<std::string, uint64_t, std::less<>>::const_iterator end{};
+    std::map<std::string, uint64_t, std::less<>>::const_iterator it;
+    std::map<std::string, uint64_t, std::less<>>::const_iterator end;
 
     [[nodiscard]] bool Valid() const noexcept override { return it != end; }
     [[nodiscard]] std::string_view Key() const noexcept override {
@@ -255,10 +255,10 @@ class StmtOverrideCursor {
 struct TxnWriteBuffer::Iterator::MergeState {
   struct CommittedMemSource final : SpillMergeCursor::MemorySource {
     ScanDirection dir = ScanDirection::FORWARD;
-    CommittedMap::const_iterator cur{};
-    CommittedMap::const_iterator end{};
-    CommittedMap::const_reverse_iterator rcur{};
-    CommittedMap::const_reverse_iterator rend{};
+    CommittedMap::const_iterator cur;
+    CommittedMap::const_iterator end;
+    CommittedMap::const_reverse_iterator rcur;
+    CommittedMap::const_reverse_iterator rend;
 
     [[nodiscard]] bool Valid() const noexcept override {
       return (dir == ScanDirection::FORWARD) ? (cur != end) : (rcur != rend);
@@ -800,13 +800,13 @@ Status TxnWriteBuffer::FlushStmt() {
           if (Status s1 =
                   TxnWriteBufferCodec::DecodeStmtEntry(existing_val, &existing);
               !s1.ok()) {
-            compact_err = s1;
+            compact_err = std::move(s1);
             return {};
           }
           if (Status s2 =
                   TxnWriteBufferCodec::DecodeStmtEntry(newer_val, &newer);
               !s2.ok()) {
-            compact_err = s2;
+            compact_err = std::move(s2);
             return {};
           }
           return TxnWriteBufferCodec::EncodeStmtEntry(
@@ -922,7 +922,7 @@ Status TxnWriteBuffer::FlushCommitted() {
           if (Status st = TxnWriteBufferCodec::DecodeCommittedHeader(
                   val, &kind, nullptr, nullptr, nullptr);
               !st.ok()) {
-            compact_err = st;
+            compact_err = std::move(st);
             return false;
           }
           return kind == CommittedEntryKind::ERASED;
@@ -1122,7 +1122,7 @@ Status TxnWriteBuffer::BufferDelete(std::string logical_key) {
   return MaybeSpillStatement();
 }
 
-Status TxnWriteBuffer::ApplyMetaPut(std::string logical_key,
+Status TxnWriteBuffer::ApplyMetaPut(const std::string& logical_key,
                                     std::string encoded_value) {
   assert(IsMetaLogicalKey(logical_key) &&
          "ApplyMetaPut requires a KeyCodec::kMetaPrefix (0x03) key");
@@ -1140,7 +1140,7 @@ Status TxnWriteBuffer::ApplyMetaPut(std::string logical_key,
       IsolationLevel::REPEATABLE_READ, min_write_conflict_ts_);
 }
 
-Status TxnWriteBuffer::ApplyMetaDelete(std::string logical_key) {
+Status TxnWriteBuffer::ApplyMetaDelete(const std::string& logical_key) {
   assert(IsMetaLogicalKey(logical_key) &&
          "ApplyMetaDelete requires a KeyCodec::kMetaPrefix (0x03) key");
   assert(active_iterators_.load(std::memory_order_relaxed) == 0 &&

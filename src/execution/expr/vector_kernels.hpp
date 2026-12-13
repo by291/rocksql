@@ -807,8 +807,8 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
 // kernels. Sets `*handled = true` if handled; leaves `*handled = false` for
 // cold ops (`INTERVAL` negation or unsupported type errors).
 [[nodiscard]] inline Status TryEvalUnaryVectorized(
-    UnaryOp op, LogicalType return_type, const Vector& arg_vec, size_t count,
-    UnifiedVectorFormat* fmt, Vector* out, bool* handled) {
+    UnaryOp op, const LogicalType& return_type, const Vector& arg_vec,
+    size_t count, UnifiedVectorFormat* fmt, Vector* out, bool* handled) {
   *handled = false;
 
   if (count == 0) {

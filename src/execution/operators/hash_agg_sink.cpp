@@ -49,13 +49,13 @@ using hash_agg_detail::UpdateGroupAggregate;
 // HashAggSink — Construction, Serial Consume & Finalize
 // =============================================================================
 
-HashAggSink::HashAggSink(std::shared_ptr<HashAggState> state,
-                         std::vector<std::unique_ptr<PhysicalExpr>> group_by,
-                         std::vector<PhysicalAggSpec> aggregates,
-                         const ExecContext* exec_ctx,
-                         std::vector<std::vector<size_t>> grouping_sets,
-                         std::vector<std::vector<size_t>> grouping_func_args,
-                         uint64_t estimated_groups)
+HashAggSink::HashAggSink(
+    std::shared_ptr<HashAggState> state,
+    std::vector<std::unique_ptr<PhysicalExpr>> group_by,
+    std::vector<PhysicalAggSpec> aggregates, const ExecContext* exec_ctx,
+    std::vector<std::vector<size_t>> grouping_sets,
+    const std::vector<std::vector<size_t>>& grouping_func_args,
+    uint64_t estimated_groups)
     : state_(std::move(state)),
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),

@@ -26,7 +26,6 @@ namespace {
 
 using value_detail::EqualsIgnoreCaseAscii;
 using value_detail::IsAsciiDigit;
-using value_detail::IsAsciiWhitespace;
 using value_detail::kMaxInt64AsU128;
 using value_detail::kMaxUInt128;
 using value_detail::kMinInt64MagAsU128;

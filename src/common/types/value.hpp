@@ -71,7 +71,7 @@ class Value {
   }
 
   [[nodiscard]] static Value Null(LogicalType type) {
-    return Value(type, std::monostate{});
+    return Value(std::move(type), std::monostate{});
   }
 
   [[nodiscard]] static Value MakeBool(bool val) {
@@ -220,7 +220,7 @@ class Value {
   // `22007` (INVALID_DATETIME_FORMAT) on invalid DATE/TIMESTAMP syntax or
   // calendar dates, or `22003` (NUMERIC_OUT_OF_RANGE) on numeric overflow.
   [[nodiscard]] static Result<Value> ParseFromText(
-      LogicalType type, std::string_view text,
+      const LogicalType& type, std::string_view text,
       const TimeZoneSpec* tz = nullptr);
 
   [[nodiscard]] static Result<Value> ParseFromText(
@@ -347,14 +347,14 @@ namespace scalar_cast {
 [[nodiscard]] Result<int64_t> ParseInt8Raw(std::string_view text);
 [[nodiscard]] Result<double> ParseFloat8Raw(std::string_view text);
 [[nodiscard]] Result<Int128> ParseNumericRaw(LogicalType target,
-                                             std::string_view text);
-[[nodiscard]] Result<int32_t> ParseDateRaw(std::string_view text);
-[[nodiscard]] Result<int64_t> ParseTimestampRaw(std::string_view text);
+                                             std::string_view raw);
+[[nodiscard]] Result<int32_t> ParseDateRaw(std::string_view raw);
+[[nodiscard]] Result<int64_t> ParseTimestampRaw(std::string_view raw);
 
 // Parses `TIMESTAMPTZ` text using `tz` when no inline offset suffix is present
 // (falling back to UTC when `tz == nullptr`).
 [[nodiscard]] Result<int64_t> ParseTimestampTzRaw(
-    std::string_view text, const TimeZoneSpec* tz = nullptr);
+    std::string_view raw, const TimeZoneSpec* tz = nullptr);
 
 // --- Unboxed PostgreSQL Wire Text Formatting ---------------------------------
 

@@ -693,11 +693,7 @@ bool VisitBoundSelectAtDepth(const BoundSelect& sel, uint32_t depth,
     }
   }
 
-  if (!visit(sel.limit) || !visit(sel.offset)) {
-    return false;
-  }
-
-  return true;
+  return !static_cast<bool>(!visit(sel.limit) || !visit(sel.offset));
 }
 
 // Mutable counterpart to `VisitBoundSelectAtDepth`.
@@ -810,11 +806,7 @@ bool VisitBoundSelectAtDepthMut(BoundSelect& sel, uint32_t depth, ExprFn&& fn) {
     }
   }
 
-  if (!visit(sel.limit) || !visit(sel.offset)) {
-    return false;
-  }
-
-  return true;
+  return !static_cast<bool>(!visit(sel.limit) || !visit(sel.offset));
 }
 
 template <typename ExprFn>
@@ -1023,11 +1015,7 @@ bool VisitBoundSelectExprs(const BoundSelect& sel, ExprFn&& fn) {
     }
   }
 
-  if (!visit(sel.limit) || !visit(sel.offset)) {
-    return false;
-  }
-
-  return true;
+  return !static_cast<bool>(!visit(sel.limit) || !visit(sel.offset));
 }
 
 // Mutable counterpart to `VisitBoundSelectExprs`, passing every replaceable
@@ -1141,11 +1129,7 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
     }
   }
 
-  if (!visit(sel.limit) || !visit(sel.offset)) {
-    return false;
-  }
-
-  return true;
+  return !static_cast<bool>(!visit(sel.limit) || !visit(sel.offset));
 }
 
 // -----------------------------------------------------------------------------

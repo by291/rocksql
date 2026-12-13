@@ -107,7 +107,7 @@ struct BoundExpr {
   LogicalType return_type;
 
   BoundExpr(BoundExprKind k, LogicalType ret) noexcept
-      : kind(k), return_type(ret) {}
+      : kind(k), return_type(std::move(ret)) {}
   virtual ~BoundExpr() = default;
 
   BoundExpr(const BoundExpr&) = delete;
@@ -140,7 +140,7 @@ struct BoundParamExpr : BoundExpr {
   uint32_t param_idx = 0;
 
   BoundParamExpr(uint32_t idx, LogicalType type) noexcept
-      : BoundExpr(BoundExprKind::PARAM, type), param_idx(idx) {}
+      : BoundExpr(BoundExprKind::PARAM, std::move(type)), param_idx(idx) {}
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return std::make_unique<BoundParamExpr>(param_idx, return_type);
@@ -168,7 +168,7 @@ struct BoundColumnRefExpr : BoundExpr {
   // Logical constructor (used by `Binder`, `LogicalPlanner`, and `Optimizer`).
   BoundColumnRefExpr(ColumnBinding col_binding, LogicalType type,
                      std::string name = {})
-      : BoundExpr(BoundExprKind::COLUMN_REF, type),
+      : BoundExpr(BoundExprKind::COLUMN_REF, std::move(type)),
         binding(col_binding),
         col_idx(kInvalidSlot),
         col_name(std::move(name)) {}
@@ -177,7 +177,7 @@ struct BoundColumnRefExpr : BoundExpr {
   // unit tests that address `DataChunk` slots directly).
   BoundColumnRefExpr(uint32_t physical_col_idx, LogicalType type,
                      std::string name = {})
-      : BoundExpr(BoundExprKind::COLUMN_REF, type),
+      : BoundExpr(BoundExprKind::COLUMN_REF, std::move(type)),
         binding{},
         col_idx(physical_col_idx),
         col_name(std::move(name)) {}
@@ -186,7 +186,7 @@ struct BoundColumnRefExpr : BoundExpr {
   // the resolved physical `DataChunk` slot index.
   BoundColumnRefExpr(ColumnBinding col_binding, uint32_t physical_col_idx,
                      LogicalType type, std::string name = {})
-      : BoundExpr(BoundExprKind::COLUMN_REF, type),
+      : BoundExpr(BoundExprKind::COLUMN_REF, std::move(type)),
         binding(col_binding),
         col_idx(physical_col_idx),
         col_name(std::move(name)) {}
@@ -216,7 +216,7 @@ struct BoundOuterColRefExpr : BoundExpr {
   // Logical constructor (used by `Binder` and `LogicalPlanner`).
   BoundOuterColRefExpr(uint32_t depth, ColumnBinding outer_binding,
                        LogicalType type, std::string name = {})
-      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, type),
+      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, std::move(type)),
         outer_depth(depth),
         binding(outer_binding),
         outer_col_idx(kInvalidSlot),
@@ -225,7 +225,7 @@ struct BoundOuterColRefExpr : BoundExpr {
   // Physical/compatibility constructor.
   BoundOuterColRefExpr(uint32_t depth, uint32_t physical_idx, LogicalType type,
                        std::string name = {})
-      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, type),
+      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, std::move(type)),
         outer_depth(depth),
         binding{},
         outer_col_idx(physical_idx),
@@ -236,7 +236,7 @@ struct BoundOuterColRefExpr : BoundExpr {
   BoundOuterColRefExpr(uint32_t depth, ColumnBinding outer_binding,
                        uint32_t physical_idx, LogicalType type,
                        std::string name = {})
-      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, type),
+      : BoundExpr(BoundExprKind::OUTER_COLUMN_REF, std::move(type)),
         outer_depth(depth),
         binding(outer_binding),
         outer_col_idx(physical_idx),
@@ -255,7 +255,7 @@ struct BoundUnaryExpr : BoundExpr {
 
   BoundUnaryExpr(UnaryOp unary_op, LogicalType ret_type,
                  std::unique_ptr<BoundExpr> operand)
-      : BoundExpr(BoundExprKind::UNARY, ret_type),
+      : BoundExpr(BoundExprKind::UNARY, std::move(ret_type)),
         op(unary_op),
         arg(std::move(operand)) {}
 
@@ -282,7 +282,7 @@ struct BoundBinaryExpr : BoundExpr {
   BoundBinaryExpr(BinaryOp bin_op, LogicalType ret_type,
                   std::unique_ptr<BoundExpr> lhs,
                   std::unique_ptr<BoundExpr> rhs)
-      : BoundExpr(BoundExprKind::BINARY, ret_type),
+      : BoundExpr(BoundExprKind::BINARY, std::move(ret_type)),
         op(bin_op),
         left(std::move(lhs)),
         right(std::move(rhs)) {}
@@ -352,7 +352,8 @@ struct BoundCastExpr : BoundExpr {
   std::unique_ptr<BoundExpr> arg;
 
   BoundCastExpr(std::unique_ptr<BoundExpr> operand, LogicalType target_type)
-      : BoundExpr(BoundExprKind::CAST, target_type), arg(std::move(operand)) {}
+      : BoundExpr(BoundExprKind::CAST, std::move(target_type)),
+        arg(std::move(operand)) {}
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return std::make_unique<BoundCastExpr>(arg ? arg->Clone() : nullptr,
@@ -375,7 +376,7 @@ struct BoundCaseExpr : BoundExpr {
 
   BoundCaseExpr(LogicalType ret_type, std::vector<BoundCaseWhen> case_whens,
                 std::unique_ptr<BoundExpr> case_else)
-      : BoundExpr(BoundExprKind::CASE, ret_type),
+      : BoundExpr(BoundExprKind::CASE, std::move(ret_type)),
         whens(std::move(case_whens)),
         else_expr(std::move(case_else)) {}
 
@@ -400,7 +401,7 @@ struct BoundCoalesceExpr : BoundExpr {
 
   BoundCoalesceExpr(LogicalType ret_type,
                     std::vector<std::unique_ptr<BoundExpr>> operands)
-      : BoundExpr(BoundExprKind::COALESCE, ret_type),
+      : BoundExpr(BoundExprKind::COALESCE, std::move(ret_type)),
         args(std::move(operands)) {}
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
@@ -421,7 +422,7 @@ struct BoundScalarFuncExpr : BoundExpr {
 
   BoundScalarFuncExpr(const ScalarFunction* fn, LogicalType ret_type,
                       std::vector<std::unique_ptr<BoundExpr>> operands)
-      : BoundExpr(BoundExprKind::SCALAR_FUNC, ret_type),
+      : BoundExpr(BoundExprKind::SCALAR_FUNC, std::move(ret_type)),
         func(fn),
         args(std::move(operands)) {}
 
@@ -456,7 +457,7 @@ struct BoundAggExpr : BoundExpr {
                std::vector<std::unique_ptr<BoundExpr>> operands,
                bool star = false, bool distinct = false,
                std::unique_ptr<BoundExpr> filter = nullptr)
-      : BoundExpr(BoundExprKind::AGGREGATE, ret_type),
+      : BoundExpr(BoundExprKind::AGGREGATE, std::move(ret_type)),
         func(fn),
         args(std::move(operands)),
         is_star(star),
@@ -568,7 +569,7 @@ struct BoundWindowExpr : BoundExpr {
                   std::unique_ptr<BoundExpr> filter,
                   std::vector<std::unique_ptr<BoundExpr>> part_by,
                   std::vector<BoundOrderByItem> ord_by, BoundWindowFrame frm)
-      : BoundExpr(BoundExprKind::WINDOW, ret_type),
+      : BoundExpr(BoundExprKind::WINDOW, std::move(ret_type)),
         win_kind(wk),
         agg_func(afn),
         is_star(star),

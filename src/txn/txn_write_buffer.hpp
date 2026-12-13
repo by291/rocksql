@@ -170,14 +170,14 @@ class TxnWriteBuffer {
 
     const TxnWriteBuffer* owner_ = nullptr;
     ScanDirection dir_ = ScanDirection::FORWARD;
-    CommittedMap::const_iterator cur_{};
-    CommittedMap::const_iterator end_{};
-    CommittedMap::const_reverse_iterator rcur_{};
-    CommittedMap::const_reverse_iterator rend_{};
+    CommittedMap::const_iterator cur_;
+    CommittedMap::const_iterator end_;
+    CommittedMap::const_reverse_iterator rcur_;
+    CommittedMap::const_reverse_iterator rend_;
     std::string end_key_;
     std::unique_ptr<MergeState> merge_;
     bool valid_ = false;
-    Status status_{};
+    Status status_;
   };
 
   using CommittedIterator = Iterator;
@@ -215,15 +215,15 @@ class TxnWriteBuffer {
     void Advance();
 
     Iterator committed_it_;
-    std::map<std::string, WriteEntry, std::less<>>::const_iterator stmt_cur_{};
-    std::map<std::string, WriteEntry, std::less<>>::const_iterator stmt_end_{};
+    std::map<std::string, WriteEntry, std::less<>>::const_iterator stmt_cur_;
+    std::map<std::string, WriteEntry, std::less<>>::const_iterator stmt_end_;
     std::unique_ptr<SpillMergeCursor> stmt_spill_cur_;
     std::string end_key_;
 
     std::string cur_key_;
     WriteEntry cur_entry_;
     bool valid_ = false;
-    Status status_{};
+    Status status_;
   };
 
   explicit TxnWriteBuffer(uint64_t txn_id = 0, TxnBufferConfig config = {},
@@ -257,9 +257,9 @@ class TxnWriteBuffer {
   // active) without mutating `min_write_conflict_ts_` or disturbing any
   // in-flight DML statement writes. Precondition: `logical_key[0] == 0x03` and
   // `active_iterators_ == 0`.
-  [[nodiscard]] Status ApplyMetaPut(std::string logical_key,
+  [[nodiscard]] Status ApplyMetaPut(const std::string& logical_key,
                                     std::string encoded_value);
-  [[nodiscard]] Status ApplyMetaDelete(std::string logical_key);
+  [[nodiscard]] Status ApplyMetaDelete(const std::string& logical_key);
 
   // True iff any `0x03` metadata key is currently staged in `committed_` or
   // `stmt_`.

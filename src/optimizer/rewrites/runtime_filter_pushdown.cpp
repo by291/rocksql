@@ -427,9 +427,9 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
       } else {
         if (hj.join_type != JoinType::INNER &&
             hj.join_type != JoinType::RIGHT &&
-            !((hj.join_type == JoinType::SEMI ||
-               hj.join_type == JoinType::ANTI) &&
-              !hj.output_build_first)) {
+            ((hj.join_type != JoinType::SEMI &&
+              hj.join_type != JoinType::ANTI) ||
+             hj.output_build_first)) {
           return;
         }
         TraceProbeColumnToScans<NodeT>(hj.children[1].get(), child_col,
@@ -767,11 +767,7 @@ template <typename NodeT>
   const double effective_probe_rows =
       target.is_inlj_inner ? (scan_node->estimated_rows * target.loop_scale)
                            : scan_node->estimated_rows;
-  if (build_est_rows >= 1.0 && effective_probe_rows < kMinRfProbeRows) {
-    return true;
-  }
-
-  return false;
+  return build_est_rows >= 1.0 && effective_probe_rows < kMinRfProbeRows;
 }
 
 }  // namespace
@@ -845,7 +841,7 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         // traced target scans (enabling PK prefix range narrowing and
         // IndexScan exact IN-list / Min-Max tightening on every leaf).
         const uint32_t fid = (*next_filter_id)++;
-        hj.rf_builds.push_back(RuntimeFilterBuildSpec{fid, k});
+        hj.rf_builds.emplace_back(fid, k);
         for (const RfTargetScan& target : targets) {
           AttachProbeSpecToScan(target.scan_node, RuntimeFilterProbeSpec{
                                                       fid, target.probe_col_idx,
@@ -892,8 +888,7 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
           t_cols.push_back(e.table_col_idx);
         }
         const uint32_t comp_fid = (*next_filter_id)++;
-        hj.rf_builds.push_back(RuntimeFilterBuildSpec{comp_fid, b_indices[0],
-                                                      std::move(b_indices)});
+        hj.rf_builds.emplace_back(comp_fid, b_indices[0], std::move(b_indices));
         AttachProbeSpecToScan(
             scan_node,
             RuntimeFilterProbeSpec{comp_fid, p_cols[0], t_cols[0],

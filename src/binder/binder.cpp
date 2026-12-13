@@ -930,7 +930,7 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
   state.hinted.reserve(param_type_hints.size());
 
   for (size_t i = 0; i < param_type_hints.size(); ++i) {
-    const LogicalType hint = param_type_hints[i];
+    const LogicalType& hint = param_type_hints[i];
     if (hint.id == TypeId::INVALID) {
       return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
                            "unsupported parameter data type for parameter $" +

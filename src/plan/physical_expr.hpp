@@ -77,7 +77,7 @@ struct PhysicalExpr {
   LogicalType return_type;
 
   PhysicalExpr(PhysicalExprKind k, LogicalType ret) noexcept
-      : kind(k), return_type(ret) {}
+      : kind(k), return_type(std::move(ret)) {}
   virtual ~PhysicalExpr() = default;
 
   PhysicalExpr(const PhysicalExpr&) = delete;
@@ -110,7 +110,8 @@ struct PhysicalParamExpr : PhysicalExpr {
   uint32_t param_idx = 0;
 
   PhysicalParamExpr(uint32_t idx, LogicalType type)
-      : PhysicalExpr(PhysicalExprKind::PARAM, type), param_idx(idx) {}
+      : PhysicalExpr(PhysicalExprKind::PARAM, std::move(type)),
+        param_idx(idx) {}
 
   [[nodiscard]] std::unique_ptr<PhysicalExpr> Clone() const override {
     return std::make_unique<PhysicalParamExpr>(param_idx, return_type);
@@ -126,7 +127,7 @@ struct PhysicalColumnRefExpr : PhysicalExpr {
   std::string col_name;
 
   PhysicalColumnRefExpr(uint32_t slot, LogicalType type, std::string name = {})
-      : PhysicalExpr(PhysicalExprKind::COLUMN_REF, type),
+      : PhysicalExpr(PhysicalExprKind::COLUMN_REF, std::move(type)),
         col_idx(slot),
         col_name(std::move(name)) {}
 
@@ -148,7 +149,7 @@ struct PhysicalOuterColRefExpr : PhysicalExpr {
 
   PhysicalOuterColRefExpr(uint32_t depth, uint32_t slot, LogicalType type,
                           std::string name = {})
-      : PhysicalExpr(PhysicalExprKind::OUTER_COLUMN_REF, type),
+      : PhysicalExpr(PhysicalExprKind::OUTER_COLUMN_REF, std::move(type)),
         outer_depth(depth),
         outer_col_idx(slot),
         col_name(std::move(name)) {}
@@ -166,7 +167,7 @@ struct PhysicalUnaryExpr : PhysicalExpr {
 
   PhysicalUnaryExpr(UnaryOp unary_op, LogicalType ret_type,
                     std::unique_ptr<PhysicalExpr> operand)
-      : PhysicalExpr(PhysicalExprKind::UNARY, ret_type),
+      : PhysicalExpr(PhysicalExprKind::UNARY, std::move(ret_type)),
         op(unary_op),
         arg(std::move(operand)) {}
 
@@ -192,7 +193,7 @@ struct PhysicalBinaryExpr : PhysicalExpr {
   PhysicalBinaryExpr(BinaryOp bin_op, LogicalType ret_type,
                      std::unique_ptr<PhysicalExpr> lhs,
                      std::unique_ptr<PhysicalExpr> rhs)
-      : PhysicalExpr(PhysicalExprKind::BINARY, ret_type),
+      : PhysicalExpr(PhysicalExprKind::BINARY, std::move(ret_type)),
         op(bin_op),
         left(std::move(lhs)),
         right(std::move(rhs)) {}
@@ -262,7 +263,7 @@ struct PhysicalCastExpr : PhysicalExpr {
 
   PhysicalCastExpr(std::unique_ptr<PhysicalExpr> operand,
                    LogicalType target_type)
-      : PhysicalExpr(PhysicalExprKind::CAST, target_type),
+      : PhysicalExpr(PhysicalExprKind::CAST, std::move(target_type)),
         arg(std::move(operand)) {}
 
   [[nodiscard]] std::unique_ptr<PhysicalExpr> Clone() const override {
@@ -285,7 +286,7 @@ struct PhysicalCaseExpr : PhysicalExpr {
   PhysicalCaseExpr(LogicalType ret_type,
                    std::vector<PhysicalCaseWhen> case_whens,
                    std::unique_ptr<PhysicalExpr> case_else)
-      : PhysicalExpr(PhysicalExprKind::CASE, ret_type),
+      : PhysicalExpr(PhysicalExprKind::CASE, std::move(ret_type)),
         whens(std::move(case_whens)),
         else_expr(std::move(case_else)) {}
 
@@ -310,7 +311,7 @@ struct PhysicalCoalesceExpr : PhysicalExpr {
 
   PhysicalCoalesceExpr(LogicalType ret_type,
                        std::vector<std::unique_ptr<PhysicalExpr>> operands)
-      : PhysicalExpr(PhysicalExprKind::COALESCE, ret_type),
+      : PhysicalExpr(PhysicalExprKind::COALESCE, std::move(ret_type)),
         args(std::move(operands)) {}
 
   [[nodiscard]] std::unique_ptr<PhysicalExpr> Clone() const override {
@@ -332,7 +333,7 @@ struct PhysicalScalarFuncExpr : PhysicalExpr {
 
   PhysicalScalarFuncExpr(const ScalarFunction* fn, LogicalType ret_type,
                          std::vector<std::unique_ptr<PhysicalExpr>> operands)
-      : PhysicalExpr(PhysicalExprKind::SCALAR_FUNC, ret_type),
+      : PhysicalExpr(PhysicalExprKind::SCALAR_FUNC, std::move(ret_type)),
         func(fn),
         args(std::move(operands)) {}
 
@@ -411,7 +412,7 @@ struct PhysicalAggSpec {
                   bool star = false, bool distinct = false,
                   std::unique_ptr<PhysicalExpr> filter = nullptr)
       : func(fn),
-        return_type(ret_type),
+        return_type(std::move(ret_type)),
         args(std::move(operands)),
         is_star(star),
         is_distinct(distinct),
@@ -482,7 +483,7 @@ struct PhysicalWindowSpec {
                      PhysicalWindowFrame frm)
       : win_kind(wk),
         agg_func(afn),
-        return_type(ret_type),
+        return_type(std::move(ret_type)),
         is_star(star),
         args(std::move(operands)),
         filter_expr(std::move(filter)),

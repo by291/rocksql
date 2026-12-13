@@ -98,7 +98,7 @@ struct SsiBatchCommitItem {
   std::unordered_map<uint32_t, std::vector<std::string>> written_keys_by_table;
   SsiPreparedCommit prepared;
   std::unordered_set<uint32_t> dropped_table_ids;
-  std::unordered_set<uint32_t> escalated_write_tables = {};
+  std::unordered_set<uint32_t> escalated_write_tables;
 };
 
 class SsiManager {
@@ -489,8 +489,8 @@ class SsiManager {
   // `w` finished harmlessly (aborted, committed read-only, or switched to
   // `READ ONLY`), promoting any dependent whose `possible_unsafe_rw_txns`
   // becomes empty. Returns true if at least one dependent was promoted.
-  bool NotifyRoDependentsHarmlessLocked(State& state, uint64_t w_id,
-                                        std::vector<uint64_t> dependents);
+  bool NotifyRoDependentsHarmlessLocked(
+      State& state, uint64_t w_id, const std::vector<uint64_t>& dependents);
 
   // Sorts and deduplicates `shard_indices` and locks each `TableSsiShard::mu`
   // in strictly ascending index order (preventing same-shard self-deadlocks).
@@ -534,7 +534,7 @@ class SsiManager {
   // needed for this commit internally).
   void FinalizeCommitLocked(
       State& state, uint64_t txn_id, uint64_t commit_ts,
-      std::unordered_map<uint32_t, std::vector<std::string>>
+      const std::unordered_map<uint32_t, std::vector<std::string>>&
           written_keys_by_table,
       const SsiPreparedCommit& prepared,
       const std::unordered_set<uint32_t>& dropped_table_ids,

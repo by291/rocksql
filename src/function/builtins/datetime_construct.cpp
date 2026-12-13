@@ -92,7 +92,7 @@ Result<FunctionBindResult> ResolveMakeDate(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalMakeDateRow(LogicalType /*return_type*/,
+Status EvalMakeDateRow(const LogicalType& /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
                        const FunctionContext* /*ctx*/) {
@@ -134,9 +134,10 @@ Status EvalMakeDateRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-LogicalType HintMakeTimestampArgs(size_t arg_idx, size_t /*total_args*/,
-                                  const std::vector<BoundArgInfo>& /*bound*/,
-                                  LogicalType /*expected_type*/) noexcept {
+LogicalType HintMakeTimestampArgs(
+    size_t arg_idx, size_t /*total_args*/,
+    const std::vector<BoundArgInfo>& /*bound*/,
+    const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx < 5) {
     return LogicalType{TypeId::INT4};
   }
@@ -231,7 +232,7 @@ Result<int64_t> BuildLocalTimestampFromParts(int32_t year, int32_t month,
 }
 
 template <bool WithTz>
-Status EvalMakeTimestampRow(LogicalType /*return_type*/,
+Status EvalMakeTimestampRow(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const FunctionContext* ctx) {
@@ -272,9 +273,10 @@ Status EvalMakeTimestampRow(LogicalType /*return_type*/,
   }
 }
 
-LogicalType HintMakeIntervalArgs(size_t arg_idx, size_t /*total_args*/,
-                                 const std::vector<BoundArgInfo>& /*bound*/,
-                                 LogicalType /*expected_type*/) noexcept {
+LogicalType HintMakeIntervalArgs(
+    size_t arg_idx, size_t /*total_args*/,
+    const std::vector<BoundArgInfo>& /*bound*/,
+    const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx < 6) ? LogicalType{TypeId::INT4}
                        : LogicalType{TypeId::FLOAT8};
 }
@@ -313,7 +315,7 @@ Result<FunctionBindResult> ResolveMakeInterval(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalMakeIntervalRow(LogicalType /*return_type*/,
+Status EvalMakeIntervalRow(const LogicalType& /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const FunctionContext* /*ctx*/) {
@@ -324,7 +326,7 @@ Status EvalMakeIntervalRow(LogicalType /*return_type*/,
     }
   }
 
-  const int64_t years = arg_vecs.size() > 0 ? arg_vecs[0].GetInt4(in_idx) : 0;
+  const int64_t years = !arg_vecs.empty() ? arg_vecs[0].GetInt4(in_idx) : 0;
   const int64_t months = arg_vecs.size() > 1 ? arg_vecs[1].GetInt4(in_idx) : 0;
   const int64_t weeks = arg_vecs.size() > 2 ? arg_vecs[2].GetInt4(in_idx) : 0;
   const int64_t days = arg_vecs.size() > 3 ? arg_vecs[3].GetInt4(in_idx) : 0;
@@ -372,7 +374,7 @@ Status EvalMakeIntervalRow(LogicalType /*return_type*/,
 
 LogicalType HintToCharArgs(size_t arg_idx, size_t /*total_args*/,
                            const std::vector<BoundArgInfo>& /*bound*/,
-                           LogicalType /*expected_type*/) noexcept {
+                           const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 1) ? LogicalType{TypeId::TEXT}
                         : LogicalType{TypeId::INVALID};
 }
@@ -747,7 +749,7 @@ std::string FormatIntervalToChar(std::string_view pattern,
   return out;
 }
 
-Status EvalToCharRow(LogicalType /*return_type*/,
+Status EvalToCharRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {

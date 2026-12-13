@@ -219,7 +219,7 @@ Result<double> ParsePgDoubleGuc(std::string_view name, std::string_view raw) {
   if (sv.front() == '+') {
     sv.remove_prefix(1);
     if (sv.empty() ||
-        !((sv.front() >= '0' && sv.front() <= '9') || sv.front() == '.')) {
+        ((sv.front() < '0' || sv.front() > '9') && sv.front() != '.')) {
       return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                             "invalid value for parameter \"{}\": \"{}\"", name,
                             raw);
@@ -379,14 +379,13 @@ std::string FormatSearchPathDisplay(const std::vector<std::string>& path) {
     bool simple = !id.empty();
     if (simple) {
       const unsigned char c0 = static_cast<unsigned char>(id[0]);
-      if (!((c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+      if ((c0 < 'a' || c0 > 'z') && c0 != '_') {
         simple = false;
       }
     }
     for (size_t i = 1; simple && i < id.size(); ++i) {
       const unsigned char ch = static_cast<unsigned char>(id[i]);
-      if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-            ch == '_')) {
+      if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_') {
         simple = false;
       }
     }

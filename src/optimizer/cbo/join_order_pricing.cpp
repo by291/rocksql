@@ -34,11 +34,9 @@ namespace rocksql::join_order_detail {
 namespace {
 
 using optimizer_detail::ExprHasVolatileOrSubquery;
-using optimizer_detail::HyperEdge;
 using optimizer_detail::HyperLeaf;
 using optimizer_detail::IsSubset;
 using optimizer_detail::MinBitIndex;
-using optimizer_detail::PopCount;
 using optimizer_detail::SingleBit;
 
 // =============================================================================
@@ -597,13 +595,13 @@ void HypergraphDpSolver::SeedLeaves() {
 
     std::vector<std::optional<IndexCatalogEntry>> candidate_indexes;
     if (!tbl.has_hidden_rowid && !tbl.pk_col_indices.empty()) {
-      candidate_indexes.push_back(std::nullopt);  // Primary Key
+      candidate_indexes.emplace_back(std::nullopt);  // Primary Key
     }
     for (const IndexCatalogEntry& idx : tbl.indexes) {
       // Strictly enforce MVCC index visibility (`created_commit_ts <=
       // snapshot_read_ts`).
       if (idx.created_commit_ts <= ctx.snapshot_read_ts) {
-        candidate_indexes.push_back(idx);
+        candidate_indexes.emplace_back(idx);
       }
     }
 
@@ -843,10 +841,10 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
         split.join_type == JoinType::ANTI ||
         split.join_type == JoinType::INNER ||
         split.join_type == JoinType::LEFT) {
-      orient_candidates.push_back(false);
-      orient_candidates.push_back(true);
+      orient_candidates.emplace_back(false);
+      orient_candidates.emplace_back(true);
     } else {
-      orient_candidates.push_back(std::nullopt);
+      orient_candidates.emplace_back(std::nullopt);
     }
 
     CostEstimate best_hj_est{};

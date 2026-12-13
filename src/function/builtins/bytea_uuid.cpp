@@ -56,14 +56,14 @@ Result<BoundArgAction> CheckByteaArg(std::string_view func_name,
 
 LogicalType HintByteaAndInts(size_t arg_idx, size_t /*total_args*/,
                              const std::vector<BoundArgInfo>& /*bound*/,
-                             LogicalType /*expected_type*/) noexcept {
+                             const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0) ? LogicalType{TypeId::BYTEA}
                         : LogicalType{TypeId::INT4};
 }
 
 LogicalType HintByteaAndText(size_t arg_idx, size_t /*total_args*/,
                              const std::vector<BoundArgInfo>& /*bound*/,
-                             LogicalType /*expected_type*/) noexcept {
+                             const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0) ? LogicalType{TypeId::BYTEA}
                         : LogicalType{TypeId::TEXT};
 }
@@ -120,7 +120,7 @@ Status ParseRegexpReplaceFlags(std::string_view flags, bool* out_global,
   return Status::Ok();
 }
 
-Status EvalRegexpReplaceVec(LogicalType /*return_type*/,
+Status EvalRegexpReplaceVec(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& arg_vecs, bool all_const,
                             size_t count, Vector* out,
                             const FunctionContext* /*ctx*/) {
@@ -243,7 +243,7 @@ Result<FunctionBindResult> ResolveGetByte(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalGetByteRow(LogicalType /*return_type*/,
+Status EvalGetByteRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx,
                       const FunctionContext* /*ctx*/) {
@@ -295,7 +295,7 @@ Result<FunctionBindResult> ResolveSetByte(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalSetByteRow(LogicalType /*return_type*/,
+Status EvalSetByteRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx,
                       const FunctionContext* /*ctx*/) {
@@ -580,7 +580,7 @@ Result<FunctionBindResult> ResolveEncodeFunc(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalEncodeRow(LogicalType /*return_type*/,
+Status EvalEncodeRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx,
                      const FunctionContext* /*ctx*/) {
@@ -628,7 +628,7 @@ Result<FunctionBindResult> ResolveDecodeFunc(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalDecodeRow(LogicalType /*return_type*/,
+Status EvalDecodeRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx,
                      const FunctionContext* /*ctx*/) {
@@ -695,7 +695,7 @@ void FillCryptoRandomBytes(uint8_t* dst, size_t len) {
 #endif
 }
 
-Status EvalGenRandomUuidRow(LogicalType /*return_type*/,
+Status EvalGenRandomUuidRow(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
                             const FunctionContext* /*ctx*/) {

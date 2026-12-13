@@ -86,7 +86,7 @@ struct ParamBindState {
     return param_types[param_idx - 1];
   }
 
-  void InferOrWiden(uint32_t param_idx, LogicalType target,
+  void InferOrWiden(uint32_t param_idx, const LogicalType& target,
                     bool allow_widen = true) {
     if (param_idx == 0 || target.id == TypeId::SQL_NULL ||
         target.id == TypeId::INVALID) {
@@ -314,8 +314,8 @@ struct ViewExpandState {
 
 // Checks whether an explicit `CAST(src AS dst)` / `src::dst` conversion is
 // implemented by `Value::CastTo`.
-[[nodiscard]] bool IsExplicitCastSupported(LogicalType src,
-                                           LogicalType dst) noexcept;
+[[nodiscard]] bool IsExplicitCastSupported(const LogicalType& src,
+                                           const LogicalType& dst) noexcept;
 
 // Re-exported from `common/types/type.hpp` so binder callers keep unqualified
 // `binder_detail::IsAssignmentCoercible(...)` access.
@@ -339,11 +339,11 @@ using rocksql::IsAssignmentCoercible;
 // Wraps `expr` in a `BoundCastExpr` if its `return_type` differs from
 // `target_type` (and `target_type` is not `SQL_NULL`).
 [[nodiscard]] std::unique_ptr<BoundExpr> EnsureCast(
-    std::unique_ptr<BoundExpr> expr, LogicalType target_type);
+    std::unique_ptr<BoundExpr> expr, const LogicalType& target_type);
 
 // Propagates a contextual or peer `target` type down into an unresolved
 // (`SQL_NULL`) or unhinted `BoundParamExpr` (or numeric unary wrapping one).
-void PropagateParamType(BoundExpr* expr, LogicalType target,
+void PropagateParamType(BoundExpr* expr, const LogicalType& target,
                         ParamBindState* params, bool allow_widen);
 
 // Resolves a qualified (`t.col` / `s.t.col`) or unqualified (`col`) column
@@ -362,7 +362,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // its type from `expected_type`.
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindParamExpr(
     const ast::ParamExpr& param, const BindContext& ctx,
-    LogicalType expected_type);
+    const LogicalType& expected_type);
 
 // -----------------------------------------------------------------------------
 // Operator Expression Binders (`src/binder/bind_expr_ops.cpp`)
@@ -371,7 +371,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // Binds unary `+` / `-` expressions over numeric and interval operands.
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindUnaryOpExpr(
     const ast::UnaryOpExpr& unary, const BindContext& ctx,
-    LogicalType expected_type);
+    const LogicalType& expected_type);
 
 // Binds binary arithmetic, string, JSONB, temporal, comparison, and row-value
 // operator expressions with PostgreSQL coercion rules.
@@ -388,12 +388,12 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     std::vector<std::unique_ptr<BoundExpr>>* bound_exprs,
     const std::vector<const ast::Expr*>& ast_exprs,
     std::string_view construct_name, ParamBindState* params,
-    LogicalType fallback_expected);
+    const LogicalType& fallback_expected);
 
 // Applies PostgreSQL assignment coercion when storing `expr` into `target_type`.
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> CoerceForAssignment(
     std::unique_ptr<BoundExpr> expr, const ast::Expr& ast_expr,
-    LogicalType target_type);
+    const LogicalType& target_type);
 
 // Binds an optional boolean predicate (`WHERE`, `JOIN ON`, or `HAVING`) in
 // `ctx`, enforcing `BOOLEAN` or untyped `SQL_NULL` (cast to `BOOLEAN`).
@@ -405,7 +405,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // `expected_type` for immediate contextual `$n` parameter type inference.
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindExpr(
     const ast::Expr& expr, const BindContext& ctx,
-    LogicalType expected_type = LogicalType{TypeId::SQL_NULL});
+    const LogicalType& expected_type = LogicalType{TypeId::SQL_NULL});
 
 // -----------------------------------------------------------------------------
 // Function & Aggregate Binding Entry Point (`src/binder/bind_functions.cpp`)
@@ -415,7 +415,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // metadata function call via the declarative function-binding registry.
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindFuncCall(
     const ast::FuncCallExpr& fc, const BindContext& ctx,
-    LogicalType expected_type);
+    const LogicalType& expected_type);
 
 // -----------------------------------------------------------------------------
 // Relational SELECT & Table-Expr Entry Points (`src/binder/bind_select.cpp`)

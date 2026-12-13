@@ -68,10 +68,10 @@ PhysicalIndexScan::PhysicalIndexScan(
                      : scan_detail::SelectScanReadOptions(
                            plan_node, /*is_parallel=*/false,
                            /*null_plan_is_cold=*/
-                           !(spec_.AllPointLookups() &&
-                             spec_.ranges.size() <
-                                 static_cast<size_t>(
-                                     scan_detail::kColdScanCacheBypassRows)))),
+                           !spec_.AllPointLookups() ||
+                               spec_.ranges.size() >=
+                                   static_cast<size_t>(
+                                       scan_detail::kColdScanCacheBypassRows))),
       has_read_opts_override_(read_opts_override.has_value()) {
   if (table_ == nullptr) {
     return;

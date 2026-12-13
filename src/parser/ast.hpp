@@ -304,7 +304,7 @@ struct TypeCastExpr : Expr {
   bool is_regclass = false;
   bool is_regtype = false;
 
-  TypeCastExpr(std::unique_ptr<Expr> expr, LogicalType type,
+  TypeCastExpr(std::unique_ptr<Expr> expr, const LogicalType& type,
                bool regclass = false, bool regtype = false)
       : Expr(ExprKind::TYPE_CAST),
         arg(std::move(expr)),

@@ -700,7 +700,7 @@ std::vector<std::vector<Value>> MaterializePgIndex(
         const bool is_text = (ci < tbl->columns.size() &&
                               tbl->columns[ci].type.id == TypeId::TEXT);
         indcoll += std::to_string(is_text ? kDefaultCollationOid : int64_t{0});
-        indclass += "0";
+        indclass += '0';
         const bool desc = (i < is_descs.size()) ? (is_descs[i] != 0) : false;
         indoption += (desc ? "1" : "0");
       }

@@ -530,7 +530,7 @@ class LogRateLimiter {
 struct LogCaptureOptions {
   LogLevel min_level = LogLevel::DEBUG;
   LogFormat format = LogFormat::TEXT;
-  std::string_view component_levels{};  // Optional "comp=level,..." overrides
+  std::string_view component_levels;  // Optional "comp=level,..." overrides
 };
 
 // RAII test fixture redirecting all structured v2 logs into an in-memory

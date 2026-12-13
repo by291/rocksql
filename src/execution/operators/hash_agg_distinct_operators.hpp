@@ -437,7 +437,7 @@ class HashAggSink final
               std::vector<PhysicalAggSpec> aggregates,
               const ExecContext* exec_ctx = nullptr,
               std::vector<std::vector<size_t>> grouping_sets = {},
-              std::vector<std::vector<size_t>> grouping_func_args = {},
+              const std::vector<std::vector<size_t>>& grouping_func_args = {},
               uint64_t estimated_groups = 0);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;

@@ -143,9 +143,10 @@ struct FunctionBindResult {
 // their resolved `type` while not-yet-bound positions have `TypeId::INVALID`.
 // Returns the contextual `expected_type` hint to pass to `BindExpr` (`INVALID`
 // / `SQL_NULL` = none).
-using FuncArgHintFn = LogicalType (*)(
-    size_t arg_idx, size_t total_args,
-    const std::vector<BoundArgInfo>& bound_so_far, LogicalType expected_type);
+using FuncArgHintFn =
+    LogicalType (*)(size_t arg_idx, size_t total_args,
+                    const std::vector<BoundArgInfo>& bound_so_far,
+                    const LogicalType& expected_type);
 
 // Validates argument types, specifies any required implicit casts or param
 // propagation, and resolves the return type of a scalar function.
@@ -167,37 +168,37 @@ namespace function_detail {
 [[nodiscard]] LogicalType HintAllText(
     size_t arg_idx, size_t total_args,
     const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType expected_type) noexcept;
+    const LogicalType& expected_type) noexcept;
 
 // Hints `INT4` for every argument position.
 [[nodiscard]] LogicalType HintAllInt4(
     size_t arg_idx, size_t total_args,
     const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType expected_type) noexcept;
+    const LogicalType& expected_type) noexcept;
 
 // Hints `INT8` for every argument position.
 [[nodiscard]] LogicalType HintAllInt8(
     size_t arg_idx, size_t total_args,
     const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType expected_type) noexcept;
+    const LogicalType& expected_type) noexcept;
 
 // Hints `FLOAT8` for every argument position.
 [[nodiscard]] LogicalType HintAllFloat8(
     size_t arg_idx, size_t total_args,
     const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType expected_type) noexcept;
+    const LogicalType& expected_type) noexcept;
 
 // Hints `BOOLEAN` for every argument position.
 [[nodiscard]] LogicalType HintAllBool(
     size_t arg_idx, size_t total_args,
     const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType expected_type) noexcept;
+    const LogicalType& expected_type) noexcept;
 
 // Hints `JSONB` for argument 0 only.
 [[nodiscard]] LogicalType HintJsonbArg0(
     size_t arg_idx, size_t total_args,
     const std::vector<BoundArgInfo>& bound_so_far,
-    LogicalType expected_type) noexcept;
+    const LogicalType& expected_type) noexcept;
 
 // -----------------------------------------------------------------------------
 // Reusable Per-Argument Validation & Coercion Helpers
@@ -212,7 +213,7 @@ namespace function_detail {
 // `SQL_NULL`) coerced to `target` (`INT4` or `INT8`).
 [[nodiscard]] Result<BoundArgAction> CheckIntArg(std::string_view func_name,
                                                  const BoundArgInfo& arg,
-                                                 LogicalType target);
+                                                 const LogicalType& target);
 
 // Validates a boolean argument (`BOOLEAN`, bare string literal, or `SQL_NULL`)
 // coerced to `BOOLEAN`.
@@ -230,7 +231,7 @@ namespace function_detail {
 // `unknown` and falling back to `fallback_expected` / `TEXT` when needed.
 [[nodiscard]] Result<LogicalType> ResolveCommonType(
     std::span<const BoundArgInfo> args, std::string_view construct_name,
-    LogicalType fallback_expected = LogicalType{TypeId::SQL_NULL});
+    const LogicalType& fallback_expected = LogicalType{TypeId::SQL_NULL});
 
 // -----------------------------------------------------------------------------
 // Reusable Whole-Function Resolution Templates

@@ -60,7 +60,7 @@ Result<std::vector<std::vector<Value>>> RunSubqueryPlan(
 // `ARRAY` form, enforcing PostgreSQL's `21000` cardinality check on multi-row
 // scalar queries and canonicalizing `IN` RHS keys via `KeyCodec::EncodeValueAsc`.
 Result<CachedSubqueryResult> MaterializeSubqueryResult(
-    SubqueryKind kind, LogicalType expected_scalar_type,
+    SubqueryKind kind, const LogicalType& expected_scalar_type,
     const std::vector<std::vector<Value>>& rows, const TimeZoneSpec* tz) {
   CachedSubqueryResult res;
   switch (kind) {
@@ -165,29 +165,29 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
           (expected_scalar_type.id == TypeId::ARRAY)
               ? expected_scalar_type
               : LogicalType::Array(LogicalType{TypeId::TEXT});
-      const LogicalType elem_type = arr_type.ArrayElemType();
+      const LogicalType& elem_type = arr_type.ArrayElemType();
 
       std::vector<Value> elems;
       elems.reserve(rows.size());
-      for (size_t i = 0; i < rows.size(); ++i) {
-        if (rows[i].size() != 1) {
+      for (const auto& row : rows) {
+        if (row.size() != 1) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
               "ExpressionExecutor: ARRAY subquery returned wrong column count");
         }
-        if (rows[i][0].IsNull()) {
+        if (row[0].IsNull()) {
           elems.push_back(Value::Null(elem_type));
           continue;
         }
         if (elem_type.id != TypeId::SQL_NULL &&
-            elem_type.id != TypeId::INVALID && rows[i][0].Type() != elem_type) {
-          auto cast_res = rows[i][0].CastTo(elem_type, tz);
+            elem_type.id != TypeId::INVALID && row[0].Type() != elem_type) {
+          auto cast_res = row[0].CastTo(elem_type, tz);
           if (!cast_res.ok()) {
             return cast_res.status();
           }
           elems.push_back(std::move(cast_res).value());
         } else {
-          elems.push_back(rows[i][0]);
+          elems.push_back(row[0]);
         }
       }
       res.scalar_value = Value::MakeArray(arr_type, std::move(elems));

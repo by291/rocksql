@@ -112,7 +112,7 @@ class RowStoreScanSession final : public TableScanSession {
     TrackedReservation spans_res;
 
     void Clear() noexcept {
-      if (bytes.size() > 0u) {
+      if (!bytes.empty()) {
         Status st = bytes.Resize(0u);
         (void)st;
       }

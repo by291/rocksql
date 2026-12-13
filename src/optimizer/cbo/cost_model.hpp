@@ -339,11 +339,11 @@ class CostModel {
   // using RockSQL's canonical MCV + Equi-Depth Histogram CDF math. Used by
   // `PspDispatcher::ClassifyPspBucket`.
   [[nodiscard]] static double EstimateColumnParamSelectivity(
-      const ColumnStats& cs, LogicalType col_type, BinaryOp op,
+      const ColumnStats& cs, const LogicalType& col_type, BinaryOp op,
       const Value& val, double table_rows,
       const LiveColumnRangeContext* live_ctx = nullptr);
   [[nodiscard]] static double EstimateColumnRangeSelectivity(
-      const ColumnStats& cs, LogicalType col_type, const Value& low_val,
+      const ColumnStats& cs, const LogicalType& col_type, const Value& low_val,
       bool low_inc, const Value& high_val, bool high_inc, double table_rows,
       const LiveColumnRangeContext* live_ctx = nullptr);
 

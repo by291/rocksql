@@ -154,7 +154,7 @@ Status CompareArrayElementValues(BinaryOp op, const Value& lhs,
 
 LogicalType HintMakeArray(size_t /*arg_idx*/, size_t /*total_args*/,
                           const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                          LogicalType expected_type) noexcept {
+                          const LogicalType& expected_type) noexcept {
   if (expected_type.id == TypeId::ARRAY &&
       expected_type.ArrayElemType().id != TypeId::INVALID &&
       expected_type.ArrayElemType().id != TypeId::SQL_NULL) {
@@ -232,7 +232,7 @@ Result<FunctionBindResult> ResolveMakeArray(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalMakeArray(LogicalType return_type,
+Status EvalMakeArray(const LogicalType& return_type,
                      const std::vector<Vector>& arg_vecs, bool all_const,
                      size_t count, Vector* out,
                      const FunctionContext* /*ctx*/) {
@@ -243,7 +243,8 @@ Status EvalMakeArray(LogicalType return_type,
     for (size_t k = 0; k < n_elems; ++k) {
       elems.push_back(arg_vecs[k].GetValue(0));
     }
-    out->SetConstant(Value::MakeArray(return_type, std::move(elems)));
+    out->SetConstant(
+        Value::MakeArray(std::move(return_type), std::move(elems)));
     return Status::Ok();
   }
 
@@ -266,7 +267,7 @@ Status EvalMakeArray(LogicalType return_type,
 
 LogicalType HintInt4AfterArg0(size_t arg_idx, size_t /*total_args*/,
                               const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                              LogicalType /*expected_type*/) noexcept {
+                              const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx >= 1) ? LogicalType{TypeId::INT4}
                         : LogicalType{TypeId::INVALID};
 }
@@ -309,7 +310,7 @@ Result<FunctionBindResult> ResolveArraySubscript(
   };
 }
 
-Status EvalArraySubscriptRow(LogicalType return_type,
+Status EvalArraySubscriptRow(const LogicalType& return_type,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const FunctionContext* ctx) {
@@ -438,7 +439,8 @@ Status EvalArraySliceRow(LogicalType return_type,
     }
   }
 
-  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(sliced)));
+  dst->SetValue(out_idx,
+                Value::MakeArray(std::move(return_type), std::move(sliced)));
   return Status::Ok();
 }
 
@@ -446,9 +448,10 @@ Status EvalArraySliceRow(LogicalType return_type,
 // 3. __array_op_any / __array_op_all(op_sym, lhs, arr) -> BOOLEAN
 // -----------------------------------------------------------------------------
 
-LogicalType HintArrayQuantifiedOp(size_t arg_idx, size_t /*total_args*/,
-                                  const std::vector<BoundArgInfo>& bound_so_far,
-                                  LogicalType /*expected_type*/) noexcept {
+LogicalType HintArrayQuantifiedOp(
+    size_t arg_idx, size_t /*total_args*/,
+    const std::vector<BoundArgInfo>& bound_so_far,
+    const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 0) {
     return LogicalType{TypeId::TEXT};
   }
@@ -479,7 +482,7 @@ Result<FunctionBindResult> ResolveArrayQuantifiedOp(
 
   // Infer untyped `$1` on either side (`x = ANY($1)` or `$1 = ANY(arr_col)`).
   if (lhs_t.id == TypeId::SQL_NULL && rhs_t.id == TypeId::ARRAY) {
-    const LogicalType elem_t = rhs_t.ArrayElemType();
+    const LogicalType& elem_t = rhs_t.ArrayElemType();
     lhs_act = BoundArgAction::CastAndPropagate(elem_t, /*allow_widen=*/false);
     lhs_t = elem_t;
   } else if (rhs_t.id == TypeId::SQL_NULL && lhs_t.id != TypeId::SQL_NULL) {
@@ -489,7 +492,7 @@ Result<FunctionBindResult> ResolveArrayQuantifiedOp(
   }
 
   if (rhs_t.id == TypeId::ARRAY) {
-    const LogicalType elem_t = rhs_t.ArrayElemType();
+    const LogicalType& elem_t = rhs_t.ArrayElemType();
     if (lhs_t.id == TypeId::TEXT && input.args[1].is_string_literal &&
         elem_t.id != TypeId::TEXT) {
       lhs_act = BoundArgAction::Cast(elem_t);
@@ -521,7 +524,7 @@ Result<FunctionBindResult> ResolveArrayQuantifiedOp(
 }
 
 template <bool IsAll>
-Status EvalArrayQuantifiedRow(LogicalType /*return_type*/,
+Status EvalArrayQuantifiedRow(const LogicalType& /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const FunctionContext* ctx) {
@@ -681,7 +684,7 @@ Result<FunctionBindResult> ResolveArraySetPredicate(
 enum class ArraySetPredKind { CONTAINS, CONTAINED_BY, OVERLAP };
 
 template <ArraySetPredKind Kind>
-Status EvalArraySetPredRow(LogicalType /*return_type*/,
+Status EvalArraySetPredRow(const LogicalType& /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const FunctionContext* /*ctx*/) {

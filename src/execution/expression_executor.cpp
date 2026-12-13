@@ -233,7 +233,7 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
 
     case PhysicalExprKind::UNARY: {
       const auto& u = static_cast<const PhysicalUnaryExpr&>(*expr);
-      if (u.arg == nullptr || state->children.size() < 1 ||
+      if (u.arg == nullptr || state->children.empty() ||
           state->children[0] == nullptr) {
         return CseWalkResult{false, 0, 0};
       }
@@ -285,7 +285,7 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
 
     case PhysicalExprKind::NULL_TEST: {
       const auto& nt = static_cast<const PhysicalNullTestExpr&>(*expr);
-      if (nt.arg == nullptr || state->children.size() < 1 ||
+      if (nt.arg == nullptr || state->children.empty() ||
           state->children[0] == nullptr) {
         return CseWalkResult{false, 0, 0};
       }
@@ -309,7 +309,7 @@ CseWalkResult CollectCseNodes(const PhysicalExpr* expr,
 
     case PhysicalExprKind::CAST: {
       const auto& c = static_cast<const PhysicalCastExpr&>(*expr);
-      if (c.arg == nullptr || state->children.size() < 1 ||
+      if (c.arg == nullptr || state->children.empty() ||
           state->children[0] == nullptr) {
         return CseWalkResult{false, 0, 0};
       }
@@ -431,7 +431,7 @@ inline void FillAllSelectionRows(size_t count, SelectionVector* sel) {
           return false;
         }
         if (lt.id == TypeId::NUMERIC) {
-          auto norm = [](LogicalType t) noexcept {
+          auto norm = [](const LogicalType& t) noexcept {
             return (t.precision == 0 && t.scale == 0)
                        ? LogicalType::Numeric(
                              LogicalType::kDefaultNumericPrecision,

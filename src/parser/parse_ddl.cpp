@@ -1801,8 +1801,8 @@ Result<std::unique_ptr<ast::Statement>> ParseRenameStmt(
   }
 
   if (stmt.rename_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
-      !(stmt.rename_type == PG_QUERY__OBJECT_TYPE__OBJECT_COLUMN &&
-        stmt.relation_type == PG_QUERY__OBJECT_TYPE__OBJECT_TABLE)) {
+      (stmt.rename_type != PG_QUERY__OBJECT_TYPE__OBJECT_COLUMN ||
+       stmt.relation_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE)) {
     return Unsupported(fmt::format(
         "RENAME {}",
         PbEnumName(pg_query__object_type__descriptor, stmt.rename_type)));

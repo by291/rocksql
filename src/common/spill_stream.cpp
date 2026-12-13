@@ -295,7 +295,7 @@ void SpillStream::ReleaseWriteBuffer() noexcept {
 SpillStream::Reader SpillStream::NewReader() {
   Reader reader(mem_pool_);
   if (Status flush_st = Flush(); !flush_st.ok()) {
-    reader.status_ = flush_st;
+    reader.status_ = std::move(flush_st);
     return reader;
   }
 
@@ -312,7 +312,7 @@ SpillStream::Reader SpillStream::NewRangeReader(uint64_t start_offset,
                                                 uint64_t end_offset) {
   Reader reader(mem_pool_);
   if (Status flush_st = Flush(); !flush_st.ok()) {
-    reader.status_ = flush_st;
+    reader.status_ = std::move(flush_st);
     return reader;
   }
 
@@ -374,7 +374,7 @@ bool SpillStream::Reader::LoadNextFrame() {
           &reader_, frame_hdr, kFrameHeaderBytes, kIoBufferBytes,
           /*force_mem=*/true);
       !hdr_st.ok()) {
-    status_ = hdr_st;
+    status_ = std::move(hdr_st);
     valid_ = false;
     return false;
   }
@@ -412,7 +412,7 @@ bool SpillStream::Reader::LoadNextFrame() {
 
   if (Status res_st = frame_buf_.Reserve(raw_len, /*force=*/true);
       !res_st.ok()) {
-    status_ = res_st;
+    status_ = std::move(res_st);
     valid_ = false;
     return false;
   }
@@ -431,7 +431,7 @@ bool SpillStream::Reader::LoadNextFrame() {
             &reader_, frame_buf_.data(), raw_len, kIoBufferBytes,
             /*force_mem=*/true);
         !body_st.ok()) {
-      status_ = body_st;
+      status_ = std::move(body_st);
       valid_ = false;
       return false;
     }
@@ -448,7 +448,7 @@ bool SpillStream::Reader::LoadNextFrame() {
 
     if (Status c_st = compressed_buf_.Reserve(stored_len, /*force=*/true);
         !c_st.ok()) {
-      status_ = c_st;
+      status_ = std::move(c_st);
       valid_ = false;
       return false;
     }
@@ -456,7 +456,7 @@ bool SpillStream::Reader::LoadNextFrame() {
             &reader_, compressed_buf_.data(), stored_len, kIoBufferBytes,
             /*force_mem=*/true);
         !body_st.ok()) {
-      status_ = body_st;
+      status_ = std::move(body_st);
       valid_ = false;
       return false;
     }
@@ -465,7 +465,7 @@ bool SpillStream::Reader::LoadNextFrame() {
             flags, compressed_buf_.data(), stored_len, frame_buf_.data(),
             raw_len);
         !dec_st.ok()) {
-      status_ = dec_st;
+      status_ = std::move(dec_st);
       valid_ = false;
       return false;
     }
@@ -782,7 +782,7 @@ bool SpillPartitionHandle::Reader::LoadNextExtent() {
 
   if (Status c_st = compressed_buf_.Reserve(ext.disk_bytes, /*force=*/true);
       !c_st.ok()) {
-    status_ = c_st;
+    status_ = std::move(c_st);
     valid_ = false;
     return false;
   }
@@ -792,7 +792,7 @@ bool SpillPartitionHandle::Reader::LoadNextExtent() {
   if (Status read_st = io_detail::PreadAll(fd, compressed_buf_.data(),
                                            ext.disk_bytes, ext.offset);
       !read_st.ok()) {
-    status_ = read_st;
+    status_ = std::move(read_st);
     valid_ = false;
     return false;
   }
@@ -858,7 +858,7 @@ bool SpillPartitionHandle::Reader::LoadNextExtent() {
     }
 
     if (Status f_st = frame_buf_.Reserve(raw_len, /*force=*/true); !f_st.ok()) {
-      status_ = f_st;
+      status_ = std::move(f_st);
       valid_ = false;
       return false;
     }
@@ -867,7 +867,7 @@ bool SpillPartitionHandle::Reader::LoadNextExtent() {
             flags, compressed_buf_.data() + SpillStream::kFrameHeaderBytes,
             stored_len, frame_buf_.data(), raw_len);
         !dec_st.ok()) {
-      status_ = dec_st;
+      status_ = std::move(dec_st);
       valid_ = false;
       return false;
     }

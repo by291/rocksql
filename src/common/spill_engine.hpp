@@ -357,7 +357,7 @@ class SpillEngine {
 
   // Dedicated token-bucket rate limiter state (never nested with `block_mu_`).
   mutable std::mutex rate_mu_;
-  std::chrono::steady_clock::time_point rate_last_refill_{};
+  std::chrono::steady_clock::time_point rate_last_refill_;
   double rate_tokens_ = 0.0;
   bool rate_initialized_ = false;
 

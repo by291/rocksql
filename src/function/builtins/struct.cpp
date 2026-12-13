@@ -50,7 +50,7 @@ bool FieldMatchesStructHint(const BoundArgInfo& arg,
 
 LogicalType HintMakeStruct(size_t arg_idx, size_t total_args,
                            const std::vector<BoundArgInfo>& bound_so_far,
-                           LogicalType expected_type) noexcept {
+                           const LogicalType& expected_type) noexcept {
   if (expected_type.id != TypeId::STRUCT) {
     return LogicalType{TypeId::SQL_NULL};
   }
@@ -136,7 +136,7 @@ Result<FunctionBindResult> ResolveMakeStruct(const ScalarFunction& /*self*/,
 
 LogicalType HintStructPack(size_t arg_idx, size_t total_args,
                            const std::vector<BoundArgInfo>& bound_so_far,
-                           LogicalType expected_type) noexcept {
+                           const LogicalType& expected_type) noexcept {
   if (expected_type.id != TypeId::STRUCT) {
     return LogicalType{TypeId::SQL_NULL};
   }
@@ -280,7 +280,7 @@ Result<FunctionBindResult> ResolveStructFieldByIdx(
 // 3. Vectorized Evaluators: EvalMakeStruct & EvalStructField
 // -----------------------------------------------------------------------------
 
-Status EvalMakeStruct(LogicalType return_type,
+Status EvalMakeStruct(const LogicalType& return_type,
                       const std::vector<Vector>& arg_vecs, bool all_const,
                       size_t count, Vector* out,
                       const FunctionContext* /*ctx*/) {
@@ -291,7 +291,8 @@ Status EvalMakeStruct(LogicalType return_type,
     for (size_t f = 0; f < n_fields; ++f) {
       fields.push_back(arg_vecs[f].GetValue(0));
     }
-    out->SetConstant(Value::MakeStruct(return_type, std::move(fields)));
+    out->SetConstant(
+        Value::MakeStruct(std::move(return_type), std::move(fields)));
     return Status::Ok();
   }
 
@@ -309,7 +310,7 @@ Status EvalMakeStruct(LogicalType return_type,
 }
 
 // Zero-copy columnar struct field projection via `Vector::ProjectStructField`.
-Status EvalStructField(LogicalType /*return_type*/,
+Status EvalStructField(const LogicalType& /*return_type*/,
                        const std::vector<Vector>& arg_vecs, bool all_const,
                        size_t count, Vector* out,
                        const FunctionContext* /*ctx*/) {

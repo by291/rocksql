@@ -44,7 +44,7 @@ constexpr size_t kUnlimitedArgs = std::numeric_limits<size_t>::max();
 LogicalType HintJsonbExtractPath(
     size_t arg_idx, size_t /*total_args*/,
     const std::vector<BoundArgInfo>& /*bound_so_far*/,
-    LogicalType /*expected_type*/) noexcept {
+    const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0) ? LogicalType{TypeId::JSONB}
                         : LogicalType{TypeId::TEXT};
 }
@@ -52,7 +52,7 @@ LogicalType HintJsonbExtractPath(
 // Hints `(JSONB, TEXT[], JSONB, BOOLEAN)` for `jsonb_set`.
 LogicalType HintJsonbSet(size_t arg_idx, size_t /*total_args*/,
                          const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                         LogicalType /*expected_type*/) noexcept {
+                         const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 0 || arg_idx == 2) {
     return LogicalType{TypeId::JSONB};
   }
@@ -257,7 +257,7 @@ Status ParseStrictJsonbPathArray(std::string_view raw_arr,
   return Status::Ok();
 }
 
-Status EvalJsonbTypeOfRow(LogicalType /*return_type*/,
+Status EvalJsonbTypeOfRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const FunctionContext* /*ctx*/) {
@@ -270,7 +270,7 @@ Status EvalJsonbTypeOfRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalJsonbArrayLengthRow(LogicalType /*return_type*/,
+Status EvalJsonbArrayLengthRow(const LogicalType& /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
                                const FunctionContext* /*ctx*/) {
@@ -288,7 +288,7 @@ Status EvalJsonbArrayLengthRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalJsonbPrettyRow(LogicalType /*return_type*/,
+Status EvalJsonbPrettyRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const FunctionContext* /*ctx*/) {
@@ -302,7 +302,7 @@ Status EvalJsonbPrettyRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalJsonbStripNullsRow(LogicalType /*return_type*/,
+Status EvalJsonbStripNullsRow(const LogicalType& /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const FunctionContext* /*ctx*/) {
@@ -321,7 +321,7 @@ Status EvalJsonbStripNullsRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalToJsonbRow(LogicalType /*return_type*/,
+Status EvalToJsonbRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   // PostgreSQL `to_jsonb` is STRICT: SQL NULL input produces SQL NULL output,
@@ -342,7 +342,7 @@ Status EvalToJsonbRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalJsonbBuildArrayRow(LogicalType /*return_type*/,
+Status EvalJsonbBuildArrayRow(const LogicalType& /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const FunctionContext* ctx) {
@@ -368,7 +368,7 @@ Status EvalJsonbBuildArrayRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalJsonbBuildObjectRow(LogicalType /*return_type*/,
+Status EvalJsonbBuildObjectRow(const LogicalType& /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
                                const FunctionContext* ctx) {
@@ -411,7 +411,7 @@ Status EvalJsonbBuildObjectRow(LogicalType /*return_type*/,
 }
 
 template <bool AsText>
-Status EvalJsonbExtractPathRow(LogicalType /*return_type*/,
+Status EvalJsonbExtractPathRow(const LogicalType& /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
                                const FunctionContext* /*ctx*/) {
@@ -449,7 +449,7 @@ Status EvalJsonbExtractPathRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalJsonbSetRow(LogicalType /*return_type*/,
+Status EvalJsonbSetRow(const LogicalType& /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
                        const FunctionContext* /*ctx*/) {

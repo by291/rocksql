@@ -370,9 +370,9 @@ template <typename ElemT>
   raw_entries.reserve(sample_size);
   std::string enc_key;
 
-  for (size_t i = 0; i < sample.size(); ++i) {
-    Value val = std::move(sample[i]);
-    sample[i] = Value();
+  for (auto& i : sample) {
+    Value val = std::move(i);
+    i = Value();
     enc_key.clear();
     KeyCodec::EncodeValueAsc(val, &enc_key);
 

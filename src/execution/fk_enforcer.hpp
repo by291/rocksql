@@ -72,7 +72,7 @@ class FkEnforcer {
   // Returns `std::nullopt` when the cast fails or loses precision/information
   // (i.e. `src_val != converted` in `CommonSuperType`).
   [[nodiscard]] static Result<std::optional<Value>> TryConvertForFkLookup(
-      const Value& src_val, LogicalType target_type,
+      const Value& src_val, const LogicalType& target_type,
       const ExecContext* exec_ctx);
 
   FkEnforcer(Transaction* txn, Catalog* catalog, const ExecContext* exec_ctx,

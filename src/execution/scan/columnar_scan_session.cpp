@@ -1220,8 +1220,7 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
     }
     w->delta_out_chunk.SetCardinality(batch_rows);
 
-    for (size_t i = 0; i < pushed_rfs_.size(); ++i) {
-      const PushedRuntimeFilter& rf = pushed_rfs_[i];
+    for (const auto& rf : pushed_rfs_) {
       if (rf.always_false) {
         w->telemetry.rows_filtered_rf += sel_count;
         sel_count = 0;

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <ranges>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -221,8 +222,8 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
       if (cur->kind == BoundExprKind::BOOL) {
         const auto& b = static_cast<const BoundBoolExpr&>(*cur);
         if (b.op == BoolOp::AND) {
-          for (auto it = b.args.rbegin(); it != b.args.rend(); ++it) {
-            stack.push_back(it->get());
+          for (const auto& arg : std::views::reverse(b.args)) {
+            stack.push_back(arg.get());
           }
           continue;
         }
@@ -295,7 +296,7 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
   // plan impact before appending a `RawCandidate`.
   auto try_emit_candidate = [&](const BoundColumnRefExpr* col_ref,
                                 const BoundExpr* col_side, uint32_t param_idx,
-                                BinaryOp norm_op, LogicalType cmp_type,
+                                BinaryOp norm_op, const LogicalType& cmp_type,
                                 PspSpecKind cand_kind) {
     if (col_ref == nullptr || param_idx < 1 || !col_ref->binding.IsValid()) {
       return;
@@ -640,7 +641,7 @@ PspSelectivityBucket SelectivityToBucket(double sel) noexcept {
 
 std::optional<Value> ReadAndCastParam(const std::vector<Value>& bound_params,
                                       uint32_t param_idx,
-                                      LogicalType target_type) {
+                                      const LogicalType& target_type) {
   if (param_idx < 1 || param_idx > bound_params.size()) {
     return std::nullopt;
   }

@@ -144,7 +144,7 @@ void AppendOrderedValue(const Value& val, bool is_desc, std::string* out) {
   }
 }
 
-Result<Value> DecodeOrderedValue(LogicalType type, bool is_desc,
+Result<Value> DecodeOrderedValue(const LogicalType& type, bool is_desc,
                                  std::string_view* cursor) {
   if (is_desc) {
     return KeyCodec::DecodeValueDesc(type, cursor);
@@ -339,7 +339,7 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
   }
 }
 
-Result<Value> KeyCodec::DecodeValueAsc(LogicalType type,
+Result<Value> KeyCodec::DecodeValueAsc(const LogicalType& type,
                                        std::string_view* cursor) {
   if (cursor == nullptr || cursor->empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -602,7 +602,7 @@ void KeyCodec::EncodeValueDesc(const Value& val, std::string* out) {
   }
 }
 
-Result<Value> KeyCodec::DecodeValueDesc(LogicalType type,
+Result<Value> KeyCodec::DecodeValueDesc(const LogicalType& type,
                                         std::string_view* cursor) {
   if (cursor == nullptr || cursor->empty()) {
     return Status::Error(SqlState::INTERNAL_ERROR,

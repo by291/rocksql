@@ -386,7 +386,7 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
   }
 
   for (size_t i = 0; i < ncols; ++i) {
-    const LogicalType anchor_t = col_types[i];
+    const LogicalType& anchor_t = col_types[i];
     const LogicalType rec_t = rec_bound->select_list[i].expr->return_type;
 
     if (rec_t.id == TypeId::SQL_NULL) {

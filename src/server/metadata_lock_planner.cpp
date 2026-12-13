@@ -51,13 +51,8 @@ void AppendSchemaShareMdlForObjects(std::vector<MdlLockTarget>* targets) {
     if (sch == Catalog::kPgCatalogSchema) {
       continue;
     }
-    targets->push_back(MdlLockTarget{
-        LockResourceKind::OBJECT,
-        sch,
-        "",
-        RowLockMode::SHARE,
-        MdlObjectDomain::SCHEMA,
-    });
+    targets->emplace_back(LockResourceKind::OBJECT, sch, "", RowLockMode::SHARE,
+                          MdlObjectDomain::SCHEMA);
   }
 }
 
@@ -92,26 +87,20 @@ void ExpandViewReadClosure(const CatalogView& cat,
 
     for (uint32_t dep_tid : v.dep_table_ids) {
       if (auto tres = cat.GetTableById(dep_tid); tres.ok()) {
-        targets->push_back(MdlLockTarget{
-            LockResourceKind::RELATION,
-            tres.value()->schema_name,
-            tres.value()->table_name,
-            RowLockMode::SHARE,
-            MdlObjectDomain::TABLE,
-        });
+        targets->emplace_back(LockResourceKind::RELATION,
+                              tres.value()->schema_name,
+                              tres.value()->table_name, RowLockMode::SHARE,
+                              MdlObjectDomain::TABLE);
       }
     }
 
     for (uint32_t dep_vid : v.dep_view_ids) {
       if (visited_vids.insert(dep_vid).second) {
         if (auto dv_res = cat.GetViewById(dep_vid); dv_res.ok()) {
-          targets->push_back(MdlLockTarget{
-              LockResourceKind::RELATION,
-              dv_res.value()->schema_name,
-              dv_res.value()->view_name,
-              RowLockMode::SHARE,
-              MdlObjectDomain::TABLE,
-          });
+          targets->emplace_back(LockResourceKind::RELATION,
+                                dv_res.value()->schema_name,
+                                dv_res.value()->view_name, RowLockMode::SHARE,
+                                MdlObjectDomain::TABLE);
           view_queue.push_back(dep_vid);
         }
       }
@@ -134,13 +123,9 @@ void ExpandDependentViewsClosure(const CatalogView& cat,
   for (uint32_t tid : root_tids) {
     for (const auto& dep_v : cat.ListDependentViewsOfTable(tid)) {
       if (dep_v != nullptr && visited_vids.insert(dep_v->view_id).second) {
-        targets->push_back(MdlLockTarget{
-            LockResourceKind::RELATION,
-            dep_v->schema_name,
-            dep_v->view_name,
-            dep_mode,
-            MdlObjectDomain::TABLE,
-        });
+        targets->emplace_back(LockResourceKind::RELATION, dep_v->schema_name,
+                              dep_v->view_name, dep_mode,
+                              MdlObjectDomain::TABLE);
         queue.push_back(dep_v->view_id);
       }
     }
@@ -148,13 +133,9 @@ void ExpandDependentViewsClosure(const CatalogView& cat,
   for (uint32_t vid : root_vids) {
     for (const auto& dep_v : cat.ListDependentViewsOfView(vid)) {
       if (dep_v != nullptr && visited_vids.insert(dep_v->view_id).second) {
-        targets->push_back(MdlLockTarget{
-            LockResourceKind::RELATION,
-            dep_v->schema_name,
-            dep_v->view_name,
-            dep_mode,
-            MdlObjectDomain::TABLE,
-        });
+        targets->emplace_back(LockResourceKind::RELATION, dep_v->schema_name,
+                              dep_v->view_name, dep_mode,
+                              MdlObjectDomain::TABLE);
         queue.push_back(dep_v->view_id);
       }
     }
@@ -163,13 +144,9 @@ void ExpandDependentViewsClosure(const CatalogView& cat,
   for (size_t qi = 0; qi < queue.size(); ++qi) {
     for (const auto& dep_v : cat.ListDependentViewsOfView(queue[qi])) {
       if (dep_v != nullptr && visited_vids.insert(dep_v->view_id).second) {
-        targets->push_back(MdlLockTarget{
-            LockResourceKind::RELATION,
-            dep_v->schema_name,
-            dep_v->view_name,
-            dep_mode,
-            MdlObjectDomain::TABLE,
-        });
+        targets->emplace_back(LockResourceKind::RELATION, dep_v->schema_name,
+                              dep_v->view_name, dep_mode,
+                              MdlObjectDomain::TABLE);
         queue.push_back(dep_v->view_id);
       }
     }
@@ -203,22 +180,14 @@ void AppendTableOwnedResourcesMdl(const CatalogView& cat,
                                   std::vector<MdlLockTarget>* targets) {
   for (const SequenceCatalogEntry& seq :
        cat.ListOwnedSequences(table.table_id)) {
-    targets->push_back(MdlLockTarget{
-        LockResourceKind::OBJECT,
-        seq.schema_name,
-        seq.seq_name,
-        RowLockMode::EXCLUSIVE,
-        MdlObjectDomain::SEQUENCE,
-    });
+    targets->emplace_back(LockResourceKind::OBJECT, seq.schema_name,
+                          seq.seq_name, RowLockMode::EXCLUSIVE,
+                          MdlObjectDomain::SEQUENCE);
   }
   for (const ExtendedStatDef& ext : table.extended_stats) {
-    targets->push_back(MdlLockTarget{
-        LockResourceKind::OBJECT,
-        ext.schema_name,
-        ext.stat_name,
-        RowLockMode::EXCLUSIVE,
-        MdlObjectDomain::STATISTIC,
-    });
+    targets->emplace_back(LockResourceKind::OBJECT, ext.schema_name,
+                          ext.stat_name, RowLockMode::EXCLUSIVE,
+                          MdlObjectDomain::STATISTIC);
   }
 }
 
@@ -273,22 +242,13 @@ void AppendHistoricalRenamedTableMdl(const CatalogView& cat_view,
       // Do not touch `t` or `vis_schema` after mutating `targets`, because
       // `push_back` can reallocate the vector and invalidate references/views
       // into its elements.
-      targets->push_back(MdlLockTarget{
-          LockResourceKind::RELATION,
-          latest_tbl.schema_name,
-          latest_tbl.table_name,
-          RowLockMode::ACCESS_SHARE,
-          MdlObjectDomain::TABLE,
-      });
+      targets->emplace_back(LockResourceKind::RELATION, latest_tbl.schema_name,
+                            latest_tbl.table_name, RowLockMode::ACCESS_SHARE,
+                            MdlObjectDomain::TABLE);
       if (schema_changed &&
           latest_tbl.schema_name != Catalog::kPgCatalogSchema) {
-        targets->push_back(MdlLockTarget{
-            LockResourceKind::OBJECT,
-            latest_tbl.schema_name,
-            "",
-            RowLockMode::SHARE,
-            MdlObjectDomain::SCHEMA,
-        });
+        targets->emplace_back(LockResourceKind::OBJECT, latest_tbl.schema_name,
+                              "", RowLockMode::SHARE, MdlObjectDomain::SCHEMA);
       }
     }
   }
@@ -462,35 +422,23 @@ Status MetadataLockPlanner::AcquireDropIndexMdl(
             resolved_schema = Catalog::kDefaultSchema;
           }
         }
-        targets.push_back(MdlLockTarget{
-            LockResourceKind::OBJECT,
-            resolved_schema,
-            stmt.index_name,
-            RowLockMode::EXCLUSIVE,
-            MdlObjectDomain::INDEX,
-        });
+        targets.emplace_back(LockResourceKind::OBJECT, resolved_schema,
+                             stmt.index_name, RowLockMode::EXCLUSIVE,
+                             MdlObjectDomain::INDEX);
         if (auto idx_res = cat.GetIndex(resolved_schema, stmt.index_name);
             idx_res.ok()) {
           if (auto tbl_res = cat.GetTableById(idx_res.value().table_id);
               tbl_res.ok()) {
             const auto& owner = *tbl_res.value();
-            targets.push_back(MdlLockTarget{
-                LockResourceKind::RELATION,
-                owner.schema_name,
-                owner.table_name,
-                RowLockMode::EXCLUSIVE,
-                MdlObjectDomain::TABLE,
-            });
+            targets.emplace_back(LockResourceKind::RELATION, owner.schema_name,
+                                 owner.table_name, RowLockMode::EXCLUSIVE,
+                                 MdlObjectDomain::TABLE);
             for (const auto& [child_tbl, fk] :
                  cat.ListReferencingForeignKeys(owner.table_id)) {
               (void)fk;
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::RELATION,
-                  child_tbl->schema_name,
-                  child_tbl->table_name,
-                  child_mode,
-                  MdlObjectDomain::TABLE,
-              });
+              targets.emplace_back(
+                  LockResourceKind::RELATION, child_tbl->schema_name,
+                  child_tbl->table_name, child_mode, MdlObjectDomain::TABLE);
             }
           }
         }
@@ -530,13 +478,9 @@ Status MetadataLockPlanner::AcquireDropTableMdl(
           }
           const std::string resolved_schema =
               ResolveRelationLookupSchema(cat, ref.schema_name, ref.table_name);
-          targets.push_back(MdlLockTarget{
-              LockResourceKind::RELATION,
-              resolved_schema,
-              ref.table_name,
-              RowLockMode::EXCLUSIVE,
-              MdlObjectDomain::TABLE,
-          });
+          targets.emplace_back(LockResourceKind::RELATION, resolved_schema,
+                               ref.table_name, RowLockMode::EXCLUSIVE,
+                               MdlObjectDomain::TABLE);
           if (auto tbl_res = cat.GetTable(resolved_schema, ref.table_name);
               tbl_res.ok()) {
             const uint32_t tid = tbl_res.value()->table_id;
@@ -545,13 +489,9 @@ Status MetadataLockPlanner::AcquireDropTableMdl(
             for (const auto& [child_tbl, fk] :
                  cat.ListReferencingForeignKeys(tid)) {
               (void)fk;
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::RELATION,
-                  child_tbl->schema_name,
-                  child_tbl->table_name,
-                  child_mode,
-                  MdlObjectDomain::TABLE,
-              });
+              targets.emplace_back(
+                  LockResourceKind::RELATION, child_tbl->schema_name,
+                  child_tbl->table_name, child_mode, MdlObjectDomain::TABLE);
             }
           }
         }
@@ -622,37 +562,25 @@ Status MetadataLockPlanner::AcquireSequenceMdl(
         }
 
         std::vector<MdlLockTarget> targets;
-        targets.push_back(MdlLockTarget{
-            LockResourceKind::OBJECT,
-            norm_schema,
-            seq_name,
-            RowLockMode::EXCLUSIVE,
-            MdlObjectDomain::SEQUENCE,
-        });
+        targets.emplace_back(LockResourceKind::OBJECT, norm_schema, seq_name,
+                             RowLockMode::EXCLUSIVE, MdlObjectDomain::SEQUENCE);
         if (auto seq_res = cat.GetSequence(norm_schema, seq_name);
             seq_res.ok() && seq_res.value().owned_by_table_id != 0) {
           if (auto tbl_res =
                   cat.GetTableById(seq_res.value().owned_by_table_id);
               tbl_res.ok()) {
-            targets.push_back(MdlLockTarget{
-                LockResourceKind::RELATION,
-                tbl_res.value()->schema_name,
-                tbl_res.value()->table_name,
-                RowLockMode::SHARE,
-                MdlObjectDomain::TABLE,
-            });
+            targets.emplace_back(LockResourceKind::RELATION,
+                                 tbl_res.value()->schema_name,
+                                 tbl_res.value()->table_name,
+                                 RowLockMode::SHARE, MdlObjectDomain::TABLE);
           }
         }
         if (!new_owner_table.empty() && new_owner_schema != "pg_catalog") {
           std::string own_sch =
               new_owner_schema.empty() ? norm_schema : new_owner_schema;
-          targets.push_back(MdlLockTarget{
-              LockResourceKind::RELATION,
-              own_sch,
-              new_owner_table,
-              RowLockMode::SHARE,
-              MdlObjectDomain::TABLE,
-          });
+          targets.emplace_back(LockResourceKind::RELATION, own_sch,
+                               new_owner_table, RowLockMode::SHARE,
+                               MdlObjectDomain::TABLE);
         }
         AppendSchemaShareMdlForObjects(&targets);
         return targets;
@@ -706,13 +634,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             }
             if (refs) {
               target_type_ids.insert(ct->type_id);
-              targets->push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  ct->schema_name,
-                  ct->type_name,
-                  dep_mode,
-                  MdlObjectDomain::TYPE,
-              });
+              targets->emplace_back(LockResourceKind::OBJECT, ct->schema_name,
+                                    ct->type_name, dep_mode,
+                                    MdlObjectDomain::TYPE);
               grew = true;
             }
           }
@@ -755,13 +679,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             }
           }
           if (refs) {
-            targets->push_back(MdlLockTarget{
-                LockResourceKind::RELATION,
-                v->schema_name,
-                v->view_name,
-                dep_mode,
-                MdlObjectDomain::TABLE,
-            });
+            targets->emplace_back(LockResourceKind::RELATION, v->schema_name,
+                                  v->view_name, dep_mode,
+                                  MdlObjectDomain::TABLE);
             dep_vids.push_back(v->view_id);
           }
         }
@@ -787,64 +707,42 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               if (sch.empty() || sch == Catalog::kPgCatalogSchema) {
                 continue;
               }
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  sch,
-                  "",
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::SCHEMA,
-              });
+              targets.emplace_back(LockResourceKind::OBJECT, sch, "",
+                                   RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::SCHEMA);
               for (const auto& tbl : cat.ListTablesInSchema(sch)) {
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::RELATION,
-                    tbl->schema_name,
-                    tbl->table_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::TABLE,
-                });
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     tbl->schema_name, tbl->table_name,
+                                     RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TABLE);
                 root_tids.push_back(tbl->table_id);
                 for (const auto& [child_tbl, fk] :
                      cat.ListReferencingForeignKeys(tbl->table_id)) {
                   (void)fk;
-                  targets.push_back(MdlLockTarget{
-                      LockResourceKind::RELATION,
-                      child_tbl->schema_name,
-                      child_tbl->table_name,
-                      dep_mode,
-                      MdlObjectDomain::TABLE,
-                  });
+                  targets.emplace_back(
+                      LockResourceKind::RELATION, child_tbl->schema_name,
+                      child_tbl->table_name, dep_mode, MdlObjectDomain::TABLE);
                 }
               }
               for (const auto& view : cat.ListViewsInSchema(sch)) {
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::RELATION,
-                    view->schema_name,
-                    view->view_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::TABLE,
-                });
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     view->schema_name, view->view_name,
+                                     RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TABLE);
                 root_vids.push_back(view->view_id);
               }
               for (const SequenceCatalogEntry& seq :
                    cat.ListSequencesInSchema(sch)) {
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::OBJECT,
-                    seq.schema_name,
-                    seq.seq_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::SEQUENCE,
-                });
+                targets.emplace_back(LockResourceKind::OBJECT, seq.schema_name,
+                                     seq.seq_name, RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::SEQUENCE);
               }
               for (const auto& ct : cat.ListCompositeTypesInSchema(sch)) {
                 if (ct == nullptr)
                   continue;
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::OBJECT,
-                    ct->schema_name,
-                    ct->type_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::TYPE,
-                });
+                targets.emplace_back(LockResourceKind::OBJECT, ct->schema_name,
+                                     ct->type_name, RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TYPE);
                 root_type_ids.insert(ct->type_id);
               }
               // Lock any cross-schema tables owning extended statistics in
@@ -853,22 +751,15 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                    cat.ListTablesWithExtendedStatsInSchema(sch)) {
                 if (ext_tbl == nullptr)
                   continue;
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::RELATION,
-                    ext_tbl->schema_name,
-                    ext_tbl->table_name,
-                    dep_mode,
-                    MdlObjectDomain::TABLE,
-                });
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     ext_tbl->schema_name, ext_tbl->table_name,
+                                     dep_mode, MdlObjectDomain::TABLE);
                 for (const ExtendedStatDef& ext : ext_tbl->extended_stats) {
                   if (ext.schema_name == sch) {
-                    targets.push_back(MdlLockTarget{
-                        LockResourceKind::OBJECT,
-                        ext.schema_name,
-                        ext.stat_name,
-                        RowLockMode::EXCLUSIVE,
-                        MdlObjectDomain::STATISTIC,
-                    });
+                    targets.emplace_back(LockResourceKind::OBJECT,
+                                         ext.schema_name, ext.stat_name,
+                                         RowLockMode::EXCLUSIVE,
+                                         MdlObjectDomain::STATISTIC);
                   }
                 }
               }
@@ -892,88 +783,60 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             std::vector<MdlLockTarget> targets;
             if (!s.old_name.empty() &&
                 s.old_name != Catalog::kPgCatalogSchema) {
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  s.old_name,
-                  "",
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::SCHEMA,
-              });
+              targets.emplace_back(LockResourceKind::OBJECT, s.old_name, "",
+                                   RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::SCHEMA);
               std::vector<uint32_t> root_tids;
               std::vector<uint32_t> root_vids;
               std::unordered_set<uint32_t> root_type_ids;
               for (const auto& tbl : cat.ListTablesInSchema(s.old_name)) {
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::RELATION,
-                    tbl->schema_name,
-                    tbl->table_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::TABLE,
-                });
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     tbl->schema_name, tbl->table_name,
+                                     RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TABLE);
                 root_tids.push_back(tbl->table_id);
               }
               for (const auto& view : cat.ListViewsInSchema(s.old_name)) {
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::RELATION,
-                    view->schema_name,
-                    view->view_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::TABLE,
-                });
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     view->schema_name, view->view_name,
+                                     RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TABLE);
                 root_vids.push_back(view->view_id);
               }
               for (const SequenceCatalogEntry& seq :
                    cat.ListSequencesInSchema(s.old_name)) {
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::OBJECT,
-                    seq.schema_name,
-                    seq.seq_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::SEQUENCE,
-                });
+                targets.emplace_back(LockResourceKind::OBJECT, seq.schema_name,
+                                     seq.seq_name, RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::SEQUENCE);
               }
               for (const auto& ct :
                    cat.ListCompositeTypesInSchema(s.old_name)) {
                 if (ct == nullptr)
                   continue;
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::OBJECT,
-                    ct->schema_name,
-                    ct->type_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::TYPE,
-                });
+                targets.emplace_back(LockResourceKind::OBJECT, ct->schema_name,
+                                     ct->type_name, RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TYPE);
                 root_type_ids.insert(ct->type_id);
               }
               for (const auto& ext_tbl :
                    cat.ListTablesWithExtendedStatsInSchema(s.old_name)) {
                 if (ext_tbl == nullptr)
                   continue;
-                targets.push_back(MdlLockTarget{
-                    LockResourceKind::RELATION,
-                    ext_tbl->schema_name,
-                    ext_tbl->table_name,
-                    RowLockMode::EXCLUSIVE,
-                    MdlObjectDomain::TABLE,
-                });
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     ext_tbl->schema_name, ext_tbl->table_name,
+                                     RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TABLE);
                 for (const ExtendedStatDef& ext : ext_tbl->extended_stats) {
                   if (ext.schema_name == s.old_name) {
-                    targets.push_back(MdlLockTarget{
-                        LockResourceKind::OBJECT,
-                        ext.schema_name,
-                        ext.stat_name,
-                        RowLockMode::EXCLUSIVE,
-                        MdlObjectDomain::STATISTIC,
-                    });
+                    targets.emplace_back(LockResourceKind::OBJECT,
+                                         ext.schema_name, ext.stat_name,
+                                         RowLockMode::EXCLUSIVE,
+                                         MdlObjectDomain::STATISTIC);
                     if (!s.new_name.empty() &&
                         s.new_name != Catalog::kPgCatalogSchema) {
-                      targets.push_back(MdlLockTarget{
-                          LockResourceKind::OBJECT,
-                          s.new_name,
-                          ext.stat_name,
-                          RowLockMode::EXCLUSIVE,
-                          MdlObjectDomain::STATISTIC,
-                      });
+                      targets.emplace_back(
+                          LockResourceKind::OBJECT, s.new_name, ext.stat_name,
+                          RowLockMode::EXCLUSIVE, MdlObjectDomain::STATISTIC);
                     }
                   }
                 }
@@ -985,13 +848,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             }
             if (!s.new_name.empty() &&
                 s.new_name != Catalog::kPgCatalogSchema) {
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  s.new_name,
-                  "",
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::SCHEMA,
-              });
+              targets.emplace_back(LockResourceKind::OBJECT, s.new_name, "",
+                                   RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::SCHEMA);
             }
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
@@ -1023,13 +882,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 sch = create_res.ok() ? create_res.value()
                                       : std::string(Catalog::kDefaultSchema);
               }
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  sch,
-                  ref.table_name,
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::TYPE,
-              });
+              targets.emplace_back(LockResourceKind::OBJECT, sch,
+                                   ref.table_name, RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::TYPE);
             }
             expand_dependent_types_and_views(cat, std::move(target_type_ids),
                                              dep_mode, &targets);
@@ -1066,13 +921,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                   resolved_schema = Catalog::kDefaultSchema;
                 }
               }
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::RELATION,
-                  resolved_schema,
-                  ref.table_name,
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::TABLE,
-              });
+              targets.emplace_back(LockResourceKind::RELATION, resolved_schema,
+                                   ref.table_name, RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::TABLE);
               if (auto vres = cat.GetView(resolved_schema, ref.table_name);
                   vres.ok()) {
                 root_vids.push_back(vres.value()->view_id);
@@ -1140,13 +991,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
 
             if (tbl_schema != Catalog::kPgCatalogSchema &&
                 !s.table_name.empty()) {
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::RELATION,
-                  tbl_schema,
-                  s.table_name,
-                  RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                  MdlObjectDomain::TABLE,
-              });
+              targets.emplace_back(
+                  LockResourceKind::RELATION, tbl_schema, s.table_name,
+                  RowLockMode::SHARE_UPDATE_EXCLUSIVE, MdlObjectDomain::TABLE);
             }
 
             // For anonymous `CREATE STATISTICS ON c1, c2 FROM t`, synthesize
@@ -1169,13 +1016,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
 
             if (stat_schema != Catalog::kPgCatalogSchema &&
                 !stat_name.empty()) {
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  stat_schema,
-                  stat_name,
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::STATISTIC,
-              });
+              targets.emplace_back(LockResourceKind::OBJECT, stat_schema,
+                                   stat_name, RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::STATISTIC);
             }
 
             AppendSchemaShareMdlForObjects(&targets);
@@ -1203,13 +1046,11 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 resolved_schema = res.value().def.schema_name;
                 if (auto tbl_r = cat.GetTableById(res.value().table_id);
                     tbl_r.ok() && tbl_r.value() != nullptr) {
-                  targets.push_back(MdlLockTarget{
-                      LockResourceKind::RELATION,
-                      tbl_r.value()->schema_name,
-                      tbl_r.value()->table_name,
-                      RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                      MdlObjectDomain::TABLE,
-                  });
+                  targets.emplace_back(LockResourceKind::RELATION,
+                                       tbl_r.value()->schema_name,
+                                       tbl_r.value()->table_name,
+                                       RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+                                       MdlObjectDomain::TABLE);
                 }
               } else if (resolved_schema.empty()) {
                 if (auto cr = cat.ResolveCreationSchema(""); cr.ok()) {
@@ -1219,13 +1060,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 }
               }
 
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  resolved_schema,
-                  ref.table_name,
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::STATISTIC,
-              });
+              targets.emplace_back(LockResourceKind::OBJECT, resolved_schema,
+                                   ref.table_name, RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::STATISTIC);
             }
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
@@ -1269,9 +1106,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                   norm_schema = Catalog::kDefaultSchema;
                 }
               }
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::RELATION, norm_schema, ref.table_name,
-                  RowLockMode::EXCLUSIVE, MdlObjectDomain::TABLE});
+              targets.emplace_back(LockResourceKind::RELATION, norm_schema,
+                                   ref.table_name, RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::TABLE);
               if (auto tbl_res = cat.GetTable(norm_schema, ref.table_name);
                   tbl_res.ok() &&
                   visited_tids.insert(tbl_res.value()->table_id).second) {
@@ -1284,19 +1121,19 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               if (s.restart_identity) {
                 for (const SequenceCatalogEntry& seq :
                      cat.ListOwnedSequences(tid)) {
-                  targets.push_back(MdlLockTarget{
+                  targets.emplace_back(
                       LockResourceKind::OBJECT, seq.schema_name, seq.seq_name,
-                      RowLockMode::EXCLUSIVE, MdlObjectDomain::SEQUENCE});
+                      RowLockMode::EXCLUSIVE, MdlObjectDomain::SEQUENCE);
                 }
               }
               for (const auto& [child_tbl, fk] :
                    cat.ListReferencingForeignKeys(tid)) {
                 (void)fk;
-                targets.push_back(MdlLockTarget{
+                targets.emplace_back(
                     LockResourceKind::RELATION, child_tbl->schema_name,
                     child_tbl->table_name,
                     s.cascade ? RowLockMode::EXCLUSIVE : RowLockMode::SHARE,
-                    MdlObjectDomain::TABLE});
+                    MdlObjectDomain::TABLE);
                 if (s.cascade &&
                     visited_tids.insert(child_tbl->table_id).second) {
                   queue.push_back(child_tbl->table_id);
@@ -1374,9 +1211,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 for (const auto& [child_tbl, fk] :
                      cat.ListReferencingForeignKeys(tbl.table_id)) {
                   (void)fk;
-                  targets.push_back(MdlLockTarget{
+                  targets.emplace_back(
                       LockResourceKind::RELATION, child_tbl->schema_name,
-                      child_tbl->table_name, cmode, MdlObjectDomain::TABLE});
+                      child_tbl->table_name, cmode, MdlObjectDomain::TABLE);
                 }
               }
               if (needs_view_check) {
@@ -1390,19 +1227,19 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 for (const ForeignKeyConstraintDef& fk : tbl.foreign_keys) {
                   if (auto p_res = cat.GetTableById(fk.ref_table_id);
                       p_res.ok()) {
-                    targets.push_back(MdlLockTarget{
+                    targets.emplace_back(
                         LockResourceKind::RELATION, p_res.value()->schema_name,
                         p_res.value()->table_name, RowLockMode::SHARE,
-                        MdlObjectDomain::TABLE});
+                        MdlObjectDomain::TABLE);
                   }
                 }
               }
               if (needs_owned_seqs) {
                 for (const SequenceCatalogEntry& seq :
                      cat.ListOwnedSequences(tbl.table_id)) {
-                  targets.push_back(MdlLockTarget{
+                  targets.emplace_back(
                       LockResourceKind::OBJECT, seq.schema_name, seq.seq_name,
-                      RowLockMode::EXCLUSIVE, MdlObjectDomain::SEQUENCE});
+                      RowLockMode::EXCLUSIVE, MdlObjectDomain::SEQUENCE);
                 }
               }
             }
@@ -1476,10 +1313,10 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                   if (visited.insert(fk.ref_table_id).second) {
                     if (auto p_res = cat.GetTableById(fk.ref_table_id);
                         p_res.ok()) {
-                      targets.push_back(MdlLockTarget{
+                      targets.emplace_back(
                           LockResourceKind::RELATION,
                           p_res.value()->schema_name, p_res.value()->table_name,
-                          RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE});
+                          RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE);
                       queue.push_back(fk.ref_table_id);
                     }
                   }
@@ -1493,10 +1330,10 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                      cat.ListReferencingForeignKeys(tbl.table_id)) {
                   (void)fk;
                   if (visited.insert(child_tbl->table_id).second) {
-                    targets.push_back(MdlLockTarget{
+                    targets.emplace_back(
                         LockResourceKind::RELATION, child_tbl->schema_name,
                         child_tbl->table_name, RowLockMode::ROW_EXCLUSIVE,
-                        MdlObjectDomain::TABLE});
+                        MdlObjectDomain::TABLE);
                     queue.push_back(child_tbl->table_id);
                   }
                 }
@@ -1593,13 +1430,10 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
     if (col.identity != IdentityKind::NONE && col.identity_seq_id != 0) {
       if (auto seq_res = cat_view.GetSequenceById(col.identity_seq_id);
           seq_res.ok()) {
-        seq_targets.push_back(MdlLockTarget{
-            LockResourceKind::OBJECT,
-            seq_res.value().schema_name,
-            seq_res.value().seq_name,
-            RowLockMode::SHARE,
-            MdlObjectDomain::SEQUENCE,
-        });
+        seq_targets.emplace_back(LockResourceKind::OBJECT,
+                                 seq_res.value().schema_name,
+                                 seq_res.value().seq_name, RowLockMode::SHARE,
+                                 MdlObjectDomain::SEQUENCE);
       }
     } else if (!col.default_seq_refs.empty()) {
       // Structured `default_seq_refs` populated at DDL bind time eliminate any
@@ -1609,13 +1443,10 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
         if (ref.seq_id != 0) {
           if (auto seq_res = cat_view.GetSequenceById(ref.seq_id);
               seq_res.ok()) {
-            seq_targets.push_back(MdlLockTarget{
-                LockResourceKind::OBJECT,
-                seq_res.value().schema_name,
-                seq_res.value().seq_name,
-                RowLockMode::SHARE,
-                MdlObjectDomain::SEQUENCE,
-            });
+            seq_targets.emplace_back(
+                LockResourceKind::OBJECT, seq_res.value().schema_name,
+                seq_res.value().seq_name, RowLockMode::SHARE,
+                MdlObjectDomain::SEQUENCE);
             continue;
           }
         }
@@ -1631,13 +1462,10 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
               resolved_schema = std::string(Catalog::kDefaultSchema);
             }
           }
-          seq_targets.push_back(MdlLockTarget{
-              LockResourceKind::OBJECT,
-              std::move(resolved_schema),
-              std::move(resolved_name),
-              RowLockMode::SHARE,
-              MdlObjectDomain::SEQUENCE,
-          });
+          seq_targets.emplace_back(LockResourceKind::OBJECT,
+                                   std::move(resolved_schema),
+                                   std::move(resolved_name), RowLockMode::SHARE,
+                                   MdlObjectDomain::SEQUENCE);
         }
       }
     }
@@ -1668,8 +1496,7 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
     };
     push_state(target_table->table_id, is_delete);
 
-    for (size_t qi = 0; qi < queue.size(); ++qi) {
-      const auto [parent_tid, by_del] = queue[qi];
+    for (auto [parent_tid, by_del] : queue) {
       for (const auto& [child_tbl, fk] :
            cat_view.ListReferencingForeignKeys(parent_tid)) {
         const ForeignKeyAction act = by_del ? fk.on_delete : fk.on_update;

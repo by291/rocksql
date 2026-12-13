@@ -329,7 +329,8 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
 }
 
 // Ensures `state->const_scratch` is ready as a 1-row flat buffer of `type`.
-inline Vector& GetConstScratch(ExpressionState* state, LogicalType type) {
+inline Vector& GetConstScratch(ExpressionState* state,
+                               const LogicalType& type) {
   if (!state->const_scratch.has_value() ||
       state->const_scratch->type() != type) {
     state->const_scratch.emplace(type, 1);
@@ -383,7 +384,7 @@ struct WorkingChunkClearGuard {
                                      const Vector& right_vec, size_t row_idx,
                                      bool* out_bool);
 
-[[nodiscard]] Status EvalUnaryRow(UnaryOp op, LogicalType return_type,
+[[nodiscard]] Status EvalUnaryRow(UnaryOp op, const LogicalType& return_type,
                                   const Vector& arg_vec, size_t in_idx,
                                   Vector* dst, size_t out_idx);
 

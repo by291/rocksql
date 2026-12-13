@@ -286,7 +286,7 @@ struct TopNState {
     uint64_t tracked_bytes = 0;
   };
 
-  TopNState(std::optional<int64_t> limit_val, std::optional<int64_t> offset_val,
+  TopNState(std::optional<int64_t> limit_val, std::optional<int64_t> off_val,
             const ExecContext* ctx = nullptr,
             detail::PipelineTelemetryTable* tel = nullptr,
             const PhysicalPlanNode* node = nullptr);

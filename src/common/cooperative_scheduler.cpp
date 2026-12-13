@@ -750,10 +750,10 @@ Status CooperativeScheduler::RunParallel(
 
           switch (tier) {
             case WorkloadTier::L0_TXN_CONTROL:
-              l0_control_queue_.push_back(std::move(helper));
+              l0_control_queue_.emplace_back(std::move(helper));
               break;
             case WorkloadTier::L0_OLTP:
-              l0_oltp_queue_.push_back(std::move(helper));
+              l0_oltp_queue_.emplace_back(std::move(helper));
               break;
             case WorkloadTier::L1_INTERACTIVE:
               l1_ring_.Push(fair_key, std::move(helper));

@@ -111,9 +111,9 @@ class Optimizer {
 // `column_pruning.cpp` (with `Optimizer::DecorrelateSubqueries` in
 // `subquery_decorrelate.cpp`):
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
-    std::unique_ptr<LogicalPlanNode> plan);
+    std::unique_ptr<LogicalPlanNode> node);
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
-    std::unique_ptr<LogicalPlanNode> plan, bool* changed);
+    std::unique_ptr<LogicalPlanNode> node, bool* changed);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan);

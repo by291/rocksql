@@ -146,10 +146,7 @@ void AppendLengthPrefixedRow(std::string_view row_bytes,
   }
 
   const Int128 mult = Pow10Int128(diff);
-  if (__builtin_mul_overflow(raw, mult, out)) {
-    return false;
-  }
-  return true;
+  return !__builtin_mul_overflow(raw, mult, out);
 }
 
 }  // namespace

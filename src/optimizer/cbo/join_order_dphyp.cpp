@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,7 +40,6 @@
 namespace rocksql::join_order_detail {
 
 using optimizer_detail::HyperEdge;
-using optimizer_detail::HyperLeaf;
 using optimizer_detail::InnerEcGroup;
 using optimizer_detail::IsSubset;
 using optimizer_detail::LowerBitsInclusive;
@@ -422,8 +422,7 @@ void HypergraphDpSolver::EmitCsg(NodeSet s1, NodeSet comp_mask,
     tmp &= (tmp - 1);
   }
 
-  for (auto rit = nbr_bits.rbegin(); rit != nbr_bits.rend(); ++rit) {
-    const size_t v = *rit;
+  for (unsigned long v : std::views::reverse(nbr_bits)) {
     const NodeSet s2 = SingleBit(v);
     const auto it2 = dp.find(s2);
     if (it2 != dp.end() && !it2->second.empty()) {
@@ -803,8 +802,6 @@ using join_order_detail::DpPlanEntry;
 using join_order_detail::HypergraphDpSolver;
 using join_order_detail::InterestingOrderCatalog;
 using join_order_detail::IsInnerOrCrossJoin;
-using join_order_detail::kMaxDphypNodes;
-using optimizer_detail::ApplicableSplit;
 using optimizer_detail::IsHypergraphJoinType;
 using optimizer_detail::JoinHypergraph;
 using optimizer_detail::NodeSet;

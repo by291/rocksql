@@ -14,37 +14,37 @@ namespace rocksql::function_detail {
 
 LogicalType HintAllText(size_t /*arg_idx*/, size_t /*total_args*/,
                         const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                        LogicalType /*expected_type*/) noexcept {
+                        const LogicalType& /*expected_type*/) noexcept {
   return LogicalType{TypeId::TEXT};
 }
 
 LogicalType HintAllInt4(size_t /*arg_idx*/, size_t /*total_args*/,
                         const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                        LogicalType /*expected_type*/) noexcept {
+                        const LogicalType& /*expected_type*/) noexcept {
   return LogicalType{TypeId::INT4};
 }
 
 LogicalType HintAllInt8(size_t /*arg_idx*/, size_t /*total_args*/,
                         const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                        LogicalType /*expected_type*/) noexcept {
+                        const LogicalType& /*expected_type*/) noexcept {
   return LogicalType{TypeId::INT8};
 }
 
 LogicalType HintAllFloat8(size_t /*arg_idx*/, size_t /*total_args*/,
                           const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                          LogicalType /*expected_type*/) noexcept {
+                          const LogicalType& /*expected_type*/) noexcept {
   return LogicalType{TypeId::FLOAT8};
 }
 
 LogicalType HintAllBool(size_t /*arg_idx*/, size_t /*total_args*/,
                         const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                        LogicalType /*expected_type*/) noexcept {
+                        const LogicalType& /*expected_type*/) noexcept {
   return LogicalType{TypeId::BOOLEAN};
 }
 
 LogicalType HintJsonbArg0(size_t arg_idx, size_t /*total_args*/,
                           const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                          LogicalType /*expected_type*/) noexcept {
+                          const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0) ? LogicalType{TypeId::JSONB}
                         : LogicalType{TypeId::INVALID};
 }
@@ -66,7 +66,7 @@ Result<BoundArgAction> CheckTextArg(std::string_view func_name,
 
 Result<BoundArgAction> CheckIntArg(std::string_view func_name,
                                    const BoundArgInfo& arg,
-                                   LogicalType target) {
+                                   const LogicalType& target) {
   if (arg.type.id == TypeId::TEXT && arg.is_string_literal) {
     return BoundArgAction::Cast(target);
   }
@@ -112,7 +112,7 @@ Result<BoundArgAction> CheckFloat8Arg(std::string_view func_name,
 
 Result<LogicalType> ResolveCommonType(std::span<const BoundArgInfo> args,
                                       std::string_view construct_name,
-                                      LogicalType fallback_expected) {
+                                      const LogicalType& fallback_expected) {
   LogicalType common{TypeId::SQL_NULL};
   bool saw_string_literal = false;
 
@@ -148,7 +148,7 @@ Result<LogicalType> ResolveCommonType(std::span<const BoundArgInfo> args,
   }
 
   if (common.id == TypeId::SQL_NULL && has_fallback) {
-    common = fallback_expected;
+    common = std::move(fallback_expected);
   }
 
   return common;

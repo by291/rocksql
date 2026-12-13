@@ -1166,10 +1166,10 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
             all_same_pin = false;
           } else if (!first_pin.has_value()) {
             first_pin = src.pinned_constant;
-          } else if (!(first_pin->Type() == src.pinned_constant->Type() &&
-                       !first_pin->IsNull() && !src.pinned_constant->IsNull() &&
-                       CompareNonNullPgValues(*first_pin,
-                                              *src.pinned_constant) == 0)) {
+          } else if (first_pin->Type() != src.pinned_constant->Type() ||
+                     first_pin->IsNull() || src.pinned_constant->IsNull() ||
+                     CompareNonNullPgValues(*first_pin, *src.pinned_constant) !=
+                         0) {
             all_same_pin = false;
           }
 

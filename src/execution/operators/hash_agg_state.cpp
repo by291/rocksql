@@ -548,8 +548,7 @@ Status ReadLenPrefixedBytes(std::string_view rec, size_t* offset,
 Status MergeGroupStates(HashAggState* dst_state,
                         const std::vector<AggregateExecSpec>& specs,
                         const HashAggGroupState& src, HashAggGroupState* dst) {
-  for (size_t j = 0; j < specs.size(); ++j) {
-    const AggregateExecSpec& spec = specs[j];
+  for (const auto& spec : specs) {
     if (spec.func == nullptr || spec.func->combine == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -641,8 +640,7 @@ Status SerializePartialGroupRecord(const HashAggState& state,
   }
   AppendLenPrefixedBytes(*key_buf, out);
 
-  for (size_t j = 0; j < state.agg_specs.size(); ++j) {
-    const AggregateExecSpec& spec = state.agg_specs[j];
+  for (const auto& spec : state.agg_specs) {
     if (spec.func == nullptr || spec.func->serialize == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,

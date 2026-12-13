@@ -170,7 +170,7 @@ Result<FunctionBindResult> ResolveClockFunc(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalNowRow(LogicalType /*return_type*/,
+Status EvalNowRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   int64_t utc_usecs = ReadTxnStartUsecs(ctx);
@@ -191,7 +191,7 @@ Status EvalNowRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalStatementTimestampRow(LogicalType /*return_type*/,
+Status EvalStatementTimestampRow(const LogicalType& /*return_type*/,
                                  const std::vector<Vector>& /*arg_vecs*/,
                                  size_t /*in_idx*/, Vector* dst, size_t out_idx,
                                  const FunctionContext* ctx) {
@@ -199,7 +199,7 @@ Status EvalStatementTimestampRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalClockTimestampRow(LogicalType /*return_type*/,
+Status EvalClockTimestampRow(const LogicalType& /*return_type*/,
                              const std::vector<Vector>& /*arg_vecs*/,
                              size_t /*in_idx*/, Vector* dst, size_t out_idx,
                              const FunctionContext* /*ctx*/) {
@@ -207,7 +207,7 @@ Status EvalClockTimestampRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalCurrentDateRow(LogicalType /*return_type*/,
+Status EvalCurrentDateRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& /*arg_vecs*/,
                           size_t /*in_idx*/, Vector* dst, size_t out_idx,
                           const FunctionContext* ctx) {
@@ -222,7 +222,7 @@ Status EvalCurrentDateRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalLocalTimestampRow(LogicalType /*return_type*/,
+Status EvalLocalTimestampRow(const LogicalType& /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const FunctionContext* ctx) {
@@ -254,14 +254,14 @@ Status EvalLocalTimestampRow(LogicalType /*return_type*/,
 
 LogicalType HintTextArg0(size_t arg_idx, size_t /*total_args*/,
                          const std::vector<BoundArgInfo>& /*bound*/,
-                         LogicalType /*expected_type*/) noexcept {
+                         const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0) ? LogicalType{TypeId::TEXT}
                         : LogicalType{TypeId::INVALID};
 }
 
 LogicalType HintDateTruncArgs(size_t arg_idx, size_t /*total_args*/,
                               const std::vector<BoundArgInfo>& /*bound*/,
-                              LogicalType /*expected_type*/) noexcept {
+                              const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0 || arg_idx == 2) ? LogicalType{TypeId::TEXT}
                                         : LogicalType{TypeId::INVALID};
 }
@@ -307,7 +307,7 @@ Result<FunctionBindResult> ResolveTimezoneFunc(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalTimezoneRow(LogicalType /*return_type*/,
+Status EvalTimezoneRow(const LogicalType& /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
                        const FunctionContext* /*ctx*/) {
@@ -525,7 +525,7 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
                         "timestamp units \"{}\" not recognized", field);
 }
 
-Status EvalExtractRow(LogicalType /*return_type*/,
+Status EvalExtractRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -791,7 +791,7 @@ Result<PgInterval> TruncateInterval(std::string_view field,
                         "interval units \"{}\" not supported", field);
 }
 
-Status EvalDateTruncRow(LogicalType /*return_type*/,
+Status EvalDateTruncRow(const LogicalType& /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* ctx) {
@@ -968,7 +968,7 @@ PgInterval ComputeSymbolicAge(const DecomposedTimestamp& a,
   return out;
 }
 
-Status EvalAgeRow(LogicalType /*return_type*/,
+Status EvalAgeRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   for (const Vector& vec : arg_vecs) {

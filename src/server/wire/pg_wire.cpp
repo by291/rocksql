@@ -48,7 +48,6 @@ namespace {
 
 using wire_detail::AppendCommandComplete;
 using wire_detail::AppendDataRow;
-using wire_detail::AppendPortalSuspended;
 using wire_detail::IoError;
 using wire_detail::PacketBuffer;
 using wire_detail::PayloadReader;

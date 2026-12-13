@@ -58,7 +58,7 @@ Result<FunctionBindResult> DummyScalarResolve(
   return FunctionBindResult{.return_type = LogicalType{TypeId::INT4}};
 }
 
-Status DummyScalarEval(LogicalType /*return_type*/,
+Status DummyScalarEval(const LogicalType& /*return_type*/,
                        const std::vector<Vector>& /*arg_vecs*/,
                        bool /*all_const*/, size_t /*count*/, Vector* /*out*/,
                        const FunctionContext* /*ctx*/) {

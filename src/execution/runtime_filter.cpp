@@ -445,7 +445,7 @@ inline bool BitsetContains(int64_t v, int64_t min_val, uint64_t span,
 
 }  // namespace
 
-RuntimeFilterState::RuntimeFilterState(uint32_t id, LogicalType type,
+RuntimeFilterState::RuntimeFilterState(uint32_t id, const LogicalType& type,
                                        RootMemoryPool* mem_mgr,
                                        uint64_t work_mem_bytes,
                                        MemoryClass mem_class)
@@ -464,8 +464,8 @@ RuntimeFilterState::RuntimeFilterState(uint32_t id, LogicalType type,
 }
 
 RuntimeFilterState::RuntimeFilterState(
-    uint32_t id, LogicalType type, std::shared_ptr<QueryMemoryPool> query_pool,
-    uint64_t work_mem_bytes)
+    uint32_t id, const LogicalType& type,
+    std::shared_ptr<QueryMemoryPool> query_pool, uint64_t work_mem_bytes)
     : tracker(std::move(query_pool), work_mem_bytes,
               /*is_spillable=*/(work_mem_bytes > 0)),
       filter_id(id),
@@ -537,7 +537,7 @@ void RuntimeFilterState::ClearBitsetStorage() noexcept {
   }
 }
 
-bool RuntimeFilterState::SupportsMinMax(LogicalType type) noexcept {
+bool RuntimeFilterState::SupportsMinMax(const LogicalType& type) noexcept {
   switch (type.id) {
     case TypeId::BOOLEAN:
     case TypeId::INT4:
@@ -563,7 +563,7 @@ bool RuntimeFilterState::SupportsMinMax(LogicalType type) noexcept {
 }
 
 bool RuntimeFilterState::SupportsExactInList(LogicalType type) noexcept {
-  return SupportsMinMax(type);
+  return SupportsMinMax(std::move(type));
 }
 
 void RuntimeFilterState::RecordNonNullValue(const Value& val) {

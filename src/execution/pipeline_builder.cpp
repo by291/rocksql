@@ -412,8 +412,8 @@ void AddRfProbeDeps(const std::vector<RuntimeFilterProbeSpec>& rf_probes,
 
 size_t AppendPipelineStage(LowerChainContext& ctx,
                            std::unique_ptr<Pipeline> pipe,
-                           std::vector<size_t> deps, bool must_run_serial,
-                           bool is_hash_join_build) {
+                           const std::vector<size_t>& deps,
+                           bool must_run_serial, bool is_hash_join_build) {
   const size_t stage_idx = ctx.pipelines->size();
   ctx.pipelines->push_back(std::move(pipe));
 

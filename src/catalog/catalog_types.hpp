@@ -108,7 +108,7 @@ struct ColumnDef {
             std::optional<Value> missing_default = std::nullopt)
       : col_id(id),
         name(std::move(col_name)),
-        type(col_type),
+        type(std::move(col_type)),
         nullable(is_nullable),
         default_expr_sql(std::move(default_sql)),
         identity(id_kind),
@@ -511,13 +511,13 @@ struct TableCatalogEntry {
   // this table. Each entry holds a globally unique monotonic `stat_id`, a
   // schema-unique `(schema_name, stat_name)`, sorted persistent `col_ids`, and
   // the requested `ExtendedStatKind` bitmask.
-  std::vector<ExtendedStatDef> extended_stats = {};
+  std::vector<ExtendedStatDef> extended_stats;
 
   // Historical physical layouts (sorted ascending by `schema_version`) retained
   // across O(1) metadata-only `ALTER TABLE ADD/DROP COLUMN` operations so rows
   // written under older versions decode transparently without rewriting
   // `cf_data`. Cleared on any full-table rewrite.
-  std::vector<SchemaVersionEntry> schema_history = {};
+  std::vector<SchemaVersionEntry> schema_history;
 
   // Optional per-table native PAX columnar replica coexisting alongside this
   // table's authoritative RocksDB row store (`cf_data` / `cf_index`). When
@@ -536,12 +536,12 @@ struct TableCatalogEntry {
   // pre-truncate storage generation while `DeferredDropQueue` protects it from
   // GC. Entries with `replaced_commit_ts <= FullHistoryTsLow()` are pruned on
   // subsequent truncates.
-  std::vector<StorageGenerationEntry> storage_history = {};
+  std::vector<StorageGenerationEntry> storage_history;
 
   // Derived, non-persisted zero-allocation lookup table built deterministically
   // from `(columns, schema_history)` by `RefreshEvolutionLayouts()`. Sorted
   // ascending by `RowVersionLayout::schema_version`.
-  std::vector<RowVersionLayout> evolution_layouts = {};
+  std::vector<RowVersionLayout> evolution_layouts;
 
   // Current active physical storage prefix used by writes, DDL, and snapshots
   // at or after the most recent committed `TRUNCATE`.
@@ -801,12 +801,12 @@ struct ColumnStats {
 
   // Top Most Common Values sorted by descending `freq`, tie-broken by
   // canonical ascending `KeyCodec::EncodeValueAsc` byte order.
-  std::vector<McvEntry> mcv = {};
+  std::vector<McvEntry> mcv;
 
   // Equi-depth quantile boundaries over non-NULL, non-MCV values sorted in
   // canonical ascending `KeyCodec::EncodeValueAsc` byte order (`B + 1` bounds
   // for `B` buckets, `2 <= size <= kMaxHistogramBuckets + 1`, or empty).
-  std::vector<Value> histogram_bounds = {};
+  std::vector<Value> histogram_bounds;
 
   // Average non-NULL byte width collected by `ANALYZE` (PostgreSQL `stawidth`),
   // measuring full payload length even for wide varlens `> 1024B`. `0` means
@@ -818,8 +818,8 @@ struct ColumnStats {
   // by `BuildEncodedCaches()` on deserialization / analysis so selectivity and
   // PSP bucket classification compare and binary-search directly without
   // re-encoding summary boundaries per query. Excluded from `operator==`.
-  std::vector<std::string> encoded_mcv_keys = {};
-  std::vector<std::string> encoded_histogram_bounds = {};
+  std::vector<std::string> encoded_mcv_keys;
+  std::vector<std::string> encoded_histogram_bounds;
   std::optional<std::string> encoded_min_key = std::nullopt;
   std::optional<std::string> encoded_max_key = std::nullopt;
 
@@ -913,13 +913,13 @@ struct ExtendedStatData {
 struct TableStats {
   uint32_t table_id = 0;
   uint64_t row_count = 0;
-  std::vector<ColumnStats> column_stats = {};
-  std::vector<ExtendedStatData> extended_stats = {};
+  std::vector<ColumnStats> column_stats;
+  std::vector<ExtendedStatData> extended_stats;
 
   // Non-persisted O(1) lookup index mapping `ColumnStats::col_id -> index in
   // column_stats`. Populated by `BuildEncodedCaches()` and excluded from
   // `operator==`.
-  ankerl::unordered_dense::map<uint32_t, size_t> col_id_to_idx = {};
+  ankerl::unordered_dense::map<uint32_t, size_t> col_id_to_idx;
 
   // Populates `col_id_to_idx` and every column's pre-encoded canonical key
   // caches deterministically.

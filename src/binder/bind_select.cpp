@@ -848,7 +848,7 @@ Result<std::vector<std::vector<size_t>>> ExpandGroupingSetItem(
           return c_res.status();
         }
         std::vector<std::vector<size_t>> with_empty = std::move(c_res.value());
-        with_empty.push_back(std::vector<size_t>{});
+        with_empty.emplace_back();
         auto prod_res = CartesianProductGroupingSets(out, with_empty);
         if (!prod_res.ok()) {
           return prod_res.status();

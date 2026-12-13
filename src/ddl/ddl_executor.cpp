@@ -906,9 +906,9 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         // PostgreSQL resolves untyped `NULL` columns in CTAS to `TEXT`.
         col_type = LogicalType{TypeId::TEXT};
       }
-      create_req.columns.push_back(ColumnDef{static_cast<uint32_t>(i),
-                                             std::move(col_name), col_type,
-                                             /*nullable=*/true});
+      create_req.columns.emplace_back(static_cast<uint32_t>(i),
+                                      std::move(col_name), col_type,
+                                      /*nullable=*/true);
     }
 
     auto new_tbl_res = catalog->CreateTableInTxn(create_req, txn);

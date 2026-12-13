@@ -35,7 +35,7 @@ namespace binder_detail {
 // source query (including across `UNION` branches and standalone `VALUES`),
 // enabling contextual parameter inference such as `INSERT INTO t (id) SELECT $1`.
 void PropagateInsertSelectParamType(BoundSelect* sel, size_t col_idx,
-                                    LogicalType target_type,
+                                    const LogicalType& target_type,
                                     ParamBindState* params) {
   if (sel == nullptr || params == nullptr) {
     return;
@@ -66,7 +66,7 @@ void PropagateInsertSelectParamType(BoundSelect* sel, size_t col_idx,
     // the propagated target type so downstream validation and planning match.
     if ((!sel->values_rows.empty() || sel->set_op != ast::SetOpKind::NONE) &&
         sel->select_list[col_idx].expr->return_type.id == TypeId::SQL_NULL) {
-      sel->select_list[col_idx].expr->return_type = target_type;
+      sel->select_list[col_idx].expr->return_type = std::move(target_type);
     }
   }
 }
@@ -120,7 +120,7 @@ bool IsBareStringLiteralQueryColumn(const ast::SelectStmt& q,
 // Validates that an `INSERT ... SELECT` source column type `src_type` can be
 // assigned to `target_col` following the same rules as `CoerceForAssignment`.
 Status ValidateInsertSelectAssignmentType(const ColumnDef& target_col,
-                                          LogicalType src_type,
+                                          const LogicalType& src_type,
                                           bool is_bare_string_literal) {
   const LogicalType target_type = target_col.type;
   if (binder_detail::IsAssignmentCoercible(src_type, target_type) ||

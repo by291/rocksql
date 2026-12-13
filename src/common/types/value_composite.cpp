@@ -18,10 +18,6 @@
 namespace rocksql {
 namespace {
 
-using value_detail::EqualsIgnoreCaseAscii;
-using value_detail::IsAsciiWhitespace;
-using value_detail::TrimAsciiWhitespace;
-
 // Dispatches recursive text parsing to array, struct, or scalar `Value` I/O
 // while threading the current nesting depth to guard against hostile inputs.
 Result<Value> ParseCompositeTextRec(const LogicalType& type,

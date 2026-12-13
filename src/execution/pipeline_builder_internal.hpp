@@ -100,7 +100,8 @@ void AddRfProbeDeps(const std::vector<RuntimeFilterProbeSpec>& rf_probes,
 
 size_t AppendPipelineStage(LowerChainContext& ctx,
                            std::unique_ptr<Pipeline> pipe,
-                           std::vector<size_t> deps, bool must_run_serial,
+                           const std::vector<size_t>& deps,
+                           bool must_run_serial,
                            bool is_hash_join_build = false);
 
 // Builds a prerequisite breaker pipeline from `child` terminated by `sink`

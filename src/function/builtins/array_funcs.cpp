@@ -149,7 +149,7 @@ void FlattenArrayToString(const Value& arr_val, std::string_view delim,
 
 LogicalType HintInt4Arg1(size_t arg_idx, size_t /*total_args*/,
                          const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                         LogicalType /*expected_type*/) noexcept {
+                         const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 1) ? LogicalType{TypeId::INT4}
                         : LogicalType{TypeId::INVALID};
 }
@@ -165,7 +165,7 @@ Result<FunctionBindResult> ResolveArrayDimFunc(const ScalarFunction& /*self*/,
 
   const LogicalType& t = input.args[0].type;
   if (t.id != TypeId::ARRAY && t.id != TypeId::SQL_NULL &&
-      !(AllowLegacyText && t.id == TypeId::TEXT)) {
+      (!AllowLegacyText || t.id != TypeId::TEXT)) {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function " + std::string(input.func_name) + "(" +
                              t.Name() + ", integer) does not exist");
@@ -184,7 +184,7 @@ Result<FunctionBindResult> ResolveArrayDimFunc(const ScalarFunction& /*self*/,
 }
 
 template <bool ReturnLower>
-Status EvalArrayDimLengthRow(LogicalType /*return_type*/,
+Status EvalArrayDimLengthRow(const LogicalType& /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const FunctionContext* /*ctx*/) {
@@ -236,7 +236,7 @@ Result<FunctionBindResult> ResolveUnaryNativeArray(
   };
 }
 
-Status EvalCardinalityRow(LogicalType /*return_type*/,
+Status EvalCardinalityRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const FunctionContext* /*ctx*/) {
@@ -253,7 +253,7 @@ Status EvalCardinalityRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalArrayNdimsRow(LogicalType /*return_type*/,
+Status EvalArrayNdimsRow(const LogicalType& /*return_type*/,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
                          Vector* dst, size_t out_idx,
                          const FunctionContext* /*ctx*/) {
@@ -278,7 +278,7 @@ Status EvalArrayNdimsRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalArrayDimsRow(LogicalType /*return_type*/,
+Status EvalArrayDimsRow(const LogicalType& /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* /*ctx*/) {
@@ -312,7 +312,7 @@ Status EvalArrayDimsRow(LogicalType /*return_type*/,
 
 LogicalType HintTextAfterArg0(size_t arg_idx, size_t /*total_args*/,
                               const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                              LogicalType /*expected_type*/) noexcept {
+                              const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx >= 1) ? LogicalType{TypeId::TEXT}
                         : LogicalType{TypeId::INVALID};
 }
@@ -358,7 +358,7 @@ Result<FunctionBindResult> ResolveArrayToString(
   };
 }
 
-Status EvalArrayToStringRow(LogicalType /*return_type*/,
+Status EvalArrayToStringRow(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const FunctionContext* ctx) {
@@ -434,7 +434,7 @@ Result<FunctionBindResult> ResolveStringToArray(
   };
 }
 
-Status EvalStringToArrayRow(LogicalType return_type,
+Status EvalStringToArrayRow(const LogicalType& return_type,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const FunctionContext* /*ctx*/) {
@@ -512,7 +512,7 @@ Status EvalStringToArrayRow(LogicalType return_type,
 // `array_prepend` runs with `bind_args_reverse = true`.
 LogicalType HintArrayPrepend(size_t arg_idx, size_t /*total_args*/,
                              const std::vector<BoundArgInfo>& bound_so_far,
-                             LogicalType /*expected_type*/) noexcept {
+                             const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 0 && bound_so_far.size() >= 2 &&
       bound_so_far[1].type.id == TypeId::ARRAY) {
     return bound_so_far[1].type.ArrayElemType();
@@ -547,7 +547,7 @@ Result<FunctionBindResult> ResolveArrayAppendPrepend(
     return unified_res.status();
   }
 
-  const LogicalType elem_t = unified_res.value();
+  const LogicalType& elem_t = unified_res.value();
   const LogicalType arr_t = LogicalType::Array(elem_t);
   const bool prop_arr = (input.args[arr_idx].type.id == TypeId::SQL_NULL &&
                          input.args[elem_idx].type.id != TypeId::SQL_NULL);
@@ -571,7 +571,7 @@ Result<FunctionBindResult> ResolveArrayAppendPrepend(
 }
 
 template <bool IsPrepend>
-Status EvalArrayAppendPrependRow(LogicalType return_type,
+Status EvalArrayAppendPrependRow(const LogicalType& return_type,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
                                  const FunctionContext* /*ctx*/) {
@@ -669,7 +669,8 @@ Status EvalArrayCatRow(LogicalType return_type,
   elems.reserve(av.GetArray().size() + bv.GetArray().size());
   elems.insert(elems.end(), av.GetArray().begin(), av.GetArray().end());
   elems.insert(elems.end(), bv.GetArray().begin(), bv.GetArray().end());
-  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(elems)));
+  dst->SetValue(out_idx,
+                Value::MakeArray(std::move(return_type), std::move(elems)));
   return Status::Ok();
 }
 
@@ -680,7 +681,7 @@ Status EvalArrayCatRow(LogicalType return_type,
 
 LogicalType HintArrayPosition(size_t arg_idx, size_t /*total_args*/,
                               const std::vector<BoundArgInfo>& bound_so_far,
-                              LogicalType /*expected_type*/) noexcept {
+                              const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 1 && !bound_so_far.empty() &&
       bound_so_far[0].type.id == TypeId::ARRAY) {
     return bound_so_far[0].type.ArrayElemType();
@@ -715,7 +716,7 @@ Result<FunctionBindResult> ResolveArrayPosition(
     return unified_res.status();
   }
 
-  const LogicalType elem_t = unified_res.value();
+  const LogicalType& elem_t = unified_res.value();
   const LogicalType arr_t = LogicalType::Array(elem_t);
   const bool prop_arr = (input.args[0].type.id == TypeId::SQL_NULL &&
                          input.args[1].type.id != TypeId::SQL_NULL);
@@ -744,7 +745,7 @@ Result<FunctionBindResult> ResolveArrayPosition(
   };
 }
 
-Status EvalArrayPositionRow(LogicalType /*return_type*/,
+Status EvalArrayPositionRow(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const FunctionContext* /*ctx*/) {
@@ -799,7 +800,7 @@ Result<FunctionBindResult> ResolveArrayElemSearchOrRemove(
     return unified_res.status();
   }
 
-  const LogicalType elem_t = unified_res.value();
+  const LogicalType& elem_t = unified_res.value();
   const LogicalType arr_t = LogicalType::Array(elem_t);
   const bool prop_arr = (input.args[0].type.id == TypeId::SQL_NULL &&
                          input.args[1].type.id != TypeId::SQL_NULL);
@@ -837,7 +838,8 @@ Status EvalArrayPositionsRow(LogicalType return_type,
       positions.push_back(Value::MakeInt4(static_cast<int32_t>(i + 1)));
     }
   }
-  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(positions)));
+  dst->SetValue(out_idx,
+                Value::MakeArray(std::move(return_type), std::move(positions)));
   return Status::Ok();
 }
 
@@ -858,7 +860,8 @@ Status EvalArrayRemoveRow(LogicalType return_type,
       kept.push_back(e);
     }
   }
-  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(kept)));
+  dst->SetValue(out_idx,
+                Value::MakeArray(std::move(return_type), std::move(kept)));
   return Status::Ok();
 }
 
@@ -890,7 +893,7 @@ Result<FunctionBindResult> ResolveArrayReplace(const ScalarFunction& /*self*/,
     return u2.status();
   }
 
-  const LogicalType elem_t = u2.value();
+  const LogicalType& elem_t = u2.value();
   const LogicalType arr_t = LogicalType::Array(elem_t);
   const bool has_concrete = (input.args[0].type.id != TypeId::SQL_NULL) ||
                             (input.args[1].type.id != TypeId::SQL_NULL) ||
@@ -932,13 +935,14 @@ Status EvalArrayReplaceRow(LogicalType return_type,
   for (const Value& e : arr_val.GetArray()) {
     out_elems.push_back(ValuesNotDistinct(e, from_val) ? to_val : e);
   }
-  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(out_elems)));
+  dst->SetValue(out_idx,
+                Value::MakeArray(std::move(return_type), std::move(out_elems)));
   return Status::Ok();
 }
 
 LogicalType HintArrayFill(size_t arg_idx, size_t /*total_args*/,
                           const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                          LogicalType expected_type) noexcept {
+                          const LogicalType& expected_type) noexcept {
   if (arg_idx == 0) {
     return (expected_type.id == TypeId::ARRAY) ? expected_type.ArrayElemType()
                                                : LogicalType{TypeId::SQL_NULL};
@@ -989,7 +993,7 @@ Result<FunctionBindResult> ResolveArrayFill(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalArrayFillRow(LogicalType return_type,
+Status EvalArrayFillRow(const LogicalType& return_type,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* /*ctx*/) {
@@ -1080,7 +1084,8 @@ Status EvalTrimArrayRow(LogicalType return_type,
   const size_t keep = src.size() - static_cast<size_t>(n);
   std::vector<Value> trimmed(src.begin(),
                              src.begin() + static_cast<ptrdiff_t>(keep));
-  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(trimmed)));
+  dst->SetValue(out_idx,
+                Value::MakeArray(std::move(return_type), std::move(trimmed)));
   return Status::Ok();
 }
 

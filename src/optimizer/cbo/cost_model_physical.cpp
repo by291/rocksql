@@ -1682,8 +1682,8 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
       return !scan.preserve_order && scan.max_batch_rows == 0 &&
-             !(scan.spec.AllPointLookups() &&
-               scan.spec.ranges.size() < kMinParallelIndexPointKeys);
+             (!scan.spec.AllPointLookups() ||
+              scan.spec.ranges.size() >= kMinParallelIndexPointKeys);
     }
     case PhysicalPlanKind::CTE_SCAN:
       return true;

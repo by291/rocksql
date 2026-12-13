@@ -201,7 +201,8 @@ namespace {
 // into `vec` at row `dst_row`. Reused by both `DecodeLiveRowToChunk` (single
 // stage) and `DecodeLiveRowColumnsToChunk` (two-stage late materialization).
 [[nodiscard]] Status DecodeRowCellToVector(Vector* vec, size_t dst_row,
-                                           LogicalType col_type, bool is_null,
+                                           const LogicalType& col_type,
+                                           bool is_null,
                                            std::string_view cell) {
   if (is_null) {
     vec->SetNull(dst_row);
@@ -378,8 +379,8 @@ Status DecodeLiveRowToChunk(std::string_view raw_val,
       table, raw_val, full_schema, projected_col_indices,
       [&](size_t out_c, LogicalType col_type, bool is_null,
           std::string_view cell) -> Status {
-        return DecodeRowCellToVector(&dst->data(out_c), dst_row, col_type,
-                                     is_null, cell);
+        return DecodeRowCellToVector(&dst->data(out_c), dst_row,
+                                     std::move(col_type), is_null, cell);
       },
       [&](size_t out_c, const Value& default_val) -> Status {
         dst->data(out_c).SetValue(dst_row, default_val);
@@ -433,7 +434,8 @@ Status DecodeLiveRowColumnsToChunk(
       [&](size_t pos, LogicalType col_type, bool is_null,
           std::string_view cell) -> Status {
         return DecodeRowCellToVector(&dst->data(targets[pos].out_col_idx),
-                                     dst_row, col_type, is_null, cell);
+                                     dst_row, std::move(col_type), is_null,
+                                     cell);
       },
       [&](size_t pos, const Value& default_val) -> Status {
         dst->data(targets[pos].out_col_idx).SetValue(dst_row, default_val);

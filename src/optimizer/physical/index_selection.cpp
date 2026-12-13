@@ -107,7 +107,6 @@ bool ComputeIsCovering(const TableCatalogEntry& table,
 namespace {
 
 using index_selection_detail::ExtractedPredicate;
-using index_selection_detail::IsRangeOrEqOp;
 using index_selection_detail::TryExtractColPredicate;
 using optimizer_detail::FlipComparisonOp;
 using optimizer_detail::IsHiddenRowIdColumn;
@@ -341,11 +340,8 @@ std::optional<ExtractedPredicate> TryExtractColPredicate(
 namespace {
 
 using index_selection_detail::ExtractedPredicate;
-using index_selection_detail::IsRangeOrEqOp;
 using index_selection_detail::TryExtractColPredicate;
 using optimizer_detail::CollectOrDisjunctViews;
-using optimizer_detail::FlipComparisonOp;
-using optimizer_detail::IsHiddenRowIdColumn;
 
 // Returns true iff `c` statically evaluates to FALSE or NULL for every row
 // (e.g. `FALSE`, `NULL`, `col = NULL`, `col < NULL`, `col LIKE NULL`).
@@ -795,9 +791,9 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
           copy.like_upper_expr = (*top_extracted[bi]->like_upper_expr)->Clone();
         }
         copy.exact_consumable = top_extracted[bi]->exact_consumable;
-        merged_preds.push_back(std::move(copy));
+        merged_preds.emplace_back(std::move(copy));
       } else {
-        merged_preds.push_back(std::nullopt);
+        merged_preds.emplace_back(std::nullopt);
       }
     }
     for (const BoundExpr* bc : branch_conjuncts) {
@@ -1656,7 +1652,7 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     // Full-index scan: one unconstrained `IndexScanRange{}` with the entire
     // original filter preserved intact as residual above the scan.
     result.spec.index = index;
-    result.spec.ranges.push_back(IndexScanRange{});
+    result.spec.ranges.emplace_back();
     if (filter_predicate != nullptr) {
       result.residual_predicate = filter_predicate->Clone();
     }

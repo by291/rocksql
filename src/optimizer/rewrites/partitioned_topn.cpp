@@ -33,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -251,8 +252,7 @@ std::optional<LocatedWindow> LocateEligibleWindow(
       ankerl::unordered_dense::set<ColumnBinding> cur_bindings;
       cur_bindings.insert(ColumnBinding{win.table_index, 0});
 
-      for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
-        LogicalPlanNode* layer = *it;
+      for (auto layer : std::views::reverse(layers)) {
         if (layer->kind == LogicalPlanKind::SUBQUERY) {
           const auto& sub = static_cast<const LogicalSubquery&>(*layer);
           const auto& child_b = sub.children[0]->bindings;

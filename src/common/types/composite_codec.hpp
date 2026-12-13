@@ -49,7 +49,7 @@ void EncodeCompositeCell(const Value& val, std::string* out);
 // Decodes a binary composite cell payload produced by `EncodeCompositeCell`
 // back into a typed `Value` matching `type` (`ARRAY` or `STRUCT`), validating
 // max nesting depth (`LogicalType::kMaxNestingDepth`) and directory bounds.
-[[nodiscard]] Result<Value> DecodeCompositeCell(LogicalType type,
+[[nodiscard]] Result<Value> DecodeCompositeCell(const LogicalType& type,
                                                 std::string_view cell);
 
 }  // namespace rocksql

@@ -89,7 +89,7 @@ struct DatabaseMemorySnapshot {
 
 class Database final : public EngineTelemetryProvider {
  public:
-  ~Database();
+  ~Database() override;
 
   Database(const Database&) = delete;
   Database& operator=(const Database&) = delete;

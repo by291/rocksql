@@ -31,7 +31,7 @@ namespace rocksql::function_detail {
 // hot loop. When `all_const` is true, evaluates row 0 once and broadcasts a
 // `VectorType::CONSTANT` output vector.
 template <auto RowFn>
-Status RunScalarRowLoop(LogicalType return_type,
+Status RunScalarRowLoop(const LogicalType& return_type,
                         const std::vector<Vector>& arg_vecs, bool all_const,
                         size_t count, Vector* out, const FunctionContext* ctx) {
   if (all_const) {
@@ -57,7 +57,7 @@ Status RunScalarRowLoop(LogicalType return_type,
 
 // Row evaluator that unconditionally writes SQL `NULL` (used by compatibility
 // `pg_catalog` stub functions whose features are absent in RockSQL).
-[[nodiscard]] Status EvalAlwaysNullRow(LogicalType return_type,
+[[nodiscard]] Status EvalAlwaysNullRow(const LogicalType& return_type,
                                        const std::vector<Vector>& arg_vecs,
                                        size_t in_idx, Vector* dst,
                                        size_t out_idx,
@@ -66,7 +66,7 @@ Status RunScalarRowLoop(LogicalType return_type,
 // Row evaluator that writes a compile-time constant `TEXT` literal (used by
 // zero-argument session metadata functions).
 template <const std::string_view& Literal>
-Status EvalConstMetadataRow(LogicalType /*return_type*/,
+Status EvalConstMetadataRow(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
                             const FunctionContext* /*ctx*/) {

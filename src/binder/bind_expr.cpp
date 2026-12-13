@@ -285,12 +285,12 @@ Result<std::unique_ptr<BoundExpr>> BindCaseExpr(const ast::CaseExpr& cs,
     branch_asts.push_back(cs.else_expr.get());
   }
 
-  auto common_res = ResolveCommonBranchType(&branches, branch_asts, "CASE",
-                                            ctx.params, expected_type);
+  auto common_res = ResolveCommonBranchType(
+      &branches, branch_asts, "CASE", ctx.params, std::move(expected_type));
   if (!common_res.ok()) {
     return common_res.status();
   }
-  const LogicalType common = common_res.value();
+  const LogicalType& common = common_res.value();
 
   std::vector<BoundCaseWhen> bound_whens;
   bound_whens.reserve(cs.whens.size());
@@ -332,8 +332,8 @@ Result<std::unique_ptr<BoundExpr>> BindCoalesceExpr(const ast::CoalesceExpr& co,
     arg_asts.push_back(ast_arg.get());
   }
 
-  auto common_res = ResolveCommonBranchType(&bound_args, arg_asts, "COALESCE",
-                                            ctx.params, expected_type);
+  auto common_res = ResolveCommonBranchType(
+      &bound_args, arg_asts, "COALESCE", ctx.params, std::move(expected_type));
   if (!common_res.ok()) {
     return common_res.status();
   }
@@ -530,9 +530,9 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
 
 }  // namespace
 
-Result<std::unique_ptr<BoundExpr>> BindParamExpr(const ast::ParamExpr& param,
-                                                 const BindContext& ctx,
-                                                 LogicalType expected_type) {
+Result<std::unique_ptr<BoundExpr>> BindParamExpr(
+    const ast::ParamExpr& param, const BindContext& ctx,
+    const LogicalType& expected_type) {
   if (ctx.params == nullptr) {
     return Status::Error(
         SqlState::INDETERMINATE_DATATYPE,
@@ -551,7 +551,8 @@ Result<std::unique_ptr<BoundExpr>> BindParamExpr(const ast::ParamExpr& param,
       param.param_idx, ctx.params->CurrentType(param.param_idx));
 }
 
-bool IsExplicitCastSupported(LogicalType src, LogicalType dst) noexcept {
+bool IsExplicitCastSupported(const LogicalType& src,
+                             const LogicalType& dst) noexcept {
   if (src.id == TypeId::INVALID || dst.id == TypeId::INVALID ||
       dst.id == TypeId::SQL_NULL) {
     return false;
@@ -652,14 +653,14 @@ bool IsStringLiteral(const ast::Expr& ast_expr) noexcept {
 }
 
 std::unique_ptr<BoundExpr> EnsureCast(std::unique_ptr<BoundExpr> expr,
-                                      LogicalType target_type) {
+                                      const LogicalType& target_type) {
   if (expr->return_type == target_type || target_type.id == TypeId::SQL_NULL) {
     return expr;
   }
   return std::make_unique<BoundCastExpr>(std::move(expr), target_type);
 }
 
-void PropagateParamType(BoundExpr* expr, LogicalType target,
+void PropagateParamType(BoundExpr* expr, const LogicalType& target,
                         ParamBindState* params, bool allow_widen) {
   if (expr == nullptr || params == nullptr || target.id == TypeId::SQL_NULL ||
       target.id == TypeId::INVALID) {
@@ -689,7 +690,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
       PropagateParamType(arg.get(), target, params, allow_widen);
     }
     if (c.return_type.id == TypeId::SQL_NULL) {
-      c.return_type = target;
+      c.return_type = std::move(target);
     }
     return;
   }
@@ -701,7 +702,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     }
     PropagateParamType(c.else_expr.get(), target, params, allow_widen);
     if (c.return_type.id == TypeId::SQL_NULL) {
-      c.return_type = target;
+      c.return_type = std::move(target);
     }
   }
 }
@@ -1124,7 +1125,7 @@ Result<LogicalType> ResolveCommonBranchType(
     std::vector<std::unique_ptr<BoundExpr>>* bound_exprs,
     const std::vector<const ast::Expr*>& ast_exprs,
     std::string_view construct_name, ParamBindState* params,
-    LogicalType fallback_expected) {
+    const LogicalType& fallback_expected) {
   LogicalType common{TypeId::SQL_NULL};
   bool saw_string_literal = false;
 
@@ -1183,7 +1184,7 @@ Result<LogicalType> ResolveCommonBranchType(
 
 Result<std::unique_ptr<BoundExpr>> CoerceForAssignment(
     std::unique_ptr<BoundExpr> expr, const ast::Expr& ast_expr,
-    LogicalType target_type) {
+    const LogicalType& target_type) {
   const LogicalType src_type = expr->return_type;
   if (src_type == target_type) {
     return expr;
@@ -1236,7 +1237,7 @@ Result<std::unique_ptr<BoundExpr>> BindBooleanPredicate(
 
 Result<std::unique_ptr<BoundExpr>> BindExpr(const ast::Expr& expr,
                                             const BindContext& ctx,
-                                            LogicalType expected_type) {
+                                            const LogicalType& expected_type) {
   switch (expr.kind) {
     case ast::ExprKind::LITERAL: {
       const auto& lit = static_cast<const ast::LiteralExpr&>(expr);

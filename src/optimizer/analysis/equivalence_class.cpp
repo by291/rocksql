@@ -44,7 +44,7 @@ std::string EncodeCanonicalAsc(const Value& v) {
   return out;
 }
 
-bool SameExactLogicalType(LogicalType a, LogicalType b) noexcept {
+bool SameExactLogicalType(const LogicalType& a, const LogicalType& b) noexcept {
   return a.id != TypeId::INVALID && a.id != TypeId::SQL_NULL && a == b;
 }
 
@@ -120,7 +120,7 @@ bool BoundImpliesTarget(const EcRangeBound& existing, bool is_lower,
 
 // Builds `BoundBinaryExpr(op, BoundColumnRefExpr(binding), BoundConstantExpr(val))`.
 std::unique_ptr<BoundExpr> MakeColCmpConstExpr(ColumnBinding binding,
-                                               LogicalType type,
+                                               const LogicalType& type,
                                                const std::string& name,
                                                BinaryOp op,
                                                const Value& constant) {
@@ -134,7 +134,8 @@ std::unique_ptr<BoundExpr> MakeColEqConstExpr(ColumnBinding binding,
                                               LogicalType type,
                                               const std::string& name,
                                               const Value& constant) {
-  return MakeColCmpConstExpr(binding, type, name, BinaryOp::EQ, constant);
+  return MakeColCmpConstExpr(binding, std::move(type), name, BinaryOp::EQ,
+                             constant);
 }
 
 // Collects all direct `col = <non-null constant>`, `col_a = col_b`, and
@@ -165,7 +166,8 @@ using CteProducerMap =
 // equality or range bound that implies `(is_lower ? >= / > : <= / <) target`.
 bool TopFiltersAlreadyGuaranteeColBound(const LogicalPlanNode* node,
                                         ColumnBinding binding,
-                                        LogicalType col_type, bool is_lower,
+                                        const LogicalType& col_type,
+                                        bool is_lower,
                                         const EcRangeBound& target) {
   while (node != nullptr && node->kind == LogicalPlanKind::FILTER) {
     const auto& filter = static_cast<const LogicalFilter&>(*node);
@@ -402,7 +404,7 @@ struct SubtreePredicateQuery {
     SubtreePredicateQuery q;
     q.kind = Kind::COL_EQ;
     q.binding = b;
-    q.col_type = type;
+    q.col_type = std::move(std::move(type));
     q.constant = &val;
     return q;
   }
@@ -413,7 +415,7 @@ struct SubtreePredicateQuery {
     SubtreePredicateQuery q;
     q.kind = Kind::COL_BOUND;
     q.binding = b;
-    q.col_type = type;
+    q.col_type = std::move(std::move(type));
     q.is_lower = lower;
     q.bound = &rng;
     return q;
@@ -771,7 +773,8 @@ bool SubtreeAlreadyGuaranteesColEqConst(
     const LogicalPlanNode* node, ColumnBinding binding, LogicalType col_type,
     const Value& constant, const CteProducerMap* cte_producers = nullptr) {
   return SubtreeAlreadySatisfiesPredicate(
-      node, SubtreePredicateQuery::ForColEq(binding, col_type, constant),
+      node,
+      SubtreePredicateQuery::ForColEq(binding, std::move(col_type), constant),
       cte_producers);
 }
 
@@ -781,7 +784,8 @@ bool SubtreeAlreadyGuaranteesColBound(
     const CteProducerMap* cte_producers = nullptr) {
   return SubtreeAlreadySatisfiesPredicate(
       node,
-      SubtreePredicateQuery::ForColBound(binding, col_type, is_lower, target),
+      SubtreePredicateQuery::ForColBound(binding, std::move(col_type), is_lower,
+                                         target),
       cte_producers);
 }
 
@@ -875,7 +879,7 @@ void MergeGuaranteedBoundInto(RangeBoundBindingMap* out, ColumnBinding b,
 
   auto& slot = (*out)[b];
   if (slot.type.id == TypeId::INVALID) {
-    slot.type = type;
+    slot.type = std::move(std::move(type));
   }
   if (slot.name.empty() && !name.empty()) {
     slot.name = name;
@@ -1549,7 +1553,7 @@ size_t EquivalenceClassSet::EnsureBinding(ColumnBinding b, LogicalType type,
   parent_.push_back(new_id);
 
   EquivalenceClass cls;
-  cls.member_type = type;
+  cls.member_type = std::move(std::move(type));
   cls.members.push_back(b);
   cls.member_names.emplace(b, std::move(name));
   classes_.push_back(std::move(cls));
@@ -1624,9 +1628,10 @@ void EquivalenceClassSet::CheckClassContradiction(size_t root_id) {
   }
 }
 
-bool EquivalenceClassSet::AddColumnEquality(ColumnBinding a, LogicalType type_a,
+bool EquivalenceClassSet::AddColumnEquality(ColumnBinding a,
+                                            const LogicalType& type_a,
                                             std::string name_a, ColumnBinding b,
-                                            LogicalType type_b,
+                                            const LogicalType& type_b,
                                             std::string name_b) {
   if (!a.IsValid() || !b.IsValid() || !SameExactLogicalType(type_a, type_b)) {
     return false;
@@ -1687,7 +1692,7 @@ bool EquivalenceClassSet::AddColumnEquality(ColumnBinding a, LogicalType type_a,
 }
 
 bool EquivalenceClassSet::AddConstantEquality(ColumnBinding col,
-                                              LogicalType col_type,
+                                              const LogicalType& col_type,
                                               std::string col_name,
                                               const Value& constant) {
   if (!col.IsValid() || constant.IsNull() ||
@@ -1703,7 +1708,8 @@ bool EquivalenceClassSet::AddConstantEquality(ColumnBinding col,
   return true;
 }
 
-bool EquivalenceClassSet::AddRangeBound(ColumnBinding col, LogicalType col_type,
+bool EquivalenceClassSet::AddRangeBound(ColumnBinding col,
+                                        const LogicalType& col_type,
                                         std::string col_name, BinaryOp op,
                                         const Value& constant) {
   const bool is_lower = (op == BinaryOp::GT || op == BinaryOp::GTE);

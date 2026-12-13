@@ -435,7 +435,7 @@ class CatalogStore {
                                               Transaction* txn);
 
   [[nodiscard]] Status StageTableMutationInTxn(
-      Transaction* txn, std::shared_ptr<const TableCatalogEntry> updated,
+      Transaction* txn, const std::shared_ptr<const TableCatalogEntry>& updated,
       const TableOverlayMutationFlags& flags);
 
   [[nodiscard]] Status ClearTableStatsInTxn(uint32_t table_id,

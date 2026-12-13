@@ -12,7 +12,8 @@
 namespace rocksql {
 namespace {
 
-VectorBuffer::PayloadStorage MakeStorage(LogicalType type, size_t capacity) {
+VectorBuffer::PayloadStorage MakeStorage(const LogicalType& type,
+                                         size_t capacity) {
   return VisitType(
       type.id,
       [capacity]<TypeId T>(TypeTag<T>) -> VectorBuffer::PayloadStorage {
@@ -266,7 +267,7 @@ const std::array<uint32_t, kStandardVectorSize>& ZeroSelTable() noexcept {
 
 }  // namespace
 
-Vector::Vector(LogicalType type, size_t capacity)
+Vector::Vector(const LogicalType& type, size_t capacity)
     : type_(type),
       vector_type_(VectorType::FLAT),
       buffer_(std::make_shared<VectorBuffer>(type, capacity)) {}

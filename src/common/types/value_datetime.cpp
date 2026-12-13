@@ -27,10 +27,8 @@
 namespace rocksql {
 namespace {
 
-using value_detail::EqualsIgnoreCaseAscii;
 using value_detail::FloorDivTimestamp;
 using value_detail::IsAsciiDigit;
-using value_detail::IsAsciiWhitespace;
 using value_detail::kPgUnixEpochDayOffset;
 using value_detail::ToLowerAscii;
 using value_detail::TrimAsciiWhitespace;

@@ -32,7 +32,7 @@ PhysicalSubqueryExpr::PhysicalSubqueryExpr(
     SubqueryKind kind_in, LogicalType ret_type,
     std::unique_ptr<PhysicalExpr> test, bool correlated, uint64_t id,
     std::shared_ptr<const PhysicalPlanNode> plan, BinaryOp cmp_op)
-    : PhysicalExpr(PhysicalExprKind::SUBQUERY, ret_type),
+    : PhysicalExpr(PhysicalExprKind::SUBQUERY, std::move(ret_type)),
       sub_kind(kind_in),
       test_expr(std::move(test)),
       is_correlated(correlated),

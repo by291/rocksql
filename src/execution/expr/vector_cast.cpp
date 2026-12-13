@@ -125,7 +125,7 @@ Status RunNumericScaleUpLoop(const Vector& src, size_t count,
 //     UINT128_MAX / factor`, and `limit = 10^p` once per batch.
 template <typename SrcT>
 Status EvalNumericScaleUpCast(const Vector& src, uint8_t src_scale,
-                              LogicalType target, size_t count,
+                              const LogicalType& target, size_t count,
                               const UnifiedVectorFormat& fmt, Vector* out) {
   if (!LogicalType::IsValidNumericSpec(target.precision, target.scale)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -383,7 +383,7 @@ Status EvalInt8ToInt4Cast(const Vector& src, size_t count,
 
 // Fallback row loop delegating cold/composite casts (`ARRAY`, `STRUCT`,
 // `JSONB`, `UUID`, `BYTEA`, `INTERVAL`, unsupported pairs) to `Value::CastTo`.
-Status EvalCastFallbackRowLoop(const Vector& src, LogicalType target,
+Status EvalCastFallbackRowLoop(const Vector& src, const LogicalType& target,
                                size_t count, Vector* out,
                                const TimeZoneSpec* tz) {
   out->Reset(count);

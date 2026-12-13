@@ -206,7 +206,7 @@ namespace {
 // callback (`src/function/builtins/`).
 Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
     const ScalarFunction& fn, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType expected_type) {
+    const BindContext& ctx, const LogicalType& expected_type) {
   // Reject out-of-range non-empty argument lists BEFORE binding arguments so
   // arity errors surface ahead of bogus argument binding errors. Empty `()`
   // falls through to `resolve` with zero bound arguments so specialized forms
@@ -286,7 +286,7 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
 // callback (shared by both regular aggregates and window aggregates).
 Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
     const AggregateFunction& agg_fn, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType expected_type) {
+    const BindContext& ctx, const LogicalType& expected_type) {
   if (fc.agg_star) {
     if (!agg_fn.allow_star || !fc.args.empty()) {
       return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
@@ -295,7 +295,7 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
 
     FunctionBindInput input;
     input.func_name = fc.func_name;
-    input.expected_type = expected_type;
+    input.expected_type = std::move(expected_type);
     input.is_star = true;
 
     auto resolved_res = agg_fn.resolve(agg_fn, input);
@@ -503,9 +503,9 @@ Result<std::unique_ptr<BoundExpr>> BindWindowFrameOffset(
 }
 
 // Binds any window function invocation (`func(...) [FILTER (...)] OVER (...)`).
-Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
-                                                  const BindContext& ctx,
-                                                  LogicalType expected_type) {
+Result<std::unique_ptr<BoundExpr>> BindWindowCall(
+    const ast::FuncCallExpr& fc, const BindContext& ctx,
+    const LogicalType& expected_type) {
   if (ctx.inside_window) {
     return Status::Error(SqlState::WINDOWING_ERROR,
                          "window function calls cannot be nested");
@@ -908,9 +908,9 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(const ast::FuncCallExpr& fc,
 // Function Call Dispatch Entry Point
 // -----------------------------------------------------------------------------
 
-Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
-                                                const BindContext& ctx,
-                                                LogicalType expected_type) {
+Result<std::unique_ptr<BoundExpr>> BindFuncCall(
+    const ast::FuncCallExpr& fc, const BindContext& ctx,
+    const LogicalType& expected_type) {
   // Tier 0: Window function calls (`func(...) OVER (...)`), plus dedicated
   // window functions called without `OVER` (`42P20`).
   if (fc.over != nullptr) {

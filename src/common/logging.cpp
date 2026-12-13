@@ -202,8 +202,8 @@ void SanitizeSingleLineUtf8(fmt::memory_buffer& out, std::string_view input,
   bool pending_space = false;
   bool truncated = false;
 
-  for (size_t i = 0; i < input.size(); ++i) {
-    const unsigned char byte = static_cast<unsigned char>(input[i]);
+  for (char i : input) {
+    const unsigned char byte = static_cast<unsigned char>(i);
 
     if (IsLogWhitespaceOrControl(byte)) {
       if (out.size() > 0) {
@@ -794,8 +794,7 @@ void AppendQuotedLogValue(fmt::memory_buffer& out, std::string_view input,
   fmt::memory_buffer clean;
   SanitizeSingleLineUtf8(clean, input, max_len);
 
-  for (size_t i = 0; i < clean.size(); ++i) {
-    const char ch = clean[i];
+  for (char ch : clean) {
     if (ch == '\\' || ch == '"') {
       out.push_back('\\');
     }

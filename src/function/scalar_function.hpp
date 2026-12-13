@@ -73,7 +73,7 @@ enum class FunctionVolatility {
 // from `BoundExpr`, `PhysicalExpr`, and `ExecContext`.
 // When `all_const` is true, each argument vector is `VectorType::CONSTANT` and
 // the evaluator should emit a single `VectorType::CONSTANT` result when valid.
-using ScalarFuncEvalFn = Status (*)(LogicalType return_type,
+using ScalarFuncEvalFn = Status (*)(const LogicalType& return_type,
                                     const std::vector<Vector>& arg_vecs,
                                     bool all_const, size_t count, Vector* out,
                                     const FunctionContext* ctx);

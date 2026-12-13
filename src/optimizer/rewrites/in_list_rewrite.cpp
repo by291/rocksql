@@ -250,7 +250,7 @@ std::unique_ptr<LogicalValues> MakeConstantValuesNode(
     rows.push_back(std::move(row));
   }
   return std::make_unique<LogicalValues>(
-      std::vector<ColumnSchema>{ColumnSchema{"__in_val", col_type}},
+      std::vector<ColumnSchema>{ColumnSchema{"__in_val", std::move(col_type)}},
       std::move(rows), AllocateTableIndex());
 }
 
@@ -542,10 +542,10 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
   }
 
   if (all_conjuncts_safe) {
-    for (size_t i = 0; i < conjuncts.size(); ++i) {
+    for (const auto& conjunct : conjuncts) {
       const BoundExpr* lhs = nullptr;
       const BoundConstantExpr* cst = nullptr;
-      if (MatchColOpConst(conjuncts[i].get(), BinaryOp::NEQ, &lhs, &cst) &&
+      if (MatchColOpConst(conjunct.get(), BinaryOp::NEQ, &lhs, &cst) &&
           IsEligibleLhs(lhs, child_bindings) && cst->value.IsNull()) {
         // Any `lhs <> NULL` conjunct in a pure, fault-free `WHERE` filter
         // guarantees 0 surviving rows under SQL 3VL!

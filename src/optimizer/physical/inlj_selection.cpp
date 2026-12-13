@@ -34,7 +34,6 @@ namespace index_selection_detail {
 
 namespace {
 
-using optimizer_detail::AreColumnsCoveredBySecondaryIndex;
 using optimizer_detail::FlipComparisonOp;
 using optimizer_detail::IsHiddenRowIdColumn;
 
@@ -288,9 +287,9 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
           copy.like_upper_expr = (*ip->pred.like_upper_expr)->Clone();
         }
         copy.exact_consumable = ip->pred.exact_consumable;
-        flat_preds.push_back(std::move(copy));
+        flat_preds.emplace_back(std::move(copy));
       } else {
-        flat_preds.push_back(std::nullopt);
+        flat_preds.emplace_back(std::nullopt);
       }
     }
 

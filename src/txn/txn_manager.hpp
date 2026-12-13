@@ -405,7 +405,7 @@ class TxnManager {
   // mirrors read lock-free by Stage 1 / `AcquireLeadershipOrWait`):
   uint64_t ema_wal_sync_us_ = 0;  // EWMA of `engine_->SyncWAL()` wall time
   uint64_t last_synced_wave_txns_ = 0;  // txns covered by last completed sync
-  std::chrono::steady_clock::time_point last_sync_complete_tp_{};
+  std::chrono::steady_clock::time_point last_sync_complete_tp_;
   bool has_completed_wal_sync_ = false;
   std::atomic<uint64_t> adaptive_stage1_delay_us_{0};
   std::atomic<uint64_t> adaptive_target_wave_txns_{1};

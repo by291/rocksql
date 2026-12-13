@@ -135,7 +135,7 @@ struct SpinTimer {
   uint64_t start_ticks_ = 0;
   uint64_t budget_ticks_ = 0;
 #endif
-  std::chrono::steady_clock::time_point deadline_{};
+  std::chrono::steady_clock::time_point deadline_;
 };
 
 }  // namespace

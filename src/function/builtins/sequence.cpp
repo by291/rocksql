@@ -45,7 +45,7 @@ namespace {
 // `BOOLEAN` for arg 2 (setval `is_called`).
 LogicalType HintSetValArgs(size_t arg_idx, size_t /*total_args*/,
                            const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                           LogicalType /*expected_type*/) noexcept {
+                           const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 0) {
     return LogicalType{TypeId::TEXT};
   }
@@ -180,14 +180,14 @@ std::string QuoteIdentIfNeeded(std::string_view ident) {
   bool simple = !ident.empty();
   if (simple) {
     const unsigned char c0 = static_cast<unsigned char>(ident[0]);
-    if (!((c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+    if ((c0 < 'a' || c0 > 'z') && c0 != '_') {
       simple = false;
     }
   }
   for (size_t i = 1; simple && i < ident.size(); ++i) {
     const unsigned char ch = static_cast<unsigned char>(ident[i]);
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' ||
-          ch == '$')) {
+    if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_' &&
+        ch != '$') {
       simple = false;
     }
   }
@@ -237,7 +237,7 @@ Result<SequenceCatalogEntry> ResolveSequenceArg(const Vector& arg_vec,
 // (never collapsing `all_const` chunks) so `VOLATILE` sequence calls execute
 // strictly once per input row.
 template <auto RowFn>
-Status RunVolatileSequenceLoop(LogicalType return_type,
+Status RunVolatileSequenceLoop(const LogicalType& return_type,
                                const std::vector<Vector>& arg_vecs,
                                bool /*all_const*/, size_t count, Vector* out,
                                const FunctionContext* ctx) {
@@ -255,7 +255,7 @@ Status RunVolatileSequenceLoop(LogicalType return_type,
 // Vectorized Row Evaluators
 // -----------------------------------------------------------------------------
 
-Status EvalNextValRow(LogicalType /*return_type*/,
+Status EvalNextValRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -293,7 +293,7 @@ Status EvalNextValRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalCurrValRow(LogicalType /*return_type*/,
+Status EvalCurrValRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -326,7 +326,7 @@ Status EvalCurrValRow(LogicalType /*return_type*/,
       seq.seq_name);
 }
 
-Status EvalSetValRow(LogicalType /*return_type*/,
+Status EvalSetValRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
@@ -368,7 +368,7 @@ Status EvalSetValRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalLastValRow(LogicalType /*return_type*/,
+Status EvalLastValRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& /*arg_vecs*/,
                       size_t /*in_idx*/, Vector* dst, size_t out_idx,
                       const FunctionContext* ctx) {
@@ -382,7 +382,7 @@ Status EvalLastValRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgGetSerialSequenceRow(LogicalType /*return_type*/,
+Status EvalPgGetSerialSequenceRow(const LogicalType& /*return_type*/,
                                   const std::vector<Vector>& arg_vecs,
                                   size_t in_idx, Vector* dst, size_t out_idx,
                                   const FunctionContext* ctx) {

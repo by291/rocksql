@@ -6,7 +6,7 @@
 
 namespace rocksql::function_detail {
 
-Status EvalAlwaysNullRow(LogicalType /*return_type*/,
+Status EvalAlwaysNullRow(const LogicalType& /*return_type*/,
                          const std::vector<Vector>& /*arg_vecs*/,
                          size_t /*in_idx*/, Vector* dst, size_t out_idx,
                          const FunctionContext* /*ctx*/) {

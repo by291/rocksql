@@ -454,7 +454,7 @@ void SsiManager::InitializeReadOnlySafetyLocked(State& state, SsiTxn& r) {
 }
 
 bool SsiManager::NotifyRoDependentsHarmlessLocked(
-    State& state, uint64_t w_id, std::vector<uint64_t> dependents) {
+    State& state, uint64_t w_id, const std::vector<uint64_t>& dependents) {
   bool promoted_any = false;
   for (uint64_t r_id : dependents) {
     const auto r_it = state.active_txns.find(r_id);
@@ -862,7 +862,7 @@ Status SsiManager::RecordReadMatchesAndCheckPatternB(
     // Immediate Pattern B check (`reader --rw--> Tw --rw--> T3` where both
     // `Tw` and `T3` are committed).
     if (tw.min_committed_out_ts != std::numeric_limits<uint64_t>::max()) {
-      if (!(IsReadOnly(reader) && reader.read_ts < tw.min_committed_out_ts)) {
+      if (!IsReadOnly(reader) || reader.read_ts >= tw.min_committed_out_ts) {
         reader.doomed = true;
         g_write.unlock();
         RSQL_LOG(TXN, DEBUG, "ssi_serialization_abort", KV("txn_id", reader_id),
@@ -1749,7 +1749,7 @@ Status SsiManager::ValidateCommit(
 
 void SsiManager::FinalizeCommitLocked(
     State& state, uint64_t txn_id, uint64_t commit_ts,
-    std::unordered_map<uint32_t, std::vector<std::string>>
+    const std::unordered_map<uint32_t, std::vector<std::string>>&
         written_keys_by_table,
     const SsiPreparedCommit& prepared,
     const std::unordered_set<uint32_t>& dropped_table_ids,
@@ -1833,8 +1833,8 @@ void SsiManager::FinalizeCommitLocked(
               link_in_conflict(r_id);
               if (txn.min_committed_out_ts !=
                       std::numeric_limits<uint64_t>::max() &&
-                  !(IsReadOnly(r_txn) &&
-                    r_txn.read_ts < txn.min_committed_out_ts)) {
+                  (!IsReadOnly(r_txn) ||
+                   r_txn.read_ts >= txn.min_committed_out_ts)) {
                 r_txn.doomed = true;
               }
             }

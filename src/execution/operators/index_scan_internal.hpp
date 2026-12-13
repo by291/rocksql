@@ -193,7 +193,7 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
       uint64_t unsynced_pk_bytes = 0u;
       while (batch_pk_keys->size() < batch_cap) {
         if ((batch_pk_keys->size() % kRangeCancelStride) == 0 &&
-            batch_pk_keys->size() > 0 && exec_ctx != nullptr) {
+            !batch_pk_keys->empty() && exec_ctx != nullptr) {
           if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
             clear_batch_pk_keys();
             on_cancelled();

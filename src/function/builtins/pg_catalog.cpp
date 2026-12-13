@@ -54,13 +54,13 @@ constexpr std::string_view kPgVersion = "PostgreSQL 16.0 (RockSQL)";
 
 LogicalType HintFormatType(size_t arg_idx, size_t /*total_args*/,
                            const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                           LogicalType /*expected_type*/) noexcept {
+                           const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0) ? LogicalType{TypeId::INT8} : LogicalType{TypeId::INT4};
 }
 
 LogicalType HintPgGetExpr(size_t arg_idx, size_t /*total_args*/,
                           const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                          LogicalType /*expected_type*/) noexcept {
+                          const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 0) {
     return LogicalType{TypeId::TEXT};
   }
@@ -72,7 +72,7 @@ LogicalType HintPgGetExpr(size_t arg_idx, size_t /*total_args*/,
 
 LogicalType HintPgGetIndexDef(size_t arg_idx, size_t /*total_args*/,
                               const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                              LogicalType /*expected_type*/) noexcept {
+                              const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 0) {
     return LogicalType{TypeId::INT8};
   }
@@ -84,14 +84,14 @@ LogicalType HintPgGetIndexDef(size_t arg_idx, size_t /*total_args*/,
 
 LogicalType HintOidAndOptBool(size_t arg_idx, size_t /*total_args*/,
                               const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                              LogicalType /*expected_type*/) noexcept {
+                              const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0) ? LogicalType{TypeId::INT8}
                         : LogicalType{TypeId::BOOLEAN};
 }
 
 LogicalType HintViewDefArgs(size_t arg_idx, size_t /*total_args*/,
                             const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                            LogicalType /*expected_type*/) noexcept {
+                            const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 1) ? LogicalType{TypeId::BOOLEAN}
                         : LogicalType{TypeId::INVALID};
 }
@@ -380,7 +380,7 @@ Result<FunctionBindResult> ResolveRocksqlDumpDiagnostics(
 // side-effectful functions like `pg_sleep` and `pg_cancel_backend` fire once
 // per input row.
 template <auto RowFn>
-Status RunVolatileRowLoop(LogicalType return_type,
+Status RunVolatileRowLoop(const LogicalType& return_type,
                           const std::vector<Vector>& arg_vecs,
                           bool /*all_const*/, size_t count, Vector* out,
                           const FunctionContext* ctx) {
@@ -394,7 +394,7 @@ Status RunVolatileRowLoop(LogicalType return_type,
   return Status::Ok();
 }
 
-Status EvalCurrentSchemaRow(LogicalType /*return_type*/,
+Status EvalCurrentSchemaRow(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
                             const FunctionContext* ctx) {
@@ -414,7 +414,7 @@ Status EvalCurrentSchemaRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalCurrentSchemasRow(LogicalType /*return_type*/,
+Status EvalCurrentSchemasRow(const LogicalType& /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const FunctionContext* ctx) {
@@ -443,7 +443,7 @@ Status EvalCurrentSchemasRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgGetUserByIdRow(LogicalType /*return_type*/,
+Status EvalPgGetUserByIdRow(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const FunctionContext* /*ctx*/) {
@@ -456,7 +456,7 @@ Status EvalPgGetUserByIdRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgTableIsVisibleRow(LogicalType /*return_type*/,
+Status EvalPgTableIsVisibleRow(const LogicalType& /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
                                const FunctionContext* ctx) {
@@ -475,7 +475,7 @@ Status EvalPgTableIsVisibleRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalFormatTypeRow(LogicalType /*return_type*/,
+Status EvalFormatTypeRow(const LogicalType& /*return_type*/,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
                          Vector* dst, size_t out_idx,
                          const FunctionContext* ctx) {
@@ -493,7 +493,7 @@ Status EvalFormatTypeRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgGetExprRow(LogicalType /*return_type*/,
+Status EvalPgGetExprRow(const LogicalType& /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* /*ctx*/) {
@@ -507,7 +507,7 @@ Status EvalPgGetExprRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgGetIndexDefRow(LogicalType /*return_type*/,
+Status EvalPgGetIndexDefRow(const LogicalType& /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const FunctionContext* ctx) {
@@ -536,7 +536,7 @@ Status EvalPgGetIndexDefRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgGetConstraintDefRow(LogicalType /*return_type*/,
+Status EvalPgGetConstraintDefRow(const LogicalType& /*return_type*/,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
                                  const FunctionContext* ctx) {
@@ -564,7 +564,7 @@ Status EvalPgGetConstraintDefRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgGetViewDefRow(LogicalType /*return_type*/,
+Status EvalPgGetViewDefRow(const LogicalType& /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const FunctionContext* ctx) {
@@ -675,7 +675,7 @@ Status EvalPgGetViewDefRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgPartitionAncestorsRow(LogicalType /*return_type*/,
+Status EvalPgPartitionAncestorsRow(const LogicalType& /*return_type*/,
                                    const std::vector<Vector>& arg_vecs,
                                    size_t in_idx, Vector* dst, size_t out_idx,
                                    const FunctionContext* /*ctx*/) {
@@ -688,7 +688,7 @@ Status EvalPgPartitionAncestorsRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgRelationIsPublishableRow(LogicalType /*return_type*/,
+Status EvalPgRelationIsPublishableRow(const LogicalType& /*return_type*/,
                                       const std::vector<Vector>& arg_vecs,
                                       size_t in_idx, Vector* dst,
                                       size_t out_idx,
@@ -709,7 +709,7 @@ Status EvalPgRelationIsPublishableRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgBackendPidRow(LogicalType /*return_type*/,
+Status EvalPgBackendPidRow(const LogicalType& /*return_type*/,
                            const std::vector<Vector>& /*arg_vecs*/,
                            size_t /*in_idx*/, Vector* dst, size_t out_idx,
                            const FunctionContext* ctx) {
@@ -720,7 +720,7 @@ Status EvalPgBackendPidRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgCancelBackendRow(LogicalType /*return_type*/,
+Status EvalPgCancelBackendRow(const LogicalType& /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const FunctionContext* ctx) {
@@ -739,7 +739,7 @@ Status EvalPgCancelBackendRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgTerminateBackendRow(LogicalType /*return_type*/,
+Status EvalPgTerminateBackendRow(const LogicalType& /*return_type*/,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
                                  const FunctionContext* ctx) {
@@ -758,7 +758,7 @@ Status EvalPgTerminateBackendRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPgSleepRow(LogicalType /*return_type*/,
+Status EvalPgSleepRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -807,7 +807,7 @@ Status EvalPgSleepRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalRocksqlDumpDiagnosticsRow(LogicalType /*return_type*/,
+Status EvalRocksqlDumpDiagnosticsRow(const LogicalType& /*return_type*/,
                                      const std::vector<Vector>& arg_vecs,
                                      size_t in_idx, Vector* dst, size_t out_idx,
                                      const FunctionContext* /*ctx*/) {

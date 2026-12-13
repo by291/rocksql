@@ -626,8 +626,7 @@ std::unique_ptr<LogicalPlanNode> UnnestDependentJoin(
 
     std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
     proj_exprs.reserve(corr_positions.size());
-    for (size_t i = 0; i < corr_positions.size(); ++i) {
-      const size_t pos = corr_positions[i];
+    for (unsigned long pos : corr_positions) {
       proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
           ColumnBinding{scan_tbl, static_cast<uint32_t>(pos)},
           t1_schema[pos].type, t1_schema[pos].name));

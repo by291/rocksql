@@ -434,9 +434,9 @@ Status ValidateRowChecks(
 // equality in `CommonSuperType(src_val.Type(), target_type)`. Returns
 // `std::nullopt` if the cast fails (overflow/parse) or changes value
 // (e.g., `1.5::INT4 == 1 != 1.5`).
-Result<std::optional<Value>> TryConvertForFkProbe(const Value& src_val,
-                                                  LogicalType target_type,
-                                                  const ExecContext* exec_ctx) {
+Result<std::optional<Value>> TryConvertForFkProbe(
+    const Value& src_val, const LogicalType& target_type,
+    const ExecContext* exec_ctx) {
   if (src_val.IsNull()) {
     return Value::Null(target_type);
   }

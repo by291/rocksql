@@ -761,13 +761,13 @@ std::string CatalogStore::QuoteSqlIdent(std::string_view ident) {
   bool simple = !ident.empty();
   if (simple) {
     const unsigned char c0 = static_cast<unsigned char>(ident[0]);
-    if (!((c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+    if ((c0 < 'a' || c0 > 'z') && c0 != '_') {
       simple = false;
     }
   }
   for (size_t i = 1; simple && i < ident.size(); ++i) {
     const unsigned char ch = static_cast<unsigned char>(ident[i]);
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) {
+    if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_') {
       simple = false;
     }
   }

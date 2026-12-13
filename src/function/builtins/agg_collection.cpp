@@ -424,7 +424,7 @@ uint64_t DynamicBytesStringAggState(const AggregateExecSpec& /*spec*/,
 
 LogicalType HintArrayAgg(size_t /*arg_idx*/, size_t /*total_args*/,
                          const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                         LogicalType expected_type) noexcept {
+                         const LogicalType& expected_type) noexcept {
   return (expected_type.id == TypeId::ARRAY) ? expected_type.ArrayElemType()
                                              : LogicalType{TypeId::INVALID};
 }

@@ -80,7 +80,7 @@ Result<BoundArgAction> CheckTextOrByteaArg(std::string_view func_name,
 // -----------------------------------------------------------------------------
 
 template <bool ToLower>
-Status EvalTextCaseFoldRow(LogicalType /*return_type*/,
+Status EvalTextCaseFoldRow(const LogicalType& /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const FunctionContext* /*ctx*/) {
@@ -102,7 +102,7 @@ Status EvalTextCaseFoldRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalInitcapRow(LogicalType /*return_type*/,
+Status EvalInitcapRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx,
                       const FunctionContext* /*ctx*/) {
@@ -159,7 +159,7 @@ Result<FunctionBindResult> ResolveLengthOrOctetLength(
   };
 }
 
-Status EvalLengthRow(LogicalType /*return_type*/,
+Status EvalLengthRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx,
                      const FunctionContext* /*ctx*/) {
@@ -197,7 +197,7 @@ Status EvalLengthRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalOctetLengthRow(LogicalType /*return_type*/,
+Status EvalOctetLengthRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const FunctionContext* /*ctx*/) {
@@ -226,7 +226,7 @@ Status EvalOctetLengthRow(LogicalType /*return_type*/,
 template <bool AllowRegexOverload>
 LogicalType HintSubstrArgs(size_t arg_idx, size_t total_args,
                            const std::vector<BoundArgInfo>& bound_so_far,
-                           LogicalType /*expected_type*/) noexcept {
+                           const LogicalType& /*expected_type*/) noexcept {
   if (arg_idx == 0) {
     return LogicalType{TypeId::TEXT};
   }
@@ -339,7 +339,7 @@ Status ComputePgSliceBounds(int64_t total_units, int32_t start1, bool has_len,
 }
 
 template <bool IsSubstringSql>
-Status EvalSubstrRow(LogicalType /*return_type*/,
+Status EvalSubstrRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx,
                      const FunctionContext* /*ctx*/) {
@@ -403,12 +403,12 @@ Status EvalSubstrRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalSubstringVec(LogicalType return_type,
+Status EvalSubstringVec(const LogicalType& return_type,
                         const std::vector<Vector>& arg_vecs, bool all_const,
                         size_t count, Vector* out, const FunctionContext* ctx) {
-  if (!(arg_vecs.size() == 2 && arg_vecs[1].type().id == TypeId::TEXT)) {
-    return RunScalarRowLoop<&EvalSubstrRow<true>>(return_type, arg_vecs,
-                                                  all_const, count, out, ctx);
+  if (arg_vecs.size() != 2 || arg_vecs[1].type().id != TypeId::TEXT) {
+    return RunScalarRowLoop<&EvalSubstrRow<true>>(
+        std::move(return_type), arg_vecs, all_const, count, out, ctx);
   }
 
   if (count == 0) {
@@ -517,7 +517,7 @@ bool ContainsUtf8Char(const std::vector<std::string_view>& char_set,
 }
 
 template <bool TrimLeft, bool TrimRight>
-Status EvalTrimRow(LogicalType /*return_type*/,
+Status EvalTrimRow(const LogicalType& /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx,
                    const FunctionContext* /*ctx*/) {
@@ -597,7 +597,7 @@ Result<FunctionBindResult> ResolveReplaceFunc(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalReplaceRow(LogicalType /*return_type*/,
+Status EvalReplaceRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx,
                       const FunctionContext* /*ctx*/) {
@@ -641,7 +641,7 @@ Status EvalReplaceRow(LogicalType /*return_type*/,
 
 LogicalType HintSplitPartArgs(size_t arg_idx, size_t /*total_args*/,
                               const std::vector<BoundArgInfo>& /*bound*/,
-                              LogicalType /*expected_type*/) noexcept {
+                              const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 2) ? LogicalType{TypeId::INT4} : LogicalType{TypeId::TEXT};
 }
 
@@ -674,7 +674,7 @@ Result<FunctionBindResult> ResolveSplitPartFunc(
   };
 }
 
-Status EvalSplitPartRow(LogicalType /*return_type*/,
+Status EvalSplitPartRow(const LogicalType& /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* /*ctx*/) {
@@ -729,7 +729,7 @@ Status EvalSplitPartRow(LogicalType /*return_type*/,
 
 LogicalType HintTextIntTextArgs(size_t arg_idx, size_t /*total_args*/,
                                 const std::vector<BoundArgInfo>& /*bound*/,
-                                LogicalType /*expected_type*/) noexcept {
+                                const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 1) ? LogicalType{TypeId::INT4} : LogicalType{TypeId::TEXT};
 }
 
@@ -795,7 +795,7 @@ Result<FunctionBindResult> ResolvePadFunc(const ScalarFunction& /*self*/,
 }
 
 template <bool FromLeft>
-Status EvalLeftRightRow(LogicalType /*return_type*/,
+Status EvalLeftRightRow(const LogicalType& /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* /*ctx*/) {
@@ -826,7 +826,7 @@ Status EvalLeftRightRow(LogicalType /*return_type*/,
 }
 
 template <bool PadLeft>
-Status EvalPadRow(LogicalType /*return_type*/,
+Status EvalPadRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
@@ -901,7 +901,7 @@ Status EvalPadRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalRepeatRow(LogicalType /*return_type*/,
+Status EvalRepeatRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx,
                      const FunctionContext* /*ctx*/) {
@@ -932,7 +932,7 @@ Status EvalRepeatRow(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalReverseRow(LogicalType /*return_type*/,
+Status EvalReverseRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx,
                       const FunctionContext* /*ctx*/) {
@@ -982,7 +982,7 @@ Result<FunctionBindResult> ResolveStrposFunc(const ScalarFunction& /*self*/,
   };
 }
 
-Status EvalStrposRow(LogicalType /*return_type*/,
+Status EvalStrposRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx,
                      const FunctionContext* /*ctx*/) {
@@ -1021,7 +1021,7 @@ Status EvalStrposRow(LogicalType /*return_type*/,
 
 LogicalType HintConcatWsArg0(size_t arg_idx, size_t /*total_args*/,
                              const std::vector<BoundArgInfo>& /*bound*/,
-                             LogicalType /*expected_type*/) noexcept {
+                             const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 0) ? LogicalType{TypeId::TEXT}
                         : LogicalType{TypeId::INVALID};
 }
@@ -1050,7 +1050,7 @@ Result<FunctionBindResult> ResolveConcatFunc(const ScalarFunction& /*self*/,
 }
 
 template <bool WithSeparator>
-Status EvalConcatRow(LogicalType /*return_type*/,
+Status EvalConcatRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const FunctionContext* ctx) {
   std::string_view sep;

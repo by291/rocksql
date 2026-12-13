@@ -249,8 +249,7 @@ void MsdRadixSort(SortKeyEntry* entries, SortKeyEntry* scratch, size_t begin,
   std::memcpy(entries + begin, scratch, len * sizeof(SortKeyEntry));
 
   size_t cur = begin;
-  for (size_t b = 0; b < 256; ++b) {
-    const size_t cnt = counts[b];
+  for (unsigned long cnt : counts) {
     if (cnt > 1) {
       MsdRadixSort(entries, scratch, cur, cur + cnt, byte_idx + 1, active_bytes,
                    prefix_exact, row_ptr_fn, layout, specs);
@@ -1367,8 +1366,7 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
         skew_scratch.shrink_to_fit();
 
         size_t cur = beg;
-        for (size_t sb = 0; sb < 256; ++sb) {
-          const size_t sc = sub_counts[sb];
+        for (unsigned long sc : sub_counts) {
           if (sc > 0) {
             tasks.push_back(SortTask{cur, cur + sc, split_byte + 1});
             cur += sc;

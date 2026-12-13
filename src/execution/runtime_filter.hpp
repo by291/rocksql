@@ -130,11 +130,11 @@ struct RuntimeFilterState {
   static constexpr int64_t kMaxLargeDenseBitsetSpan = 2'097'151;
 
   // Single-column Runtime Filter constructors.
-  explicit RuntimeFilterState(uint32_t id, LogicalType type,
+  explicit RuntimeFilterState(uint32_t id, const LogicalType& type,
                               RootMemoryPool* mem_mgr = nullptr,
                               uint64_t work_mem_bytes = kDefaultWorkMemBytes,
                               MemoryClass mem_class = MemoryClass::STANDARD);
-  RuntimeFilterState(uint32_t id, LogicalType type,
+  RuntimeFilterState(uint32_t id, const LogicalType& type,
                      std::shared_ptr<QueryMemoryPool> query_pool,
                      uint64_t work_mem_bytes);
 
@@ -154,7 +154,7 @@ struct RuntimeFilterState {
 
   // Returns true iff `type` supports exact Min/Max pruning via
   // `CompareNonNullPgValues`.
-  [[nodiscard]] static bool SupportsMinMax(LogicalType type) noexcept;
+  [[nodiscard]] static bool SupportsMinMax(const LogicalType& type) noexcept;
 
   // Returns true iff `type` supports exact `IN`-list deduplication via
   // `CompareNonNullPgValues`.

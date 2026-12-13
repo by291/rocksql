@@ -507,7 +507,7 @@ class Session {
     // Intrusive tracking into `Session::plan_cache_lru_` for O(1) MRU refresh
     // and bounded per-session compiled plan-payload eviction.
     bool in_plan_cache_lru = false;
-    std::list<std::string>::iterator plan_cache_lru_it{};
+    std::list<std::string>::iterator plan_cache_lru_it;
     uint64_t cached_plan_bytes = 0;
   };
 
@@ -743,7 +743,7 @@ class Session {
   uint64_t plan_cache_bytes_ = 0;
   ankerl::unordered_dense::map<std::string, Portal> portals_;
   std::unique_ptr<SimpleQueryStream> simple_stream_;
-  std::chrono::steady_clock::time_point active_portal_exec_started_at_{};
+  std::chrono::steady_clock::time_point active_portal_exec_started_at_;
   bool active_portal_exec_armed_ = false;
 };
 

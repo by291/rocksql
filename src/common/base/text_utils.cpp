@@ -663,7 +663,7 @@ void ParsePgArrayText(std::string_view raw,
             elem.push_back(sv[pos++]);
           }
         }
-        out->push_back(std::move(elem));
+        out->emplace_back(std::move(elem));
 
         while (pos < sv.size() && sv[pos] != ',') {
           ++pos;
@@ -682,7 +682,7 @@ void ParsePgArrayText(std::string_view raw,
                                    : sv.substr(pos, comma - pos);
       token = TrimArrayWhitespace(token);
       if (IsAsciiNullKeyword(token)) {
-        out->push_back(std::nullopt);
+        out->emplace_back(std::nullopt);
       } else {
         out->emplace_back(std::string(token));
       }

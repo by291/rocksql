@@ -587,8 +587,9 @@ BuiltCandidate BuildCandidateTree(
     const ColumnSchema& p_primary_cs =
         partial_agg_ptr->schema[psm.primary_slot];
 
-    auto make_final_agg = [](const AggregateFunction* fn, LogicalType ret_t,
-                             ColumnBinding ref_b, const ColumnSchema& ref_cs) {
+    auto make_final_agg = [](const AggregateFunction* fn,
+                             const LogicalType& ret_t, ColumnBinding ref_b,
+                             const ColumnSchema& ref_cs) {
       std::vector<std::unique_ptr<BoundExpr>> args;
       args.push_back(std::make_unique<BoundColumnRefExpr>(ref_b, ref_cs.type,
                                                           ref_cs.name));

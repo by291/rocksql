@@ -162,7 +162,7 @@ struct DbConfig {
   // (`<unix_socket_dir>/.s.PGSQL.<port>`). Empty string disables UDS (default
   // in `DbConfig{}` so embedded tests avoid creating socket files; standalone
   // `rocksql-server` CLI defaults to `"/tmp"`).
-  std::string unix_socket_dir{};
+  std::string unix_socket_dir;
 
   // Background MVCC garbage-collection sweep interval in milliseconds.
   // Defaults to 30 seconds; set to 0 to disable the background GC thread (e.g.
@@ -176,7 +176,7 @@ struct DbConfig {
   // Optional rotating log file path. When empty, logs are emitted only to
   // stderr; when non-empty, logs are written to both stderr and a rotating file
   // sink (50 MiB × 5 files).
-  std::string log_file{};
+  std::string log_file;
 
   // Structured log output encoding (`text` = human-readable single-line logfmt;
   // `json` = RFC 8259 NDJSON with zero ANSI escape sequences).
@@ -184,7 +184,7 @@ struct DbConfig {
 
   // Optional comma-separated per-component verbosity overrides applied on top
   // of `log_level`, e.g. `"columnar=debug,txn=trace"`.
-  std::string log_components{};
+  std::string log_components;
 
   // Enables the bounded asynchronous logging pipeline (`overrun_oldest` queue +
   // periodic flush) for `TRACE..WARN` records while keeping `ERROR`/`CRITICAL`

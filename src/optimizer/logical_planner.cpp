@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -132,8 +133,8 @@ void CountCteRefsInTableRef(const BoundTableRef* ref, bool in_subquery,
 
 void PropagateLiveCteRefs(const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
                           bool in_subquery, LiveCteUsageMap* out) {
-  for (auto it = ctes.rbegin(); it != ctes.rend(); ++it) {
-    const BoundCteDef* cte = it->get();
+  for (const auto& it : std::views::reverse(ctes)) {
+    const BoundCteDef* cte = it.get();
     if (cte == nullptr) {
       continue;
     }
@@ -377,8 +378,8 @@ PlannerCteMap BuildScopedCteMap(
 Result<std::unique_ptr<LogicalPlanNode>> WrapWithCteAnchors(
     const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
     const PlannerCteMap& local_map, std::unique_ptr<LogicalPlanNode> consumer) {
-  for (auto it = ctes.rbegin(); it != ctes.rend(); ++it) {
-    const BoundCteDef* cte = it->get();
+  for (const auto& it : std::views::reverse(ctes)) {
+    const BoundCteDef* cte = it.get();
     if (cte == nullptr) {
       continue;
     }
@@ -1356,10 +1357,10 @@ PostAggStageResult BuildAggregateAndHaving(
     agg_schema.push_back(ColumnSchema{name, sel.group_by[i]->return_type});
   }
 
-  for (size_t j = 0; j < sel.aggregates.size(); ++j) {
+  for (const auto& aggregate : sel.aggregates) {
     agg_schema.push_back(ColumnSchema{
-        InferAggLabel(*sel.aggregates[j], *cur),
-        sel.aggregates[j]->return_type,
+        InferAggLabel(*aggregate, *cur),
+        aggregate->return_type,
     });
   }
 

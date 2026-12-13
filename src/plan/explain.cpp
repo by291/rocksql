@@ -633,7 +633,7 @@ std::string FormatNodeLine(
         } else if (i < scan.schema.size()) {
           cols.push_back(scan.schema[i].name);
         } else {
-          cols.push_back("?");
+          cols.emplace_back("?");
         }
       }
       return fmt::format("VirtualScan on pg_catalog.{} (cols=[{}])",
@@ -752,7 +752,7 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::HASH_JOIN: {
       const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
       const std::vector<ColumnSchema>* build_schema =
-          (hj.children.size() > 0 && hj.children[0] != nullptr)
+          (!hj.children.empty() && hj.children[0] != nullptr)
               ? &hj.children[0]->schema
               : nullptr;
       const std::vector<ColumnSchema>* probe_schema =
@@ -828,7 +828,7 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::MERGE_JOIN: {
       const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
       const std::vector<ColumnSchema>* left_schema =
-          (mj.children.size() > 0 && mj.children[0] != nullptr)
+          (!mj.children.empty() && mj.children[0] != nullptr)
               ? &mj.children[0]->schema
               : nullptr;
       const std::vector<ColumnSchema>* right_schema =
@@ -866,7 +866,7 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::RANGE_JOIN: {
       const auto& rj = static_cast<const PhysicalRangeJoinNode&>(node);
       const std::vector<ColumnSchema>* build_schema =
-          (rj.children.size() > 0 && rj.children[0] != nullptr)
+          (!rj.children.empty() && rj.children[0] != nullptr)
               ? &rj.children[0]->schema
               : nullptr;
       const std::vector<ColumnSchema>* probe_schema =
@@ -947,7 +947,7 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::ASOF_JOIN: {
       const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
       const std::vector<ColumnSchema>* left_schema =
-          (aj.children.size() > 0 && aj.children[0] != nullptr)
+          (!aj.children.empty() && aj.children[0] != nullptr)
               ? &aj.children[0]->schema
               : nullptr;
       const std::vector<ColumnSchema>* right_schema =
@@ -1002,7 +1002,7 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       const std::vector<ColumnSchema>* left_schema =
-          (nlj.children.size() > 0 && nlj.children[0] != nullptr)
+          (!nlj.children.empty() && nlj.children[0] != nullptr)
               ? &nlj.children[0]->schema
               : nullptr;
       const std::vector<ColumnSchema>* right_schema =
@@ -1039,7 +1039,7 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::DEPENDENT_JOIN: {
       const auto& dj = static_cast<const PhysicalDependentJoinNode&>(node);
       const std::vector<ColumnSchema>* left_schema =
-          (dj.children.size() > 0 && dj.children[0] != nullptr)
+          (!dj.children.empty() && dj.children[0] != nullptr)
               ? &dj.children[0]->schema
               : nullptr;
       const std::vector<ColumnSchema>* right_schema =
@@ -1075,7 +1075,7 @@ std::string FormatNodeLine(
       const auto& inlj =
           static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
       const std::vector<ColumnSchema>* outer_schema =
-          (inlj.children.size() > 0 && inlj.children[0] != nullptr)
+          (!inlj.children.empty() && inlj.children[0] != nullptr)
               ? &inlj.children[0]->schema
               : nullptr;
       const std::vector<ColumnSchema>* inner_schema =
@@ -1107,7 +1107,7 @@ std::string FormatNodeLine(
                                false, subplan_labels)));
       }
       if (!inlj.output_outer_first) {
-        attrs.push_back("outer_first=false");
+        attrs.emplace_back("outer_first=false");
       }
 
       if (!attrs.empty()) {
@@ -1463,7 +1463,7 @@ std::string FormatNodeLine(
         meta.push_back(fmt::format("checks={}", ins.check_constraints.size()));
       }
       if (ins.has_returning) {
-        meta.push_back("returning=true");
+        meta.emplace_back("returning=true");
       }
 
       if (!meta.empty()) {
@@ -1495,7 +1495,7 @@ std::string FormatNodeLine(
             fmt::format("checks={}", upd.check_constraints.size()));
       }
       if (upd.has_returning) {
-        extras.push_back("returning=true");
+        extras.emplace_back("returning=true");
       }
       if (!extras.empty()) {
         return fmt::format("Update {} (set=[{}], {})", tbl,

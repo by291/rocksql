@@ -47,7 +47,7 @@ bool ParseSignedDecimalI64(std::string_view text, int64_t* out) noexcept {
   return true;
 }
 
-std::pair<int64_t, int64_t> SequenceTypeBounds(LogicalType dt) noexcept {
+std::pair<int64_t, int64_t> SequenceTypeBounds(const LogicalType& dt) noexcept {
   if (dt.id == TypeId::INT4) {
     return {static_cast<int64_t>(std::numeric_limits<int32_t>::min()),
             static_cast<int64_t>(std::numeric_limits<int32_t>::max())};

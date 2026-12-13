@@ -267,9 +267,8 @@ CoercedStatComparison CoerceNumericToIntColumn(const Value& constant,
 // `BoundCastExpr` (e.g. `INT4 col = 5000000000::INT8`, `INT4 col < 3.5`, or
 // `NUMERIC(10, 2) col = 12.34::NUMERIC(18, 6)`) never compare incompatible
 // MemComparable encodings.
-CoercedStatComparison CoerceConstantToColumnTypeForStats(const Value& constant,
-                                                         LogicalType col_type,
-                                                         BinaryOp op) {
+CoercedStatComparison CoerceConstantToColumnTypeForStats(
+    const Value& constant, const LogicalType& col_type, BinaryOp op) {
   if (constant.IsNull() || col_type.id == TypeId::INVALID ||
       col_type.id == TypeId::SQL_NULL) {
     return {CoercedStatComparison::Kind::UNCOERCIBLE, Value{}, op};
@@ -634,8 +633,8 @@ double EstimateColumnEqualitySelectivity(const ColumnStats& cs,
     return 0.0;
   }
 
-  const CoercedStatComparison coerced =
-      CoerceConstantToColumnTypeForStats(constant, col_type, BinaryOp::EQ);
+  const CoercedStatComparison coerced = CoerceConstantToColumnTypeForStats(
+      constant, std::move(col_type), BinaryOp::EQ);
   if (coerced.kind == CoercedStatComparison::Kind::ALWAYS_FALSE) {
     return 0.0;
   }
@@ -1449,8 +1448,9 @@ std::optional<Value> ResolveConstantOrSampleParam(
 namespace rocksql {
 
 double CostModel::EstimateColumnParamSelectivity(
-    const ColumnStats& cs, LogicalType col_type, BinaryOp op, const Value& val,
-    double table_rows, const LiveColumnRangeContext* live_ctx) {
+    const ColumnStats& cs, const LogicalType& col_type, BinaryOp op,
+    const Value& val, double table_rows,
+    const LiveColumnRangeContext* live_ctx) {
   if (val.IsNull()) {
     return 0.0;
   }
@@ -1488,7 +1488,7 @@ double CostModel::EstimateColumnParamSelectivity(
 }
 
 double CostModel::EstimateColumnRangeSelectivity(
-    const ColumnStats& cs, LogicalType col_type, const Value& low_val,
+    const ColumnStats& cs, const LogicalType& col_type, const Value& low_val,
     bool low_inc, const Value& high_val, bool high_inc, double table_rows,
     const LiveColumnRangeContext* live_ctx) {
   if (low_val.IsNull() || high_val.IsNull()) {

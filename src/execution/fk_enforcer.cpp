@@ -243,7 +243,7 @@ Status ValidateChildChecks(
 // =============================================================================
 
 Result<std::optional<Value>> FkEnforcer::TryConvertForFkLookup(
-    const Value& src_val, LogicalType target_type,
+    const Value& src_val, const LogicalType& target_type,
     const ExecContext* exec_ctx) {
   if (src_val.IsNull()) {
     return std::optional<Value>(Value::Null(target_type));

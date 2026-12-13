@@ -884,7 +884,7 @@ std::atomic<uint64_t> g_pure_f_calls{0};
 std::atomic<uint64_t> g_pure_g_calls{0};
 std::atomic<uint64_t> g_volatile_calls{0};
 
-Status EvalPureF(LogicalType /*return_type*/,
+Status EvalPureF(const LogicalType& /*return_type*/,
                  const std::vector<Vector>& arg_vecs, bool all_const,
                  size_t count, Vector* out, const FunctionContext* /*ctx*/) {
   g_pure_f_calls.fetch_add(1, std::memory_order_relaxed);
@@ -907,7 +907,7 @@ Status EvalPureF(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalPureG(LogicalType /*return_type*/,
+Status EvalPureG(const LogicalType& /*return_type*/,
                  const std::vector<Vector>& arg_vecs, bool all_const,
                  size_t count, Vector* out, const FunctionContext* /*ctx*/) {
   g_pure_g_calls.fetch_add(1, std::memory_order_relaxed);
@@ -930,7 +930,7 @@ Status EvalPureG(LogicalType /*return_type*/,
   return Status::Ok();
 }
 
-Status EvalVolatileV(LogicalType /*return_type*/,
+Status EvalVolatileV(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, bool /*all_const*/,
                      size_t count, Vector* out,
                      const FunctionContext* /*ctx*/) {

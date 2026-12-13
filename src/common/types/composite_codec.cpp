@@ -350,7 +350,8 @@ void EncodeCompositeCell(const Value& val, std::string* out) {
   }
 }
 
-Result<Value> DecodeCompositeCell(LogicalType type, std::string_view cell) {
+Result<Value> DecodeCompositeCell(const LogicalType& type,
+                                  std::string_view cell) {
   if (!type.IsComposite()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DecodeCompositeCell called with non-composite type");

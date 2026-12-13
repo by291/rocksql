@@ -75,14 +75,14 @@ class EquivalenceClassSet {
 
   // Merges `a` and `b` iff both bindings are valid and share exact identical
   // `LogicalType` (`type_a == type_b`). Returns `true` if accepted into the EC.
-  bool AddColumnEquality(ColumnBinding a, LogicalType type_a,
+  bool AddColumnEquality(ColumnBinding a, const LogicalType& type_a,
                          std::string name_a, ColumnBinding b,
-                         LogicalType type_b, std::string name_b);
+                         const LogicalType& type_b, std::string name_b);
 
   // Pins `col` to non-NULL `constant` iff `col.IsValid()` and
   // `col_type == constant.Type()`. Sets `has_contradiction` on the class if a
   // canonically unequal constant was already pinned or violates range bounds.
-  bool AddConstantEquality(ColumnBinding col, LogicalType col_type,
+  bool AddConstantEquality(ColumnBinding col, const LogicalType& col_type,
                            std::string col_name, const Value& constant);
 
   // Records a tight range bound (`LT`, `LTE`, `GT`, `GTE`) on `col` iff
@@ -90,7 +90,7 @@ class EquivalenceClassSet {
   // and `col_type` has a total SQL comparison order matching
   // `CompareNonNullPgValues`. Updates contradictions and pins a constant if
   // `lower_bound == upper_bound` with both inclusive (`col >= C AND col <= C`).
-  bool AddRangeBound(ColumnBinding col, LogicalType col_type,
+  bool AddRangeBound(ColumnBinding col, const LogicalType& col_type,
                      std::string col_name, BinaryOp op, const Value& constant);
 
   // Inspects a single predicate `expr`; if it is a direct same-type

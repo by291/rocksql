@@ -82,7 +82,7 @@ class Binder {
   // DEFAULT` / `ALTER COLUMN TYPE`, rejecting column refs, aggregates,
   // subqueries, and parameters, and coercing to `target_type`.
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExpr(
-      const ast::Expr& expr, LogicalType target_type,
+      const ast::Expr& expr, const LogicalType& target_type,
       const CatalogView& catalog);
 
   // Extracts static sequence references (`nextval('s')`, `currval('s')`,
@@ -105,7 +105,7 @@ class Binder {
   // physical `slot_idx = 0..user_cols-1` resolved.
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>>
   BindAlterColumnUsingExpr(const TableCatalogEntry& table,
-                           uint32_t target_col_idx, LogicalType new_type,
+                           uint32_t target_col_idx, const LogicalType& new_type,
                            const ast::Expr* using_expr,
                            const CatalogView& catalog);
 

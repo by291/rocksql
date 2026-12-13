@@ -1003,8 +1003,9 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
   return Status::Ok();
 }
 
-Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
-                    size_t in_idx, Vector* dst, size_t out_idx) {
+Status EvalUnaryRow(UnaryOp op, const LogicalType& return_type,
+                    const Vector& arg_vec, size_t in_idx, Vector* dst,
+                    size_t out_idx) {
   if (arg_vec.IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();

@@ -140,7 +140,7 @@ class KeyCodec {
     void AppendBool(bool v, bool is_desc = false);
     void AppendInt4(int32_t v, bool is_desc = false);
     void AppendInt8(int64_t v, bool is_desc = false);
-    void AppendFloat8(double v, bool is_desc = false);
+    void AppendFloat8(double d, bool is_desc = false);
     void AppendNumeric(Int128 v, bool is_desc = false);
     void AppendDate(int32_t v, bool is_desc = false);
     void AppendTimestamp(int64_t v, bool is_desc = false);
@@ -165,7 +165,7 @@ class KeyCodec {
   // Decodes one MemComparable ascending value of `type` starting at `*cursor`
   // and advances `*cursor` past the consumed bytes. The `LogicalType` overload
   // preserves parameterized metadata such as `NUMERIC(precision, scale)`.
-  [[nodiscard]] static Result<Value> DecodeValueAsc(LogicalType type,
+  [[nodiscard]] static Result<Value> DecodeValueAsc(const LogicalType& type,
                                                     std::string_view* cursor);
 
   [[nodiscard]] static Result<Value> DecodeValueAsc(TypeId type,
@@ -180,7 +180,7 @@ class KeyCodec {
 
   // Decodes one MemComparable descending value of `type` starting at `*cursor`
   // by un-inverting its exact byte span and delegating to `DecodeValueAsc`.
-  [[nodiscard]] static Result<Value> DecodeValueDesc(LogicalType type,
+  [[nodiscard]] static Result<Value> DecodeValueDesc(const LogicalType& type,
                                                      std::string_view* cursor);
 
   [[nodiscard]] static Result<Value> DecodeValueDesc(TypeId type,

@@ -348,20 +348,12 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
         ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
 
         std::vector<MdlLockTarget> per_table_targets;
-        per_table_targets.push_back(MdlLockTarget{
-            LockResourceKind::OBJECT,
-            peek_schema,
-            "",
-            RowLockMode::ACCESS_SHARE,
-            MdlObjectDomain::SCHEMA,
-        });
-        per_table_targets.push_back(MdlLockTarget{
-            LockResourceKind::RELATION,
-            peek_schema,
-            peek_name,
-            RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-            MdlObjectDomain::TABLE,
-        });
+        per_table_targets.emplace_back(LockResourceKind::OBJECT, peek_schema,
+                                       "", RowLockMode::ACCESS_SHARE,
+                                       MdlObjectDomain::SCHEMA);
+        per_table_targets.emplace_back(
+            LockResourceKind::RELATION, peek_schema, peek_name,
+            RowLockMode::SHARE_UPDATE_EXCLUSIVE, MdlObjectDomain::TABLE);
         CanonicalizeMdlTargets(&per_table_targets);
 
         if (Status mdl_st = AcquireMdlTargets(owner_id, per_table_targets);

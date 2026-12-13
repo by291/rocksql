@@ -215,7 +215,8 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
   auto minmax_primitive =
       [&]<typename ElemT, bool TrackBytes = false, typename CmpFn,
           typename ExtractFn, typename MakeValFn>(
-          CmpFn cmp_fn, ExtractFn extract_fn, MakeValFn make_val_fn) -> Status {
+          CmpFn cmp_fn, ExtractFn extract_fn,
+          const MakeValFn& make_val_fn) -> Status {
     const auto* data = fmt.GetData<ElemT>();
     if (group_states == nullptr) {
       bool found = false;
@@ -673,7 +674,7 @@ Status CombineBoolAggBatch(const AggregateExecSpec& /*spec*/,
 
 LogicalType HintForwardExpected(size_t /*arg_idx*/, size_t /*total_args*/,
                                 const std::vector<BoundArgInfo>& /*bound*/,
-                                LogicalType expected_type) noexcept {
+                                const LogicalType& expected_type) noexcept {
   return expected_type;
 }
 
@@ -861,8 +862,8 @@ Status UpdateAnyValueBatch(const AggregateExecSpec& /*spec*/,
   const uint32_t* sel = fmt.sel;
   const bool all_valid = fmt.all_valid;
 
-  auto any_fixed =
-      [&]<typename ElemT, typename MakeValFn>(MakeValFn make_val_fn) -> Status {
+  auto any_fixed = [&]<typename ElemT, typename MakeValFn>(
+                       const MakeValFn& make_val_fn) -> Status {
     const auto* data = fmt.GetData<ElemT>();
     for (size_t i = 0; i < count; ++i) {
       auto* st =

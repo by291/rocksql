@@ -450,9 +450,7 @@ Status TxnManager::StageAndValidateTxnWrites(
     // All entries in `chunk` passed validation: stage directly into `batch`
     // (when non-null), collect bounded-RAM SSI / mutation tracking metadata,
     // and optionally capture subscribed `ChangeStream` events.
-    for (size_t i = 0; i < chunk.size(); ++i) {
-      ChunkEntry& item = chunk[i];
-
+    for (auto& item : chunk) {
       if (batch != nullptr) {
         if (item.write_entry.is_delete) {
           batch->DeleteUdt(item.logical_key, candidate_ts);

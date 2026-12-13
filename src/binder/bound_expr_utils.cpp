@@ -165,7 +165,7 @@ BoundSubqueryExpr::BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
                                      std::vector<ColumnBinding> outer_bindings,
                                      bool correlated, uint64_t id,
                                      BinaryOp cmp_op)
-    : BoundExpr(BoundExprKind::SUBQUERY, ret_type),
+    : BoundExpr(BoundExprKind::SUBQUERY, std::move(ret_type)),
       sub_kind(kind_in),
       test_expr(std::move(test)),
       subquery(std::move(sub)),
@@ -521,13 +521,10 @@ bool BoundCteDefEqualsImpl(const BoundCteDef& a, const BoundCteDef& b,
       return false;
     }
   }
-  if (!NullableBoundExprEqualsImpl(a.recursive_limit.get(),
-                                   b.recursive_limit.get(), rec_env) ||
-      !NullableBoundExprEqualsImpl(a.recursive_offset.get(),
-                                   b.recursive_offset.get(), rec_env)) {
-    return false;
-  }
-  return true;
+  return !(!NullableBoundExprEqualsImpl(a.recursive_limit.get(),
+                                        b.recursive_limit.get(), rec_env) ||
+           !NullableBoundExprEqualsImpl(a.recursive_offset.get(),
+                                        b.recursive_offset.get(), rec_env));
 }
 
 bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
@@ -648,12 +645,8 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
     }
   }
 
-  if (!NullableBoundExprEqualsImpl(a.limit.get(), b.limit.get(), env) ||
-      !NullableBoundExprEqualsImpl(a.offset.get(), b.offset.get(), env)) {
-    return false;
-  }
-
-  return true;
+  return !(!NullableBoundExprEqualsImpl(a.limit.get(), b.limit.get(), env) ||
+           !NullableBoundExprEqualsImpl(a.offset.get(), b.offset.get(), env));
 }
 
 bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,

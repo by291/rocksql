@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -302,8 +303,8 @@ ColumnStatSource ProjectColumnStatSourceT(const ExprT* expr,
   if (out.pinned_constant.has_value()) {
     Value folded = *out.pinned_constant;
     bool cast_ok = true;
-    for (auto it = cast_chain.rbegin(); it != cast_chain.rend(); ++it) {
-      auto res = folded.CastTo(*it);
+    for (auto& it : std::views::reverse(cast_chain)) {
+      auto res = folded.CastTo(it);
       if (!res.ok()) {
         cast_ok = false;
         break;
@@ -318,7 +319,7 @@ ColumnStatSource ProjectColumnStatSourceT(const ExprT* expr,
   }
 
   if (!cast_chain.empty()) {
-    const LogicalType target = cast_chain.front();
+    const LogicalType& target = cast_chain.front();
     const bool safe_widening =
         (out.col_type == target) ||
         (out.col_type.id == TypeId::INT4 && target.id == TypeId::INT8);

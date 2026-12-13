@@ -817,13 +817,8 @@ class MdlCollector {
     if (schema_name.empty() || schema_name == "pg_catalog") {
       return;
     }
-    targets_.push_back(MdlLockTarget{
-        LockResourceKind::OBJECT,
-        std::string(schema_name),
-        "",
-        mode,
-        MdlObjectDomain::SCHEMA,
-    });
+    targets_.emplace_back(LockResourceKind::OBJECT, std::string(schema_name),
+                          "", mode, MdlObjectDomain::SCHEMA);
   }
 
   std::string ResolveCreationSchema(std::string_view raw_schema) const {
@@ -985,13 +980,8 @@ class MdlCollector {
       return;
     }
 
-    targets_.push_back(MdlLockTarget{
-        kind,
-        std::move(norm_schema),
-        std::string(name),
-        mode,
-        domain,
-    });
+    targets_.emplace_back(kind, std::move(norm_schema), std::string(name), mode,
+                          domain);
   }
 
   void WalkTableRef(const ast::TableRef& tr, const CteNameSet& active_ctes) {

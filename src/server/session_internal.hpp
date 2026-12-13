@@ -138,7 +138,7 @@ struct Session::StreamingQueryState {
   std::optional<std::vector<Value>> point_row;
   std::string point_command_tag;
   std::string sql;
-  std::chrono::steady_clock::time_point started_at{};
+  std::chrono::steady_clock::time_point started_at;
 
   [[nodiscard]] Transaction* txn() const noexcept { return txn_scope.txn(); }
   [[nodiscard]] bool is_idle_autocommit() const noexcept {
@@ -152,8 +152,8 @@ struct Session::SimpleQueryStream {
   std::string sql;
   std::vector<std::unique_ptr<ast::Statement>> stmts;
   size_t next_idx = 0;
-  std::chrono::steady_clock::time_point batch_started_at{};
-  std::chrono::steady_clock::time_point stmt_started_at{};
+  std::chrono::steady_clock::time_point batch_started_at;
+  std::chrono::steady_clock::time_point stmt_started_at;
   bool stmt_activity_armed = false;
   std::unique_ptr<StreamingQueryState> active_stmt;
 };

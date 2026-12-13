@@ -672,7 +672,7 @@ JsonbNode JsonbDeleteKey(const JsonbNode& node, std::string_view key) {
     std::vector<JsonbNode> elems;
     elems.reserve(node.array_elems.size());
     for (const JsonbNode& e : node.array_elems) {
-      if (!(e.kind == JsonbKind::STRING && e.str_val == key)) {
+      if (e.kind != JsonbKind::STRING || e.str_val != key) {
         elems.push_back(e);
       }
     }

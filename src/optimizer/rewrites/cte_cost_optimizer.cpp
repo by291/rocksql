@@ -539,7 +539,7 @@ class LogicalPlanCloner {
 
  private:
   void RecordSingleBinding(ColumnBinding old_b, ColumnBinding new_b,
-                           LogicalType type, const std::string& name) {
+                           const LogicalType& type, const std::string& name) {
     if (!old_b.IsValid()) {
       return;
     }

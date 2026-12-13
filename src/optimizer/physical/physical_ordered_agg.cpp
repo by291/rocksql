@@ -250,7 +250,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     return std::optional<LoweredPlan>{std::nullopt};
   }
   if (!agg.grouping_sets.empty() &&
-      !(agg.grouping_sets.size() == 1 && agg.grouping_sets[0].empty())) {
+      (agg.grouping_sets.size() != 1 || !agg.grouping_sets[0].empty())) {
     return std::optional<LoweredPlan>{std::nullopt};
   }
 
@@ -430,13 +430,13 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   // Enumerate explicit PK + all snapshot-visible secondary indexes.
   std::vector<std::optional<IndexCatalogEntry>> candidates;
   if (!table->has_hidden_rowid && !table->pk_col_indices.empty()) {
-    candidates.push_back(std::nullopt);
+    candidates.emplace_back(std::nullopt);
   }
   for (const IndexCatalogEntry& idx : table->indexes) {
     if (idx.created_commit_ts > lctx.opt_ctx.snapshot_read_ts) {
       continue;
     }
-    candidates.push_back(idx);
+    candidates.emplace_back(idx);
   }
 
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;

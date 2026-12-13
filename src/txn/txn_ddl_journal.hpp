@@ -42,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -367,10 +368,10 @@ class TxnDdlJournal {
 
   [[nodiscard]] std::optional<StagedSeqRuntime> FindLatestSeqRuntime(
       uint32_t seq_id) const noexcept {
-    for (auto it = staged_seq_runtimes_.rbegin();
-         it != staged_seq_runtimes_.rend(); ++it) {
-      if (it->seq_id == seq_id) {
-        return *it;
+    for (const auto& staged_seq_runtime :
+         std::views::reverse(staged_seq_runtimes_)) {
+      if (staged_seq_runtime.seq_id == seq_id) {
+        return staged_seq_runtime;
       }
     }
     return std::nullopt;

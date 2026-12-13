@@ -260,7 +260,7 @@ struct LogicalColLookup {
 [[nodiscard]] int CompareCanonicalAsc(const Value& a, const Value& b);
 
 [[nodiscard]] CoercedStatComparison CoerceConstantToColumnTypeForStats(
-    const Value& constant, LogicalType col_type, BinaryOp op);
+    const Value& constant, const LogicalType& col_type, BinaryOp op);
 
 [[nodiscard]] LogicalType InferStatColumnType(
     const ColumnStatSource& src) noexcept;

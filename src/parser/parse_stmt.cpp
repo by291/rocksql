@@ -428,9 +428,9 @@ Status ParseWithClause(const PgQuery__WithClause& with_clause,
     if (!cte_query.ok())
       return cte_query.status();
 
-    out_ctes->push_back(
-        ast::CteDef{std::string(ctename), std::move(col_aliases),
-                    std::move(cte_query.value()), mat, cte.cterecursive != 0});
+    out_ctes->emplace_back(std::string(ctename), std::move(col_aliases),
+                           std::move(cte_query.value()), mat,
+                           cte.cterecursive != 0);
   }
 
   return Status::Ok();

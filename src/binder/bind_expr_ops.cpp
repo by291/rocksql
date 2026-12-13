@@ -222,7 +222,7 @@ std::string BinaryOpSymbol(ast::BinaryOp op) {
 // Normalizes `INT4`, `INT8`, and `NUMERIC` to explicit `(precision, scale)`
 // modifiers for fixed-point `*` and `/` result type computation.
 std::pair<uint8_t, uint8_t> EffectiveNumericPrecisionScale(
-    LogicalType t) noexcept {
+    const LogicalType& t) noexcept {
   if (t.id == TypeId::INT4) {
     return {10, 0};
   }
@@ -237,8 +237,9 @@ std::pair<uint8_t, uint8_t> EffectiveNumericPrecisionScale(
 }
 
 Result<std::unique_ptr<BoundExpr>> BindTextBinaryOp(
-    ast::BinaryOp op, LogicalType result_type, std::unique_ptr<BoundExpr> lhs,
-    std::unique_ptr<BoundExpr> rhs, ParamBindState* params) {
+    ast::BinaryOp op, const LogicalType& result_type,
+    std::unique_ptr<BoundExpr> lhs, std::unique_ptr<BoundExpr> rhs,
+    ParamBindState* params) {
   const LogicalType text_type{TypeId::TEXT};
   if (lhs->return_type.id == TypeId::SQL_NULL) {
     PropagateParamType(lhs.get(), text_type, params, /*allow_widen=*/false);
@@ -675,7 +676,7 @@ Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
       if (t.id == TypeId::INT8) {
         return EnsureCast(std::move(operand), LogicalType::Numeric(19, 0));
       }
-      return EnsureCast(std::move(operand), fallback);
+      return EnsureCast(std::move(operand), std::move(fallback));
     };
 
     const LogicalType peer_num =
@@ -826,7 +827,7 @@ Result<std::unique_ptr<BoundExpr>> BindSyntacticRowComparison(
 
 Result<std::unique_ptr<BoundExpr>> BindUnaryOpExpr(
     const ast::UnaryOpExpr& unary, const BindContext& ctx,
-    LogicalType expected_type) {
+    const LogicalType& expected_type) {
   const LogicalType arg_expected =
       (expected_type.IsNumeric() || expected_type.id == TypeId::INTERVAL)
           ? expected_type

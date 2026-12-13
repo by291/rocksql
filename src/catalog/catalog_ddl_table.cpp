@@ -112,12 +112,9 @@ namespace {
 
   if (req.pk_column_names.empty()) {
     const uint32_t rowid_idx = static_cast<uint32_t>(entry.columns.size());
-    entry.columns.push_back(ColumnDef{
-        rowid_idx,
-        CatalogStore::kHiddenRowIdColumnName,
-        LogicalType{TypeId::INT8},
-        /*nullable=*/false,
-    });
+    entry.columns.emplace_back(rowid_idx, CatalogStore::kHiddenRowIdColumnName,
+                               LogicalType{TypeId::INT8},
+                               /*nullable=*/false);
     entry.has_hidden_rowid = true;
     entry.pk_col_indices.push_back(rowid_idx);
   } else {
@@ -811,7 +808,7 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
 }
 
 Status CatalogStore::StageTableMutationInTxn(
-    Transaction* txn, std::shared_ptr<const TableCatalogEntry> updated,
+    Transaction* txn, const std::shared_ptr<const TableCatalogEntry>& updated,
     const TableOverlayMutationFlags& flags) {
   if (txn == nullptr || updated == nullptr || updated->table_id == 0) {
     return Status::Error(

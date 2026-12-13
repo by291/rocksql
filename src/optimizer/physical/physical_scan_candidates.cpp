@@ -604,13 +604,13 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   // secondary indexes (`created_commit_ts <= snapshot_read_ts`).
   std::vector<std::optional<IndexCatalogEntry>> candidates;
   if (!get.table->has_hidden_rowid && !get.table->pk_col_indices.empty()) {
-    candidates.push_back(std::nullopt);
+    candidates.emplace_back(std::nullopt);
   }
   for (const IndexCatalogEntry& idx : get.table->indexes) {
     if (idx.created_commit_ts > lctx.opt_ctx.snapshot_read_ts) {
       continue;
     }
-    candidates.push_back(idx);
+    candidates.emplace_back(idx);
   }
 
   for (const std::optional<IndexCatalogEntry>& idx_opt : candidates) {

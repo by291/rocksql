@@ -1931,10 +1931,9 @@ std::unique_ptr<ast::SelectStmt> CloneSelectStmt(const ast::SelectStmt& st) {
   copy->with_recursive = st.with_recursive;
   copy->ctes.reserve(st.ctes.size());
   for (const auto& cte : st.ctes) {
-    copy->ctes.push_back(
-        ast::CteDef{cte.name, cte.col_aliases,
-                    cte.query ? CloneSelectStmt(*cte.query) : nullptr,
-                    cte.materialize, cte.is_recursive});
+    copy->ctes.emplace_back(cte.name, cte.col_aliases,
+                            cte.query ? CloneSelectStmt(*cte.query) : nullptr,
+                            cte.materialize, cte.is_recursive);
   }
   copy->set_op = st.set_op;
   copy->set_left = st.set_left ? CloneSelectStmt(*st.set_left) : nullptr;

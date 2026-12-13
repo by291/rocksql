@@ -163,12 +163,11 @@ std::string FormatSqlIdentifier(std::string_view ident) {
   bool needs_quotes = ident.empty() || IsReservedSqlKeyword(ident);
   if (!needs_quotes) {
     const char first = ident.front();
-    if (!((first >= 'a' && first <= 'z') || first == '_')) {
+    if ((first < 'a' || first > 'z') && first != '_') {
       needs_quotes = true;
     }
     for (char ch : ident) {
-      if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-            ch == '_')) {
+      if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_') {
         needs_quotes = true;
         break;
       }
@@ -191,7 +190,7 @@ std::string FormatSqlIdentifier(std::string_view ident) {
   return out;
 }
 
-std::string FormatLogicalTypeSql(LogicalType t) {
+std::string FormatLogicalTypeSql(const LogicalType& t) {
   switch (t.id) {
     case TypeId::BOOLEAN:
       return "boolean";
@@ -477,7 +476,7 @@ std::string FormatExpr(const Expr& expr) {
         }
         out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
       }
-      out += ")";
+      out += ')';
       return out;
     }
 
@@ -520,7 +519,7 @@ std::string FormatExpr(const Expr& expr) {
         for (const std::string& p : e.parts) {
           out += FormatSqlIdentifier(p) + ".";
         }
-        out += "*";
+        out += '*';
         return out;
       }
       if (!e.schema_name.empty()) {
@@ -529,7 +528,7 @@ std::string FormatExpr(const Expr& expr) {
       if (!e.table_name.empty()) {
         out += FormatSqlIdentifier(e.table_name) + ".";
       }
-      out += "*";
+      out += '*';
       return out;
     }
 
@@ -559,7 +558,7 @@ std::string FormatExpr(const Expr& expr) {
         }
         out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
       }
-      out += ")";
+      out += ')';
       return out;
     }
 
@@ -627,7 +626,7 @@ std::string FormatExpr(const Expr& expr) {
           }
           out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
         }
-        out += "]";
+        out += ']';
         return out;
       }
 
@@ -643,7 +642,7 @@ std::string FormatExpr(const Expr& expr) {
           }
           out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
         }
-        out += ")";
+        out += ')';
         return out;
       }
 
@@ -676,7 +675,7 @@ std::string FormatExpr(const Expr& expr) {
 
       std::string out = e.func_name + "(";
       if (e.agg_star) {
-        out += "*";
+        out += '*';
       } else {
         if (e.agg_distinct) {
           out += "DISTINCT ";
@@ -691,7 +690,7 @@ std::string FormatExpr(const Expr& expr) {
           out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
         }
       }
-      out += ")";
+      out += ')';
       if (e.agg_filter != nullptr) {
         out += " FILTER (WHERE " + FormatExpr(*e.agg_filter) + ")";
       }
@@ -712,7 +711,7 @@ std::string FormatExpr(const Expr& expr) {
           }
           if (!w.partition_by.empty()) {
             if (need_space)
-              out += " ";
+              out += ' ';
             out += "PARTITION BY ";
             for (size_t i = 0; i < w.partition_by.size(); ++i) {
               if (i > 0)
@@ -724,7 +723,7 @@ std::string FormatExpr(const Expr& expr) {
           }
           if (!w.order_by.empty()) {
             if (need_space)
-              out += " ";
+              out += ' ';
             out += "ORDER BY ";
             for (size_t i = 0; i < w.order_by.size(); ++i) {
               if (i > 0)
@@ -741,7 +740,7 @@ std::string FormatExpr(const Expr& expr) {
           }
           if (w.frame.has_value() && !w.frame->is_default) {
             if (need_space)
-              out += " ";
+              out += ' ';
             const WindowFrame& f = *w.frame;
             out +=
                 (f.mode == WindowFrameMode::ROWS)
@@ -774,7 +773,7 @@ std::string FormatExpr(const Expr& expr) {
               out += " EXCLUDE TIES";
             }
           }
-          out += ")";
+          out += ')';
         }
       }
       return out;
@@ -789,7 +788,7 @@ std::string FormatExpr(const Expr& expr) {
         }
         out += e.args[i] ? FormatExpr(*e.args[i]) : "NULL";
       }
-      out += ")";
+      out += ')';
       return out;
     }
 
