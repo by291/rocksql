@@ -143,7 +143,7 @@ clangd --check=src/plan/physical_plan.cpp
   1. `firewall` (`ubuntu-26.04`): runs `python3 scripts/check_layer_deps.py`.
   2. `format` (`macos-26`): runs `clang-format --dry-run --Werror` across `src/`, `tests/`, and `benchmarks/`.
   3. `tidy` (`macos-26`): restores the macOS `vcpkg` binary cache, generates protobuf headers via `rocksql_protos` (no C++ object compilation), and runs `cmake --build build --target tidy` with `-DROCKSQL_CLANG_TIDY_WERROR=ON`.
-  4. `build` (`ubuntu-26.04` Linux Clang + `lld` and `macos-26` Apple Clang in parallel): builds `all` + `rocksql_benchmarks` and uploads lean per-suite artifacts (`unit-core`, `unit-engine`, `integration`, `slt`, `server`).
+  4. `build` (`ubuntu-26.04` Linux GCC + `lld` and `macos-26` Apple Clang in parallel): builds `all` + `rocksql_benchmarks` and uploads lean per-suite artifacts (`unit-core`, `unit-engine`, `integration`, `slt`, `server`).
 - **Stage 2 (parallel fan-out across 6 dedicated runners per OS after `build`; each runner executes its suite serially with zero cross-test CPU contention)**:
   1. `test-unit`: 2 balanced shards (`core`: `storage_txn` + `execution` + `frontend_opt`; `engine`: `server_wire` + `engine_unit`).
   2. `test-integration`: 2 GoogleTest shards (`GTEST_TOTAL_SHARDS=2`).
