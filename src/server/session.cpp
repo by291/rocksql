@@ -211,6 +211,7 @@ bool IsLockFreeTableRef(const ast::TableRef& tr,
   return tr.schema_name == "pg_catalog" &&
          (tr.table_name == "pg_stat_activity" || tr.table_name == "pg_locks" ||
           tr.table_name == "rocksql_notify_stats" ||
+          tr.table_name == "rocksql_copy_stats" ||
           tr.table_name == "rocksql_log_stats" ||
           tr.table_name == "rocksql_flight_recorder");
 }

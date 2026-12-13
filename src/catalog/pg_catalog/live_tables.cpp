@@ -2294,6 +2294,44 @@ std::vector<std::vector<Value>> MaterializeRocksqlNotifyStats(
 }
 
 // =============================================================================
+// 15e. rocksql_copy_stats (live & cumulative COPY import/export telemetry)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlCopyStatsCols[] = {
+    {"active_copy_sessions", LogicalType{TypeId::INT8}},
+    {"total_copy_in", LogicalType{TypeId::INT8}},
+    {"total_copy_out", LogicalType{TypeId::INT8}},
+    {"total_rows_imported", LogicalType{TypeId::INT8}},
+    {"total_rows_exported", LogicalType{TypeId::INT8}},
+    {"total_rows_skipped", LogicalType{TypeId::INT8}},
+    {"total_bytes_in", LogicalType{TypeId::INT8}},
+    {"total_bytes_out", LogicalType{TypeId::INT8}},
+};
+
+std::vector<std::vector<Value>> MaterializeRocksqlCopyStats(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const CopyStatsSnapshot stats = catalog.telemetry_provider()->GetCopyStats();
+  const std::vector<Value> full_row = {
+      Value::MakeInt8(ClampUint64ToInt8(stats.active_copy_sessions)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_copy_in)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_copy_out)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_rows_imported)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_rows_exported)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_rows_skipped)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_bytes_in)),
+      Value::MakeInt8(ClampUint64ToInt8(stats.total_bytes_out)),
+  };
+  rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  return rows;
+}
+
+// =============================================================================
 // 16. rocksql_log_stats
 // =============================================================================
 
@@ -2551,6 +2589,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlNotifyStatsCols,
       .estimate_rows = &EstimateRocksqlSingleRow,
       .materialize = &MaterializeRocksqlNotifyStats,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_copy_stats",
+      .columns = kRocksqlCopyStatsCols,
+      .estimate_rows = &EstimateRocksqlSingleRow,
+      .materialize = &MaterializeRocksqlCopyStats,
   });
 
   registry.RegisterTable(VirtualTable{

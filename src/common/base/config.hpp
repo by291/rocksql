@@ -91,6 +91,12 @@ inline constexpr size_t kMaxNotifyPayloadBytes = 8000;
 inline constexpr size_t kDefaultNotifyMailboxMaxMessages = 8192;
 inline constexpr size_t kDefaultNotifyMailboxMaxBytes = 8u * 1024u * 1024u;
 
+// Default and maximum byte ceiling for staged Excel `.xlsx` COPY streams and
+// `sharedStrings.xml` / zip-bomb decompression guards.
+inline constexpr uint64_t kDefaultCopyMaxXlsxBytes = 128ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxCopyMaxXlsxBytes =
+    4ULL * 1024ULL * 1024ULL * 1024ULL;
+
 inline constexpr uint64_t kMinQueryMemoryBytes = 4ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxQueryMemoryBytes =
     64ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -398,6 +404,16 @@ struct DbConfig {
   // healthy publishers or sibling listeners).
   size_t notify_mailbox_max_messages = kDefaultNotifyMailboxMaxMessages;
   size_t notify_mailbox_max_bytes = kDefaultNotifyMailboxMaxBytes;
+
+  // Optional canonical root directory permitting server-side file `COPY ...
+  // FROM/TO '<path>'`. Empty by default (denies server-side file paths with
+  // SQLSTATE `42501`, while client-side `STDIN`/`STDOUT` streaming such as
+  // `psql \copy` and `psycopg3` always works).
+  std::string copy_allowed_dir;
+
+  // Hard ceiling on staged Excel `.xlsx` COPY payload and uncompressed XML
+  // bytes (protects against zip-bomb OOM during `COPY ... FORMAT xlsx`).
+  uint64_t copy_max_xlsx_bytes = kDefaultCopyMaxXlsxBytes;
 };
 
 }  // namespace rocksql

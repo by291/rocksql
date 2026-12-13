@@ -28,6 +28,9 @@ if(ROCKSQL_ENABLE_CLANG_TIDY)
 endif()
 
 find_package(RocksDB CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(expat CONFIG REQUIRED)
+find_package(libzip CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
 find_package(zstd CONFIG REQUIRED)
 find_package(simdjson CONFIG REQUIRED)
@@ -513,6 +516,9 @@ target_link_libraries(rocksql_server
   PRIVATE
     CLI11::CLI11
     asio::asio
+    libzip::zip
+    expat::expat
+    ZLIB::ZLIB
 )
 
 add_executable(rocksql-server src/main.cpp)

@@ -179,6 +179,18 @@ struct NotifyStatsSnapshot {
   uint64_t total_dropped = 0;
 };
 
+// Point-in-time summary row exposed by `pg_catalog.rocksql_copy_stats`.
+struct CopyStatsSnapshot {
+  uint64_t active_copy_sessions = 0;
+  uint64_t total_copy_in = 0;
+  uint64_t total_copy_out = 0;
+  uint64_t total_rows_imported = 0;
+  uint64_t total_rows_exported = 0;
+  uint64_t total_rows_skipped = 0;
+  uint64_t total_bytes_in = 0;
+  uint64_t total_bytes_out = 0;
+};
+
 // Non-owning observability provider registered on `Catalog` by `Database`.
 // Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
 // before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or
@@ -213,6 +225,8 @@ class EngineTelemetryProvider {
   [[nodiscard]] virtual NotifyStatsSnapshot GetNotifyStats() const {
     return {};
   }
+
+  [[nodiscard]] virtual CopyStatsSnapshot GetCopyStats() const { return {}; }
 };
 
 }  // namespace rocksql

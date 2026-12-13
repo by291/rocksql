@@ -21,6 +21,7 @@
 //   down.
 // =============================================================================
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -88,6 +89,19 @@ struct DatabaseMemorySnapshot {
 
   uint64_t block_cache_usage_bytes = 0;
   uint64_t rocksdb_write_buffer_usage_bytes = 0;
+};
+
+// Lock-free instance-wide atomic counters tracking live and cumulative `COPY`
+// operations (backing `pg_catalog.rocksql_copy_stats`).
+struct CopyStatsCounters {
+  std::atomic<int64_t> active_copy_sessions{0};
+  std::atomic<uint64_t> total_copy_in{0};
+  std::atomic<uint64_t> total_copy_out{0};
+  std::atomic<uint64_t> total_rows_imported{0};
+  std::atomic<uint64_t> total_rows_exported{0};
+  std::atomic<uint64_t> total_rows_skipped{0};
+  std::atomic<uint64_t> total_bytes_in{0};
+  std::atomic<uint64_t> total_bytes_out{0};
 };
 
 class Database final : public EngineTelemetryProvider {
@@ -199,6 +213,10 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTextIndexStats()
       const override;
   [[nodiscard]] NotifyStatsSnapshot GetNotifyStats() const override;
+  [[nodiscard]] CopyStatsSnapshot GetCopyStats() const override;
+  [[nodiscard]] CopyStatsCounters* copy_stats() noexcept {
+    return &copy_stats_;
+  }
 
  private:
   Database(DbConfig config, std::string spill_dir,
@@ -268,6 +286,8 @@ class Database final : public EngineTelemetryProvider {
   };
   mutable std::mutex health_mu_;
   HealthSampleState last_health_state_;
+
+  CopyStatsCounters copy_stats_;
 
   std::unique_ptr<ResourceScheduler> resource_scheduler_;
 };

@@ -494,6 +494,23 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint64_t{0}, kMaxSpillIoLimitBytesPerSec))
           ->capture_default_str();
 
+  // Sandboxed server-side COPY file directory & Excel `.xlsx` size ceiling.
+  app.add_option("--copy-dir", cfg.copy_allowed_dir,
+                 "Allowed root directory for server-side COPY TO/FROM file "
+                 "paths (empty disables server-side file COPY; STDIN/STDOUT "
+                 "wire COPY is always enabled)")
+      ->envname("ROCKSQL_COPY_DIR")
+      ->capture_default_str();
+
+  CLI::Option* opt_copy_max_xlsx_bytes =
+      app.add_option("--copy-max-xlsx-bytes", cfg.copy_max_xlsx_bytes,
+                     "Maximum staged Excel .xlsx COPY payload / XML bytes "
+                     "(default 128MiB, range 1MiB..4GiB)")
+          ->envname("ROCKSQL_COPY_MAX_XLSX_BYTES")
+          ->transform(CLI::AsSizeValue(false))
+          ->check(CLI::Range(uint64_t{1024ULL * 1024ULL}, kMaxCopyMaxXlsxBytes))
+          ->capture_default_str();
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::CallForHelp&) {
@@ -543,7 +560,8 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                                  opt_max_parallel_workers_per_gather,
                                  opt_spill_compression,
                                  opt_temp_file_limit,
-                                 opt_spill_io_limit});
+                                 opt_spill_io_limit,
+                                 opt_copy_max_xlsx_bytes});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
   }

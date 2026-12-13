@@ -11,6 +11,12 @@
       ]
     },
     "lz4",
+    "zlib",
+    "expat",
+    {
+      "name": "libzip",
+      "default-features": false
+    },
     "simdjson",
     "xxhash",
     "unordered-dense",

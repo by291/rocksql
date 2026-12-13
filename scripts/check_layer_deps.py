@@ -1692,6 +1692,8 @@ def main() -> int:
     #        `common/spill_io_helpers.cpp` and `columnar/pax_bitpack.cpp`.
     #      - `<simdjson.h>` is confined strictly to `common/types/jsonb_codec.cpp`.
     #      - `<re2/...>` is confined strictly to `common/base/text_utils.cpp`.
+    #      - `<zip.h>`, `<expat.h>`, and `<zlib.h>` are confined strictly to
+    #        `server/copy/copy_xlsx.cpp`.
     generated_proto_headers = {
         "catalog/proto/catalog.pb.h",
         "columnar/proto/columnar.pb.h",
@@ -1712,6 +1714,7 @@ def main() -> int:
     }
     simdjson_allowlist = {"common/types/jsonb_codec.cpp"}
     re2_allowlist = {"common/base/text_utils.cpp"}
+    xlsx_third_party_allowlist = {"server/copy/copy_xlsx.cpp"}
 
     third_party_header_leaks: list[str] = []
     for rel, sys_incs in sorted(direct_sys.items()):
@@ -1726,6 +1729,11 @@ def main() -> int:
             elif inc == "simdjson.h" and rel not in simdjson_allowlist:
                 third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
             elif inc.startswith("re2/") and rel not in re2_allowlist:
+                third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
+            elif (
+                inc in {"zip.h", "expat.h", "zlib.h"}
+                and rel not in xlsx_third_party_allowlist
+            ):
                 third_party_header_leaks.append(f"src/{rel} -> <{inc}>")
 
     if non_canonical_local_incs or third_party_header_leaks:

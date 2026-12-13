@@ -966,6 +966,29 @@ NotifyStatsSnapshot Database::GetNotifyStats() const {
   return snap;
 }
 
+CopyStatsSnapshot Database::GetCopyStats() const {
+  CopyStatsSnapshot snap;
+  const int64_t active =
+      copy_stats_.active_copy_sessions.load(std::memory_order_relaxed);
+  snap.active_copy_sessions =
+      static_cast<uint64_t>(std::max<int64_t>(0, active));
+  snap.total_copy_in =
+      copy_stats_.total_copy_in.load(std::memory_order_relaxed);
+  snap.total_copy_out =
+      copy_stats_.total_copy_out.load(std::memory_order_relaxed);
+  snap.total_rows_imported =
+      copy_stats_.total_rows_imported.load(std::memory_order_relaxed);
+  snap.total_rows_exported =
+      copy_stats_.total_rows_exported.load(std::memory_order_relaxed);
+  snap.total_rows_skipped =
+      copy_stats_.total_rows_skipped.load(std::memory_order_relaxed);
+  snap.total_bytes_in =
+      copy_stats_.total_bytes_in.load(std::memory_order_relaxed);
+  snap.total_bytes_out =
+      copy_stats_.total_bytes_out.load(std::memory_order_relaxed);
+  return snap;
+}
+
 bool Database::EmitHealthSummaryNow(bool force) {
   const size_t active_conns =
       (session_registry_ != nullptr) ? session_registry_->Count() : 0u;
