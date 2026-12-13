@@ -32,7 +32,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "common/observability/logging.hpp"
+#include "common/logging.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/physical_expr_lowering.hpp"

@@ -44,8 +44,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/observability/flight_recorder.hpp"
-#include "common/observability/logging.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "common/types/timezone.hpp"
 #include "execution/spill_telemetry.hpp"
 #include "execution/tuple_utils.hpp"

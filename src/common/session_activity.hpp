@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/observability/session_activity.hpp — Cancellation, Timeouts & pg_stat_activity State
+// common/session_activity.hpp — Cancellation, Timeouts & pg_stat_activity State
 // =============================================================================
 //
 // Houses the acyclic core coordination primitives shared across `catalog/`,

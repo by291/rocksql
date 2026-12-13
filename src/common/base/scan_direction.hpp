@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Defines `ScanDirection` in `common/base/` so both
-// `common/resource/sorted_spill_file.hpp` and `storage/scan_options.hpp`
+// `common/sorted_spill_file.hpp` and `storage/scan_options.hpp`
 // (plus upper txn, planner, optimizer, and execution layers) share one
 // canonical definition without violating acyclic `common -> storage` layering
 // rules.

@@ -21,8 +21,8 @@
 
 #include "common/base/expr_enums.hpp"
 #include "common/base/status.hpp"
-#include "common/resource/memory_pool.hpp"
-#include "common/resource/spill_engine.hpp"
+#include "common/memory_pool.hpp"
+#include "common/spill_engine.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"

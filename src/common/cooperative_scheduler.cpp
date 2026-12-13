@@ -1,5 +1,5 @@
 // =============================================================================
-// common/resource/cooperative_scheduler.cpp — Unified Core-Aligned MLFQ Scheduler
+// common/cooperative_scheduler.cpp — Unified Core-Aligned MLFQ Scheduler
 // =============================================================================
 //
 // Implements `rocksql::CooperativeScheduler` with strict lock-hierarchy,
@@ -7,7 +7,7 @@
 // aligned cooperative yield signaling.
 // =============================================================================
 
-#include "common/resource/cooperative_scheduler.hpp"
+#include "common/cooperative_scheduler.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -32,10 +32,10 @@
 #include <intrin.h>
 #endif
 
-#include "common/observability/blocking_wait_scope.hpp"
-#include "common/observability/flight_recorder.hpp"
-#include "common/observability/logging.hpp"
-#include "common/observability/session_activity.hpp"
+#include "common/blocking_wait_scope.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
+#include "common/session_activity.hpp"
 
 namespace rocksql {
 namespace {

@@ -44,9 +44,9 @@
 
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
-#include "common/observability/engine_telemetry.hpp"
-#include "common/resource/cooperative_scheduler.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/cooperative_scheduler.hpp"
+#include "common/engine_telemetry.hpp"
+#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "server/database.hpp"

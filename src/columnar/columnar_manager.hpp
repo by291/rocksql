@@ -44,7 +44,7 @@
 #include "catalog/catalog_types.hpp"
 #include "columnar/columnar_replica.hpp"
 #include "common/base/status.hpp"
-#include "common/observability/engine_telemetry.hpp"
+#include "common/engine_telemetry.hpp"
 #include "txn/change_stream.hpp"
 
 namespace rocksql {

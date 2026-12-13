@@ -77,10 +77,10 @@ set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
 # =============================================================================
 #   rocksql_common            (common/{base,types}: stateless primitives; PUBLIC: fmt, xxHash; PRIVATE: simdjson, re2)
 #     ├── rocksql_parser      (PRIVATE: libpg-query)
-#     └── rocksql_common_obs  (common/observability + blocking_wait_scope; PUBLIC: spdlog)
+#     └── rocksql_common_obs  (common/{logging,flight_recorder,session_activity,blocking_wait_scope}; PUBLIC: spdlog)
 #           ├── rocksql_function
 #           ├── rocksql_storage   (PRIVATE: RocksDB)
-#           └── rocksql_common_res (common/resource: memory_pool, scheduler, spill_engine; PUBLIC: unordered_dense; PRIVATE: lz4, zstd)
+#           └── rocksql_common_res (common/{memory_pool,cooperative_scheduler,workload_budget,spill_engine,sorted_spill_file}; PUBLIC: unordered_dense; PRIVATE: lz4, zstd)
 #                 ├── rocksql_common_vector (common/vector: Vector, DataChunk, HashTable, TupleDataCollection)
 #                 └── rocksql_txn           (+ rocksql_storage)
 #                       └── rocksql_catalog (PRIVATE: protobuf)
@@ -107,7 +107,7 @@ add_library(rocksql_common STATIC
   src/common/types/value_numeric_cast.cpp
 )
 # Expose src/ publicly so all engine modules and tests include headers uniformly
-# as "common/base/status.hpp", "common/observability/logging.hpp", etc.
+# as "common/base/status.hpp", "common/logging.hpp", etc.
 target_include_directories(rocksql_common
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -124,10 +124,10 @@ target_link_libraries(rocksql_common
 # 1b. `rocksql_common_obs`: Structured logging v2 gateway, Flight Recorder,
 #     engine telemetry, session activity, and blocking-wait scope hooks.
 add_library(rocksql_common_obs STATIC
-  src/common/observability/blocking_wait_scope.cpp
-  src/common/observability/flight_recorder.cpp
-  src/common/observability/logging.cpp
-  src/common/observability/session_activity.cpp
+  src/common/blocking_wait_scope.cpp
+  src/common/flight_recorder.cpp
+  src/common/logging.cpp
+  src/common/session_activity.cpp
 )
 target_compile_options(rocksql_common_obs PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_common_obs
@@ -139,11 +139,11 @@ target_link_libraries(rocksql_common_obs
 # 1c. `rocksql_common_res`: Unified memory pool governance, cooperative MLFQ
 #     scheduler, workload budgets, and compressed spill I/O engine.
 add_library(rocksql_common_res STATIC
-  src/common/resource/cooperative_scheduler.cpp
-  src/common/resource/memory_pool.cpp
-  src/common/resource/sorted_spill_file.cpp
-  src/common/resource/spill_engine.cpp
-  src/common/resource/workload_budget.cpp
+  src/common/cooperative_scheduler.cpp
+  src/common/memory_pool.cpp
+  src/common/sorted_spill_file.cpp
+  src/common/spill_engine.cpp
+  src/common/workload_budget.cpp
 )
 target_compile_options(rocksql_common_res PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_common_res

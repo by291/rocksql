@@ -33,7 +33,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/observability/session_activity.hpp"
+#include "common/session_activity.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 

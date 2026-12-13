@@ -35,9 +35,9 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
-#include "common/observability/session_activity.hpp"
-#include "common/resource/memory_pool.hpp"
-#include "common/resource/spill_engine.hpp"
+#include "common/memory_pool.hpp"
+#include "common/session_activity.hpp"
+#include "common/spill_engine.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"

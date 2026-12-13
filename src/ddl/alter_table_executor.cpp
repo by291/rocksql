@@ -57,7 +57,7 @@
 #include <unordered_map>
 
 #include "common/base/binary_codec.hpp"
-#include "common/resource/spill_engine.hpp"
+#include "common/spill_engine.hpp"
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -70,8 +70,8 @@
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/base/status.hpp"
-#include "common/observability/logging.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/logging.hpp"
+#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"

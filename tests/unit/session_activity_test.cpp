@@ -23,8 +23,8 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
-#include "common/observability/blocking_wait_scope.hpp"
-#include "common/observability/session_activity.hpp"
+#include "common/blocking_wait_scope.hpp"
+#include "common/session_activity.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "function/function_registry.hpp"

@@ -1,5 +1,5 @@
 // =============================================================================
-// common/resource/memory_pool.cpp — Hierarchical HTAP Memory Governance & RAII Buffers
+// common/memory_pool.cpp — Hierarchical HTAP Memory Governance & RAII Buffers
 // =============================================================================
 //
 // Implements `RootMemoryPool`, `SpillableStageGroup`, `QueryMemoryPool`,
@@ -16,7 +16,7 @@
 //     `>= max(4 MiB, max_cache / 32)` hysteresis, lock-free fast skip).
 // =============================================================================
 
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -26,8 +26,8 @@
 #include <new>
 #include <utility>
 
-#include "common/observability/flight_recorder.hpp"
-#include "common/observability/logging.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 
 namespace rocksql {
 namespace {

@@ -19,8 +19,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/observability/flight_recorder.hpp"
-#include "common/observability/logging.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 

@@ -33,11 +33,11 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
-#include "common/resource/memory_pool.hpp"
-#include "common/resource/workload_budget.hpp"
+#include "common/memory_pool.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/vector.hpp"
+#include "common/workload_budget.hpp"
 #include "storage/scan_options.hpp"
 
 namespace rocksql {

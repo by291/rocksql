@@ -38,7 +38,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/resource/sorted_spill_file.hpp"
+#include "common/sorted_spill_file.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/spill_telemetry.hpp"

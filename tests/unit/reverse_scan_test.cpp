@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/resource/sorted_spill_file.hpp"
+#include "common/sorted_spill_file.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"

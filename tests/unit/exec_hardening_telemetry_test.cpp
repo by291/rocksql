@@ -26,8 +26,8 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "common/resource/cooperative_scheduler.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/cooperative_scheduler.hpp"
+#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"

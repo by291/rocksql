@@ -56,7 +56,7 @@
 #define ROCKSQL_SWISS_HAS_SSE2 1
 #endif
 
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 
 namespace rocksql {
 

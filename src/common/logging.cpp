@@ -1,10 +1,10 @@
 // =============================================================================
-// common/observability/logging.cpp — Structured Logging v2 Runtime, Context & Formatters
+// common/logging.cpp — Structured Logging v2 Runtime, Context & Formatters
 // =============================================================================
 
-#include "common/observability/logging.hpp"
+#include "common/logging.hpp"
 
-#include "common/observability/flight_recorder.hpp"
+#include "common/flight_recorder.hpp"
 
 #include <spdlog/async.h>
 #include <spdlog/async_logger.h>
@@ -60,7 +60,7 @@ constexpr const char* kTextLogPattern = "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [t:%t] 
 constexpr uint8_t kInheritGlobalLevel = 0xFFu;
 
 // Purely diagnostic thread-local correlation metadata (confined strictly to
-// `common/observability/logging.cpp` per `scripts/check_layer_deps.py` Rule 2n; never alters
+// `common/logging.cpp` per `scripts/check_layer_deps.py` Rule 2n; never alters
 // SQL query semantics or execution behavior).
 thread_local LogContext g_tls_log_context{};
 

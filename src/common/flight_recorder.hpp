@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/observability/flight_recorder.hpp — Lock-Free Sharded In-Memory Flight Recorder
+// common/flight_recorder.hpp — Lock-Free Sharded In-Memory Flight Recorder
 // =============================================================================
 //
 // Provides a bounded 2 MiB (16 shards × 2048 cache-line-aligned 64-byte slots)
@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-#include "common/observability/logging.hpp"
+#include "common/logging.hpp"
 
 namespace rocksql {
 

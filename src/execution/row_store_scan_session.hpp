@@ -33,7 +33,7 @@
 
 #include "columnar/table_scan_session.hpp"
 #include "common/base/status.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"

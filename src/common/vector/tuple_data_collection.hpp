@@ -53,7 +53,7 @@
 
 #include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/type_traits.hpp"

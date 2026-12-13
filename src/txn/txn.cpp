@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/observability/session_activity.hpp"
+#include "common/session_activity.hpp"
 #include "common/types/value.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"

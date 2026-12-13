@@ -17,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 #include "common/vector/chunk_utils.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "common/vector/type_traits.hpp"

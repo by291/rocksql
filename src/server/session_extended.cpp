@@ -43,7 +43,7 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/base/scope_exit.hpp"
-#include "common/observability/logging.hpp"
+#include "common/logging.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/tuple_utils.hpp"
 #include "optimizer/planner.hpp"

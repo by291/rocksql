@@ -1,5 +1,5 @@
 // =============================================================================
-// common/resource/spill_engine.cpp — Unified MemoryPool-Governed Spill Engine
+// common/spill_engine.cpp — Unified MemoryPool-Governed Spill Engine
 // =============================================================================
 //
 // Implements `SpillEngine`, `SpillStream`, `PinnedBlockGuard`,
@@ -15,7 +15,7 @@
 //     `force = true` so spill-time allocation never self-OOMs.
 // =============================================================================
 
-#include "common/resource/spill_engine.hpp"
+#include "common/spill_engine.hpp"
 
 #include <fcntl.h>
 #include <fmt/format.h>
@@ -36,8 +36,8 @@
 #include <utility>
 
 #include "common/base/binary_codec.hpp"
-#include "common/observability/flight_recorder.hpp"
-#include "common/observability/logging.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 
 namespace rocksql {
 namespace {

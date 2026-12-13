@@ -31,7 +31,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

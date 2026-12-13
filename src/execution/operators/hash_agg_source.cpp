@@ -17,7 +17,7 @@
 
 #include "execution/operators/hash_agg_internal.hpp"
 
-#include "common/observability/logging.hpp"
+#include "common/logging.hpp"
 
 #include <fmt/format.h>
 

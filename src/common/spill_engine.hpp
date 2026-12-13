@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/resource/spill_engine.hpp — Unified MemoryPool-Governed Spill Engine
+// common/spill_engine.hpp — Unified MemoryPool-Governed Spill Engine
 // =============================================================================
 //
 // Provides RockSQL's unified spill subsystem inside `rocksql_common_res`
@@ -68,7 +68,7 @@
 
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 
 namespace rocksql {
 

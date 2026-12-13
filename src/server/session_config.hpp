@@ -29,8 +29,8 @@
 
 #include "common/base/config.hpp"
 #include "common/base/sql_enums.hpp"
-#include "common/observability/session_activity.hpp"
-#include "common/resource/spill_engine.hpp"
+#include "common/session_activity.hpp"
+#include "common/spill_engine.hpp"
 #include "common/types/timezone.hpp"
 #include "optimizer/optimizer_context.hpp"
 

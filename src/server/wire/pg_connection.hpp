@@ -33,7 +33,7 @@
 #include <string>
 #include <string_view>
 
-#include "common/resource/cooperative_scheduler.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/pg_wire_async.hpp"
 

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/resource/workload_budget.hpp — Runtime MLFQ Demotion & Cooperative Yield Budget
+// common/workload_budget.hpp — Runtime MLFQ Demotion & Cooperative Yield Budget
 // =============================================================================
 //
 // Tracks cumulative per-query execution cost (`scanned_rows_`, `cpu_ns_`, and
@@ -29,9 +29,9 @@
 #include <memory>
 #include <mutex>
 
-#include "common/observability/session_activity.hpp"
-#include "common/resource/cooperative_scheduler.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/cooperative_scheduler.hpp"
+#include "common/memory_pool.hpp"
+#include "common/session_activity.hpp"
 
 namespace rocksql {
 

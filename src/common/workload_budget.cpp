@@ -1,5 +1,5 @@
 // =============================================================================
-// common/resource/workload_budget.cpp — Runtime MLFQ Demotion & Cooperative Yield Budget
+// common/workload_budget.cpp — Runtime MLFQ Demotion & Cooperative Yield Budget
 // =============================================================================
 //
 // Implements `rocksql::QueryExecutionBudget` monotonic `L0 -> L1 -> L2`
@@ -8,9 +8,9 @@
 // yielding.
 // =============================================================================
 
-#include "common/resource/workload_budget.hpp"
+#include "common/workload_budget.hpp"
 
-#include "common/observability/logging.hpp"
+#include "common/logging.hpp"
 
 #include <utility>
 

@@ -34,7 +34,7 @@
 
 #include <rocksdb/options.h>
 
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"

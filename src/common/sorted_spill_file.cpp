@@ -1,5 +1,5 @@
 // =============================================================================
-// common/resource/sorted_spill_file.cpp — Quota-Tracked Sorted Runs & Undo Spill Log
+// common/sorted_spill_file.cpp — Quota-Tracked Sorted Runs & Undo Spill Log
 // =============================================================================
 //
 // Implements `SortedSpillFile`, `SpillMergeCursor`, and `UndoSpillLog` wired
@@ -7,7 +7,7 @@
 // limiter, and open-file telemetry.
 // =============================================================================
 
-#include "common/resource/sorted_spill_file.hpp"
+#include "common/sorted_spill_file.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -16,7 +16,7 @@
 #include <utility>
 
 #include "common/base/binary_codec.hpp"
-#include "common/observability/logging.hpp"
+#include "common/logging.hpp"
 
 namespace rocksql {
 

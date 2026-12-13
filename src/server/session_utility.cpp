@@ -18,7 +18,7 @@
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
 
-#include "common/observability/logging.hpp"
+#include "common/logging.hpp"
 
 #include <algorithm>
 #include <chrono>

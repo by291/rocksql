@@ -21,8 +21,8 @@
 
 #include "execution/operators/hash_join_internal.hpp"
 
-#include "common/observability/flight_recorder.hpp"
-#include "common/observability/logging.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 
 #include <fmt/format.h>
 

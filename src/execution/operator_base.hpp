@@ -35,7 +35,7 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"

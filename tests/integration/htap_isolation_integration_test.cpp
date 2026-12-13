@@ -33,8 +33,8 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "common/resource/cooperative_scheduler.hpp"
-#include "common/resource/memory_pool.hpp"
+#include "common/cooperative_scheduler.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"

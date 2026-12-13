@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// common/observability/blocking_wait_scope.hpp — Zero-Dependency Blocking Wait Hooks
+// common/blocking_wait_scope.hpp — Zero-Dependency Blocking Wait Hooks
 // =============================================================================
 //
 // Provides a strictly unidirectional, zero-dependency signaling bridge between

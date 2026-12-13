@@ -11,8 +11,8 @@
 
 #include "common/base/config.hpp"
 #include "common/base/hash_utils.hpp"
-#include "common/resource/memory_pool.hpp"
-#include "common/resource/sorted_spill_file.hpp"
+#include "common/memory_pool.hpp"
+#include "common/sorted_spill_file.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/spill_telemetry.hpp"
 #include "txn/txn.hpp"

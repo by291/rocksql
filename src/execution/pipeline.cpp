@@ -28,10 +28,10 @@
 #include <utility>
 #include <vector>
 
-#include "common/observability/flight_recorder.hpp"
-#include "common/observability/logging.hpp"
+#include "common/flight_recorder.hpp"
+#include "common/logging.hpp"
 
-#include "common/resource/cooperative_scheduler.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/tuple_utils.hpp"
 #include "planner/physical_expr_visitor.hpp"
