@@ -538,12 +538,16 @@ TEST_F(VectorSearchIntegrationTest, MemorySubCapOomAndEvictedFallback) {
          "WITH (m = 16, ef_construction = 64)");
   ExecOk(sess, "ANALYZE mem_t");
 
-  // Evict the resident HNSW index from memory -> queries must transparently
-  // fall back to exact scan (`fallback=exact`) with zero error and exact parity!
+  // Evict the resident HNSW index from memory while enforcing a 1-byte
+  // `VECTOR_INDEX` sub-cap: reload MUST abort cleanly (cannot fit in budget),
+  // queries MUST transparently fall back to exact scan (`fallback=exact`) with
+  // exact parity, and `CREATE INDEX ... USING hnsw` MUST fail with `53200
+  // OUT_OF_MEMORY`!
   auto tele_rows = db_->vector_index_manager()->GetTelemetryRows();
   ASSERT_EQ(tele_rows.size(), 1U);
   auto vidx = db_->vector_index_manager()->GetIndex(tele_rows[0].index_id);
   ASSERT_NE(vidx, nullptr);
+  db_->memory_pool()->SetVectorIndexMemoryBudget(1);
   vidx->EvictFromMemory();
 
   const std::string qstr = FormatVecLiteral(MakeRandVec(rng, 32));
@@ -552,6 +556,7 @@ TEST_F(VectorSearchIntegrationTest, MemorySubCapOomAndEvictedFallback) {
 
   const std::string exp = ExplainText(sess, "EXPLAIN (ANALYZE) " + qsql);
   EXPECT_NE(exp.find("fallback=exact"), std::string::npos) << exp;
+  EXPECT_EQ(vidx->state(), VectorIndexState::EVICTED);
 
   ExecOk(sess, "SET enable_indexscan = on");
   const auto evicted_res = CollectIntIds(ExecOk(sess, qsql));
@@ -560,9 +565,6 @@ TEST_F(VectorSearchIntegrationTest, MemorySubCapOomAndEvictedFallback) {
   ExecOk(sess, "SET enable_indexscan = on");
   EXPECT_EQ(evicted_res, exact_res);
 
-  // Enforce a tiny 1-byte `VECTOR_INDEX` budget -> `CREATE INDEX ... USING
-  // hnsw` MUST fail with SQLSTATE `53200 OUT_OF_MEMORY`!
-  db_->memory_pool()->SetVectorIndexMemoryBudget(1);
   Status oom_st = ExecErr(
       sess,
       "CREATE INDEX idx_mem_oom ON mem_t USING hnsw (emb vector_cosine_ops)");

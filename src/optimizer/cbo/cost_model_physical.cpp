@@ -109,7 +109,8 @@ double CostModel::SimdDistCost(uint16_t dim,
 
 CostEstimate CostModel::EstimateVectorIndexScanCost(
     double table_rows, uint64_t k, uint32_t ef_search, double selectivity,
-    uint16_t dim, uint16_t m, const CostParameters& params) noexcept {
+    uint16_t dim, uint16_t m, VectorQuantization quantization,
+    const CostParameters& params) noexcept {
   const double rows = std::max(0.0, table_rows);
   const double sel = std::clamp(selectivity, 1e-4, 1.0);
   const double need = static_cast<double>(k);
@@ -118,19 +119,41 @@ CostEstimate CostModel::EstimateVectorIndexScanCost(
     return CostEstimate{0.0, 0.0, 0.0};
   }
 
-  const double eff_ef =
-      std::min(std::max(rows, 1.0),
-               std::max(static_cast<double>(ef_search), std::max(1.0, need)));
+  // Quantized graphs accelerate per-hop SIMD distance evaluations while
+  // oversampling exact `float32` verification lookups by
+  // `DefaultRerankFactor(quantization)`.
+  const double quant_hop_factor = [&]() noexcept -> double {
+    switch (quantization) {
+      case VectorQuantization::NONE:
+        return 1.00;
+      case VectorQuantization::FP16:
+        return 0.70;
+      case VectorQuantization::SQ8:
+        return 0.45;
+      case VectorQuantization::BQ:
+        return 0.15;
+    }
+    return 1.00;
+  }();
+  const double rerank_mult =
+      static_cast<double>(DefaultRerankFactor(quantization));
+  const double rerank_need = need * rerank_mult;
+
+  const double eff_ef = std::min(
+      std::max(rows, 1.0),
+      std::max(static_cast<double>(ef_search), std::max(1.0, rerank_need)));
   const double log_n = std::log2(std::max(rows, 2.0));
   const double beam_pops = std::min(std::max(rows, 1.0), (0.5 * eff_ef) / sel);
   const double dist_evals =
       (log_n + beam_pops) * static_cast<double>(std::max<uint16_t>(m, 4));
-  const double verify_lookups = std::min(
-      std::max(rows, 1.0), std::max(std::max(1.0, need), 0.5 * eff_ef) / sel);
+  const double verify_lookups =
+      std::min(std::max(rows, 1.0),
+               std::max(std::max(1.0, rerank_need), 0.5 * eff_ef) / sel);
 
-  const double total_cost = params.index_seek_cost +
-                            dist_evals * SimdDistCost(dim, params) +
-                            verify_lookups * params.random_page_cost;
+  const double total_cost =
+      params.index_seek_cost +
+      dist_evals * (quant_hop_factor * SimdDistCost(dim, params)) +
+      verify_lookups * params.random_page_cost;
   return CostEstimate{est_rows, total_cost, total_cost};
 }
 
@@ -811,9 +834,12 @@ CostEstimate CostModel::EstimatePhysicalNode(
       const uint64_t need = scan.limit + scan.offset;
       const uint16_t m =
           scan.index.hnsw_spec.has_value() ? scan.index.hnsw_spec->m : 16;
+      const VectorQuantization quant = scan.index.hnsw_spec.has_value()
+                                           ? scan.index.hnsw_spec->quantization
+                                           : VectorQuantization::NONE;
       return EstimateVectorIndexScanCost(base_rows, need, kDefaultHnswEfSearch,
                                          scan.filter_selectivity, scan.dim, m,
-                                         params);
+                                         quant, params);
     }
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {

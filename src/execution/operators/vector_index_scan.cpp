@@ -646,12 +646,28 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
               });
   }
 
+  const VectorQuantization quant = index_.hnsw_spec.has_value()
+                                       ? index_.hnsw_spec->quantization
+                                       : VectorQuantization::NONE;
+  const bool quantized = (quant != VectorQuantization::NONE);
+  const uint32_t guc_rerank = (exec_ctx_ != nullptr)
+                                  ? exec_ctx_->config.hnsw_rerank_factor
+                                  : kDefaultHnswRerankFactor;
+  const uint32_t eff_rerank =
+      (guc_rerank > 0) ? guc_rerank : DefaultRerankFactor(quant);
+
   const uint64_t need = SaturatingAdd(limit_, offset_);
+  const uint64_t rerank_need =
+      (eff_rerank > 1u &&
+       need <= std::numeric_limits<uint64_t>::max() / eff_rerank)
+          ? (need * eff_rerank)
+          : ((eff_rerank > 1u) ? std::numeric_limits<uint64_t>::max() : need);
+
   const uint32_t guc_ef = (exec_ctx_ != nullptr)
                               ? exec_ctx_->config.hnsw_ef_search
                               : kDefaultHnswEfSearch;
   const uint32_t ef_search = std::max<uint32_t>(
-      guc_ef, static_cast<uint32_t>(std::min<uint64_t>(need, 65535U)));
+      guc_ef, static_cast<uint32_t>(std::min<uint64_t>(rerank_need, 65535U)));
   const HnswIterativeScanMode iter_mode =
       (exec_ctx_ != nullptr) ? exec_ctx_->config.hnsw_iterative_scan
                              : HnswIterativeScanMode::RELAXED_ORDER;
@@ -668,7 +684,7 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
 
   VectorDeltaPkSet seen_pks;
   std::vector<ResultRow> accepted;
-  accepted.reserve(static_cast<size_t>(std::min<uint64_t>(need, 1024U)));
+  accepted.reserve(static_cast<size_t>(std::min<uint64_t>(rerank_need, 4096U)));
 
   size_t ryow_idx = 0;
   size_t delta_idx = 0;
@@ -716,20 +732,24 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
         (!cursor.done()) ? cursor.NextBatch(batch_target, &hnsw_batch) : false;
 
     double frontier_dist = std::numeric_limits<double>::infinity();
-    if (got_hnsw && !hnsw_batch.empty()) {
-      // For L2, `HnswGraph` stores squared L2 distance in `graph_distance`
-      // while SQL `<->` returns `sqrt(L2_sq)`. Convert frontier to SQL scale
-      // so interleaving with exact `ryow_candidates` is apples-to-apples.
+    if (!quantized && got_hnsw && !hnsw_batch.empty()) {
+      // For exact `FLOAT32_RAW` L2, `HnswGraph` stores squared L2 distance in
+      // `graph_distance` while SQL `<->` returns `sqrt(L2_sq)`. Convert
+      // frontier to SQL scale so interleaving with exact `ryow_candidates` is
+      // apples-to-apples.
       const float raw_back = hnsw_batch.back().graph_distance;
       frontier_dist = (metric_ == VectorDistanceMetric::L2 && raw_back >= 0.0f)
                           ? std::sqrt(static_cast<double>(raw_back))
                           : static_cast<double>(raw_back);
     }
 
-    // Pull any RYOW candidates at or inside the current frontier (or all
-    // remaining on the final pass).
+    // Pull RYOW candidates:
+    //   - Exact (`NONE`): interleave strictly at or inside `frontier_dist`.
+    //   - Quantized (`FP16`/`SQ8`/`BQ`): graph distances are approximate (or
+    //     Hamming bit counts for `BQ`), so never gate exact RYOW writes on the
+    //     quantized frontier — drain all O(W) RYOW candidates on wave 1.
     while (ryow_idx < ryow_candidates.size() &&
-           (!got_hnsw ||
+           (quantized || !got_hnsw ||
             ryow_candidates[ryow_idx].exact_dist <= frontier_dist ||
             iter_mode == HnswIterativeScanMode::OFF)) {
       enqueue_pk(ryow_candidates[ryow_idx].logical_pk);
@@ -737,20 +757,30 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
       ++ryow_idx;
     }
 
-    // Pull any `VectorDeltaStore` candidates at or inside the current frontier
-    // (skipping PKs superseded by this transaction's uncommitted writes).
+    // Pull `VectorDeltaStore` candidates (skipping PKs superseded by this
+    // transaction's uncommitted writes):
+    //   - Exact (`NONE`): interleave strictly at or inside `frontier_dist`.
+    //   - Quantized: pull up to `batch_target` sorted exact-distance delta
+    //     candidates per wave (or all remaining on the final wave).
+    size_t quant_delta_pulled = 0;
     while (delta_idx < snap.delta_candidates.size()) {
       const auto& dc = snap.delta_candidates[delta_idx];
-      const double dc_sql_dist =
-          (metric_ == VectorDistanceMetric::L2 && dc.graph_distance >= 0.0f)
-              ? std::sqrt(static_cast<double>(dc.graph_distance))
-              : static_cast<double>(dc.graph_distance);
-      if (got_hnsw && iter_mode != HnswIterativeScanMode::OFF &&
-          dc_sql_dist > frontier_dist) {
+      if (!quantized) {
+        const double dc_sql_dist =
+            (metric_ == VectorDistanceMetric::L2 && dc.graph_distance >= 0.0f)
+                ? std::sqrt(static_cast<double>(dc.graph_distance))
+                : static_cast<double>(dc.graph_distance);
+        if (got_hnsw && iter_mode != HnswIterativeScanMode::OFF &&
+            dc_sql_dist > frontier_dist) {
+          break;
+        }
+      } else if (got_hnsw && iter_mode != HnswIterativeScanMode::OFF &&
+                 quant_delta_pulled >= batch_target) {
         break;
       }
       ++delta_idx;
       ++delta_scanned_;
+      ++quant_delta_pulled;
       if (ryow_superseded_pks.contains(dc.logical_pk)) {
         continue;
       }
@@ -786,13 +816,7 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
       break;
     }
 
-    if (accepted.size() >= need) {
-      if (iter_mode == HnswIterativeScanMode::RELAXED_ORDER) {
-        break;
-      }
-      // `STRICT_ORDER`: continue expanding until the HNSW frontier AND the
-      // next unconsumed RYOW/delta candidates are all at or beyond `kth_dist`
-      // (bounded by `max_scan_tuples`).
+    if (accepted.size() >= rerank_need) {
       const double kth_dist = compute_kth_dist();
       const bool ryow_past_kth =
           (ryow_idx >= ryow_candidates.size()) ||
@@ -807,8 +831,30 @@ Status PhysicalVectorIndexScan::ExecuteSearch() {
                 : static_cast<double>(raw_d);
         delta_past_kth = std::isnan(sql_d) || sql_d >= kth_dist;
       }
-      if (frontier_dist >= kth_dist && ryow_past_kth && delta_past_kth) {
-        break;
+
+      if (iter_mode == HnswIterativeScanMode::RELAXED_ORDER) {
+        if (!quantized || (ryow_past_kth && delta_past_kth)) {
+          break;
+        }
+      } else if (!quantized) {
+        // Exact `STRICT_ORDER`: continue expanding until the HNSW frontier AND
+        // remaining RYOW/delta candidates are all at or beyond `kth_dist`.
+        if (frontier_dist >= kth_dist && ryow_past_kth && delta_past_kth) {
+          break;
+        }
+      } else {
+        // Quantized `STRICT_ORDER`: expand to double the oversampled rerank
+        // pool (never comparing approximate/Hamming graph distances directly
+        // against exact SQL `kth_dist`), ensuring RYOW and delta candidates
+        // closer than `kth_dist` are completely drained.
+        const uint64_t strict_target =
+            (rerank_need <= std::numeric_limits<uint64_t>::max() / 2u)
+                ? (rerank_need * 2u)
+                : std::numeric_limits<uint64_t>::max();
+        if (accepted.size() >= strict_target && ryow_past_kth &&
+            delta_past_kth) {
+          break;
+        }
       }
     }
   }

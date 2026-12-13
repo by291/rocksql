@@ -49,6 +49,7 @@ enum class VectorIndexState : uint8_t {
   RESYNCING = 1,
   EVICTED = 2,
   DROPPING = 3,
+  RELOADING = 4,
 };
 
 // Lock-free read snapshot returned by `VectorIndex::SnapshotForSearch`.
@@ -120,6 +121,9 @@ class VectorIndex {
   [[nodiscard]] uint64_t tracked_bytes() const noexcept {
     return tracked_bytes_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] uint64_t reload_count() const noexcept {
+    return reload_count_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] bool IsDirty() const noexcept {
     return visible_ts() > applied_ts();
   }
@@ -177,6 +181,28 @@ class VectorIndex {
   // waiters so queries fall back cleanly to exact scan until resync finishes.
   void MarkResyncing() noexcept;
 
+  // Atomically transitions `EVICTED -> RELOADING` for single-flight on-demand
+  // cold-index reload. Returns `false` if another caller already won reload,
+  // the index is not `EVICTED`, or the anti-thrash backoff window is active.
+  [[nodiscard]] bool TryBeginReload() noexcept;
+
+  // Reverts a failed or budget-rejected `RELOADING` attempt cleanly back to
+  // `EVICTED` (never resurrecting `DROPPING`), arms an optional cooldown
+  // backoff, and wakes all waiters so queries fall back cleanly to exact scan.
+  void AbortReloadToEvicted(uint64_t backoff_ns) noexcept;
+
+  // Atomically installs a reloaded graph, off-lock replayed delta store, and
+  // Dekker-fenced `ChangeStream` subscription under `sync_mu_ -> mu_`,
+  // transitioning `RELOADING -> READY` and incrementing `reload_count_`.
+  // Returns `false` if the index transitioned to `DROPPING` concurrently (in
+  // which case `new_sub` is closed and `new_graph_bytes + new_delta_bytes` are
+  // released from `memory_pool_`).
+  [[nodiscard]] bool InstallReloadedGraph(
+      std::shared_ptr<const HnswGraph> new_graph, VectorDeltaStore new_delta,
+      uint64_t new_applied_ts, uint64_t new_visible_ts, uint64_t new_gen,
+      uint64_t new_graph_bytes, uint64_t new_delta_bytes,
+      ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts);
+
   // Replaces graph/subscription after a full resync rebuild from RocksDB.
   // Returns `false` if this index transitioned to `DROPPING` concurrently (in
   // which case `new_sub` is closed and `new_tracked_bytes` is released).
@@ -223,6 +249,8 @@ class VectorIndex {
   std::atomic<uint64_t> active_gen_{0};
   std::atomic<uint64_t> min_visible_snapshot_ts_{0};
   std::atomic<uint64_t> compaction_count_{0};
+  std::atomic<uint64_t> reload_count_{0};
+  std::atomic<uint64_t> reload_backoff_until_ns_{0};
   mutable std::atomic<uint64_t> last_access_ns_{0};
   std::atomic<uint64_t> tracked_bytes_{0};
 

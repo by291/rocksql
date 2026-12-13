@@ -347,6 +347,72 @@ Status VectorIndexManager::ReplayDeltaTailIntoIndex(
       });
 }
 
+Status VectorIndexManager::ReplayDeltaTailIntoDeltaStore(
+    const std::shared_ptr<VectorIndex>& idx,
+    const std::shared_ptr<const TableCatalogEntry>& table, uint32_t col_idx,
+    uint64_t min_ts, uint64_t max_ts, VectorDeltaStore* out_delta) const {
+  if (min_ts > max_ts || storage_ == nullptr || out_delta == nullptr ||
+      table == nullptr) {
+    return Status::Ok();
+  }
+
+  const uint32_t sid = table->effective_storage_id();
+  const std::string prefix = KeyCodec::EncodeTablePrefix(sid);
+  const std::string prefix_end = KeyCodec::PrefixUpperBound(prefix);
+
+  std::vector<LogicalType> full_schema;
+  full_schema.reserve(table->columns.size());
+  for (const ColumnDef& col : table->columns) {
+    full_schema.push_back(col.type);
+  }
+  const uint32_t proj[1] = {col_idx};
+  const uint16_t dim = idx->dim();
+  std::vector<float> float_buf(dim);
+  uint64_t scanned = 0;
+
+  return storage_->ForEachRawDataDeltaInRange(
+      prefix, prefix_end, min_ts, max_ts,
+      [&](std::string_view logical_key, uint64_t commit_ts, bool is_delete,
+          std::string_view value) -> Status {
+        if ((++scanned & 0xFFu) == 0) {
+          if (stopped_.load(std::memory_order_acquire) ||
+              idx->state() != VectorIndexState::RELOADING) {
+            return Status::Error(SqlState::QUERY_CANCELED,
+                                 "vector index reload aborted");
+          }
+        }
+        if (logical_key.size() < 6) {
+          return Status::Ok();
+        }
+        const std::string_view pk(logical_key.data() + 6,
+                                  logical_key.size() - 6);
+        if (is_delete) {
+          out_delta->ApplyDelete(pk, commit_ts);
+          return Status::Ok();
+        }
+
+        auto row_res = DecodeTableRow(*table, value, full_schema, proj);
+        if (!row_res.ok()) {
+          return row_res.status();
+        }
+        const auto& vals = row_res.value();
+        if (vals.empty() || vals[0].IsNull()) {
+          out_delta->ApplyPut(pk, commit_ts, std::nullopt);
+          return Status::Ok();
+        }
+        const std::string& bytes = vals[0].GetVectorBytes();
+        if (bytes.size() != static_cast<size_t>(dim) * sizeof(float)) {
+          return Status::Errorf(SqlState::DATA_EXCEPTION,
+                                "vector reload tail dim mismatch: expected {} "
+                                "floats",
+                                dim);
+        }
+        std::memcpy(float_buf.data(), bytes.data(), bytes.size());
+        out_delta->ApplyPut(pk, commit_ts, std::span<const float>(float_buf));
+        return Status::Ok();
+      });
+}
+
 Status VectorIndexManager::RecoverOnOpen() {
   if (storage_ == nullptr || catalog_ == nullptr || txn_mgr_ == nullptr) {
     return Status::Ok();
@@ -1005,7 +1071,7 @@ Status VectorIndexManager::SyncOneIndex(
     return Status::Ok();
   }
   const VectorIndexState st = idx->state();
-  if (st == VectorIndexState::DROPPING) {
+  if (st == VectorIndexState::DROPPING || st == VectorIndexState::RELOADING) {
     return Status::Ok();
   }
   if (st == VectorIndexState::EVICTED) {
@@ -1101,16 +1167,295 @@ Status VectorIndexManager::SyncIndexNow(uint32_t index_id) {
   return SyncOneIndex(idx);
 }
 
+void VectorIndexManager::TriggerReloadIfEvicted(
+    const std::shared_ptr<VectorIndex>& idx) {
+  if (idx == nullptr || stopped_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (!idx->TryBeginReload()) {
+    return;
+  }
+  if (!TryEnterBackgroundTask()) {
+    idx->AbortReloadToEvicted(/*backoff_ns=*/0);
+    return;
+  }
+
+  if (scheduler_ != nullptr && !scheduler_->IsStopping()) {
+    const auto st = scheduler_->TrySubmit(
+        WorkloadTier::L1_INTERACTIVE,
+        [this, idx]() { RunCooperativeReloadTask(idx); }, reload_fair_key_,
+        /*bypass_queue_cap=*/true);
+    if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+      idx->AbortReloadToEvicted(/*backoff_ns=*/100'000'000ULL);
+      ExitBackgroundTask();
+    }
+    return;
+  }
+
+  // Fallback for standalone unit tests without a `CooperativeScheduler`.
+  RunCooperativeReloadTask(idx);
+}
+
+void VectorIndexManager::RunCooperativeReloadTask(
+    const std::shared_ptr<VectorIndex>& idx) {
+  struct Guard {
+    VectorIndexManager* self;
+    ~Guard() noexcept { self->ExitBackgroundTask(); }
+  } guard{this};
+
+  ReloadOneIndex(idx);
+}
+
+void VectorIndexManager::ReloadOneIndex(
+    const std::shared_ptr<VectorIndex>& idx) {
+  constexpr uint64_t kReloadFailBackoffNs = 1'000'000'000ULL;
+
+  if (idx == nullptr || stopped_.load(std::memory_order_acquire) ||
+      storage_ == nullptr || txn_mgr_ == nullptr || catalog_ == nullptr) {
+    if (idx != nullptr) {
+      idx->AbortReloadToEvicted(/*backoff_ns=*/0);
+    }
+    return;
+  }
+
+  // Verify the table and HNSW index still exist in Catalog with matching
+  // `artifact_id` before performing any disk I/O or subscription work.
+  auto table_res = catalog_->GetTableById(idx->table_id());
+  const std::shared_ptr<const TableCatalogEntry> table =
+      table_res.ok() ? std::move(table_res).value() : nullptr;
+  const IndexCatalogEntry* entry = nullptr;
+  if (table != nullptr) {
+    for (const IndexCatalogEntry& e : table->indexes) {
+      if (e.index_id == idx->index_id() && e.IsHnsw() &&
+          e.hnsw_spec->artifact_id == idx->artifact_id()) {
+        entry = &e;
+        break;
+      }
+    }
+  }
+  if (table == nullptr || entry == nullptr || entry->key_columns.empty()) {
+    idx->AbortReloadToEvicted(/*backoff_ns=*/0);
+    return;
+  }
+  idx->RefreshTable(table, entry->key_columns[0].col_idx);
+
+  // Dekker fence: subscribe to `ChangeStream` strictly BEFORE sampling
+  // `recovered_ts` so zero concurrent commits can slip between tail replay
+  // and live stream delivery.
+  ChangeStream* cs = txn_mgr_->change_stream();
+  ChangeStream::Subscription new_sub = (cs != nullptr)
+                                           ? cs->Subscribe({table->table_id})
+                                           : ChangeStream::Subscription{};
+  struct SubGuard {
+    ChangeStream::Subscription* sub = nullptr;
+    ~SubGuard() noexcept {
+      if (sub != nullptr && sub->is_open()) {
+        sub->Close();
+      }
+    }
+  } sub_guard{&new_sub};
+
+  const uint64_t recovered_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
+                                                : txn_mgr_->CurrentTimestamp();
+  const uint64_t history_low = storage_->FullHistoryTsLow();
+  const HnswIndexSpec& spec = *entry->hnsw_spec;
+  const HnswVectorEncoding expected_enc =
+      EncodingFromQuantization(spec.quantization);
+  const auto& dir = idx->artifact_dir();
+
+  std::shared_ptr<const HnswGraph> graph_ptr;
+  uint64_t disk_applied_ts = 0;
+  uint64_t disk_gen = 1;
+  uint64_t min_vis_ts = idx->min_visible_snapshot_ts();
+  bool loaded_from_disk = false;
+
+  auto man_res = hnsw_format::LoadManifest(dir);
+  if (man_res.ok()) {
+    const VectorIndexManifest& man = man_res.value();
+    const bool meta_ok = (man.artifact_id == spec.artifact_id &&
+                          man.dim == idx->dim() && man.metric == spec.metric &&
+                          man.encoding == expected_enc && man.active_gen > 0);
+    const bool history_ok = (man.applied_ts >= recovered_ts) ||
+                            (man.applied_ts + 1u >= history_low);
+
+    if (meta_ok && history_ok) {
+      auto snap_res = hnsw_format::LoadGraphFromFile(
+          hnsw_format::GraphFilePath(dir, man.active_gen));
+      if (snap_res.ok() && snap_res.value().applied_ts == man.applied_ts &&
+          snap_res.value().artifact_id == man.artifact_id &&
+          snap_res.value().graph.encoding() == expected_enc) {
+        graph_ptr = std::make_shared<const HnswGraph>(
+            std::move(snap_res.value().graph));
+        disk_applied_ts = man.applied_ts;
+        disk_gen = man.active_gen;
+        min_vis_ts = std::max(min_vis_ts, man.min_visible_snapshot_ts);
+        loaded_from_disk = true;
+      } else {
+        RSQL_LOG(OPS, WARN, "vector_index_reload_corrupt_snapshot_rebuild",
+                 KV("index_id", idx->index_id()),
+                 KV("artifact_id", spec.artifact_id),
+                 KV("err", snap_res.ok() ? "manifest/graph metadata mismatch"
+                                         : snap_res.status().message()));
+      }
+    }
+  }
+
+  if (!loaded_from_disk) {
+    if (stopped_.load(std::memory_order_acquire) ||
+        idx->state() != VectorIndexState::RELOADING) {
+      idx->AbortReloadToEvicted(/*backoff_ns=*/0);
+      return;
+    }
+
+    auto built = BuildGraphFromSnapshot(
+        *table, *entry, idx->dim(), recovered_ts, [this, &idx]() -> Status {
+          if (stopped_.load(std::memory_order_acquire) ||
+              idx->state() != VectorIndexState::RELOADING) {
+            return Status::Error(SqlState::QUERY_CANCELED,
+                                 "vector index reload aborted");
+          }
+          return Status::Ok();
+        });
+    if (!built.ok()) {
+      idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+      return;
+    }
+
+    if (stopped_.load(std::memory_order_acquire) ||
+        idx->state() != VectorIndexState::RELOADING) {
+      idx->AbortReloadToEvicted(/*backoff_ns=*/0);
+      return;
+    }
+
+    const uint64_t prev_gen =
+        std::max(idx->active_gen(),
+                 man_res.ok() ? man_res.value().active_gen : uint64_t{0});
+    const uint64_t next_gen = prev_gen + 1u;
+    const auto gpath = hnsw_format::GraphFilePath(dir, next_gen);
+    if (Status st = hnsw_format::SaveGraphToFile(
+            gpath, built.value(), spec.artifact_id, recovered_ts);
+        !st.ok()) {
+      idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+      return;
+    }
+
+    min_vis_ts = std::max(min_vis_ts, recovered_ts);
+    VectorIndexManifest man;
+    man.artifact_id = spec.artifact_id;
+    man.active_gen = next_gen;
+    man.applied_ts = recovered_ts;
+    man.min_visible_snapshot_ts = min_vis_ts;
+    man.dim = idx->dim();
+    man.m = spec.m;
+    man.ef_construction = spec.ef_construction;
+    man.metric = spec.metric;
+    man.encoding = expected_enc;
+    if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
+      std::error_code rm_ec;
+      std::filesystem::remove(gpath, rm_ec);
+      idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+      return;
+    }
+    if (prev_gen > 0) {
+      std::error_code rm_ec;
+      std::filesystem::remove(hnsw_format::GraphFilePath(dir, prev_gen), rm_ec);
+    }
+    graph_ptr = std::make_shared<const HnswGraph>(std::move(built).value());
+    disk_applied_ts = recovered_ts;
+    disk_gen = next_gen;
+  }
+
+  // Anti-thrash memory-cap guard: if this single graph alone exceeds the total
+  // `VECTOR_INDEX` budget limit, abort immediately with backoff WITHOUT
+  // evicting sibling resident indexes.
+  const uint64_t graph_bytes = graph_ptr->EstimatedMemoryBytes();
+  const uint64_t budget_limit =
+      (memory_pool_ != nullptr) ? memory_pool_->VectorIndexLimitBytes() : 0u;
+  if (budget_limit > 0 && graph_bytes > budget_limit) {
+    RSQL_LOG(OPS, WARN, "vector_index_reload_exceeds_budget",
+             KV("index_id", idx->index_id()), KV("graph_bytes", graph_bytes),
+             KV("limit_bytes", budget_limit));
+    idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+    return;
+  }
+
+  if (!TryReserveWithLruEviction(graph_bytes, idx->index_id())) {
+    idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+    return;
+  }
+
+  struct BytesGuard {
+    RootMemoryPool* pool = nullptr;
+    uint64_t bytes = 0;
+    ~BytesGuard() noexcept {
+      if (pool != nullptr && bytes > 0) {
+        pool->ReleaseVectorIndex(bytes);
+      }
+    }
+  } bytes_guard{memory_pool_, graph_bytes};
+
+  // Off-lock Zero-WAL tail replay `(disk_applied_ts, recovered_ts]` into a
+  // local `VectorDeltaStore` so concurrent queries never observe a partially
+  // replayed graph.
+  VectorDeltaStore local_delta;
+  if (disk_applied_ts < recovered_ts) {
+    if (Status st = ReplayDeltaTailIntoDeltaStore(
+            idx, table, entry->key_columns[0].col_idx, disk_applied_ts + 1u,
+            recovered_ts, &local_delta);
+        !st.ok()) {
+      idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+      return;
+    }
+  }
+
+  const uint64_t delta_bytes = local_delta.EstimatedMemoryBytes();
+  if (delta_bytes > 0) {
+    if (budget_limit > 0 && graph_bytes + delta_bytes > budget_limit) {
+      idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+      return;
+    }
+    if (!TryReserveWithLruEviction(delta_bytes, idx->index_id())) {
+      idx->AbortReloadToEvicted(kReloadFailBackoffNs);
+      return;
+    }
+    bytes_guard.bytes += delta_bytes;
+  }
+
+  // Hand ownership of reserved bytes and `new_sub` atomically to `VectorIndex`.
+  bytes_guard.bytes = 0;
+  sub_guard.sub = nullptr;
+  const bool installed = idx->InstallReloadedGraph(
+      std::move(graph_ptr), std::move(local_delta), disk_applied_ts,
+      recovered_ts, disk_gen, graph_bytes, delta_bytes, std::move(new_sub),
+      min_vis_ts);
+  if (installed) {
+    RSQL_LOG(
+        OPS, INFO, "vector_index_reloaded", KV("index_id", idx->index_id()),
+        KV("artifact_id", spec.artifact_id), KV("from_disk", loaded_from_disk),
+        KV("graph_bytes", graph_bytes), KV("delta_bytes", delta_bytes),
+        KV("applied_ts", disk_applied_ts), KV("visible_ts", recovered_ts));
+    WakeSync();
+  }
+}
+
 Result<bool> VectorIndexManager::WaitForVisibleTs(
     uint32_t index_id, uint64_t expected_artifact_id, uint64_t target_ts,
     uint64_t timeout_ms, const SessionActivity* activity,
     const std::atomic<bool>* cancel_flag) {
   auto idx = GetIndex(index_id);
-  if (idx == nullptr || idx->artifact_id() != expected_artifact_id ||
-      idx->state() != VectorIndexState::READY) {
+  if (idx == nullptr || idx->artifact_id() != expected_artifact_id) {
     return false;
   }
-  if (idx->visible_ts() >= target_ts) {
+
+  VectorIndexState st = idx->state();
+  if (st == VectorIndexState::EVICTED) {
+    TriggerReloadIfEvicted(idx);
+    st = idx->state();
+  }
+  if (st != VectorIndexState::READY && st != VectorIndexState::RELOADING) {
+    return false;
+  }
+  if (st == VectorIndexState::READY && idx->visible_ts() >= target_ts) {
     return true;
   }
 
@@ -1119,8 +1464,8 @@ Result<bool> VectorIndexManager::WaitForVisibleTs(
 
   for (;;) {
     if (activity != nullptr) {
-      if (Status st = activity->CheckCancelled(); !st.ok()) {
-        return st;
+      if (Status c_st = activity->CheckCancelled(); !c_st.ok()) {
+        return c_st;
       }
     }
     if (cancel_flag != nullptr &&
@@ -1129,11 +1474,12 @@ Result<bool> VectorIndexManager::WaitForVisibleTs(
                            "canceling statement due to user request");
     }
 
-    if (idx->state() != VectorIndexState::READY) {
-      return false;
-    }
-    if (idx->visible_ts() >= target_ts) {
+    st = idx->state();
+    if (st == VectorIndexState::READY && idx->visible_ts() >= target_ts) {
       return true;
+    }
+    if (st != VectorIndexState::READY && st != VectorIndexState::RELOADING) {
+      return false;
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -1143,6 +1489,20 @@ Result<bool> VectorIndexManager::WaitForVisibleTs(
     const uint64_t rem_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
             .count());
+
+    if (st == VectorIndexState::RELOADING) {
+      const uint64_t slice_ms =
+          std::max<uint64_t>(1u, std::min<uint64_t>(rem_ms, 10u));
+      auto wait_res =
+          idx->WaitForVisibleTs(target_ts, slice_ms, activity, cancel_flag);
+      if (!wait_res.ok()) {
+        return wait_res.status();
+      }
+      if (wait_res.value()) {
+        return true;
+      }
+      continue;
+    }
 
     if (scheduler_ != nullptr && !scheduler_->IsStopping()) {
       WakeSync();
@@ -1160,8 +1520,8 @@ Result<bool> VectorIndexManager::WaitForVisibleTs(
         return true;
       }
     } else {
-      if (Status st = SyncOneIndex(idx); !st.ok()) {
-        return st;
+      if (Status sync_st = SyncOneIndex(idx); !sync_st.ok()) {
+        return sync_st;
       }
       if (idx->state() == VectorIndexState::READY &&
           idx->visible_ts() >= target_ts) {

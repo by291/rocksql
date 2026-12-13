@@ -748,6 +748,12 @@ std::string FormatNodeLine(
       std::string out = fmt::format(
           "VectorIndexScan on {} using {} (metric={}, dim={}, limit={}", tbl,
           idx_name, metric_name, scan.dim, scan.limit);
+      if (scan.index.hnsw_spec.has_value() &&
+          scan.index.hnsw_spec->quantization != VectorQuantization::NONE) {
+        fmt::format_to(
+            std::back_inserter(out), ", quant={}",
+            VectorQuantizationName(scan.index.hnsw_spec->quantization));
+      }
       if (scan.offset > 0) {
         fmt::format_to(std::back_inserter(out), ", offset={}", scan.offset);
       }

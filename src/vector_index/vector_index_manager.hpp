@@ -208,9 +208,16 @@ class VectorIndexManager {
       const std::shared_ptr<VectorIndex>& idx,
       const std::shared_ptr<const TableCatalogEntry>& table, uint64_t min_ts,
       uint64_t max_ts) const;
+  [[nodiscard]] Status ReplayDeltaTailIntoDeltaStore(
+      const std::shared_ptr<VectorIndex>& idx,
+      const std::shared_ptr<const TableCatalogEntry>& table, uint32_t col_idx,
+      uint64_t min_ts, uint64_t max_ts, VectorDeltaStore* out_delta) const;
   [[nodiscard]] Status SyncOneIndex(const std::shared_ptr<VectorIndex>& idx);
   [[nodiscard]] Status RebuildIndexFromCurrentSnapshot(
       const std::shared_ptr<VectorIndex>& idx);
+  void TriggerReloadIfEvicted(const std::shared_ptr<VectorIndex>& idx);
+  void RunCooperativeReloadTask(const std::shared_ptr<VectorIndex>& idx);
+  void ReloadOneIndex(const std::shared_ptr<VectorIndex>& idx);
   [[nodiscard]] bool TryReserveWithLruEviction(uint64_t bytes,
                                                uint32_t exclude_index_id);
   void RegisterIndex(std::shared_ptr<VectorIndex> idx);
@@ -235,6 +242,7 @@ class VectorIndexManager {
   std::atomic<bool> compaction_scheduled_{false};
   uint64_t sync_fair_key_ = 0x56454353594E4301ULL;     // "VECSYNC1"
   uint64_t compact_fair_key_ = 0x564543434D504301ULL;  // "VECCMPC1"
+  uint64_t reload_fair_key_ = 0x56454352454C4401ULL;   // "VECRELD1"
 
   mutable std::mutex task_mu_;
   std::condition_variable task_cv_;

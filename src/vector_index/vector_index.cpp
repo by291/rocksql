@@ -32,6 +32,8 @@ namespace {
       return "EVICTED";
     case VectorIndexState::DROPPING:
       return "DROPPING";
+    case VectorIndexState::RELOADING:
+      return "RELOADING";
   }
   return "UNKNOWN";
 }
@@ -196,11 +198,15 @@ Result<bool> VectorIndex::WaitForVisibleTs(
   if (Status st = check_cancelled(); !st.ok()) {
     return st;
   }
-  if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
-    return false;
-  }
-  if (visible_ts_.load(std::memory_order_acquire) >= target_ts) {
-    return true;
+  {
+    const VectorIndexState st = state_.load(std::memory_order_acquire);
+    if (st == VectorIndexState::READY &&
+        visible_ts_.load(std::memory_order_acquire) >= target_ts) {
+      return true;
+    }
+    if (st != VectorIndexState::READY && st != VectorIndexState::RELOADING) {
+      return false;
+    }
   }
   if (timeout_ms == 0) {
     return false;
@@ -215,11 +221,13 @@ Result<bool> VectorIndex::WaitForVisibleTs(
     if (Status st = check_cancelled(); !st.ok()) {
       return st;
     }
-    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
-      return false;
-    }
-    if (visible_ts_.load(std::memory_order_acquire) >= target_ts) {
+    const VectorIndexState st = state_.load(std::memory_order_acquire);
+    if (st == VectorIndexState::READY &&
+        visible_ts_.load(std::memory_order_acquire) >= target_ts) {
       return true;
+    }
+    if (st != VectorIndexState::READY && st != VectorIndexState::RELOADING) {
+      return false;
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -233,7 +241,8 @@ Result<bool> VectorIndex::WaitForVisibleTs(
 
 Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev) {
   const VectorIndexState st = state_.load(std::memory_order_acquire);
-  if (st == VectorIndexState::DROPPING || st == VectorIndexState::EVICTED) {
+  if (st == VectorIndexState::DROPPING || st == VectorIndexState::EVICTED ||
+      st == VectorIndexState::RELOADING) {
     return Status::Ok();
   }
 
@@ -501,11 +510,19 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
 }
 
 void VectorIndex::EvictFromMemory() noexcept {
-  const VectorIndexState prev =
-      state_.exchange(VectorIndexState::EVICTED, std::memory_order_acq_rel);
-  if (prev == VectorIndexState::DROPPING) {
-    state_.store(VectorIndexState::DROPPING, std::memory_order_release);
-    return;
+  VectorIndexState cur = state_.load(std::memory_order_acquire);
+  for (;;) {
+    if (cur == VectorIndexState::DROPPING) {
+      return;
+    }
+    if (cur == VectorIndexState::EVICTED) {
+      break;
+    }
+    if (state_.compare_exchange_weak(cur, VectorIndexState::EVICTED,
+                                     std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+      break;
+    }
   }
 
   {
@@ -518,6 +535,77 @@ void VectorIndex::EvictFromMemory() noexcept {
     ReleaseTrackedBytesLocked(total);
   }
   NotifyWaiters();
+}
+
+bool VectorIndex::TryBeginReload() noexcept {
+  const uint64_t now_ns = SteadyNowNs();
+  if (now_ns < reload_backoff_until_ns_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  VectorIndexState expected = VectorIndexState::EVICTED;
+  return state_.compare_exchange_strong(expected, VectorIndexState::RELOADING,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire);
+}
+
+void VectorIndex::AbortReloadToEvicted(uint64_t backoff_ns) noexcept {
+  if (backoff_ns > 0) {
+    reload_backoff_until_ns_.store(SteadyNowNs() + backoff_ns,
+                                   std::memory_order_release);
+  }
+  VectorIndexState expected = VectorIndexState::RELOADING;
+  (void)state_.compare_exchange_strong(expected, VectorIndexState::EVICTED,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
+  NotifyWaiters();
+}
+
+bool VectorIndex::InstallReloadedGraph(
+    std::shared_ptr<const HnswGraph> new_graph, VectorDeltaStore new_delta,
+    uint64_t new_applied_ts, uint64_t new_visible_ts, uint64_t new_gen,
+    uint64_t new_graph_bytes, uint64_t new_delta_bytes,
+    ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts) {
+  // Strict lock ordering: `sync_mu_` -> `mu_`, matching `MarkDroppingAndClose`.
+  std::lock_guard<std::mutex> slk(sync_mu_);
+  {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    if (state_.load(std::memory_order_acquire) != VectorIndexState::RELOADING) {
+      new_sub.Close();
+      const uint64_t total_new = new_graph_bytes + new_delta_bytes;
+      if (memory_pool_ != nullptr && total_new > 0) {
+        memory_pool_->ReleaseVectorIndex(total_new);
+      }
+      return false;
+    }
+
+    sub_.Close();
+    sub_ = std::move(new_sub);
+
+    const uint64_t old_total = tracked_graph_bytes_ + tracked_delta_bytes_;
+    graph_ = std::move(new_graph);
+    delta_ = std::move(new_delta);
+    tracked_graph_bytes_ = new_graph_bytes;
+    tracked_delta_bytes_ = new_delta_bytes;
+    ReleaseTrackedBytesLocked(old_total);
+
+    const uint64_t eff_vis = std::max(new_applied_ts, new_visible_ts);
+    applied_ts_.store(new_applied_ts, std::memory_order_release);
+    visible_ts_.store(eff_vis, std::memory_order_release);
+    active_gen_.store(new_gen, std::memory_order_release);
+
+    uint64_t cur_min = min_visible_snapshot_ts_.load(std::memory_order_acquire);
+    while (cur_min < new_min_visible_snapshot_ts &&
+           !min_visible_snapshot_ts_.compare_exchange_weak(
+               cur_min, new_min_visible_snapshot_ts, std::memory_order_release,
+               std::memory_order_relaxed)) {}
+
+    reload_backoff_until_ns_.store(0u, std::memory_order_release);
+    reload_count_.fetch_add(1u, std::memory_order_relaxed);
+    last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+    state_.store(VectorIndexState::READY, std::memory_order_release);
+  }
+  NotifyWaiters();
+  return true;
 }
 
 void VectorIndex::MarkDroppingAndClose() noexcept {
@@ -606,7 +694,7 @@ VectorIndexTelemetryRow VectorIndex::GetTelemetryRow(
                    : 0u;
   row.compaction_count = compaction_count_.load(std::memory_order_relaxed);
   row.quantization = std::string(VectorQuantizationName(spec_.quantization));
-  row.reload_count = 0;
+  row.reload_count = reload_count_.load(std::memory_order_relaxed);
 
   std::shared_lock<std::shared_mutex> lk(mu_);
   if (graph_ != nullptr) {

@@ -478,10 +478,11 @@ class CostModel {
   // Estimates total & startup cost of a `PhysicalVectorIndexScanNode` over a
   // table with `table_rows` rows, `k = limit + offset`, search beam width
   // `ef_search`, residual filter `selectivity` in `(0, 1]`, vector dimension
-  // `dim`, and HNSW degree `m`.
+  // `dim`, HNSW degree `m`, and index-level `quantization`.
   [[nodiscard]] static CostEstimate EstimateVectorIndexScanCost(
       double table_rows, uint64_t k, uint32_t ef_search, double selectivity,
       uint16_t dim, uint16_t m,
+      VectorQuantization quantization = VectorQuantization::NONE,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
   // Estimates `Distinct` cost with `out_rows`-gated base-16 partitioned spill
