@@ -115,6 +115,8 @@ add_library(rocksql_common STATIC
   src/common/types/value_numeric_cast.cpp
   src/common/vector/chunk_utils.cpp
   src/common/vector/data_chunk.cpp
+  src/common/vector/row_layout.cpp
+  src/common/vector/row_layout_codec.cpp
   src/common/vector/tuple_data_collection.cpp
   src/common/vector/vector.cpp
   src/common/workload_budget.cpp

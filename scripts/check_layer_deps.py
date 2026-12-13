@@ -1787,6 +1787,13 @@ def main() -> int:
             "columnar/pax_codec_internal.hpp",
             re.compile(r"columnar/pax_(?:bitpack|encoder|decoder)\.cpp"),
         ),
+        (
+            "common/vector/tuple_data_internal.hpp",
+            re.compile(
+                r"common/vector/(?:row_layout|row_layout_codec|"
+                r"tuple_data_collection)\.cpp"
+            ),
+        ),
     ]
     core_private_leaks: list[str] = []
     for hdr, owner_re in core_private_header_rules:
