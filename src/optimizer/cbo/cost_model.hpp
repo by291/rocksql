@@ -469,6 +469,21 @@ class CostModel {
       bool child_parallel_eligible,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
+  // Estimates per-evaluation SIMD float32 distance cost for a `dim`-dimensional
+  // vector (`L2`, `COSINE`, or `IP`), scaled to `CostParameters::seq_page_cost`.
+  [[nodiscard]] static double SimdDistCost(
+      uint16_t dim,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
+  // Estimates total & startup cost of a `PhysicalVectorIndexScanNode` over a
+  // table with `table_rows` rows, `k = limit + offset`, search beam width
+  // `ef_search`, residual filter `selectivity` in `(0, 1]`, vector dimension
+  // `dim`, and HNSW degree `m`.
+  [[nodiscard]] static CostEstimate EstimateVectorIndexScanCost(
+      double table_rows, uint64_t k, uint32_t ef_search, double selectivity,
+      uint16_t dim, uint16_t m,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
   // Estimates `Distinct` cost with `out_rows`-gated base-16 partitioned spill
   // cliffs and parallel worker speedup + `CombineWorkerSinks`.
   [[nodiscard]] static CostEstimate EstimateDistinctCost(

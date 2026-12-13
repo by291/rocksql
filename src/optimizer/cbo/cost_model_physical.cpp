@@ -20,9 +20,11 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/cbo/selectivity_estimator.hpp"
 #include "optimizer/optimizer.hpp"
+#include "plan/physical_expr_visitor.hpp"
 
 namespace rocksql {
 namespace {
@@ -63,6 +65,76 @@ bool HasUnsafePhysicalRangeJoinExpr(const PhysicalRangeJoinNode& rj) {
          HasUnsafeParallelExpr(rj.build_hi_key.get()) ||
          HasUnsafeParallelExpr(rj.residual_condition.get());
 }
+
+// Estimates per-row SIMD distance evaluation overhead across a `PhysicalExpr`
+// tree so `SeqScan/IndexScan + Projection/Sort/TopN` accurately accounts for
+// high-dimensional `VECTOR(dim)` distance computations in 3-way CBO costing.
+[[nodiscard]] double EstimateExprVectorDistCost(
+    const PhysicalExpr* expr, const CostParameters& params) noexcept {
+  if (expr == nullptr) {
+    return 0.0;
+  }
+  double cost = 0.0;
+  VisitPhysicalExpr(*expr, [&](const PhysicalExpr& e) {
+    if (e.kind != PhysicalExprKind::SCALAR_FUNC) {
+      return;
+    }
+    const auto& fn = static_cast<const PhysicalScalarFuncExpr&>(e);
+    if (fn.func == nullptr || fn.args.size() != 2) {
+      return;
+    }
+    const std::string_view name = fn.func->name;
+    if (name != "l2_distance" && name != "cosine_distance" &&
+        name != "neg_inner_product" && name != "inner_product") {
+      return;
+    }
+    uint16_t dim = 0;
+    for (const auto& arg : fn.args) {
+      if (arg != nullptr && arg->return_type.id == TypeId::VECTOR &&
+          arg->return_type.vector_dim > dim) {
+        dim = arg->return_type.vector_dim;
+      }
+    }
+    cost += CostModel::SimdDistCost(dim > 0 ? dim : 64, params);
+  });
+  return cost;
+}
+
+}  // namespace
+
+double CostModel::SimdDistCost(uint16_t dim,
+                               const CostParameters& params) noexcept {
+  return params.seq_page_cost * std::max(0.10, static_cast<double>(dim) / 64.0);
+}
+
+CostEstimate CostModel::EstimateVectorIndexScanCost(
+    double table_rows, uint64_t k, uint32_t ef_search, double selectivity,
+    uint16_t dim, uint16_t m, const CostParameters& params) noexcept {
+  const double rows = std::max(0.0, table_rows);
+  const double sel = std::clamp(selectivity, 1e-4, 1.0);
+  const double need = static_cast<double>(k);
+  const double est_rows = std::min(need, rows * sel);
+  if (need <= 0.0) {
+    return CostEstimate{0.0, 0.0, 0.0};
+  }
+
+  const double eff_ef =
+      std::min(std::max(rows, 1.0),
+               std::max(static_cast<double>(ef_search), std::max(1.0, need)));
+  const double log_n = std::log2(std::max(rows, 2.0));
+  const double beam_pops = std::min(std::max(rows, 1.0), (0.5 * eff_ef) / sel);
+  const double dist_evals =
+      (log_n + beam_pops) * static_cast<double>(std::max<uint16_t>(m, 4));
+  const double verify_lookups = std::min(
+      std::max(rows, 1.0), std::max(std::max(1.0, need), 0.5 * eff_ef) / sel);
+
+  const double total_cost = params.index_seek_cost +
+                            dist_evals * SimdDistCost(dim, params) +
+                            verify_lookups * params.random_page_cost;
+  return CostEstimate{est_rows, total_cost, total_cost};
+}
+
+namespace {
 
 // resolved `child_srcs` (shared between `ResolvePhysicalColumnSourcesImpl` and
 // `EstimatePhysicalNode(HASH_AGG)` to eliminate redundant subtree re-walks).
@@ -736,23 +808,12 @@ CostEstimate CostModel::EstimatePhysicalNode(
       const double base_rows = (scan.table != nullptr)
                                    ? EstimateSeqScanRows(*scan.table, catalog)
                                    : 1000.0;
-      const double sel = std::clamp(scan.filter_selectivity, 1e-4, 1.0);
-      const double need =
-          static_cast<double>(scan.limit) + static_cast<double>(scan.offset);
-      const double est_rows = std::min(need, std::max(0.0, base_rows * sel));
+      const uint64_t need = scan.limit + scan.offset;
       const uint16_t m =
           scan.index.hnsw_spec.has_value() ? scan.index.hnsw_spec->m : 16;
-      const double log_n = std::log2(std::max(base_rows, 2.0));
-      const double ef = std::max(static_cast<double>(kDefaultHnswEfSearch),
-                                 std::max(1.0, need));
-      const double dist_cost =
-          0.02 * params.seq_page_cost *
-          std::max(1.0, static_cast<double>(scan.dim) / 16.0);
-      const double graph_hops = (ef / sel) * log_n * static_cast<double>(m);
-      const double verify_cost =
-          (std::max(1.0, need) / sel) * params.random_page_cost;
-      const double total_cost = graph_hops * dist_cost + verify_cost;
-      return CostEstimate{est_rows, total_cost, total_cost};
+      return EstimateVectorIndexScanCost(base_rows, need, kDefaultHnswEfSearch,
+                                         scan.filter_selectivity, scan.dim, m,
+                                         params);
     }
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {
@@ -1026,16 +1087,21 @@ CostEstimate CostModel::EstimatePhysicalNode(
     }
 
     case PhysicalPlanKind::PROJECTION: {
-      if (node.children.empty() || node.children[0] == nullptr) {
+      const auto& proj = static_cast<const PhysicalProjectionNode&>(node);
+      if (proj.children.empty() || proj.children[0] == nullptr) {
         return CostEstimate{0.0, 0.0, 0.0};
       }
-      const PhysicalPlanNode& ch = *node.children[0];
+      const PhysicalPlanNode& ch = *proj.children[0];
       const double out_rows = (logical_props != nullptr)
                                   ? logical_props->estimated_rows
                                   : ch.estimated_rows;
-      return CostEstimate{out_rows,
-                          ch.estimated_cost + ch.estimated_rows * 0.05,
-                          ch.estimated_startup_cost};
+      double per_row_expr_cost = 0.05;
+      for (const auto& expr : proj.expressions) {
+        per_row_expr_cost += EstimateExprVectorDistCost(expr.get(), params);
+      }
+      return CostEstimate{
+          out_rows, ch.estimated_cost + ch.estimated_rows * per_row_expr_cost,
+          ch.estimated_startup_cost};
     }
 
     case PhysicalPlanKind::HASH_JOIN: {
@@ -1527,6 +1593,15 @@ CostEstimate CostModel::EstimatePhysicalNode(
                                         ch.estimated_startup_cost},
                            params, sort_width, ctx.config.work_mem_bytes,
                            ctx.config.max_parallel_workers, child_par);
+      double key_dist_cost = 0.0;
+      for (const auto& ob : sort.order_by) {
+        key_dist_cost += EstimateExprVectorDistCost(ob.expr.get(), params);
+      }
+      if (key_dist_cost > 0.0) {
+        const double extra = ch.estimated_rows * key_dist_cost;
+        est.cost += extra;
+        est.startup_cost += extra;
+      }
       if (logical_props != nullptr) {
         est.rows = logical_props->estimated_rows;
       }
@@ -1541,6 +1616,11 @@ CostEstimate CostModel::EstimatePhysicalNode(
       const PhysicalPlanNode& ch = *topn.children[0];
       const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
                                 ch.estimated_startup_cost};
+      double key_dist_cost = 0.0;
+      for (const auto& ob : topn.order_by) {
+        key_dist_cost += EstimateExprVectorDistCost(ob.expr.get(), params);
+      }
+      const double extra_dist_cost = ch.estimated_rows * key_dist_cost;
       const double topn_width = EstimatePhysicalOutputWidth(ch, ctx);
       const bool child_par =
           !HasUnsafeOrderExpr(topn.order_by, topn.limit.get(),
@@ -1567,7 +1647,8 @@ CostEstimate CostModel::EstimatePhysicalNode(
                 : std::min(static_cast<double>(*const_limit),
                            std::max(0.0, ch_est.rows - static_cast<double>(
                                                            *const_offset)));
-        return CostEstimate{out_rows, heap_est.cost, heap_est.startup_cost};
+        return CostEstimate{out_rows, heap_est.cost + extra_dist_cost,
+                            heap_est.startup_cost + extra_dist_cost};
       }
 
       // Dynamic `LIMIT` / `OFFSET`: conservatively price as full Sort with
@@ -1580,7 +1661,8 @@ CostEstimate CostModel::EstimatePhysicalNode(
               ? logical_props->estimated_rows
               : EstimateLimitRows(ch_est.rows, topn.limit.get(),
                                   topn.offset.get());
-      return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
+      return CostEstimate{out_rows, sort_est.cost + extra_dist_cost,
+                          sort_est.startup_cost + extra_dist_cost};
     }
 
     case PhysicalPlanKind::LIMIT: {

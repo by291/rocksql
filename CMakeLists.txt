@@ -619,6 +619,7 @@ if(BUILD_TESTING)
     tests/unit/params_binding_test.cpp
     tests/unit/physical_props_test.cpp
     tests/unit/planner_explain_test.cpp
+    tests/unit/vector_optimizer_test.cpp
     tests/unit/stats_cost_test.cpp
     tests/unit/streaming_pipeline_test.cpp
     tests/unit/window_parser_props_test.cpp
