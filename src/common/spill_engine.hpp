@@ -4,7 +4,7 @@
 // common/spill_engine.hpp — Unified MemoryPool-Governed Spill Engine
 // =============================================================================
 //
-// Provides RockSQL's unified spill subsystem inside `rocksql_common_res`
+// Provides RockSQL's unified spill subsystem inside `rocksql_common`
 // (keeping `<lz4.h>` and `<zstd.h>` strictly `PRIVATE` to `spill_engine.cpp`):
 //
 //   1. `SpillCompressionCodec` (`NONE`, `LZ4`, `ZSTD`) + `CleanupStaleSpillFiles`

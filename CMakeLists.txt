@@ -73,29 +73,37 @@ set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
 )
 
 # =============================================================================
-# Full-Stack Acyclic Static Library DAG (17 Libraries, 0 SCCs)
+# Full-Stack Acyclic Static Library DAG (14 Libraries, 0 SCCs)
 # =============================================================================
-#   rocksql_common            (common/{base,types}: stateless primitives; PUBLIC: fmt, xxHash; PRIVATE: simdjson, re2)
-#     ├── rocksql_parser      (PRIVATE: libpg-query)
-#     └── rocksql_common_obs  (common/{logging,flight_recorder,session_activity,blocking_wait_scope}; PUBLIC: spdlog)
-#           ├── rocksql_function
-#           ├── rocksql_storage   (PRIVATE: RocksDB)
-#           └── rocksql_common_res (common/{memory_pool,cooperative_scheduler,workload_budget,spill_engine,sorted_spill_file}; PUBLIC: unordered_dense; PRIVATE: lz4, zstd)
-#                 ├── rocksql_common_vector (common/vector: Vector, DataChunk, HashTable, TupleDataCollection)
-#                 └── rocksql_txn           (+ rocksql_storage)
-#                       └── rocksql_catalog (PRIVATE: protobuf)
-#                             ├── rocksql_columnar (+ rocksql_common_vector; PRIVATE: protobuf, lz4, zstd)
-#                             ├── rocksql_physical_plan (+ rocksql_function)
-#                             │     └── rocksql_execution (+ rocksql_common_vector, rocksql_columnar)
-#                             └── rocksql_binder (+ rocksql_parser, rocksql_function)
-#                                   └── rocksql_planner (+ rocksql_physical_plan)
-#                                         └── rocksql_optimizer
-#                                               └── rocksql_ddl (+ rocksql_execution)
-#                                                     └── rocksql_server (PRIVATE: CLI11, asio)
+#   rocksql_common          (base, types, vector, logging/scheduler/memory/spill;
+#                            PUBLIC: fmt, spdlog, xxHash, unordered_dense;
+#                            PRIVATE: simdjson, re2, lz4, zstd)
+#     ├── rocksql_parser    (PRIVATE: libpg-query)
+#     ├── rocksql_function
+#     └── rocksql_storage   (PRIVATE: RocksDB)
+#           └── rocksql_txn
+#                 └── rocksql_catalog (PRIVATE: protobuf)
+#                       ├── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
+#                       ├── rocksql_physical_plan (+ rocksql_function)
+#                       │     └── rocksql_execution (+ rocksql_columnar)
+#                       └── rocksql_binder (+ rocksql_parser, rocksql_function)
+#                             └── rocksql_planner (+ rocksql_physical_plan)
+#                                   └── rocksql_optimizer
+#                                         └── rocksql_ddl (+ rocksql_execution)
+#                                               └── rocksql_server (PRIVATE: CLI11, asio)
 
-# 1. `rocksql_common`: Pure stateless base primitives, SQL enums, types, values & codecs.
+# 1. `rocksql_common`: Shared engine foundation — stateless base/types,
+#    vectorized containers, observability, memory/scheduler governance & spill.
 add_library(rocksql_common STATIC
   src/common/base/text_utils.cpp
+  src/common/blocking_wait_scope.cpp
+  src/common/cooperative_scheduler.cpp
+  src/common/flight_recorder.cpp
+  src/common/logging.cpp
+  src/common/memory_pool.cpp
+  src/common/session_activity.cpp
+  src/common/sorted_spill_file.cpp
+  src/common/spill_engine.cpp
   src/common/types/composite_codec.cpp
   src/common/types/jsonb_utils.cpp
   src/common/types/timezone.cpp
@@ -105,9 +113,14 @@ add_library(rocksql_common STATIC
   src/common/types/value_composite.cpp
   src/common/types/value_datetime.cpp
   src/common/types/value_numeric_cast.cpp
+  src/common/vector/chunk_utils.cpp
+  src/common/vector/data_chunk.cpp
+  src/common/vector/tuple_data_collection.cpp
+  src/common/vector/vector.cpp
+  src/common/workload_budget.cpp
 )
 # Expose src/ publicly so all engine modules and tests include headers uniformly
-# as "common/base/status.hpp", "common/logging.hpp", etc.
+# as "common/base/status.hpp", "common/logging.hpp", "common/vector/vector.hpp", etc.
 target_include_directories(rocksql_common
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -115,42 +128,12 @@ target_compile_options(rocksql_common PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_common
   PUBLIC
     fmt::fmt
+    spdlog::spdlog
     xxHash::xxhash
+    unordered_dense::unordered_dense
   PRIVATE
     simdjson::simdjson
     re2::re2
-)
-
-# 1b. `rocksql_common_obs`: Structured logging v2 gateway, Flight Recorder,
-#     engine telemetry, session activity, and blocking-wait scope hooks.
-add_library(rocksql_common_obs STATIC
-  src/common/blocking_wait_scope.cpp
-  src/common/flight_recorder.cpp
-  src/common/logging.cpp
-  src/common/session_activity.cpp
-)
-target_compile_options(rocksql_common_obs PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_common_obs
-  PUBLIC
-    rocksql_common
-    spdlog::spdlog
-)
-
-# 1c. `rocksql_common_res`: Unified memory pool governance, cooperative MLFQ
-#     scheduler, workload budgets, and compressed spill I/O engine.
-add_library(rocksql_common_res STATIC
-  src/common/cooperative_scheduler.cpp
-  src/common/memory_pool.cpp
-  src/common/sorted_spill_file.cpp
-  src/common/spill_engine.cpp
-  src/common/workload_budget.cpp
-)
-target_compile_options(rocksql_common_res PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_common_res
-  PUBLIC
-    rocksql_common_obs
-    unordered_dense::unordered_dense
-  PRIVATE
     lz4::lz4
     zstd::libzstd
 )
@@ -166,7 +149,7 @@ add_library(rocksql_storage STATIC
 target_compile_options(rocksql_storage PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_storage
   PUBLIC
-    rocksql_common_obs
+    rocksql_common
   PRIVATE
     RocksDB::rocksdb
 )
@@ -188,7 +171,6 @@ target_compile_options(rocksql_txn PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_txn
   PUBLIC
     rocksql_storage
-    rocksql_common_res
 )
 
 # 4. `rocksql_catalog`: MVCC UDT `cf_meta` Protobuf catalog & virtual pg_catalog.
@@ -244,23 +226,9 @@ target_link_libraries(rocksql_parser
     unofficial::libpg-query::libpg-query
 )
 
-# 6. `rocksql_common_vector`: Columnar vector, DataChunk, SwissTable, RowLayout
-#    & TupleDataCollection primitives (strictly acyclic over common_res).
-add_library(rocksql_common_vector STATIC
-  src/common/vector/chunk_utils.cpp
-  src/common/vector/data_chunk.cpp
-  src/common/vector/tuple_data_collection.cpp
-  src/common/vector/vector.cpp
-)
-target_compile_options(rocksql_common_vector PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_common_vector
-  PUBLIC
-    rocksql_common_res
-)
-
-# 7. `rocksql_columnar`: Native PAX columnar replica engine, adaptive
-#    encodings, ZoneMaps, and format-agnostic `TableScanSession` contract
-#    (strictly acyclic over `rocksql_catalog` and `rocksql_common_vector`).
+# 6. `rocksql_columnar`: Native PAX columnar replica engine, adaptive
+#    encodings, ZoneMaps, DeltaStore, and background sync/compaction
+#    (strictly acyclic over `rocksql_catalog` and `rocksql_common`).
 add_library(rocksql_columnar STATIC
   "${COLUMNAR_PROTO_PB_CC}"
   src/columnar/columnar_manager.cpp
@@ -287,15 +255,14 @@ target_compile_options(rocksql_columnar PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_columnar
   PUBLIC
     rocksql_catalog
-    rocksql_common_vector
   PRIVATE
     protobuf::libprotobuf
     lz4::lz4
     zstd::libzstd
 )
 
-# 8. `rocksql_function`: Pure built-in function metadata descriptors and
-#    `FunctionRegistry` singleton (strictly acyclic over `rocksql_common_obs`).
+# 7. `rocksql_function`: Pure built-in function metadata descriptors and
+#    `FunctionRegistry` singleton (strictly acyclic over `rocksql_common`).
 add_library(rocksql_function STATIC
   src/function/builtin_function_metadata.cpp
   src/function/function_registry.cpp
@@ -303,7 +270,7 @@ add_library(rocksql_function STATIC
 target_compile_options(rocksql_function PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_function
   PUBLIC
-    rocksql_common_obs
+    rocksql_common
 )
 
 # 9. `rocksql_binder`: SQL name/type resolver, bound IR, and built-in function
@@ -354,11 +321,10 @@ target_link_libraries(rocksql_physical_plan
     rocksql_function
 )
 
-# 11. `rocksql_execution`: Vectorized expression engine, built-in function
+# 10. `rocksql_execution`: Vectorized expression engine, built-in function
 #     kernels, physical operators, pipeline scheduler, FK enforcer, and stats
-#     analyzer. Links strictly `rocksql_physical_plan` + `rocksql_common_vector`
-#     + `rocksql_columnar` (zero `binder/`, `parser/`, `planner/logical_plan`,
-#     or `optimizer/`).
+#     analyzer. Links strictly `rocksql_physical_plan` + `rocksql_columnar`
+#     (zero `binder/`, `parser/`, `planner/logical_plan`, or `optimizer/`).
 add_library(rocksql_execution STATIC
   src/execution/expression_executor.cpp
   src/execution/expr/numeric_ops.cpp
@@ -437,7 +403,6 @@ target_compile_options(rocksql_execution PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_execution
   PUBLIC
     rocksql_physical_plan
-    rocksql_common_vector
     rocksql_columnar
 )
 
@@ -907,7 +872,6 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   target_link_libraries(rocksql_bench_storage_runtime
     PRIVATE
       rocksql_storage
-      rocksql_common_vector
       benchmark::benchmark_main
   )
   target_compile_options(rocksql_bench_storage_runtime PRIVATE -Wall -Wextra -Wpedantic)

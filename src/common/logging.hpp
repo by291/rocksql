@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Provides RockSQL's engine-wide structured logging subsystem strictly inside
-// `rocksql_common_obs` (preserving the acyclic CMake static library DAG):
+// `rocksql_common` (preserving the acyclic CMake static library DAG):
 //   - Component-scoped verbosity (`LogComp`) backed by a lock-free atomic level
 //     table (`ShouldLog()` costs one `relaxed` atomic load when disabled).
 //   - Typed structured logging (`event` + `KV(key, value)`) serialized directly

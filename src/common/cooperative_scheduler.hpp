@@ -9,7 +9,7 @@
 // and background maintenance (`AUTO-ANALYZE`).
 //
 // Layering Invariant:
-//   Lives strictly inside `rocksql_common_res` with ZERO `storage/`, `txn/`,
+//   Lives strictly inside `rocksql_common` with ZERO `storage/`, `txn/`,
 //   `execution/`, `server/`, or `<asio/...>` includes so every engine layer
 //   consumes one unified scheduler without introducing dependency cycles.
 //
