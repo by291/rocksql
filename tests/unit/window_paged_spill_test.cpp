@@ -871,6 +871,15 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
 
   auto sess = db->CreateSession();
 
+  // Disable parallel scans for this in-memory vs. spilled parity harness:
+  // several queries below exercise tie-sensitive window functions
+  // (`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`/`LAG`/`LEAD`/`STRING_AGG`) over
+  // non-unique `ORDER BY` keys (`grp`, `d`), where dynamic work-stealing in
+  // `ParallelSeqScan` legitimately varies intra-peer-group arrival order
+  // between runs. Parallel partition-aligned window parity is covered
+  // separately in `UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit`.
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 0").ok());
+
   auto exec_rows = [&](std::string_view sql) -> std::vector<std::vector<Value>> {
     auto r = sess->Execute(sql);
     EXPECT_TRUE(r.ok()) << "SQL failed: " << sql << " -> "
