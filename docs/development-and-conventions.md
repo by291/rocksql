@@ -47,27 +47,20 @@ cmake --preset asan-ubsan && cmake --build build-asan -j
 cmake --preset tsan && cmake --build build-tsan -j
 ```
 
-> **Protobuf & vcpkg ASan ABI Note**: Prebuilt vcpkg `libprotobuf.a` and `librocksdb.a` are compiled without `-fsanitize=address`. Because Protobuf v36's `port_def.inc` enables `PROTOBUF_MESSAGE_GLOBALS` whenever `ABSL_HAVE_ADDRESS_SANITIZER` is active — mismatching `libprotobuf.a`'s `TcParser` table layout — `CMakeLists.txt` sets `PRIVATE PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT` on `rocksql_catalog` and `rocksql_columnar`. When running `build-asan` binaries directly outside `ctest --preset asan-ubsan`, pass `ASAN_OPTIONS=detect_container_overflow=0` to avoid false container-overflow reports across the uninstrumented vcpkg STL boundary.
+> **Protobuf & vcpkg ASan ABI Note**: Prebuilt vcpkg `libprotobuf.a` and `librocksdb.a` are compiled without `-fsanitize=address`. Because Protobuf v36's `port_def.inc` enables `PROTOBUF_MESSAGE_GLOBALS` whenever `ABSL_HAVE_ADDRESS_SANITIZER` is active — mismatching `libprotobuf.a`'s `TcParser` table layout — `CMakeLists.txt` sets `PRIVATE PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT` on `rocksql_storage` and `rocksql_execution`. When running `build-asan` binaries directly outside `ctest --preset asan-ubsan`, pass `ASAN_OPTIONS=detect_container_overflow=0` to avoid false container-overflow reports across the uninstrumented vcpkg STL boundary.
 
-### 1.3 Acyclic 13-Library Static Build DAG (`CMakeLists.txt`)
+### 1.3 Acyclic 6-Library Static Build DAG (`CMakeLists.txt`)
 
-Every engine module compiles into a strictly acyclic static library (0 strongly connected components):
+Fine-grained 13-module `#include` boundaries are enforced by `scripts/check_layer_deps.py` (0 strongly connected components), while `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** aligned with test and third-party isolation boundaries:
 
 ```text
-rocksql_common          (PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
-  ├── rocksql_parser    (PRIVATE: libpg-query)
-  └── rocksql_storage   (PRIVATE: RocksDB)
-        └── rocksql_txn
-              └── rocksql_catalog (PRIVATE: protobuf)
-                    ├── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
-                    └── rocksql_function (self-contained metadata, binders & kernels)
-                          ├── rocksql_plan (pure binder-free IR)
-                          │     └── rocksql_execution (+ rocksql_columnar)
-                          └── rocksql_binder (+ rocksql_parser)
-                                └── rocksql_optimizer (+ rocksql_plan)
-                                      └── rocksql_ddl (+ rocksql_execution)
-                                            └── rocksql_server (PRIVATE: CLI11, asio)
-                                                  └── rocksql-server (executable)
+rocksql_common          (src/common/; PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
+  └── rocksql_storage   (src/storage/ + src/txn/ + src/catalog/; PRIVATE: RocksDB, protobuf)
+        └── rocksql_core (src/function/ + src/plan/; self-contained builtins + binder-free IR)
+              ├── rocksql_execution (src/columnar/ + src/execution/; PRIVATE: protobuf, lz4, zstd)
+              └── rocksql_frontend  (src/parser/ + src/binder/ + src/optimizer/; PRIVATE: libpg-query)
+                    └── rocksql_server (src/ddl/ + src/server/; PRIVATE: CLI11, asio)
+                          └── rocksql-server (executable)
 ```
 
 ---
@@ -80,9 +73,9 @@ All C++ GoogleTest binaries use `gtest_discover_tests(... DISCOVERY_MODE PRE_TES
 
 | Tier | CMake Target | Linked Layer Boundary | CTest Labels | Scope |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1a-1 (Unit)** | `rocksql_storage_txn_tests` | `rocksql_catalog` only (zero parser/exec/server) | `unit;storage_txn` | Common primitives, `CooperativeScheduler`, codecs, `SpillEngine`, `TxnWriteBuffer`, MVCC, `LockManager`, `SsiManager`, `ChangeStream`, catalog/sequence/FK/view overlays. |
-| **Tier 1a-2 (Unit)** | `rocksql_execution_tests` | `rocksql_execution` only (zero binder/optimizer/server) | `unit;execution` | `DataChunk`, vectorized kernels, expression engine, SwissTable HashJoin, radix sort/agg, BKA, spillable sort/distinct, parallel execution. |
-| **Tier 1a-3 (Unit)** | `rocksql_frontend_opt_tests` | `rocksql_optimizer` + `rocksql_execution` (zero ddl/server) | `unit;frontend_opt` | Parser, binder, `FunctionRegistry`, parameter binding, equivalence classes, physical properties, `EXPLAIN`, cost/stats, window parser. |
+| **Tier 1a-1 (Unit)** | `rocksql_storage_txn_tests` | `rocksql_storage` only (zero frontend/exec/server) | `unit;storage_txn` | Common primitives, `CooperativeScheduler`, codecs, `SpillEngine`, `TxnWriteBuffer`, MVCC, `LockManager`, `SsiManager`, `ChangeStream`, catalog/sequence/FK/view overlays. |
+| **Tier 1a-2 (Unit)** | `rocksql_execution_tests` | `rocksql_execution` only (zero frontend/server) | `unit;execution` | `DataChunk`, vectorized kernels, expression engine, SwissTable HashJoin, radix sort/agg, BKA, spillable sort/distinct, parallel execution. |
+| **Tier 1a-3 (Unit)** | `rocksql_frontend_opt_tests` | `rocksql_frontend` + `rocksql_execution` (zero ddl/server) | `unit;frontend_opt` | Parser, binder, `FunctionRegistry`, parameter binding, equivalence classes, physical properties, `EXPLAIN`, cost/stats, window parser. |
 | **Tier 1a-4 (Unit)** | `rocksql_server_wire_tests` | `rocksql_server` + `asio` (sole unit binary linking Asio) | `unit;server_wire` | CLI/logging, MDL extractor, PG v3 wire codec/extended protocol, Asio server, `ResourceScheduler`, MVCC GC, `pg_catalog`, `RootMemoryPool`, HTAP isolation, point executor. |
 | **Tier 1a-5 (Unit)** | `rocksql_engine_unit_tests` | `rocksql_server` (zero `asio`) | `unit;engine_unit` | Whitebox optimizer passes (DPhyp, RBO, constraint rewrites, extended stats, eager agg, PartitionedTopN, AQE, PSP, Range/AsOf join, PAX columnar manager). |
 | **Tier 1b (Integration)** | `rocksql_integration_tests` | `rocksql_server` | `integration` | 72 embedded `Database`/`Session` integration files covering full SQL lifecycle, concurrency, spilling, columnar replicas, `SIGKILL` crash recovery, and HTAP benchmarks. |
@@ -287,7 +280,7 @@ flowchart TD
    | Protobuf isolation | `.pb.h` / `<google/protobuf/...>` allowed only in `catalog/catalog_codec.cpp`, `columnar/pax_encoder.cpp`, and `columnar/columnar_manifest.cpp`. |
    | Asio & Wire isolation | `server/wire/*` confined to `src/server/wire/` and `src/main.cpp`; `<asio/...>` confined to the 5 async wire files; `server/session_internal.hpp` private to non-wire `src/server/`. |
    | Lower-layer boundaries | `common/` has zero upward includes (5-tier internal boundary); `storage/` -> `common/`; `txn/` -> `common/, storage/`; `catalog/` -> `common/, storage/, txn/`; `columnar/` isolated from upper/RocksDB/Asio layers. |
-   | Plan, Execution & DDL isolation | `plan/` (`rocksql_plan`) & `execution/` have zero `parser/`, `binder/`, or `optimizer/` includes; zero raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` in `execution/`/`ddl/`; zero direct `KeyCodec::Decode*`/`RowCodec::Decode*` in `seq_scan.cpp`. |
+   | Plan, Execution & DDL isolation | `plan/` & `execution/` have zero `parser/`, `binder/`, or `optimizer/` includes; zero raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` in `execution/`/`ddl/`; zero direct `KeyCodec::Decode*`/`RowCodec::Decode*` in `seq_scan.cpp`. |
    | Internal header privacy (Rule 2ac) | All module-private `*_internal.hpp` headers (`catalog_store`, `txn_manager`, `rocks_engine`, `pax_codec`, `tuple_data`, `spill`, `jsonb`, `scheduler`, `alter_table`, `expr`, `binder`, `decorrelate`, `index_scan`, `join_order`, `physical_optimizer`, `logical_properties`, `pipeline_builder`, `window`, `hash_join`, `hash_agg`) are strictly confined to their sibling `.cpp` TUs; `pipeline.hpp`/`pipeline_driver.hpp` never include `operator.hpp` or `operators/*`. |
    | Zero TLS / RTTI / Legacy | Zero session/query `thread_local` outside the 6-file mechanical allowlist; zero `dynamic_cast<...>` across `src/`; zero `nlohmann-json`; zero retired physical-in-logical IR nodes or legacy memory/scheduler headers. |
    | Non-blocking TU size advisory | Emits `[WARN]` for any `src/**/*.cpp` exceeding 2,500 lines (exit code unaffected; baseline 0 warnings). |
@@ -298,7 +291,7 @@ flowchart TD
 
 ### 6.1 Adding a Built-In SQL Function
 
-RockSQL uses a **self-contained single-site registration architecture** inside `rocksql_function` (`src/function/function_registry.hpp`, `src/function/builtins/`), so every built-in defines its metadata, AST-free binder (`FunctionBindInput` -> `FunctionBindResult`), and vectorized kernel (`FunctionContext`) together in one domain file with zero `parser/`, `binder/`, or `execution/` dependencies:
+RockSQL uses a **self-contained single-site registration architecture** inside `src/function/` (`rocksql_core`; `src/function/function_registry.hpp`, `src/function/builtins/`), so every built-in defines its metadata, AST-free binder (`FunctionBindInput` -> `FunctionBindResult`), and vectorized kernel (`FunctionContext`) together in one domain file with zero `parser/`, `binder/`, or `execution/` dependencies:
 
 1. **Choose or create the domain module under `src/function/builtins/`**: Open the matching file (`math.cpp`, `string.cpp`, `bytea_uuid.cpp`, `datetime.cpp`, `datetime_construct.cpp`, `jsonb.cpp`, `array_funcs.cpp`, `array_ops.cpp`, `struct.cpp`, `agg_numeric.cpp`, `agg_ordered.cpp`, `agg_collection.cpp`, `table.cpp`, `pg_catalog.cpp`, `sequence.cpp`).
 2. **Define metadata, binder, and kernel together**: Implement the type binder (using `FunctionBindInput` / `FunctionBindResult` + `FuncArgHintFn` from `src/function/function_bind.hpp`) and vectorized evaluation kernel (using `FunctionContext` + `eval_helpers.hpp`), then register the complete descriptor in that module's `Register*Builtins(FunctionRegistry&)` entrypoint (invoked once during immutable `FunctionRegistry::Instance()` bootstrap).
@@ -319,8 +312,8 @@ RockSQL uses a **self-contained single-site registration architecture** inside `
 
 ### 6.4 Adding a Physical Execution Operator
 
-1. **Physical IR & EXPLAIN (`rocksql_plan`)**: Add a `PhysicalPlanKind` enumerator and `Physical*Node` struct in `src/plan/physical_plan.hpp` (keep strictly binder-free; update `ForEachPhysicalNodeExpr` if it holds `PhysicalExpr`s), and add its formatting case in `src/plan/explain.cpp`.
-2. **Optimizer Cost & Lowering (`rocksql_optimizer`)**: Add cost estimation in `src/optimizer/cbo/cost_model_physical.cpp` and lowering logic in `src/optimizer/physical/physical_optimizer.cpp` / `physical_scan_candidates.cpp` / `physical_dml_lowering.cpp` / `physical_planner.cpp` (preserving `PhysicalProperties` ordering/uniqueness propagation).
+1. **Physical IR & EXPLAIN (`src/plan/` in `rocksql_core`)**: Add a `PhysicalPlanKind` enumerator and `Physical*Node` struct in `src/plan/physical_plan.hpp` (keep strictly binder-free; update `ForEachPhysicalNodeExpr` if it holds `PhysicalExpr`s), and add its formatting case in `src/plan/explain.cpp`.
+2. **Optimizer Cost & Lowering (`src/optimizer/` in `rocksql_frontend`)**: Add cost estimation in `src/optimizer/cbo/cost_model_physical.cpp` and lowering logic in `src/optimizer/physical/physical_optimizer.cpp` / `physical_scan_candidates.cpp` / `physical_dml_lowering.cpp` / `physical_planner.cpp` (preserving `PhysicalProperties` ordering/uniqueness propagation).
 3. **Operator Implementation (`rocksql_execution`)**:
    - Create `src/execution/operators/<name>.hpp` and `.cpp` implementing `PhysicalSource`, `PhysicalOperator`, or `PhysicalSink` (`src/execution/operator_base.hpp`).
    - Declare `OperatorMemoryPool` **first** in any state struct owning tracked buffers; use `SpillEngine` for disk spilling; check `exec_ctx->CheckCancelled()` and `CooperativeScheduler` yield hooks in loops.

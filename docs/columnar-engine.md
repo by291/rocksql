@@ -1,8 +1,8 @@
-# RockSQL Native PAX Columnar Engine (`rocksql_columnar`)
+# RockSQL Native PAX Columnar Engine (`src/columnar/`)
 
-`rocksql_columnar` (`src/columnar/`) implements an opt-in, per-table native PAX (Partition Attributes Across) columnar replica engine designed for HTAP analytical acceleration. Columnar replicas lag asynchronously behind RockSQL's authoritative RocksDB UDT row store via `ChangeStream`, never block OLTP commits, guarantee full MVCC snapshot consistency (including `REPEATABLE READ`, `SERIALIZABLE` SSI, and same-transaction RYOW), and require zero dedicated WAL for crash recovery.
+`src/columnar/` (compiled into `rocksql_execution`) implements an opt-in, per-table native PAX (Partition Attributes Across) columnar replica engine designed for HTAP analytical acceleration. Columnar replicas lag asynchronously behind RockSQL's authoritative RocksDB UDT row store via `ChangeStream`, never block OLTP commits, guarantee full MVCC snapshot consistency (including `REPEATABLE READ`, `SERIALIZABLE` SSI, and same-transaction RYOW), and require zero dedicated WAL for crash recovery.
 
-`rocksql_columnar` is strictly acyclic over `rocksql_catalog` (with `protobuf::libprotobuf`, `lz4`, and `zstd` linked `PRIVATE`), maintaining zero transitive dependencies on `parser/`, `binder/`, `function/`, `plan/`, `optimizer/`, `execution/`, `ddl/`, `server/`, `<rocksdb/...>`, or `<asio/...>`.
+`src/columnar/` is strictly acyclic over `src/catalog/` (with `protobuf::libprotobuf`, `lz4`, and `zstd` linked `PRIVATE`), maintaining zero transitive dependencies on `parser/`, `binder/`, `function/`, `plan/`, `optimizer/`, `execution/`, `ddl/`, `server/`, `<rocksdb/...>`, or `<asio/...>`.
 
 See [architecture.md](architecture.md) for the module DAG, [storage-engine.md](storage-engine.md) for the authoritative RocksDB row store, and [query-optimizer.md](query-optimizer.md) for cost-based `ROW_ROCKSDB` vs. `COLUMNAR_PAX` access-path selection.
 

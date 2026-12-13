@@ -2,7 +2,7 @@
 
 **RockSQL** is a single-node, PostgreSQL-compatible, dual-engine **HTAP** (Hybrid Transactional/Analytical Processing) relational database written in **C++20**.
 
-It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row store** for low-latency ACID OLTP with optional per-table **native PAX columnar replicas** (`rocksql_columnar`) for high-throughput analytical queries—all coordinated under one MVCC/SSI transaction manager, one cost-based optimizer, one hierarchical memory pool, and one cooperative MLFQ scheduler.
+It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row store** for low-latency ACID OLTP with optional per-table **native PAX columnar replicas** (`src/columnar/`) for high-throughput analytical queries—all coordinated under one MVCC/SSI transaction manager, one cost-based optimizer, one hierarchical memory pool, and one cooperative MLFQ scheduler.
 
 ---
 
@@ -10,7 +10,7 @@ It pairs a **RocksDB 4-Column-Family User-Defined Timestamp (UDT) primary row st
 
 - **Dual-Engine HTAP Storage**
   - **Primary Row Store (`rocksql_storage`)**: RocksDB 4-CF UDT (`cf_data`, `cf_index`, `cf_meta`, `cf_sys`) with MemComparable keys, `RowCodec` v2 O(1) projection & O(1) `ADD`/`DROP COLUMN` schema evolution, binary JSONB, and tiered LZ4/ZSTD compression.
-  - **Native PAX Columnar Replicas (`rocksql_columnar`)**: Pure C++20 per-table opt-in columnar replicas (`CREATE TABLE ... WITH (columnar_replica = on)` / online non-blocking `ALTER TABLE ... SET (columnar_replica = on)`), featuring 64K RowGroups / 4K Mini-Blocks, 5 adaptive encodings (`RLE`, `DICTIONARY`, `FOR_BITPACK`, `DELTA_BITPACK`, `PLAIN`) + conditional Zstd/LZ4, 128B ZoneMaps, O(1) Mini-Block Late Materialization, `XXH3-64` checksums, timestamped `.del` delete maps, cooperative `L2_OLAP` compaction, and Zero-WAL `SIGKILL` recovery.
+  - **Native PAX Columnar Replicas (`src/columnar/`)**: Pure C++20 per-table opt-in columnar replicas (`CREATE TABLE ... WITH (columnar_replica = on)` / online non-blocking `ALTER TABLE ... SET (columnar_replica = on)`), featuring 64K RowGroups / 4K Mini-Blocks, 5 adaptive encodings (`RLE`, `DICTIONARY`, `FOR_BITPACK`, `DELTA_BITPACK`, `PLAIN`) + conditional Zstd/LZ4, 128B ZoneMaps, O(1) Mini-Block Late Materialization, `XXH3-64` checksums, timestamped `.del` delete maps, cooperative `L2_OLAP` compaction, and Zero-WAL `SIGKILL` recovery.
 - **Full ACID Transactions, Concurrency & Crash Recovery**
   - `READ COMMITTED`, `REPEATABLE READ`, and true `SERIALIZABLE` Snapshot Isolation (`SsiManager` with `RO_SAFE` and `READ ONLY DEFERRABLE` safe snapshots), plus `SAVEPOINT`s.
   - 3-stage pipelined Leader-Follower WAL group commit, bounded-RAM streaming chunked pre-write for arbitrarily large transactions, 64-shard `LockManager` with fast-path weak MDL, `FOR UPDATE/SHARE [NOWAIT | SKIP LOCKED]`, non-blocking row-to-table escalation, and cross-layer deadlock detection.

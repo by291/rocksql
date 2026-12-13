@@ -70,7 +70,7 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 
 # Generate Protobuf binary columnar bindings into build-tree directory so
 # `protobuf::libprotobuf` and `columnar.pb.h` remain strictly `PRIVATE` to
-# `rocksql_columnar` (`pax_encoder.cpp` and `columnar_manifest.cpp`).
+# `rocksql_execution` (`pax_encoder.cpp` and `columnar_manifest.cpp`).
 set(COLUMNAR_PROTO_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/columnar/proto/columnar.proto")
 set(COLUMNAR_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${COLUMNAR_PROTO_GEN_DIR}/columnar/proto")
@@ -102,24 +102,24 @@ add_custom_target(rocksql_protos DEPENDS
 )
 
 # =============================================================================
-# Full-Stack Acyclic Static Library DAG (13 Libraries, 0 SCCs)
+# Coarse 6-Library Acyclic Static Build DAG (0 SCCs)
 # =============================================================================
-#   rocksql_common          (base, types, vector, logging/scheduler/memory/spill;
-#                            PUBLIC: fmt, spdlog, xxHash, unordered_dense;
-#                            PRIVATE: simdjson, re2, lz4, zstd)
-#     ├── rocksql_parser    (PRIVATE: libpg-query)
-#     └── rocksql_storage   (PRIVATE: RocksDB)
-#           └── rocksql_txn
-#                 └── rocksql_catalog (PRIVATE: protobuf)
-#                       ├── rocksql_columnar (PRIVATE: protobuf, lz4, zstd)
-#                       └── rocksql_function (metadata + type-level resolve + eval)
-#                             ├── rocksql_plan (pure binder-free Physical Plan IR)
-#                             │     └── rocksql_execution (+ rocksql_columnar)
-#                             └── rocksql_binder (+ rocksql_parser)
-#                                   └── rocksql_optimizer (+ rocksql_plan; unified
-#                                         logical planning, RBO/CBO & physical lowering)
-#                                         └── rocksql_ddl (+ rocksql_execution)
-#                                               └── rocksql_server (PRIVATE: CLI11, asio)
+# Fine-grained 13-module `#include` and third-party isolation boundaries are
+# enforced by `scripts/check_layer_deps.py`; CMake static libraries align with
+# real link, test, and third-party isolation boundaries:
+#
+#   rocksql_common        (src/common/;
+#                          PUBLIC: fmt, spdlog, xxHash, unordered_dense;
+#                          PRIVATE: simdjson, re2, lz4, zstd)
+#     └── rocksql_storage (src/storage/ + src/txn/ + src/catalog/;
+#                          PRIVATE: RocksDB, protobuf)
+#           └── rocksql_core (src/function/ + src/plan/)
+#                 ├── rocksql_execution (src/columnar/ + src/execution/;
+#                 │                      PRIVATE: protobuf, lz4, zstd)
+#                 └── rocksql_frontend  (src/parser/ + src/binder/ + src/optimizer/;
+#                                        PRIVATE: libpg-query)
+#                       └── rocksql_server (src/ddl/ + src/server/;
+#                                           PRIVATE: CLI11, asio)
 
 # 1. `rocksql_common`: Shared engine foundation — stateless base/types,
 #    vectorized containers, observability, memory/scheduler governance & spill.
@@ -174,8 +174,10 @@ target_link_libraries(rocksql_common
     zstd::libzstd
 )
 
-# 2. `rocksql_storage`: RocksDB Pimpl isolation, key/row codecs, scan predicates, storage perf.
+# 2. `rocksql_storage`: RocksDB Pimpl storage, key/row codecs, MVCC/SSI
+#    transactions, locks, GC, and Protobuf `cf_meta` / virtual `pg_catalog`.
 add_library(rocksql_storage STATIC
+  # storage
   src/storage/rocks_engine.cpp
   src/storage/rocks_engine_io.cpp
   src/storage/rocks_engine_range.cpp
@@ -184,17 +186,7 @@ add_library(rocksql_storage STATIC
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
   src/storage/scan_predicate.cpp
-)
-target_compile_options(rocksql_storage PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_storage
-  PUBLIC
-    rocksql_common
-  PRIVATE
-    RocksDB::rocksdb
-)
-
-# 3. `rocksql_txn`: MVCC transactions, write buffer, spill store, locks, SSI, GC.
-add_library(rocksql_txn STATIC
+  # txn
   src/txn/change_stream.cpp
   src/txn/commit_watermark_tracker.cpp
   src/txn/lock_manager.cpp
@@ -207,15 +199,7 @@ add_library(rocksql_txn STATIC
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
   src/txn/mvcc_gc.cpp
-)
-target_compile_options(rocksql_txn PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_txn
-  PUBLIC
-    rocksql_storage
-)
-
-# 4. `rocksql_catalog`: MVCC UDT `cf_meta` Protobuf catalog & virtual pg_catalog.
-add_library(rocksql_catalog STATIC
+  # catalog
   "${CATALOG_PROTO_PB_CC}"
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
@@ -234,7 +218,7 @@ add_library(rocksql_catalog STATIC
   src/catalog/pg_catalog/empty_views.cpp
   src/catalog/pg_catalog/pg_formatters.cpp
 )
-target_include_directories(rocksql_catalog
+target_include_directories(rocksql_storage
   SYSTEM PRIVATE "${CATALOG_PROTO_GEN_DIR}"
 )
 # Prebuilt vcpkg `libprotobuf.a` is built without `-fsanitize=address` (so
@@ -243,75 +227,26 @@ target_include_directories(rocksql_catalog
 # `ABSL_HAVE_ADDRESS_SANITIZER` is active, which mismatches `libprotobuf.a`'s
 # `TcParser` table layout under `-fsanitize=address`. Opt out here so
 # `catalog.pb.cc` and `catalog_codec.cpp` stay ABI-compatible with vcpkg
-# `libprotobuf.a` while keeping full ASan instrumentation on `rocksql_catalog`.
-target_compile_definitions(rocksql_catalog
+# `libprotobuf.a` while keeping full ASan instrumentation on `rocksql_storage`.
+target_compile_definitions(rocksql_storage
   PRIVATE
     PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
 )
-target_compile_options(rocksql_catalog PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_catalog
-  PUBLIC
-    rocksql_txn
-  PRIVATE
-    protobuf::libprotobuf
-)
-
-# 5. `rocksql_parser`: Pure syntactic PostgreSQL SQL parser (`libpg-query`
-#    Pimpl isolation) and unbound AST / formatter / visitor utilities.
-add_library(rocksql_parser STATIC
-  src/parser/ast_format.cpp
-  src/parser/parse_ddl.cpp
-  src/parser/parse_expr.cpp
-  src/parser/parse_stmt.cpp
-)
-target_compile_options(rocksql_parser PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_parser
+target_compile_options(rocksql_storage PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_storage
   PUBLIC
     rocksql_common
   PRIVATE
-    unofficial::libpg-query::libpg-query
-)
-
-# 6. `rocksql_columnar`: Native PAX columnar replica engine, adaptive
-#    encodings, ZoneMaps, DeltaStore, and background sync/compaction
-#    (strictly acyclic over `rocksql_catalog` and `rocksql_common`).
-add_library(rocksql_columnar STATIC
-  "${COLUMNAR_PROTO_PB_CC}"
-  src/columnar/columnar_manager.cpp
-  src/columnar/columnar_manifest.cpp
-  src/columnar/columnar_replica.cpp
-  src/columnar/delta_store.cpp
-  src/columnar/pax_bitpack.cpp
-  src/columnar/pax_decoder.cpp
-  src/columnar/pax_encoder.cpp
-  src/columnar/pax_segment_reader.cpp
-  src/columnar/pax_segment_writer.cpp
-  src/columnar/segment_delete_map.cpp
-)
-target_include_directories(rocksql_columnar
-  SYSTEM PRIVATE "${COLUMNAR_PROTO_GEN_DIR}"
-)
-# Keep `columnar.pb.cc` and columnar protobuf codecs ABI-compatible with
-# prebuilt vcpkg `libprotobuf.a` under `-fsanitize=address`.
-target_compile_definitions(rocksql_columnar
-  PRIVATE
-    PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
-)
-target_compile_options(rocksql_columnar PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_columnar
-  PUBLIC
-    rocksql_catalog
-  PRIVATE
+    RocksDB::rocksdb
     protobuf::libprotobuf
-    lz4::lz4
-    zstd::libzstd
 )
 
-# 7. `rocksql_function`: Self-contained built-in SQL function registry,
-#    execution-free `FunctionContext`, AST-free signature resolvers, and
-#    vectorized evaluators (strictly acyclic over `rocksql_catalog` and
-#    `rocksql_common`, zero parser/binder/planner/optimizer/execution deps).
-add_library(rocksql_function STATIC
+# 3. `rocksql_core`: Shared SQL runtime foundation — self-contained built-in
+#    function registry/binders/kernels (`src/function/`) and binder-free
+#    Physical Plan IR + EXPLAIN (`src/plan/`). Shared diamond base consumed by
+#    both `rocksql_execution` and `rocksql_frontend`.
+add_library(rocksql_core STATIC
+  # function
   src/function/builtins/agg_collection.cpp
   src/function/builtins/agg_numeric.cpp
   src/function/builtins/agg_ordered.cpp
@@ -330,58 +265,36 @@ add_library(rocksql_function STATIC
   src/function/eval_helpers.cpp
   src/function/function_bind.cpp
   src/function/function_registry.cpp
-)
-target_compile_options(rocksql_function PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_function
-  PUBLIC
-    rocksql_catalog
-)
-
-# 8. `rocksql_binder`: SQL name/type resolver, bound IR, and generic function
-#    dispatch (strictly acyclic over catalog, parser, and self-contained function).
-add_library(rocksql_binder STATIC
-  src/binder/binder.cpp
-  src/binder/bind_cte.cpp
-  src/binder/bind_ddl.cpp
-  src/binder/bind_dml.cpp
-  src/binder/bind_expr.cpp
-  src/binder/bind_expr_ops.cpp
-  src/binder/bind_from_join.cpp
-  src/binder/bind_functions.cpp
-  src/binder/bind_select.cpp
-  src/binder/bound_expr_utils.cpp
-  src/binder/parsed_expr_cache.cpp
-)
-target_compile_options(rocksql_binder PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_binder
-  PUBLIC
-    rocksql_catalog
-    rocksql_parser
-    rocksql_function
-)
-
-# 9. `rocksql_plan`: Pure binder-free Physical Plan IR (`PhysicalExpr`,
-#    `PhysicalPlanNode`, `plan_types`, `point_plan`, `const_eval`, `explain`).
-#    Strictly acyclic over `rocksql_catalog` and `rocksql_function` with zero
-#    `binder/`, `parser/`, or `optimizer/` dependencies.
-add_library(rocksql_plan STATIC
+  # plan
   src/plan/const_eval.cpp
   src/plan/explain.cpp
   src/plan/physical_expr.cpp
   src/plan/physical_plan.cpp
 )
-target_compile_options(rocksql_plan PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_plan
+target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_core
   PUBLIC
-    rocksql_catalog
-    rocksql_function
+    rocksql_storage
 )
 
-# 10. `rocksql_execution`: Vectorized expression engine, physical operators,
-#     pipeline scheduler, unified scans, FK enforcer, and stats analyzer. Links
-#     strictly `rocksql_plan` + `rocksql_columnar` (zero `binder/`, `parser/`,
-#     or `optimizer/`).
+# 4. `rocksql_execution`: Native PAX columnar replica engine (`src/columnar/`)
+#    and vectorized physical execution engine, pipelines, unified scans, FK
+#    enforcer, and stats analyzer (`src/execution/`). Zero `parser/`,
+#    `binder/`, or `optimizer/` dependencies.
 add_library(rocksql_execution STATIC
+  # columnar
+  "${COLUMNAR_PROTO_PB_CC}"
+  src/columnar/columnar_manager.cpp
+  src/columnar/columnar_manifest.cpp
+  src/columnar/columnar_replica.cpp
+  src/columnar/delta_store.cpp
+  src/columnar/pax_bitpack.cpp
+  src/columnar/pax_decoder.cpp
+  src/columnar/pax_encoder.cpp
+  src/columnar/pax_segment_reader.cpp
+  src/columnar/pax_segment_writer.cpp
+  src/columnar/segment_delete_map.cpp
+  # execution
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp
   src/execution/expr/expr_scalar_helpers.cpp
@@ -449,17 +362,47 @@ add_library(rocksql_execution STATIC
   src/execution/operators/union_table_func.cpp
   src/execution/stats/stats_analyzer.cpp
 )
+target_include_directories(rocksql_execution
+  SYSTEM PRIVATE "${COLUMNAR_PROTO_GEN_DIR}"
+)
+# Keep `columnar.pb.cc` and columnar protobuf codecs ABI-compatible with
+# prebuilt vcpkg `libprotobuf.a` under `-fsanitize=address`.
+target_compile_definitions(rocksql_execution
+  PRIVATE
+    PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
+)
 target_compile_options(rocksql_execution PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_execution
   PUBLIC
-    rocksql_plan
-    rocksql_columnar
+    rocksql_core
+  PRIVATE
+    protobuf::libprotobuf
+    lz4::lz4
+    zstd::libzstd
 )
 
-# 11. `rocksql_optimizer`: Unified logical planning (`LogicalPlanner`), logical
-#     RBO/CBO, selectivity & cost models, physical lowering (`BoundExpr` ->
-#     `PhysicalExpr`), point planning, and top-level `Planner` facade.
-add_library(rocksql_optimizer STATIC
+# 5. `rocksql_frontend`: SQL parser (`libpg-query`), binder, logical planner,
+#    RBO/CBO rewrites, selectivity/cost models, and physical lowering (`src/parser/`,
+#    `src/binder/`, `src/optimizer/`). Zero `execution/` dependencies.
+add_library(rocksql_frontend STATIC
+  # parser
+  src/parser/ast_format.cpp
+  src/parser/parse_ddl.cpp
+  src/parser/parse_expr.cpp
+  src/parser/parse_stmt.cpp
+  # binder
+  src/binder/binder.cpp
+  src/binder/bind_cte.cpp
+  src/binder/bind_ddl.cpp
+  src/binder/bind_dml.cpp
+  src/binder/bind_expr.cpp
+  src/binder/bind_expr_ops.cpp
+  src/binder/bind_from_join.cpp
+  src/binder/bind_functions.cpp
+  src/binder/bind_select.cpp
+  src/binder/bound_expr_utils.cpp
+  src/binder/parsed_expr_cache.cpp
+  # optimizer
   src/optimizer/logical_planner.cpp
   src/optimizer/optimizer.cpp
   src/optimizer/point_planner.cpp
@@ -503,31 +446,25 @@ add_library(rocksql_optimizer STATIC
   src/optimizer/physical/physical_ordered_agg.cpp
   src/optimizer/physical/physical_planner.cpp
 )
-target_compile_options(rocksql_optimizer PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_optimizer
+target_compile_options(rocksql_frontend PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_frontend
   PUBLIC
-    rocksql_binder
-    rocksql_plan
+    rocksql_core
+  PRIVATE
+    unofficial::libpg-query::libpg-query
 )
 
-# 12. `rocksql_ddl`: Transactional DDL & ALTER TABLE backfill/validation engine.
-add_library(rocksql_ddl STATIC
+# 6. `rocksql_server`: Transactional DDL/ALTER engine (`src/ddl/`), embedded
+#    `Database`/`Session`, plan cache, MDL, GUC, resource scheduling, CLI
+#    config, and PostgreSQL v3 wire server (`src/server/`).
+add_library(rocksql_server STATIC
+  # ddl
   src/ddl/alter_table_columns.cpp
   src/ddl/alter_table_executor.cpp
   src/ddl/alter_table_helpers.cpp
   src/ddl/alter_table_rewrite.cpp
   src/ddl/ddl_executor.cpp
-)
-target_compile_options(rocksql_ddl PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rocksql_ddl
-  PUBLIC
-    rocksql_optimizer
-    rocksql_execution
-)
-
-# 13. `rocksql_server`: Embedded `Database`/`Session`, plan cache, MDL, GUC,
-#     resource scheduling, CLI config, and PostgreSQL v3 wire server.
-add_library(rocksql_server STATIC
+  # server
   src/server/cli_config.cpp
   src/server/database.cpp
   src/server/mdl_extractor.cpp
@@ -548,7 +485,8 @@ add_library(rocksql_server STATIC
 target_compile_options(rocksql_server PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_server
   PUBLIC
-    rocksql_ddl
+    rocksql_frontend
+    rocksql_execution
   PRIVATE
     CLI11::CLI11
     asio::asio
@@ -583,7 +521,7 @@ if(BUILD_TESTING)
 
   # ---------------------------------------------------------------------------
   # Tier 1a-1: Common / Storage / Txn / Catalog Unit Tests
-  #            (links strictly `rocksql_catalog` — zero parser/exec/server)
+  #            (links strictly `rocksql_storage` — zero frontend/exec/server)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_storage_txn_tests
     tests/unit/common_test.cpp
@@ -606,7 +544,7 @@ if(BUILD_TESTING)
   )
   target_link_libraries(rocksql_storage_txn_tests
     PRIVATE
-      rocksql_catalog
+      rocksql_storage
       GTest::gtest_main
   )
   target_include_directories(rocksql_storage_txn_tests SYSTEM PRIVATE
@@ -655,7 +593,7 @@ if(BUILD_TESTING)
 
   # ---------------------------------------------------------------------------
   # Tier 1a-3: Parser / Binder / Planner / Optimizer Unit Tests
-  #            (links `rocksql_optimizer` + `rocksql_execution` — zero ddl/server)
+  #            (links `rocksql_frontend` + `rocksql_execution` — zero ddl/server)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_frontend_opt_tests
     tests/unit/test_env_init.cpp
@@ -674,7 +612,7 @@ if(BUILD_TESTING)
   )
   target_link_libraries(rocksql_frontend_opt_tests
     PRIVATE
-      rocksql_optimizer
+      rocksql_frontend
       rocksql_execution
       GTest::gtest_main
   )

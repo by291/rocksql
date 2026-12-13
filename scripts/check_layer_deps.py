@@ -1149,7 +1149,7 @@ def main() -> int:
     #     - Retired `src/planner/` directory must not exist on disk.
     #     - `src/execution/`: zero transitive includes of `binder/`, `parser/`,
     #       `optimizer/`, `ddl/`, or `server/`.
-    #     - `src/plan/` (`rocksql_plan`): zero transitive includes of `binder/`,
+    #     - `src/plan/` (`rocksql_core`): zero transitive includes of `binder/`,
     #       `parser/`, `optimizer/`, `execution/`, `ddl/`, or `server/`.
     retired_planner_exists = (SRC_ROOT / "planner").exists()
     exec_forbidden_mods = {"binder", "parser", "optimizer", "ddl", "server"}

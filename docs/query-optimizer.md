@@ -50,7 +50,7 @@ See also: [System Architecture](architecture.md), [Execution Engine](execution-e
      PointExecutor / DML Operators              Binder-Free PhysicalPlanNode Tree
 ```
 
-All optimizer intermediate representations respect the compile-firewall invariants in [System Architecture](architecture.md): `LogicalPlanner` and `PhysicalOptimizer` live together in `rocksql_optimizer` (zero `execution/` dependencies) and emit a strictly binder-free `PhysicalPlanNode` / `PhysicalExpr` tree (`rocksql_plan`).
+All optimizer intermediate representations respect the compile-firewall invariants in [System Architecture](architecture.md): `LogicalPlanner` and `PhysicalOptimizer` live together in `src/optimizer/` (`rocksql_frontend`, zero `execution/` dependencies) and emit a strictly binder-free `PhysicalPlanNode` / `PhysicalExpr` tree (`src/plan/` in `rocksql_core`).
 
 ---
 
@@ -67,7 +67,7 @@ All optimizer intermediate representations respect the compile-firewall invarian
 
 ### `ParsedExprCache` (`src/binder/parsed_expr_cache.hpp`, `src/binder/parsed_expr_cache.cpp`)
 
-Persisted catalog metadata stores `DEFAULT` and `CHECK` expressions as canonical SQL strings so `rocksql_catalog` stays free of parser and binder dependencies. To avoid repeated `libpg-query` `Parser::ParseExpr` calls on hot DML binds, `ParsedExprCache::Instance()` maintains a process-wide, thread-safe map from `expr_sql` to `std::shared_ptr<const ast::Expr>`:
+Persisted catalog metadata stores `DEFAULT` and `CHECK` expressions as canonical SQL strings so `src/catalog/` (`rocksql_storage`) stays free of parser and binder dependencies. To avoid repeated `libpg-query` `Parser::ParseExpr` calls on hot DML binds, `ParsedExprCache::Instance()` maintains a process-wide, thread-safe map from `expr_sql` to `std::shared_ptr<const ast::Expr>`:
 
 - Uses transparent `std::string_view` hashing/equality over `ankerl::unordered_dense::map` for zero-allocation cache hits.
 - Hard-capped at `kMaxEntries = 4096` entries to bound resident memory.

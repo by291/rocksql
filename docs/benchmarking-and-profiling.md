@@ -96,7 +96,7 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
 | Target | Source(s) | Link Boundary | Extra Definitions / Notes |
 | :--- | :--- | :--- | :--- |
 | `rocksql_bench_storage_runtime` | `benchmarks/micro/bench_storage_runtime.cpp` | `rocksql_storage`, `benchmark::benchmark_main` | Fast leaf rebuilds; `-Wall -Wextra -Wpedantic` |
-| `rocksql_bench_columnar_exec` | `benchmarks/micro/bench_columnar_exec.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `rocksql_columnar` + vectorized exprs |
+| `rocksql_bench_columnar_exec` | `benchmarks/micro/bench_columnar_exec.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Covers `src/columnar/` + vectorized exprs |
 | `rocksql_bench_txn_engine` | `benchmarks/micro/bench_txn_engine.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Embedded engine, lock/txn/cache hot paths |
 | `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Defines `ROCKSQL_BENCH_SQL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/macro/sql"` |
 | `rocksql_benchmarks` | Custom meta-target | Depends on all 4 binaries + `rocksql-server` | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j` |
