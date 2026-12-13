@@ -150,6 +150,7 @@ add_library(rocksql_common STATIC
   src/common/types/value_numeric_cast.cpp
   src/common/types/vector_codec.cpp
   src/common/types/vector_ops.cpp
+  src/common/types/vector_quant.cpp
   src/common/vector/chunk_utils.cpp
   src/common/vector/data_chunk.cpp
   src/common/vector/row_layout.cpp
@@ -577,6 +578,7 @@ if(BUILD_TESTING)
     tests/unit/compact_agg_join_test.cpp
     tests/unit/composite_type_codec_test.cpp
     tests/unit/vector_type_test.cpp
+    tests/unit/vector_quant_test.cpp
     tests/unit/hnsw_graph_test.cpp
     tests/unit/extended_types_functions_test.cpp
     tests/unit/memory_sort_distinct_test.cpp
