@@ -11,6 +11,7 @@ include(CTest)
 # Off by default so regular incremental builds stay fast; use `--target tidy`
 # for parallel on-demand analysis across all `src/**/*.cpp` translation units.
 option(ROCKSQL_ENABLE_CLANG_TIDY "Run clang-tidy during C++ compilation" OFF)
+option(ROCKSQL_CLANG_TIDY_WERROR "Treat clang-tidy warnings as errors in the tidy target" OFF)
 find_program(ROCKSQL_CLANG_TIDY
   NAMES clang-tidy
   HINTS /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin
@@ -91,6 +92,13 @@ add_custom_command(
 set_source_files_properties("${COLUMNAR_PROTO_PB_CC}" PROPERTIES
   COMPILE_OPTIONS "-w"
   SKIP_LINTING ON
+)
+
+# Umbrella codegen target so `tidy` works on a fresh build directory without
+# compiling any C++ object files first.
+add_custom_target(rocksql_protos DEPENDS
+  "${CATALOG_PROTO_PB_H}"
+  "${COLUMNAR_PROTO_PB_H}"
 )
 
 # =============================================================================
@@ -1008,11 +1016,17 @@ if(ROCKSQL_CLANG_FORMAT)
 endif()
 
 if(ROCKSQL_RUN_CLANG_TIDY AND ROCKSQL_CLANG_TIDY)
+  set(ROCKSQL_TIDY_EXTRA_ARGS "")
+  if(ROCKSQL_CLANG_TIDY_WERROR)
+    list(APPEND ROCKSQL_TIDY_EXTRA_ARGS "-warnings-as-errors=*")
+  endif()
   add_custom_target(tidy
     COMMAND "${ROCKSQL_RUN_CLANG_TIDY}"
             -clang-tidy-binary "${ROCKSQL_CLANG_TIDY}"
             -p "${CMAKE_BINARY_DIR}"
+            ${ROCKSQL_TIDY_EXTRA_ARGS}
             "^${CMAKE_CURRENT_SOURCE_DIR}/src/.*\\.cpp$"
+    DEPENDS rocksql_protos
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     COMMENT "Running parallel clang-tidy across all src/**/*.cpp translation units"
     USES_TERMINAL

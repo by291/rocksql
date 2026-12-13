@@ -1,0 +1,213 @@
+# =============================================================================
+# .github/workflows/ci.yml — RockSQL Continuous Integration
+# =============================================================================
+# Parallel 4-lane pipeline with 3-tier caching:
+#   1. firewall        (ubuntu-26.04, ~10s)  — compile-firewall & DAG check
+#   2. format          (macos-26, ~20s)      — parallel clang-format --Werror
+#   3. tidy            (macos-26, ~1-2m warm)— proto-only + parallel clang-tidy
+#   4. build-and-test  (ubuntu-26.04 + macos-26 matrix in parallel)
+#      - vcpkg binary cache + ccache + pip wheel cache
+#      - full build (all targets + benchmarks)
+#      - parallel CTest (unit + integration + SLT) + parallel E2E (pytest-xdist)
+# =============================================================================
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-bincache,readwrite
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Compile-Firewall & Module DAG Invariants (~10s, zero C++ build)
+  # ---------------------------------------------------------------------------
+  firewall:
+    name: Compile Firewall & DAG
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run compile-firewall and acyclic DAG check
+        run: python3 scripts/check_layer_deps.py
+
+  # ---------------------------------------------------------------------------
+  # 2. C++20 Formatting Check (parallel clang-format, zero vcpkg build)
+  # ---------------------------------------------------------------------------
+  format:
+    name: C++ Format Check
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang-format
+        run: brew install clang-format
+      - name: Check C++20 formatting in parallel
+        run: |
+          find src tests benchmarks -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 \
+            | xargs -0 -n 32 -P "$(sysctl -n hw.ncpu)" clang-format --dry-run --Werror
+
+  # ---------------------------------------------------------------------------
+  # 3. Parallel clang-tidy across all src/**/*.cpp (proto-only, no C++ build)
+  # ---------------------------------------------------------------------------
+  tidy:
+    name: clang-tidy (src/)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja and LLVM clang-tidy
+        run: brew install ninja llvm
+
+      - name: Resolve VCPKG_ROOT and revision
+        id: vcpkg
+        run: |
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -d "${VCPKG_INSTALLATION_ROOT}" ]; then
+            VCPKG_DIR="${VCPKG_INSTALLATION_ROOT}"
+          elif [ -d "/usr/local/share/vcpkg" ]; then
+            VCPKG_DIR="/usr/local/share/vcpkg"
+          else
+            VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "${GITHUB_ENV}"
+          echo "sha=$(git -C "${VCPKG_DIR}" rev-parse --short HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-bincache
+          key: vcpkg-bincache-${{ runner.os }}-${{ steps.vcpkg.outputs.sha }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-bincache-${{ runner.os }}-${{ steps.vcpkg.outputs.sha }}-
+
+      - name: Configure CMake (compile_commands.json + tidy Werror)
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-bincache"
+          cmake --preset default -DROCKSQL_CLANG_TIDY_WERROR=ON
+
+      - name: Run parallel clang-tidy across all src/**/*.cpp TUs
+        run: cmake --build build --target tidy
+
+  # ---------------------------------------------------------------------------
+  # 4. Cross-Platform Build + Full Test Matrix (Linux Clang & macOS Apple Clang)
+  # ---------------------------------------------------------------------------
+  build-and-test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-clang
+            os: ubuntu-26.04
+            cc: clang
+            cxx: clang++
+            ldflags: -fuse-ld=lld
+          - name: macos-arm64
+            os: macos-26
+            cc: clang
+            cxx: clang++
+            ldflags: ""
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      LDFLAGS: ${{ matrix.ldflags }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & E2E client tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache clang lld pkg-config postgresql-client
+          echo "NPROC=$(nproc)" >> "${GITHUB_ENV}"
+
+      - name: Install build & E2E client tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja ccache libpq
+          echo "/opt/homebrew/opt/libpq/bin" >> "${GITHUB_PATH}"
+          echo "NPROC=$(sysctl -n hw.ncpu)" >> "${GITHUB_ENV}"
+
+      - name: Resolve VCPKG_ROOT and revision
+        id: vcpkg
+        run: |
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -d "${VCPKG_INSTALLATION_ROOT}" ]; then
+            VCPKG_DIR="${VCPKG_INSTALLATION_ROOT}"
+          elif [ -d "/usr/local/share/vcpkg" ]; then
+            VCPKG_DIR="/usr/local/share/vcpkg"
+          else
+            VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "${GITHUB_ENV}"
+          echo "sha=$(git -C "${VCPKG_DIR}" rev-parse --short HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-bincache
+          key: vcpkg-bincache-${{ runner.os }}-${{ steps.vcpkg.outputs.sha }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-bincache-${{ runner.os }}-${{ steps.vcpkg.outputs.sha }}-
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ccache-${{ matrix.name }}
+          max-size: 1G
+
+      - name: Setup Python with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/e2e/requirements.txt
+
+      - name: Configure CMake (default preset)
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-bincache"
+          cmake --preset default \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build all engine, test, and benchmark targets
+        run: cmake --build build --parallel "${NPROC}" --target all rocksql_benchmarks
+
+      - name: Run C++ unit, integration, and SLT suites in parallel
+        run: |
+          ctest --preset default \
+            --output-on-failure \
+            --parallel "${NPROC}" \
+            --label-exclude e2e \
+            --repeat until-pass:2
+
+      - name: Provision E2E Python environment
+        run: |
+          bash scripts/setup-e2e-venv.sh
+          .venv/bin/pip install pytest-xdist
+
+      - name: Run live TCP E2E suite in parallel
+        env:
+          ROCKSQL_SERVER_BIN: ${{ github.workspace }}/build/rocksql-server
+        run: .venv/bin/pytest -n auto --dist loadscope -v tests/e2e/

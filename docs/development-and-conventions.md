@@ -124,6 +124,8 @@ cmake --build build --target format
 cmake --build build --target format-check
 
 # Run parallel C++20 static analysis via CMake (`.clang-tidy` + `build/compile_commands.json`)
+# Automatically generates protobuf headers (`rocksql_protos`) first; pass
+# `-DROCKSQL_CLANG_TIDY_WERROR=ON` (as in CI) to fail on any warning.
 cmake --build build --target tidy
 
 # Optional compile-time clang-tidy integration (OFF by default)
@@ -132,6 +134,17 @@ cmake --preset default -DROCKSQL_ENABLE_CLANG_TIDY=ON
 # IDE language server (`.clangd` auto-loads `build/compile_commands.json` & `.clang-tidy`)
 clangd --check=src/plan/physical_plan.cpp
 ```
+
+### 2.3 GitHub Actions CI (`.github/workflows/`)
+
+Two workflows automate verification with 3-tier caching (`vcpkg` binary cache via `files` + `actions/cache@v4`, per-platform/preset `ccache`, and `pip` wheel cache) and full job/test parallelism:
+
+- **`.github/workflows/ci.yml`** (runs on `push` to `main` and all `pull_request`s; PR concurrency auto-cancels superseded runs):
+  1. `firewall` (`ubuntu-26.04`): runs `python3 scripts/check_layer_deps.py`.
+  2. `format` (`macos-26`): runs parallel `clang-format --dry-run --Werror` across `src/`, `tests/`, and `benchmarks/`.
+  3. `tidy` (`macos-26`): restores the macOS `vcpkg` binary cache, generates protobuf headers via `rocksql_protos` (no C++ object compilation), and runs `cmake --build build --target tidy` with `-DROCKSQL_CLANG_TIDY_WERROR=ON`.
+  4. `build-and-test` (`ubuntu-26.04` Linux Clang + `lld` and `macos-26` Apple Clang in parallel): builds `all` + `rocksql_benchmarks`, runs C++ unit/integration/SLT suites in parallel (`ctest --parallel`), and runs live TCP E2E tests in parallel (`pytest -n auto --dist loadscope`).
+- **`.github/workflows/sanitizers.yml`** (nightly `schedule` + manual `workflow_dispatch`): runs `asan-ubsan` and `tsan` in parallel on `ubuntu-26.04`, reusing the Linux `vcpkg` binary cache populated by `ci.yml` alongside per-sanitizer `ccache` buckets.
 
 ---
 
