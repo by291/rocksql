@@ -40,8 +40,8 @@
 #include "columnar/table_scan_session.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 
 namespace rocksql {
 

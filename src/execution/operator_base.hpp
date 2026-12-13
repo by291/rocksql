@@ -35,11 +35,11 @@
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "common/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/validity_mask.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/validity_mask.hpp"
 
 namespace rocksql {
 

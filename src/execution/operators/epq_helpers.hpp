@@ -19,9 +19,9 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/vector/data_chunk.hpp"
 
 namespace rocksql {
 

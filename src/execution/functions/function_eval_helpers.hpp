@@ -18,9 +18,9 @@
 
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "function/scalar_function.hpp"
-#include "runtime/vector/vector.hpp"
 
 namespace rocksql::function_detail {
 

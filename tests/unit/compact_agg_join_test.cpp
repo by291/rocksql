@@ -26,18 +26,18 @@
 #include <vector>
 
 #include "common/base/hash_utils.hpp"
+#include "common/resource/cooperative_scheduler.hpp"
+#include "common/resource/memory_pool.hpp"
+#include "common/resource/spill_engine.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/hash_table.hpp"
+#include "common/vector/tuple_data_collection.hpp"
 #include "execution/operator.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/pipeline.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/resource/spill_engine.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/hash_table.hpp"
-#include "runtime/vector/tuple_data_collection.hpp"
 
 namespace rocksql {
 namespace {

@@ -28,8 +28,11 @@
 
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
+#include "common/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/functions/builtin_kernels.hpp"
@@ -41,9 +44,6 @@
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
 
 namespace rocksql {
 namespace {

@@ -8,7 +8,7 @@
 // shared across `Distinct`, `SetOp`, `StreamAgg`, `HashAgg`, `HashJoin`, and
 // `RecursiveUnion` (all backed by single-FD `SpillBackingFile`,
 // `PartitionedSpillWriter`, and `SpillPartitionHandle` in
-// `runtime/resource/spill_engine.hpp`):
+// `common/resource/spill_engine.hpp`):
 //   - Independent per-recursion-depth 64-bit hash seeds (`SpillHashSeedForDepth`)
 //   - Upper-bit partition routing orthogonal to `LinearProbingHashTable`'s lower
 //     bucket mask (`SpillPartitionOfHash`)
@@ -19,9 +19,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "common/resource/spill_engine.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/spill_telemetry.hpp"
-#include "runtime/resource/spill_engine.hpp"
 
 namespace rocksql {
 

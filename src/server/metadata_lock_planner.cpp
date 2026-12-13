@@ -26,9 +26,9 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
+#include "common/observability/logging.hpp"
+#include "common/observability/session_activity.hpp"
 #include "parser/ast.hpp"
-#include "runtime/observability/logging.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 

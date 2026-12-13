@@ -8,13 +8,13 @@
 #include <mutex>
 #include <vector>
 
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "function/function_registry.hpp"
 #include "planner/const_eval.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
 
 namespace rocksql::execution {
 

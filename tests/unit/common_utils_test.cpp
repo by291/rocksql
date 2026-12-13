@@ -14,8 +14,8 @@
 #include "common/base/hash_utils.hpp"
 #include "common/base/scope_exit.hpp"
 #include "common/base/sql_ident.hpp"
+#include "common/observability/session_activity.hpp"
 #include "common/types/timezone.hpp"
-#include "runtime/observability/session_activity.hpp"
 
 namespace rocksql {
 namespace {

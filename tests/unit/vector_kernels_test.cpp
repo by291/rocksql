@@ -24,13 +24,13 @@
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expr/expr_internal.hpp"
 #include "execution/expr/vector_kernels.hpp"
 #include "execution/expression_executor.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
 
 namespace rocksql {
 namespace {

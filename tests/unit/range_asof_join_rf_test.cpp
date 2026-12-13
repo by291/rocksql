@@ -23,8 +23,8 @@
 
 #include "common/base/config.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "execution/runtime_filter.hpp"
-#include "runtime/vector/data_chunk.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

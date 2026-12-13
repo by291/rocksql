@@ -29,10 +29,10 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/types/value_compare.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
 
 namespace rocksql::expr_detail {
 

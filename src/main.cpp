@@ -17,7 +17,7 @@
 
 #include "common/base/config.hpp"
 #include "common/base/scope_exit.hpp"
-#include "runtime/observability/logging.hpp"
+#include "common/observability/logging.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/wire/pg_server.hpp"

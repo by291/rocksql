@@ -31,6 +31,7 @@
 #include "catalog/catalog.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/stream_agg_distinct_operators.hpp"
 #include "execution/pipeline.hpp"
@@ -44,7 +45,6 @@
 #include "planner/explain.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
-#include "runtime/vector/data_chunk.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

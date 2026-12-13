@@ -21,10 +21,10 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/observability/flight_recorder.hpp"
+#include "common/observability/logging.hpp"
 #include "execution/pipeline.hpp"
 #include "planner/physical_plan.hpp"
-#include "runtime/observability/flight_recorder.hpp"
-#include "runtime/observability/logging.hpp"
 
 namespace rocksql {
 

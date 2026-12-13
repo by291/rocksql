@@ -7,8 +7,8 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
+#include "common/observability/session_activity.hpp"
 #include "parser/ast.hpp"
-#include "runtime/observability/session_activity.hpp"
 #include "server/database.hpp"
 #include "server/plan_cache_manager.hpp"
 #include "server/session.hpp"

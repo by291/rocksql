@@ -7,7 +7,7 @@
 #include <cassert>
 #include <utility>
 
-#include "runtime/observability/session_activity.hpp"
+#include "common/observability/session_activity.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {

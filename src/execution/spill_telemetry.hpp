@@ -5,16 +5,16 @@
 // =============================================================================
 //
 // Decouples `SpillEngine` / spill codec accessors and idempotent
-// `ReportSpillTelemetry()` from `runtime/resource/sorted_spill_file.hpp` so execution
+// `ReportSpillTelemetry()` from `common/resource/sorted_spill_file.hpp` so execution
 // operators backed by `SpillEngine` / `SpillStream` carry zero transitive
 // dependency on transaction-layer spill primitives.
 // =============================================================================
 
 #include <cstdint>
 
+#include "common/resource/memory_pool.hpp"
+#include "common/resource/spill_engine.hpp"
 #include "execution/exec_context.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/resource/spill_engine.hpp"
 
 namespace rocksql {
 

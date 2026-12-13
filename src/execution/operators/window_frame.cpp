@@ -44,11 +44,11 @@
 #include <utility>
 #include <vector>
 
+#include "common/observability/flight_recorder.hpp"
+#include "common/observability/logging.hpp"
 #include "common/types/timezone.hpp"
 #include "execution/spill_telemetry.hpp"
 #include "execution/tuple_utils.hpp"
-#include "runtime/observability/flight_recorder.hpp"
-#include "runtime/observability/logging.hpp"
 
 namespace rocksql::window_detail {
 namespace {

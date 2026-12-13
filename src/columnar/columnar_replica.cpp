@@ -17,11 +17,11 @@
 
 #include "catalog/table_row_codec.hpp"
 #include "columnar/pax_segment_writer.hpp"
-#include "runtime/observability/blocking_wait_scope.hpp"
-#include "runtime/observability/logging.hpp"
-#include "runtime/observability/session_activity.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
-#include "runtime/vector/data_chunk.hpp"
+#include "common/observability/blocking_wait_scope.hpp"
+#include "common/observability/logging.hpp"
+#include "common/observability/session_activity.hpp"
+#include "common/resource/cooperative_scheduler.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 

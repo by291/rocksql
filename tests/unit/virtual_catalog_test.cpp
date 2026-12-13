@@ -26,7 +26,7 @@
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
-#include "runtime/observability/session_activity.hpp"
+#include "common/observability/session_activity.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"

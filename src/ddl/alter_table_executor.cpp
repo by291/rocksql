@@ -57,7 +57,7 @@
 #include <unordered_map>
 
 #include "common/base/binary_codec.hpp"
-#include "runtime/resource/spill_engine.hpp"
+#include "common/resource/spill_engine.hpp"
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -70,8 +70,12 @@
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/base/status.hpp"
+#include "common/observability/logging.hpp"
+#include "common/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
@@ -82,10 +86,6 @@
 #include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/observability/logging.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"

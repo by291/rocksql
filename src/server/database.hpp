@@ -28,9 +28,9 @@
 
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
-#include "runtime/observability/engine_telemetry.hpp"
-#include "runtime/observability/session_activity.hpp"
-#include "runtime/resource/spill_engine.hpp"
+#include "common/observability/engine_telemetry.hpp"
+#include "common/observability/session_activity.hpp"
+#include "common/resource/spill_engine.hpp"
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {

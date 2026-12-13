@@ -40,7 +40,7 @@
 #include <vector>
 
 #include "common/types/jsonb_utils.hpp"
-#include "runtime/vector/data_chunk.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "server/wire/wire_codec.hpp"
 
 namespace rocksql {

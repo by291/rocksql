@@ -16,13 +16,13 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/resource/sorted_spill_file.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "optimizer/cost_model.hpp"
 #include "planner/logical_plan.hpp"
-#include "runtime/resource/sorted_spill_file.hpp"
-#include "runtime/vector/data_chunk.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"

@@ -28,11 +28,11 @@
 #include "columnar/table_scan_session.hpp"
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
+#include "common/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

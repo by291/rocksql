@@ -16,11 +16,11 @@
 #include "common/base/sql_ident.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/functions/function_eval_helpers.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
-#include "runtime/vector/vector.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql::exec_function_detail {

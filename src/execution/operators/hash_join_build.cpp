@@ -17,8 +17,8 @@
 
 #include "execution/operators/hash_join_internal.hpp"
 
-#include "runtime/observability/flight_recorder.hpp"
-#include "runtime/observability/logging.hpp"
+#include "common/observability/flight_recorder.hpp"
+#include "common/observability/logging.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,8 +32,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/resource/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
 
 namespace rocksql {
 

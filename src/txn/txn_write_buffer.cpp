@@ -10,7 +10,7 @@
 #include <cassert>
 #include <utility>
 
-#include "runtime/observability/logging.hpp"
+#include "common/observability/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn_write_buffer_codec.hpp"
 

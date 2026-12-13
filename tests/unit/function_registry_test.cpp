@@ -23,6 +23,8 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/functions/builtin_binders.hpp"
 #include "catalog/catalog.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/functions/builtin_kernels.hpp"
 #include "function/function_registry.hpp"
@@ -31,8 +33,6 @@
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "planner/const_eval.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
 #include "storage/rocks_engine.hpp"
 
 using namespace rocksql;

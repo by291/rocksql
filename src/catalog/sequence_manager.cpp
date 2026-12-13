@@ -10,7 +10,7 @@
 #include <string_view>
 
 #include "catalog/catalog_codec.hpp"
-#include "runtime/observability/logging.hpp"
+#include "common/observability/logging.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"
 

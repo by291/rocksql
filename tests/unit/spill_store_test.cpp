@@ -2,8 +2,8 @@
 // tests/unit/spill_store_test.cpp — Unit Tests for SortedSpillFile Primitives
 // =============================================================================
 
-#include "runtime/resource/sorted_spill_file.hpp"
-#include "runtime/resource/spill_engine.hpp"
+#include "common/resource/sorted_spill_file.hpp"
+#include "common/resource/spill_engine.hpp"
 
 #include <gtest/gtest.h>
 

@@ -16,9 +16,9 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/observability/logging.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "runtime/observability/logging.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

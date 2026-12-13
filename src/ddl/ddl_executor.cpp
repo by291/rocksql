@@ -13,7 +13,7 @@
 #include "ddl/ddl_executor.hpp"
 
 #include <fmt/format.h>
-#include "runtime/observability/logging.hpp"
+#include "common/observability/logging.hpp"
 
 #include <chrono>
 #include <cstddef>

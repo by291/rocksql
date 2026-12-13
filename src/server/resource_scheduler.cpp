@@ -11,8 +11,8 @@
 #include <exception>
 #include <utility>
 
-#include "runtime/observability/blocking_wait_scope.hpp"
-#include "runtime/observability/logging.hpp"
+#include "common/observability/blocking_wait_scope.hpp"
+#include "common/observability/logging.hpp"
 
 namespace rocksql {
 namespace {

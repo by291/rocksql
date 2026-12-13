@@ -24,7 +24,7 @@
 #include "columnar/table_scan_session.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
-#include "runtime/vector/vector.hpp"
+#include "common/vector/vector.hpp"
 
 namespace rocksql {
 

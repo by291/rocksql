@@ -32,6 +32,8 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/operator.hpp"
 #include "execution/operators/analytics_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
@@ -43,8 +45,6 @@
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/vector.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

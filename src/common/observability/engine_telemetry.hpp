@@ -1,0 +1,140 @@
+#pragma once
+
+// =============================================================================
+// common/observability/engine_telemetry.hpp — Layer-Neutral Live Engine Telemetry Interface
+// =============================================================================
+//
+// Declares plain POD snapshot structs and the pure abstract
+// `EngineTelemetryProvider` interface consumed by `Catalog` / `pg_catalog`
+// virtual views (`rocksql_memory_pools`, `rocksql_storage_stats`,
+// `rocksql_spill_stats`, `rocksql_scheduler_stats`) and implemented by
+// `Database` without introducing any upward `catalog -> server/storage/txn`
+// library dependency cycle.
+// =============================================================================
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace rocksql {
+
+// Point-in-time row exposed by `pg_catalog.rocksql_memory_pools` for each
+// memory pool tier (`root`, `oltp_shielded`, `olap_spillable`,
+// `non_spillable`, `txn_write`, `columnar_cache`).
+struct MemoryPoolSnapshotRow {
+  std::string pool_name;
+  uint64_t used_bytes = 0;
+  uint64_t peak_bytes = 0;
+  uint64_t limit_bytes = 0;
+  uint32_t active_spillable_groups = 0;
+  uint64_t elastic_block_cache_bytes = 0;
+};
+
+// Point-in-time summary row exposed by `pg_catalog.rocksql_storage_stats`.
+struct StorageStatsSnapshot {
+  uint64_t block_cache_capacity_bytes = 0;
+  uint64_t block_cache_min_bytes = 0;
+  uint64_t block_cache_max_bytes = 0;
+  uint64_t block_cache_usage_bytes = 0;
+  uint64_t block_cache_hits = 0;
+  uint64_t block_cache_misses = 0;
+  uint64_t write_buffer_capacity_bytes = 0;
+  uint64_t write_buffer_usage_bytes = 0;
+  uint64_t l0_file_count = 0;
+  uint64_t pending_compaction_bytes = 0;
+  bool is_write_stopped = false;
+  uint64_t delayed_write_rate_bps = 0;
+  uint64_t total_sst_bytes = 0;
+  uint64_t current_ts = 0;
+  uint64_t oldest_active_read_ts = 0;
+  uint64_t full_history_ts_low = 0;
+  uint64_t pending_deferred_drops = 0;
+};
+
+// Point-in-time summary row exposed by `pg_catalog.rocksql_spill_stats`.
+struct SpillStatsSnapshot {
+  uint64_t active_blocks = 0;
+  uint64_t resident_blocks = 0;
+  uint64_t pinned_blocks = 0;
+  uint64_t resident_bytes = 0;
+  uint64_t live_disk_bytes = 0;
+  uint64_t max_disk_bytes = 0;
+  uint64_t total_spilled_bytes_disk = 0;
+  uint64_t total_spilled_bytes_raw = 0;
+  uint64_t eviction_count = 0;
+  uint64_t reload_count = 0;
+  uint64_t active_stream_files = 0;
+  uint64_t active_sorted_files = 0;
+  uint64_t write_rate_limit_bps = 0;
+};
+
+// Point-in-time summary row exposed by `pg_catalog.rocksql_scheduler_stats`.
+struct SchedulerStatsSnapshot {
+  uint32_t compute_cores = 0;
+  uint32_t olap_max_cores = 0;
+  uint32_t interactive_max_cores = 0;
+  uint32_t max_threads = 0;
+  uint32_t active_compute_threads = 0;
+  uint32_t active_l1_threads = 0;
+  uint32_t active_l2_threads = 0;
+  uint32_t blocked_threads = 0;
+  uint32_t live_os_threads = 0;
+  uint32_t peak_os_threads = 0;
+  uint64_t l0_control_queued = 0;
+  uint64_t l0_oltp_queued = 0;
+  uint64_t l1_queued = 0;
+  uint64_t l2_queued = 0;
+  uint64_t demotions_l0_to_l1 = 0;
+  uint64_t demotions_l1_to_l2 = 0;
+  uint64_t cooperative_yields = 0;
+  uint64_t rejected_submissions = 0;
+  bool gc_thread_running = false;
+  bool auto_analyze_thread_running = false;
+};
+
+// Point-in-time row exposed by `pg_catalog.rocksql_columnar_replicas` for each
+// active per-table native PAX columnar replica.
+struct ColumnarReplicaTelemetryRow {
+  uint32_t table_id = 0;
+  std::string schema_name;
+  std::string table_name;
+  uint64_t replica_id = 0;
+  std::string state;
+  std::string compression;
+  uint32_t row_group_target_rows = 0;
+  uint64_t applied_ts = 0;
+  uint64_t visible_ts = 0;
+  uint64_t lag_ts = 0;
+  uint64_t segment_count = 0;
+  uint64_t row_group_count = 0;
+  uint64_t live_rows = 0;
+  uint64_t deleted_rows = 0;
+  uint64_t delta_rows = 0;
+  uint64_t compressed_bytes = 0;
+  uint64_t uncompressed_bytes = 0;
+  uint64_t compaction_count = 0;
+};
+
+// Non-owning observability provider registered on `Catalog` by `Database`.
+// Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
+// before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or
+// `resource_scheduler_`.
+class EngineTelemetryProvider {
+ public:
+  virtual ~EngineTelemetryProvider() = default;
+
+  [[nodiscard]] virtual std::vector<MemoryPoolSnapshotRow>
+  SnapshotMemoryPools() const = 0;
+
+  [[nodiscard]] virtual StorageStatsSnapshot SnapshotStorageStats() const = 0;
+
+  [[nodiscard]] virtual SpillStatsSnapshot SnapshotSpillStats() const = 0;
+
+  [[nodiscard]] virtual SchedulerStatsSnapshot SnapshotSchedulerStats()
+      const = 0;
+
+  [[nodiscard]] virtual std::vector<ColumnarReplicaTelemetryRow>
+  GetColumnarReplicaStats() const = 0;
+};
+
+}  // namespace rocksql

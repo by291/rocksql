@@ -32,8 +32,13 @@
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "common/resource/cooperative_scheduler.hpp"
+#include "common/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/tuple_data_collection.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/cte_subquery_operators.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
@@ -44,11 +49,6 @@
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
 #include "planner/physical_plan.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/tuple_data_collection.hpp"
-#include "runtime/vector/vector.hpp"
 
 namespace rocksql {
 namespace {

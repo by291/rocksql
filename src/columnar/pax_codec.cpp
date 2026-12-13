@@ -35,7 +35,7 @@
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/types/composite_codec.hpp"
-#include "runtime/vector/type_traits.hpp"
+#include "common/vector/type_traits.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {

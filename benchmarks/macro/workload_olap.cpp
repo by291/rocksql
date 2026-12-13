@@ -44,11 +44,11 @@
 
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
+#include "common/observability/engine_telemetry.hpp"
+#include "common/resource/cooperative_scheduler.hpp"
+#include "common/resource/memory_pool.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
-#include "runtime/observability/engine_telemetry.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

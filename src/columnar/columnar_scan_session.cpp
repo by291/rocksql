@@ -13,9 +13,9 @@
 #include "columnar/columnar_manager.hpp"
 #include "columnar/pax_codec.hpp"
 #include "common/base/scope_exit.hpp"
-#include "runtime/observability/logging.hpp"
-#include "runtime/observability/session_activity.hpp"
-#include "runtime/vector/type_traits.hpp"
+#include "common/observability/logging.hpp"
+#include "common/observability/session_activity.hpp"
+#include "common/vector/type_traits.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 

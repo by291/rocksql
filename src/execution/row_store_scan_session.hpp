@@ -33,14 +33,14 @@
 
 #include "columnar/table_scan_session.hpp"
 #include "common/base/status.hpp"
+#include "common/resource/memory_pool.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/perf_profiler.hpp"
 #include "execution/range_split_utils.hpp"
 #include "execution/tuple_utils.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/vector/data_chunk.hpp"
 #include "storage/scan_options.hpp"
 
 namespace rocksql {

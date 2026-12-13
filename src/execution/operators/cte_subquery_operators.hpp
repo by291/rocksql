@@ -24,18 +24,18 @@
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "common/resource/memory_pool.hpp"
+#include "common/resource/spill_engine.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/hash_table.hpp"
+#include "common/vector/tuple_data_collection.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operator_base.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/plan_types.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/resource/spill_engine.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/hash_table.hpp"
-#include "runtime/vector/tuple_data_collection.hpp"
 
 namespace rocksql {
 

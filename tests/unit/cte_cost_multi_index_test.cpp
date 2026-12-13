@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
+#include "common/resource/memory_pool.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "optimizer/cte_cost_optimizer.hpp"
 #include "optimizer/optimizer.hpp"
@@ -34,7 +35,6 @@
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
 #include "planner/logical_plan.hpp"
-#include "runtime/resource/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"

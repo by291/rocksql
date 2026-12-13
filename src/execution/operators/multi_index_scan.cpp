@@ -38,11 +38,11 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/resource/sorted_spill_file.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/spill_telemetry.hpp"
 #include "execution/tuple_utils.hpp"
-#include "runtime/resource/sorted_spill_file.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"

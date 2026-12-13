@@ -33,8 +33,8 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/types/value_compare.hpp"
-#include "runtime/vector/chunk_utils.hpp"
-#include "runtime/vector/data_chunk.hpp"
+#include "common/vector/chunk_utils.hpp"
+#include "common/vector/data_chunk.hpp"
 
 namespace rocksql {
 

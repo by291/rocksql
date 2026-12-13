@@ -51,9 +51,9 @@
 #include "common/base/config.hpp"
 #include "common/base/sql_enums.hpp"
 #include "common/base/status.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/resource/sorted_spill_file.hpp"
-#include "runtime/resource/spill_engine.hpp"
+#include "common/resource/memory_pool.hpp"
+#include "common/resource/sorted_spill_file.hpp"
+#include "common/resource/spill_engine.hpp"
 
 namespace rocksql {
 

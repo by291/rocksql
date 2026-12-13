@@ -37,7 +37,7 @@
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <pthread.h>
-#include "runtime/observability/logging.hpp"
+#include "common/observability/logging.hpp"
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -63,8 +63,8 @@
 
 #include "common/base/config.hpp"
 #include "common/base/scope_exit.hpp"
-#include "runtime/observability/session_activity.hpp"
-#include "runtime/resource/cooperative_scheduler.hpp"
+#include "common/observability/session_activity.hpp"
+#include "common/resource/cooperative_scheduler.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/database.hpp"
 #include "server/resource_scheduler.hpp"

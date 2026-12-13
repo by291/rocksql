@@ -34,6 +34,8 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/observability/flight_recorder.hpp"
+#include "common/observability/logging.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/point_planner.hpp"
@@ -41,8 +43,6 @@
 #include "parser/ast_visitor.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "planner/physical_plan.hpp"
-#include "runtime/observability/flight_recorder.hpp"
-#include "runtime/observability/logging.hpp"
 #include "server/session_internal.hpp"
 #include "txn/txn.hpp"
 

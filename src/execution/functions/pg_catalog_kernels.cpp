@@ -19,11 +19,11 @@
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/text_utils.hpp"
+#include "common/observability/flight_recorder.hpp"
+#include "common/observability/session_activity.hpp"
 #include "common/types/value.hpp"
 #include "execution/functions/function_eval_helpers.hpp"
 #include "function/function_registry.hpp"
-#include "runtime/observability/flight_recorder.hpp"
-#include "runtime/observability/session_activity.hpp"
 
 namespace rocksql::exec_function_detail {
 namespace {

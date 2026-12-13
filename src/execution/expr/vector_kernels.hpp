@@ -42,9 +42,9 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/validity_mask.hpp"
+#include "common/vector/vector.hpp"
 #include "execution/expr/expr_internal.hpp"
-#include "runtime/vector/validity_mask.hpp"
-#include "runtime/vector/vector.hpp"
 
 namespace rocksql::expr_detail {
 

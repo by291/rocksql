@@ -13,10 +13,10 @@
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "common/vector/data_chunk.hpp"
 #include "execution/operator_base.hpp"
 #include "function/function_registry.hpp"
 #include "function/table_function.hpp"
-#include "runtime/vector/data_chunk.hpp"
 
 namespace rocksql::exec_function_detail {
 namespace {

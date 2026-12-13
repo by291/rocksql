@@ -17,13 +17,13 @@
 #include <string_view>
 #include <vector>
 
+#include "common/resource/memory_pool.hpp"
+#include "common/vector/chunk_utils.hpp"
+#include "common/vector/data_chunk.hpp"
+#include "common/vector/type_traits.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "planner/physical_expr.hpp"
-#include "runtime/resource/memory_pool.hpp"
-#include "runtime/vector/chunk_utils.hpp"
-#include "runtime/vector/data_chunk.hpp"
-#include "runtime/vector/type_traits.hpp"
 
 using namespace rocksql;
 
