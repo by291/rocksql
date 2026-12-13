@@ -85,6 +85,13 @@ class Binder {
       const ast::Expr& expr, const LogicalType& target_type,
       const CatalogView& catalog);
 
+  // Binds the effective default expression for a catalog `ColumnDef` (handling
+  // both `GENERATED ALWAYS / BY DEFAULT AS IDENTITY` sequences and persisted
+  // `default_expr_sql`, or typed SQL `NULL` when neither is defined). Shared
+  // by `INSERT` and `COPY FROM`.
+  [[nodiscard]] static Result<std::unique_ptr<BoundExpr>>
+  BindTableColumnDefault(const ColumnDef& col, const CatalogView& catalog);
+
   // Extracts static sequence references (`nextval('s')`, `currval('s')`,
   // `setval('s', ...)`, including `'s'::regclass`) from a column `DEFAULT`
   // expression AST and resolves each against `catalog` when present. Stored
@@ -97,6 +104,12 @@ class Binder {
   // `slot_idx = 0..user_cols-1` already resolved for direct `ExpressionExecutor`
   // evaluation on 1-row `DataChunk`s.
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindTableCheckExpr(
+      const TableCatalogEntry& table, const ast::Expr& expr,
+      const CatalogView& catalog);
+
+  // Binds a `COPY tbl FROM ... WHERE <expr>` row filter predicate against
+  // `table`'s user columns with physical `col_idx = 0..user_cols-1` resolved.
+  [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindCopyWhereExpr(
       const TableCatalogEntry& table, const ast::Expr& expr,
       const CatalogView& catalog);
 

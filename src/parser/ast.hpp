@@ -493,7 +493,8 @@ enum class StmtKind {
   DROP_STATISTICS,
   LISTEN,
   UNLISTEN,
-  NOTIFY
+  NOTIFY,
+  COPY
 };
 
 // Base class for all top-level SQL statements produced by `Parser::Parse`.
@@ -1408,6 +1409,42 @@ struct NotifyStmt : Statement {
   std::string payload;
 
   NotifyStmt() noexcept : Statement(StmtKind::NOTIFY) {}
+};
+
+// Single key/value entry inside `COPY ... WITH (...)` (or legacy COPY option
+// clauses such as `CSV HEADER`, `DELIMITER ','`, `FORCE_QUOTE *`).
+struct CopyOption {
+  enum class ValueKind : uint8_t {
+    NONE,
+    BOOL,
+    INT,
+    STRING,
+    STAR,
+    IDENT_LIST,
+  };
+
+  std::string name;
+  ValueKind kind = ValueKind::NONE;
+  bool bool_val = false;
+  int64_t int_val = 0;
+  std::string str_val;
+  std::vector<std::string> ident_list;
+};
+
+// `COPY tbl [(cols)] FROM/TO {'file' | STDIN | STDOUT} [WITH (...)] [WHERE ...]`
+// or `COPY (query) TO {'file' | STDOUT} [WITH (...)]`.
+struct CopyStmt : Statement {
+  bool is_from = true;
+  bool is_program = false;
+  std::string table_schema;
+  std::string table_name;
+  std::vector<std::string> column_names;
+  std::unique_ptr<Statement> query;
+  std::optional<std::string> filename;
+  std::vector<CopyOption> options;
+  std::unique_ptr<Expr> where_clause;
+
+  CopyStmt() noexcept : Statement(StmtKind::COPY) {}
 };
 
 }  // namespace rocksql::ast

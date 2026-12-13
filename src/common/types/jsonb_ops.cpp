@@ -27,6 +27,7 @@
 
 #include "common/types/jsonb_internal.hpp"
 #include "common/types/value.hpp"
+#include "common/types/vector_codec.hpp"
 
 namespace rocksql::jsonb {
 namespace {
@@ -842,6 +843,167 @@ Result<JsonbNode> ValueToJsonbNode(const Value& val, const TimeZoneSpec* tz) {
   }
 
   return JsonbNode::MakeNull();
+}
+
+void AppendJsonEscapedString(std::string_view s, std::string* out) {
+  out->push_back('"');
+  for (unsigned char ch : s) {
+    switch (ch) {
+      case '"':
+        out->append("\\\"");
+        break;
+      case '\\':
+        out->append("\\\\");
+        break;
+      case '\b':
+        out->append("\\b");
+        break;
+      case '\f':
+        out->append("\\f");
+        break;
+      case '\n':
+        out->append("\\n");
+        break;
+      case '\r':
+        out->append("\\r");
+        break;
+      case '\t':
+        out->append("\\t");
+        break;
+      default:
+        if (ch < 0x20u) {
+          static constexpr char kHex[] = "0123456789abcdef";
+          out->append("\\u00");
+          out->push_back(kHex[(ch >> 4u) & 0x0Fu]);
+          out->push_back(kHex[ch & 0x0Fu]);
+        } else {
+          out->push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  out->push_back('"');
+}
+
+Status AppendCompactJsonValue(const Value& val, const TimeZoneSpec* tz,
+                              std::string* out) {
+  if (val.IsNull()) {
+    out->append("null");
+    return Status::Ok();
+  }
+
+  switch (val.Type().id) {
+    case TypeId::BOOLEAN:
+      out->append(val.GetBool() ? "true" : "false");
+      return Status::Ok();
+
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::NUMERIC:
+      out->append(val.ToPgText());
+      return Status::Ok();
+
+    case TypeId::FLOAT8: {
+      const double d = val.GetFloat8();
+      if (!std::isfinite(d)) {
+        AppendJsonEscapedString(val.ToPgText(), out);
+      } else {
+        out->append(val.ToPgText());
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::TEXT: {
+      const std::string& s = val.GetText();
+      if (s.find('\0') != std::string::npos) {
+        return Status::Error(
+            SqlState::UNTRANSLATABLE_CHARACTER,
+            "unsupported Unicode escape sequence: \\u0000 cannot be exported "
+            "to JSONL");
+      }
+      AppendJsonEscapedString(s, out);
+      return Status::Ok();
+    }
+
+    case TypeId::JSONB:
+      out->append(FormatBinaryToText(val.GetJsonb()));
+      return Status::Ok();
+
+    case TypeId::VECTOR: {
+      // Emit native JSON float arrays (`[0.1,0.2,...]`) for downstream AI /
+      // Python JSONL pipelines (JSONL import accepts both JSON arrays and
+      // PostgreSQL vector text strings).
+      const std::string_view raw = val.GetVectorBytes();
+      const uint16_t dim = val.Type().vector_dim;
+      out->push_back('[');
+      for (uint16_t i = 0; i < dim; ++i) {
+        if (i > 0) {
+          out->push_back(',');
+        }
+        const float elem = vector_codec::ReadFloatAt(raw, i);
+        if (!std::isfinite(elem)) {
+          out->append("null");
+        } else {
+          out->append(Value::MakeFloat8(static_cast<double>(elem)).ToPgText());
+        }
+      }
+      out->push_back(']');
+      return Status::Ok();
+    }
+
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+      AppendJsonEscapedString(val.ToPgText(tz), out);
+      return Status::Ok();
+
+    case TypeId::ARRAY: {
+      const auto& elems = val.GetArray();
+      out->push_back('[');
+      for (size_t i = 0; i < elems.size(); ++i) {
+        if (i > 0) {
+          out->push_back(',');
+        }
+        if (Status st = AppendCompactJsonValue(elems[i], tz, out); !st.ok()) {
+          return st;
+        }
+      }
+      out->push_back(']');
+      return Status::Ok();
+    }
+
+    case TypeId::STRUCT: {
+      const auto& fields = val.GetStruct();
+      const auto& defs = val.Type().StructFields();
+      out->push_back('{');
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (i > 0) {
+          out->push_back(',');
+        }
+        const std::string key = (i < defs.size() && !defs[i].name.empty())
+                                    ? defs[i].name
+                                    : ("f" + std::to_string(i + 1));
+        AppendJsonEscapedString(key, out);
+        out->push_back(':');
+        if (Status st = AppendCompactJsonValue(fields[i], tz, out); !st.ok()) {
+          return st;
+        }
+      }
+      out->push_back('}');
+      return Status::Ok();
+    }
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      out->append("null");
+      return Status::Ok();
+  }
+
+  out->append("null");
+  return Status::Ok();
 }
 
 }  // namespace rocksql::jsonb

@@ -302,6 +302,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
       entry.parsed_ast->kind == ast::StmtKind::LISTEN ||
       entry.parsed_ast->kind == ast::StmtKind::UNLISTEN ||
       entry.parsed_ast->kind == ast::StmtKind::NOTIFY ||
+      entry.parsed_ast->kind == ast::StmtKind::COPY ||
       entry.parsed_ast->kind == ast::StmtKind::ALTER_TABLE ||
       entry.parsed_ast->kind == ast::StmtKind::CREATE_TABLE_AS) {
     for (size_t i = 0; i < param_hints.size(); ++i) {

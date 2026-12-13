@@ -754,9 +754,10 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
     case ast::StmtKind::LISTEN:
     case ast::StmtKind::UNLISTEN:
     case ast::StmtKind::NOTIFY:
+    case ast::StmtKind::COPY:
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
-          "SET/SHOW/RESET/LISTEN/UNLISTEN/NOTIFY statements are executed "
+          "SET/SHOW/RESET/LISTEN/UNLISTEN/NOTIFY/COPY statements are executed "
           "directly by Session and cannot be bound");
 
     case ast::StmtKind::CREATE_INDEX:
@@ -991,6 +992,11 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
   }
 
   return bound;
+}
+
+Result<std::unique_ptr<BoundExpr>> Binder::BindTableColumnDefault(
+    const ColumnDef& col, const CatalogView& catalog) {
+  return binder_detail::BindColumnDefaultExprInternal(col, catalog);
 }
 
 }  // namespace rocksql

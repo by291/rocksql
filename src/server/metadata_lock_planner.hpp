@@ -30,6 +30,7 @@ struct BoundStatement;
 class Catalog;
 class LockManager;
 class SessionActivity;
+struct TableCatalogEntry;
 
 namespace ast {
 struct DropIndexStmt;
@@ -115,6 +116,14 @@ class MetadataLockPlanner {
   // FK `SET DEFAULT` cascade targets.
   [[nodiscard]] Status AcquirePostBindDmlSequenceMdl(
       uint64_t owner_id, const BoundStatement& bound, const MdlExecContext& ctx,
+      std::vector<MdlLockTarget>* out_seq_targets = nullptr) const;
+
+  // Acquires canonical `SHARE` sequence MDL (`TABLE < SEQUENCE`) for `IDENTITY`
+  // and `DEFAULT nextval(...)` sequences referenced directly by `table`
+  // (used by `COPY FROM` after resolving the target table).
+  [[nodiscard]] Status AcquirePostBindTableSequenceMdl(
+      uint64_t owner_id, const TableCatalogEntry& table,
+      const MdlExecContext& ctx,
       std::vector<MdlLockTarget>* out_seq_targets = nullptr) const;
 
  private:

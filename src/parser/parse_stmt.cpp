@@ -1684,6 +1684,169 @@ Result<std::unique_ptr<ast::Statement>> ParseVacuumStmt(
 // -----------------------------------------------------------------------------
 
 Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
+    const PgQuery__Node* node);
+
+Result<std::unique_ptr<ast::Statement>> ParseCopyStmt(
+    const PgQuery__CopyStmt& cs) {
+  auto out = std::make_unique<ast::CopyStmt>();
+  out->is_from = (cs.is_from != 0);
+  out->is_program = (cs.is_program != 0);
+
+  if (cs.relation != nullptr) {
+    out->table_schema = std::string(PbStr(cs.relation->schemaname));
+    out->table_name = std::string(PbStr(cs.relation->relname));
+  }
+
+  for (size_t i = 0; i < cs.n_attlist; ++i) {
+    const PgQuery__Node* col_node = cs.attlist[i];
+    if (col_node == nullptr ||
+        col_node->node_case != PG_QUERY__NODE__NODE_STRING ||
+        col_node->string == nullptr) {
+      return Unsupported("non-identifier column in COPY column list");
+    }
+    out->column_names.emplace_back(PbStr(col_node->string->sval));
+  }
+
+  if (cs.query != nullptr) {
+    auto q_res = ParseSingleStatement(cs.query);
+    if (!q_res.ok()) {
+      return q_res.status();
+    }
+    out->query = std::move(q_res).value();
+  }
+
+  // `PgQuery__CopyStmt::filename` is a proto3 string without a presence bit:
+  // empty string represents `STDIN`/`STDOUT`.
+  const std::string_view fname = PbStr(cs.filename);
+  if (!fname.empty()) {
+    out->filename = std::string(fname);
+  }
+
+  out->options.reserve(cs.n_options);
+  for (size_t i = 0; i < cs.n_options; ++i) {
+    const PgQuery__Node* opt_node = cs.options[i];
+    if (opt_node == nullptr ||
+        opt_node->node_case != PG_QUERY__NODE__NODE_DEF_ELEM ||
+        opt_node->def_elem == nullptr) {
+      return Unsupported("unexpected COPY option node");
+    }
+
+    const PgQuery__DefElem& de = *opt_node->def_elem;
+    ast::CopyOption opt;
+    opt.name = std::string(PbStr(de.defname));
+    for (char& ch : opt.name) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch - 'A' + 'a');
+      }
+    }
+
+    if (de.arg == nullptr) {
+      opt.kind = ast::CopyOption::ValueKind::NONE;
+    } else {
+      switch (de.arg->node_case) {
+        case PG_QUERY__NODE__NODE_BOOLEAN:
+          if (de.arg->boolean == nullptr) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Parser: null COPY boolean option");
+          }
+          opt.kind = ast::CopyOption::ValueKind::BOOL;
+          opt.bool_val = (de.arg->boolean->boolval != 0);
+          break;
+
+        case PG_QUERY__NODE__NODE_INTEGER:
+          if (de.arg->integer == nullptr) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Parser: null COPY integer option");
+          }
+          opt.kind = ast::CopyOption::ValueKind::INT;
+          opt.int_val = de.arg->integer->ival;
+          break;
+
+        case PG_QUERY__NODE__NODE_STRING:
+          if (de.arg->string == nullptr) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Parser: null COPY string option");
+          }
+          opt.kind = ast::CopyOption::ValueKind::STRING;
+          opt.str_val = std::string(PbStr(de.arg->string->sval));
+          break;
+
+        case PG_QUERY__NODE__NODE_FLOAT:
+          if (de.arg->float_ == nullptr) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Parser: null COPY float option");
+          }
+          opt.kind = ast::CopyOption::ValueKind::STRING;
+          opt.str_val = std::string(PbStr(de.arg->float_->fval));
+          break;
+
+        case PG_QUERY__NODE__NODE_A_STAR:
+          opt.kind = ast::CopyOption::ValueKind::STAR;
+          break;
+
+        case PG_QUERY__NODE__NODE_LIST: {
+          if (de.arg->list == nullptr) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Parser: null COPY option list");
+          }
+          opt.kind = ast::CopyOption::ValueKind::IDENT_LIST;
+          opt.ident_list.reserve(de.arg->list->n_items);
+          for (size_t j = 0; j < de.arg->list->n_items; ++j) {
+            const PgQuery__Node* item = de.arg->list->items[j];
+            if (item == nullptr ||
+                item->node_case != PG_QUERY__NODE__NODE_STRING ||
+                item->string == nullptr) {
+              return Status::Errorf(
+                  SqlState::INVALID_PARAMETER_VALUE,
+                  "COPY option '{}' list items must be column identifiers",
+                  opt.name);
+            }
+            opt.ident_list.emplace_back(PbStr(item->string->sval));
+          }
+          break;
+        }
+
+        case PG_QUERY__NODE__NODE_TYPE_NAME: {
+          if (de.arg->type_name != nullptr && de.arg->type_name->n_names > 0 &&
+              de.arg->type_name->names[de.arg->type_name->n_names - 1] !=
+                  nullptr &&
+              de.arg->type_name->names[de.arg->type_name->n_names - 1]
+                      ->node_case == PG_QUERY__NODE__NODE_STRING &&
+              de.arg->type_name->names[de.arg->type_name->n_names - 1]
+                      ->string != nullptr) {
+            opt.kind = ast::CopyOption::ValueKind::STRING;
+            opt.str_val = std::string(
+                PbStr(de.arg->type_name->names[de.arg->type_name->n_names - 1]
+                          ->string->sval));
+            break;
+          }
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid argument for COPY option '{}'",
+                                opt.name);
+        }
+
+        default:
+          return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                                "invalid argument for COPY option '{}'",
+                                opt.name);
+      }
+    }
+
+    out->options.push_back(std::move(opt));
+  }
+
+  if (cs.where_clause != nullptr) {
+    auto w_res = ParseExpr(cs.where_clause);
+    if (!w_res.ok()) {
+      return w_res.status();
+    }
+    out->where_clause = std::move(w_res).value();
+  }
+
+  return out;
+}
+
+Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
     const PgQuery__Node* node) {
   if (node == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1830,6 +1993,11 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
       out->payload = std::string(PbStr(node->notify_stmt->payload));
       return out;
     }
+
+    case PG_QUERY__NODE__NODE_COPY_STMT:
+      if (node->copy_stmt == nullptr)
+        break;
+      return ParseCopyStmt(*node->copy_stmt);
 
     default:
       return Unsupported(fmt::format("statement '{}'", PbNodeTypeName(node)));

@@ -269,5 +269,16 @@ void EncodeJsonbAsc(std::string_view binary_jsonb, std::string* out);
 [[nodiscard]] Result<JsonbNode> ValueToJsonbNode(
     const Value& val, const TimeZoneSpec* tz = nullptr);
 
+// Appends an RFC 8259 double-quoted, JSON-escaped string (`"..."`) to `*out`.
+void AppendJsonEscapedString(std::string_view s, std::string* out);
+
+// Appends a compact RFC 8259 JSON representation of `val` to `*out` (preserving
+// exact field order for `STRUCT`, emitting JSON numbers for `INT4`/`INT8`/
+// `FLOAT8`/`NUMERIC`, float arrays for `VECTOR`, and escaped JSON strings for
+// temporal/UUID/BYTEA/TEXT). Used by `COPY ... TO ... (FORMAT jsonl)`.
+[[nodiscard]] Status AppendCompactJsonValue(const Value& val,
+                                            const TimeZoneSpec* tz,
+                                            std::string* out);
+
 }  // namespace jsonb
 }  // namespace rocksql

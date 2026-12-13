@@ -802,6 +802,28 @@ class MdlCollector {
         return;
       }
 
+      case ast::StmtKind::COPY: {
+        const auto& s = static_cast<const ast::CopyStmt&>(stmt);
+        if (s.query != nullptr) {
+          WalkStatement(*s.query);
+          return;
+        }
+        if (!s.table_name.empty()) {
+          // `COPY FROM` mutates rows/indexes (`RowExclusiveLock`, matching
+          // `INSERT` so it blocks concurrent `CREATE INDEX` and DDL);
+          // `COPY TO` is a read-only scan (`AccessShareLock`).
+          AddTarget(LockResourceKind::RELATION, s.table_schema, s.table_name,
+                    s.is_from ? RowLockMode::ROW_EXCLUSIVE
+                              : RowLockMode::ACCESS_SHARE,
+                    /*check_virtual_unqualified=*/true);
+        }
+        if (s.where_clause != nullptr) {
+          const CteNameSet empty_ctes;
+          WalkExpr(s.where_clause.get(), empty_ctes);
+        }
+        return;
+      }
+
       case ast::StmtKind::BEGIN:
       case ast::StmtKind::COMMIT:
       case ast::StmtKind::ROLLBACK:

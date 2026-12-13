@@ -2114,9 +2114,12 @@ std::vector<DefaultSequenceRef> Binder::ExtractDefaultSequenceRefs(
   return refs;
 }
 
-Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
+namespace {
+
+Result<std::unique_ptr<BoundExpr>> BindTableRowPredicateExpr(
     const TableCatalogEntry& table, const ast::Expr& expr,
-    const CatalogView& catalog) {
+    const CatalogView& catalog, std::string_view context_lower,
+    std::string_view context_upper) {
   const uint32_t user_cols =
       (table.has_hidden_rowid && !table.columns.empty())
           ? static_cast<uint32_t>(table.columns.size() - 1)
@@ -2129,34 +2132,37 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
                                                       table.columns[c].type});
   }
 
-  BindContext ctx;
+  binder_detail::BindContext ctx;
   ctx.allow_aggregates = false;
   ctx.catalog = catalog;
-  if (Status st = AddRelationBinding(
-          &ctx, TableBinding{table.schema_name, table.table_name, "",
-                             std::move(cols), AllocateTableIndex()});
+  if (Status st = binder_detail::AddRelationBinding(
+          &ctx,
+          binder_detail::TableBinding{table.schema_name, table.table_name, "",
+                                      std::move(cols),
+                                      AllocateTableIndex()});
       !st.ok()) {
     return st;
   }
 
-  auto bound_res = BindExpr(expr, ctx, LogicalType{TypeId::BOOLEAN});
+  auto bound_res =
+      binder_detail::BindExpr(expr, ctx, LogicalType{TypeId::BOOLEAN});
   if (!bound_res.ok()) {
     return bound_res.status();
   }
-  if (ExprContainsSubquery(*bound_res.value())) {
-    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                         "cannot use subquery in check constraint");
+  if (binder_detail::ExprContainsSubquery(*bound_res.value())) {
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "cannot use subquery in {}", context_lower);
   }
-  if (ExprContainsParam(*bound_res.value())) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "cannot use parameter in check constraint");
+  if (binder_detail::ExprContainsParam(*bound_res.value())) {
+    return Status::Errorf(SqlState::SYNTAX_ERROR, "cannot use parameter in {}",
+                          context_lower);
   }
 
   const TypeId ret_id = bound_res.value()->return_type.id;
   if (ret_id != TypeId::BOOLEAN && ret_id != TypeId::SQL_NULL) {
     return Status::Errorf(SqlState::DATATYPE_MISMATCH,
-                          "argument of CHECK must be type boolean, not type {}",
-                          bound_res.value()->return_type.Name());
+                          "argument of {} must be type boolean, not type {}",
+                          context_upper, bound_res.value()->return_type.Name());
   }
 
   std::unique_ptr<BoundExpr> result = std::move(bound_res.value());
@@ -2166,7 +2172,7 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
   }
 
   // Resolve physical `col_idx = binding.column_index` so callers can pass a
-  // 1-row `DataChunk` matching `table`'s user columns directly to
+  // `DataChunk` matching `table`'s user columns directly to
   // `ExpressionExecutor::Evaluate`.
   TransformBoundExpr(result, [](std::unique_ptr<BoundExpr>& slot) {
     if (slot != nullptr && slot->kind == BoundExprKind::COLUMN_REF) {
@@ -2177,6 +2183,22 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
   });
 
   return result;
+}
+
+}  // namespace
+
+Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
+    const TableCatalogEntry& table, const ast::Expr& expr,
+    const CatalogView& catalog) {
+  return BindTableRowPredicateExpr(table, expr, catalog, "check constraint",
+                                   "CHECK");
+}
+
+Result<std::unique_ptr<BoundExpr>> Binder::BindCopyWhereExpr(
+    const TableCatalogEntry& table, const ast::Expr& expr,
+    const CatalogView& catalog) {
+  return BindTableRowPredicateExpr(table, expr, catalog, "COPY WHERE clause",
+                                   "COPY WHERE");
 }
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindAlterColumnUsingExpr(

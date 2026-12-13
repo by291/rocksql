@@ -877,6 +877,18 @@ Status Session::CheckReadOnlyReject(const ast::Statement& stmt,
     case ast::StmtKind::DELETE:
       return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
                            "cannot execute DELETE in a read-only transaction");
+    case ast::StmtKind::COPY: {
+      const auto& copy = static_cast<const ast::CopyStmt&>(stmt);
+      if (copy.is_from) {
+        return Status::Error(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute COPY FROM in a read-only transaction");
+      }
+      if (copy.query != nullptr) {
+        return CheckReadOnlyReject(*copy.query, mode);
+      }
+      return Status::Ok();
+    }
     case ast::StmtKind::CREATE_SCHEMA:
     case ast::StmtKind::DROP_SCHEMA:
     case ast::StmtKind::ALTER_SCHEMA:
