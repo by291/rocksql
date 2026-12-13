@@ -96,7 +96,8 @@ BinaryOp TranslateBinaryOp(ast::BinaryOp op) noexcept {
     case ast::BinaryOp::VEC_L2_DIST:
     case ast::BinaryOp::VEC_COSINE_DIST:
     case ast::BinaryOp::VEC_NEG_IP:
-      // Lowered directly into canonical `BoundScalarFuncExpr` distance calls.
+    case ast::BinaryOp::TEXT_BM25_MATCH:
+      // Lowered directly into canonical `BoundScalarFuncExpr` calls.
       return BinaryOp::EQ;
   }
   return BinaryOp::EQ;
@@ -156,6 +157,7 @@ bool IsComparisonOp(ast::BinaryOp op) noexcept {
     case ast::BinaryOp::VEC_L2_DIST:
     case ast::BinaryOp::VEC_COSINE_DIST:
     case ast::BinaryOp::VEC_NEG_IP:
+    case ast::BinaryOp::TEXT_BM25_MATCH:
       return false;
   }
   return false;
@@ -229,6 +231,8 @@ std::string BinaryOpSymbol(ast::BinaryOp op) {
       return "<=>";
     case ast::BinaryOp::VEC_NEG_IP:
       return "<#>";
+    case ast::BinaryOp::TEXT_BM25_MATCH:
+      return "@@@";
   }
   return "?";
 }
@@ -1034,6 +1038,47 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
     args.push_back(std::move(rhs));
     return std::make_unique<BoundScalarFuncExpr>(
         fn, LogicalType{TypeId::FLOAT8}, std::move(args));
+  }
+
+  // Full-text BM25 match operator (`col @@@ 'query'`) lowers directly into
+  // `bm25_match(col, query)` with `$n` parameter type propagation (`TEXT`) so
+  // both operator and function syntax share identical CBO matching and
+  // tokenizer plan invariance.
+  if (bin.op == ast::BinaryOp::TEXT_BM25_MATCH) {
+    const LogicalType text_type{TypeId::TEXT};
+    if (lhs->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(lhs.get(), text_type, ctx.params,
+                         /*allow_widen=*/false);
+    }
+    if (rhs->return_type.id == TypeId::SQL_NULL) {
+      PropagateParamType(rhs.get(), text_type, ctx.params,
+                         /*allow_widen=*/false);
+    }
+    const bool lhs_ok = (lhs->return_type.id == TypeId::TEXT ||
+                         lhs->return_type.id == TypeId::SQL_NULL);
+    const bool rhs_ok = (rhs->return_type.id == TypeId::TEXT ||
+                         rhs->return_type.id == TypeId::SQL_NULL);
+    if (!lhs_ok || !rhs_ok) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "operator does not exist: " + lhs->return_type.Name() + " @@@ " +
+              rhs->return_type.Name());
+    }
+    lhs = EnsureCast(std::move(lhs), text_type);
+    rhs = EnsureCast(std::move(rhs), text_type);
+
+    const ScalarFunction* fn =
+        FunctionRegistry::Instance().LookupScalar("bm25_match");
+    if (fn == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "missing scalar function: bm25_match");
+    }
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.reserve(2);
+    args.push_back(std::move(lhs));
+    args.push_back(std::move(rhs));
+    return std::make_unique<BoundScalarFuncExpr>(
+        fn, LogicalType{TypeId::BOOLEAN}, std::move(args));
   }
 
   if (bin.op == ast::BinaryOp::CONCAT) {

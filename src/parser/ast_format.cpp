@@ -421,6 +421,8 @@ std::string_view BinaryOpSql(BinaryOp op) noexcept {
       return "<=>";
     case BinaryOp::VEC_NEG_IP:
       return "<#>";
+    case BinaryOp::TEXT_BM25_MATCH:
+      return "@@@";
   }
   return "=";
 }

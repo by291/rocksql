@@ -148,7 +148,8 @@ enum class BinaryOp {
   JSON_DELETE_PATH,
   VEC_L2_DIST,
   VEC_COSINE_DIST,
-  VEC_NEG_IP
+  VEC_NEG_IP,
+  TEXT_BM25_MATCH
 };
 
 // SQL three-valued boolean connectives.

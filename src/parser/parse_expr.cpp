@@ -598,6 +598,7 @@ const std::unordered_map<std::string_view, ast::BinaryOp>& GetBinaryOpTable() {
       {"<->", ast::BinaryOp::VEC_L2_DIST},
       {"<=>", ast::BinaryOp::VEC_COSINE_DIST},
       {"<#>", ast::BinaryOp::VEC_NEG_IP},
+      {"@@@", ast::BinaryOp::TEXT_BM25_MATCH},
   };
   return kOps;
 }
