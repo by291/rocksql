@@ -1,0 +1,390 @@
+// =============================================================================
+// tests/unit/hnsw_graph_test.cpp
+// =============================================================================
+//
+// Unit tests for the persistent multi-version HNSW vector index engine:
+//   1. Recall@10 >= 0.95 across L2, COSINE, and IP metrics against brute-force
+//      exact nearest-neighbor ground truth.
+//   2. Zero-norm vector safety under COSINE (no NaN poisoning, intact recall).
+//   3. Multi-version MVCC visibility (`insert_ts`, `delete_ts`) across active
+//      snapshots and `safe_gc_ts`-gated `Compact(safe_gc_ts)`.
+//   4. Persistent `.hnsw` + `manifest.bin` round-trip & XXH3 corruption check.
+//   5. Stateful iterative filtered search (`HnswSearchCursor::NextBatch`).
+//   6. Multi-version `VectorDeltaStore` chains & `PruneAtOrBelow`.
+//   7. `VectorIndex` memory sub-cap eviction (`EVICTED` + zero leaked bytes).
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <random>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "catalog/catalog_types.hpp"
+#include "common/memory_pool.hpp"
+#include "common/types/vector_ops.hpp"
+#include "vector_index/hnsw_format.hpp"
+#include "vector_index/hnsw_graph.hpp"
+#include "vector_index/vector_delta_store.hpp"
+#include "vector_index/vector_index.hpp"
+
+namespace rocksql {
+namespace {
+
+std::vector<std::vector<float>> GenerateRandomVectors(size_t count,
+                                                      uint16_t dim,
+                                                      uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<std::vector<float>> vecs(count, std::vector<float>(dim));
+  for (size_t i = 0; i < count; ++i) {
+    for (uint16_t d = 0; d < dim; ++d) {
+      vecs[i][d] = dist(rng);
+    }
+  }
+  return vecs;
+}
+
+float ExactDistance(const std::vector<float>& a, const std::vector<float>& b,
+                    VectorDistanceMetric metric) {
+  switch (metric) {
+    case VectorDistanceMetric::L2:
+      return static_cast<float>(
+          vector_ops::L2DistanceSq(a.data(), b.data(), a.size()));
+    case VectorDistanceMetric::COSINE: {
+      const double d = vector_ops::CosineDistance(a.data(), b.data(), a.size());
+      return std::isfinite(d) ? static_cast<float>(d)
+                              : std::numeric_limits<float>::infinity();
+    }
+    case VectorDistanceMetric::IP:
+      return static_cast<float>(
+          -vector_ops::InnerProduct(a.data(), b.data(), a.size()));
+  }
+  return std::numeric_limits<float>::infinity();
+}
+
+std::string MakePk(size_t id) {
+  return "pk_" + std::to_string(id);
+}
+
+double MeasureRecallAtK(const HnswGraph& graph,
+                        const std::vector<std::vector<float>>& dataset,
+                        const std::vector<std::vector<float>>& queries,
+                        VectorDistanceMetric metric, size_t k,
+                        uint32_t ef_search) {
+  size_t total_hits = 0;
+  for (const auto& q : queries) {
+    // Brute-force exact Top-K ground truth.
+    std::vector<std::pair<float, std::string>> exact;
+    exact.reserve(dataset.size());
+    for (size_t i = 0; i < dataset.size(); ++i) {
+      exact.emplace_back(ExactDistance(q, dataset[i], metric), MakePk(i));
+    }
+    std::partial_sort(exact.begin(), exact.begin() + static_cast<ptrdiff_t>(k),
+                      exact.end());
+    std::unordered_set<std::string> gt;
+    for (size_t i = 0; i < k; ++i) {
+      gt.insert(exact[i].second);
+    }
+
+    HnswSearchCursor cur;
+    EXPECT_TRUE(cur.Init(&graph, q, /*read_ts=*/1000, ef_search, 20000).ok());
+    std::vector<HnswCandidate> got;
+    EXPECT_TRUE(cur.NextBatch(k, &got));
+    for (const auto& c : got) {
+      if (gt.contains(std::string(c.logical_pk))) {
+        ++total_hits;
+      }
+    }
+  }
+  return static_cast<double>(total_hits) /
+         static_cast<double>(queries.size() * k);
+}
+
+TEST(HnswGraphTest, RecallAt10Exceeds95PercentAcrossAllMetrics) {
+  constexpr uint16_t kDim = 32;
+  constexpr size_t kNumVectors = 800;
+  constexpr size_t kNumQueries = 40;
+  constexpr size_t kTopK = 10;
+
+  const auto dataset = GenerateRandomVectors(kNumVectors, kDim, 42);
+  const auto queries = GenerateRandomVectors(kNumQueries, kDim, 999);
+
+  for (VectorDistanceMetric metric :
+       {VectorDistanceMetric::L2, VectorDistanceMetric::COSINE,
+        VectorDistanceMetric::IP}) {
+    HnswGraph g(kDim, metric, /*m=*/16, /*ef_construction=*/80);
+    for (size_t i = 0; i < kNumVectors; ++i) {
+      ASSERT_TRUE(g.Insert(MakePk(i), dataset[i], /*insert_ts=*/1).ok());
+    }
+    EXPECT_EQ(g.num_nodes(), kNumVectors);
+    EXPECT_EQ(g.live_count(), kNumVectors);
+
+    const double recall =
+        MeasureRecallAtK(g, dataset, queries, metric, kTopK, /*ef_search=*/64);
+    EXPECT_GE(recall, 0.95)
+        << "metric=" << static_cast<int>(metric) << " recall=" << recall;
+  }
+}
+
+TEST(HnswGraphTest, ZeroNormCosineGuardDoesNotPoisonRecall) {
+  constexpr uint16_t kDim = 16;
+  auto dataset = GenerateRandomVectors(300, kDim, 77);
+  // Inject 10 zero-norm vectors into the dataset.
+  for (size_t i = 0; i < 10; ++i) {
+    std::fill(dataset[i * 25].begin(), dataset[i * 25].end(), 0.0f);
+  }
+
+  HnswGraph g(kDim, VectorDistanceMetric::COSINE, 16, 64);
+  for (size_t i = 0; i < dataset.size(); ++i) {
+    ASSERT_TRUE(g.Insert(MakePk(i), dataset[i], 1).ok());
+  }
+
+  const auto queries = GenerateRandomVectors(20, kDim, 123);
+  const double recall = MeasureRecallAtK(
+      g, dataset, queries, VectorDistanceMetric::COSINE, 10, /*ef_search=*/64);
+  EXPECT_GE(recall, 0.95);
+
+  // Verify zero-norm nodes never produce NaN graph distances.
+  const std::vector<float> unit_q(kDim, 1.0f);
+  for (uint32_t id = 0; id < g.num_nodes(); ++id) {
+    const float d = g.ComputeGraphDistance(unit_q.data(), false, id);
+    EXPECT_FALSE(std::isnan(d));
+  }
+}
+
+TEST(HnswGraphTest, MultiVersionMvccVisibilityAndGcGatedCompaction) {
+  HnswGraph g(/*dim=*/3, VectorDistanceMetric::L2, 8, 32);
+
+  // ts=10: insert pk_1 at [0,0,0], pk_2 at [10,0,0], pk_3 at [100,0,0].
+  ASSERT_TRUE(g.Insert("pk_1", std::vector<float>{0, 0, 0}, 10).ok());
+  ASSERT_TRUE(g.Insert("pk_2", std::vector<float>{10, 0, 0}, 10).ok());
+  ASSERT_TRUE(g.Insert("pk_3", std::vector<float>{100, 0, 0}, 10).ok());
+
+  // ts=20: update pk_1 -> [50,0,0] and delete pk_2.
+  ASSERT_TRUE(g.Insert("pk_1", std::vector<float>{50, 0, 0}, 20).ok());
+  g.MarkDeleted("pk_2", 20);
+
+  // ts=30: insert pk_4 at [1,0,0].
+  ASSERT_TRUE(g.Insert("pk_4", std::vector<float>{1, 0, 0}, 30).ok());
+
+  EXPECT_EQ(g.num_nodes(), 5u);
+  EXPECT_EQ(g.live_count(), 3u);
+  EXPECT_EQ(g.deleted_count(), 2u);
+
+  const std::vector<float> q = {0, 0, 0};
+
+  // Snapshot T=15 sees old pk_1 ([0,0,0]), pk_2 ([10,0,0]), pk_3 ([100,0,0]).
+  {
+    HnswSearchCursor cur;
+    ASSERT_TRUE(cur.Init(&g, q, /*read_ts=*/15, 32, 1000).ok());
+    std::vector<HnswCandidate> out;
+    ASSERT_TRUE(cur.NextBatch(10, &out));
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_EQ(out[0].logical_pk, "pk_1");
+    EXPECT_NEAR(out[0].graph_distance, 0.0f, 1e-6f);
+    EXPECT_EQ(out[1].logical_pk, "pk_2");
+    EXPECT_EQ(out[2].logical_pk, "pk_3");
+  }
+
+  // Snapshot T=25 sees updated pk_1 ([50,0,0]) and pk_3 ([100,0,0]); pk_2 gone,
+  // pk_4 not yet visible.
+  {
+    HnswSearchCursor cur;
+    ASSERT_TRUE(cur.Init(&g, q, /*read_ts=*/25, 32, 1000).ok());
+    std::vector<HnswCandidate> out;
+    ASSERT_TRUE(cur.NextBatch(10, &out));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0].logical_pk, "pk_1");
+    EXPECT_NEAR(out[0].graph_distance, 2500.0f, 1e-3f);
+    EXPECT_EQ(out[1].logical_pk, "pk_3");
+  }
+
+  // Compact with safe_gc_ts=15: MUST retain old pk_1 & pk_2 (delete_ts=20 > 15)
+  // so snapshot T=15 still works!
+  auto c_keep = g.Compact(/*safe_gc_ts=*/15);
+  ASSERT_TRUE(c_keep.ok()) << c_keep.status().message();
+  EXPECT_EQ(c_keep.value().num_nodes(), 5u);
+  {
+    HnswSearchCursor cur;
+    ASSERT_TRUE(cur.Init(&c_keep.value(), q, /*read_ts=*/15, 32, 1000).ok());
+    std::vector<HnswCandidate> out;
+    ASSERT_TRUE(cur.NextBatch(10, &out));
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_EQ(out[0].logical_pk, "pk_1");
+    EXPECT_NEAR(out[0].graph_distance, 0.0f, 1e-6f);
+  }
+
+  // Compact with safe_gc_ts=25: purges delete_ts=20 nodes physically!
+  auto c_purge = g.Compact(/*safe_gc_ts=*/25);
+  ASSERT_TRUE(c_purge.ok()) << c_purge.status().message();
+  EXPECT_EQ(c_purge.value().num_nodes(), 3u);
+  EXPECT_EQ(c_purge.value().live_count(), 3u);
+  EXPECT_EQ(c_purge.value().deleted_count(), 0u);
+
+  // Snapshot T=35 on compacted graph sees pk_4, pk_1, pk_3 in exact order.
+  {
+    HnswSearchCursor cur;
+    ASSERT_TRUE(cur.Init(&c_purge.value(), q, /*read_ts=*/35, 32, 1000).ok());
+    std::vector<HnswCandidate> out;
+    ASSERT_TRUE(cur.NextBatch(10, &out));
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_EQ(out[0].logical_pk, "pk_4");
+    EXPECT_EQ(out[1].logical_pk, "pk_1");
+    EXPECT_EQ(out[2].logical_pk, "pk_3");
+  }
+}
+
+TEST(HnswGraphTest, PersistenceRoundTripAndCorruptionDetection) {
+  const auto nonce =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("rocksql_hnsw_fmt_" + std::to_string(nonce));
+  std::filesystem::remove_all(dir);
+
+  const auto dataset = GenerateRandomVectors(200, 16, 314);
+  HnswGraph orig(16, VectorDistanceMetric::COSINE, 12, 48);
+  for (size_t i = 0; i < dataset.size(); ++i) {
+    ASSERT_TRUE(orig.Insert(MakePk(i), dataset[i], i + 1).ok());
+  }
+  orig.MarkDeleted(MakePk(5), 500);
+
+  const auto gpath = hnsw_format::GraphFilePath(dir, 7);
+  ASSERT_TRUE(
+      hnsw_format::SaveGraphToFile(gpath, orig, /*artifact_id=*/42, 600).ok());
+
+  VectorIndexManifest man;
+  man.artifact_id = 42;
+  man.active_gen = 7;
+  man.applied_ts = 600;
+  man.dim = 16;
+  man.m = 12;
+  man.ef_construction = 48;
+  man.metric = VectorDistanceMetric::COSINE;
+  ASSERT_TRUE(hnsw_format::SaveManifest(dir, man).ok());
+
+  auto loaded_man = hnsw_format::LoadManifest(dir);
+  ASSERT_TRUE(loaded_man.ok()) << loaded_man.status().message();
+  EXPECT_EQ(loaded_man.value(), man);
+
+  auto loaded = hnsw_format::LoadGraphFromFile(gpath);
+  ASSERT_TRUE(loaded.ok()) << loaded.status().message();
+  EXPECT_EQ(loaded.value().artifact_id, 42u);
+  EXPECT_EQ(loaded.value().applied_ts, 600u);
+  EXPECT_EQ(loaded.value().graph.num_nodes(), orig.num_nodes());
+  EXPECT_EQ(loaded.value().graph.live_count(), orig.live_count());
+  EXPECT_EQ(loaded.value().graph.deleted_count(), orig.deleted_count());
+
+  // Flip one bit inside the payload and verify XXH3 checksum catches it.
+  {
+    std::fstream f(gpath, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    f.seekg(static_cast<std::streamoff>(hnsw_format::kGraphHeaderBytes + 16));
+    char b = 0;
+    f.read(&b, 1);
+    b ^= 0x01;
+    f.seekp(static_cast<std::streamoff>(hnsw_format::kGraphHeaderBytes + 16));
+    f.write(&b, 1);
+  }
+  EXPECT_FALSE(hnsw_format::LoadGraphFromFile(gpath).ok());
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(HnswGraphTest, StatefulIterativeFilteredSearchCursor) {
+  constexpr uint16_t kDim = 16;
+  const auto dataset = GenerateRandomVectors(500, kDim, 2026);
+  HnswGraph g(kDim, VectorDistanceMetric::L2, 16, 64);
+  for (size_t i = 0; i < dataset.size(); ++i) {
+    ASSERT_TRUE(g.Insert(MakePk(i), dataset[i], 1).ok());
+  }
+
+  // Selective filter: only 2% of rows (`id % 50 == 0` -> 10 rows) match.
+  HnswSearchCursor cur;
+  ASSERT_TRUE(cur.Init(&g, dataset[0], /*read_ts=*/10, /*ef_search=*/16,
+                       /*max_scan_tuples=*/5000)
+                  .ok());
+
+  std::vector<std::string> matched;
+  std::vector<HnswCandidate> batch;
+  while (matched.size() < 5 && cur.NextBatch(16, &batch)) {
+    for (const auto& c : batch) {
+      const size_t id = std::stoull(std::string(c.logical_pk.substr(3)));
+      if (id % 50 == 0) {
+        matched.emplace_back(c.logical_pk);
+        if (matched.size() == 5) {
+          break;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(matched.size(), 5u);
+  EXPECT_EQ(matched[0], "pk_0");
+}
+
+TEST(HnswGraphTest, DeltaStoreMultiVersionAndVectorIndexEviction) {
+  VectorDeltaStore delta;
+  delta.ApplyPut("k1", 10, std::vector<float>{1, 0, 0});
+  delta.ApplyPut("k1", 20, std::vector<float>{0, 1, 0});
+  delta.ApplyDelete("k1", 30);
+  delta.ApplyPut("k2", 15, std::nullopt);  // NULL vector
+
+  EXPECT_EQ(delta.ResolveVisible("k1", 5), nullptr);
+  ASSERT_NE(delta.ResolveVisible("k1", 15), nullptr);
+  EXPECT_EQ(delta.ResolveVisible("k1", 15)->vec[0], 1.0f);
+  ASSERT_NE(delta.ResolveVisible("k1", 25), nullptr);
+  EXPECT_EQ(delta.ResolveVisible("k1", 25)->vec[1], 1.0f);
+  EXPECT_TRUE(delta.ResolveVisible("k1", 35)->is_delete);
+  EXPECT_TRUE(delta.IsSupersededAt("k2", 15));
+
+  std::vector<VectorDeltaCandidate> cands;
+  VectorDeltaPkSet superseded;
+  delta.CollectVisibleCandidates(15, std::vector<float>{1, 0, 0},
+                                 VectorDistanceMetric::L2, 3, &cands,
+                                 &superseded);
+  ASSERT_EQ(cands.size(), 1u);
+  EXPECT_EQ(cands[0].logical_pk, "k1");
+  EXPECT_TRUE(superseded.contains("k1"));
+  EXPECT_TRUE(superseded.contains("k2"));
+
+  delta.PruneAtOrBelow(20);
+  EXPECT_EQ(delta.ResolveVisible("k1", 25), nullptr);
+  EXPECT_NE(delta.ResolveVisible("k1", 30), nullptr);
+
+  // Verify `VectorIndex` memory reservation + clean eviction releases 100% of
+  // `RootMemoryPool::VECTOR_INDEX` bytes.
+  RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
+                      /*oltp_shield_bytes=*/4ULL << 20);
+  auto graph = std::make_shared<HnswGraph>(4, VectorDistanceMetric::L2, 8, 32);
+  ASSERT_TRUE(graph->Insert("a", std::vector<float>{1, 2, 3, 4}, 1).ok());
+  const uint64_t gbytes = graph->EstimatedMemoryBytes();
+  ASSERT_TRUE(pool.ReserveVectorIndex(gbytes));
+
+  IndexCatalogEntry idx_entry(
+      /*iid=*/1, /*tid=*/1, "public", "idx_v", false,
+      {IndexColumnDef{0, false}}, 1, false, IndexAccessMethod::HNSW,
+      HnswIndexSpec{VectorDistanceMetric::L2, 8, 32, 1});
+  VectorIndex vidx(/*table=*/nullptr, idx_entry, 4,
+                   std::filesystem::temp_directory_path(), &pool, graph, 1, 1,
+                   gbytes, ChangeStream::Subscription{});
+  EXPECT_EQ(pool.VectorIndexBytes(), gbytes);
+
+  vidx.EvictFromMemory();
+  EXPECT_EQ(vidx.state(), VectorIndexState::EVICTED);
+  EXPECT_EQ(pool.VectorIndexBytes(), 0u);
+  VectorIndexSearchSnapshot snap;
+  EXPECT_FALSE(
+      vidx.SnapshotForSearch(10, std::vector<float>{1, 2, 3, 4}, &snap));
+}
+
+}  // namespace
+}  // namespace rocksql

@@ -1,0 +1,1161 @@
+// =============================================================================
+// vector_index/vector_index_manager.cpp — Per-Database HNSW Vector Index Mgr
+// =============================================================================
+
+#include "vector_index/vector_index_manager.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <limits>
+#include <unordered_set>
+#include <utility>
+
+#include "catalog/catalog.hpp"
+#include "catalog/table_row_codec.hpp"
+#include "common/cooperative_scheduler.hpp"
+#include "common/logging.hpp"
+#include "common/memory_pool.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/scan_options.hpp"
+#include "storage/storage_access.hpp"
+#include "txn/txn_manager.hpp"
+#include "vector_index/hnsw_format.hpp"
+
+namespace rocksql {
+namespace {
+
+[[nodiscard]] bool ParseArtifactDirId(std::string_view name,
+                                      uint64_t* out) noexcept {
+  if (!name.starts_with("v_") || name.size() <= 2) {
+    return false;
+  }
+  const std::string_view digits = name.substr(2);
+  uint64_t val = 0;
+  const auto [ptr, ec] =
+      std::from_chars(digits.data(), digits.data() + digits.size(), val);
+  if (ec != std::errc{} || ptr != digits.data() + digits.size() || val == 0) {
+    return false;
+  }
+  *out = val;
+  return true;
+}
+
+[[nodiscard]] uint16_t ResolveIndexVectorDim(
+    const TableCatalogEntry& table, const IndexCatalogEntry& index_entry) {
+  if (index_entry.key_columns.empty()) {
+    return 0;
+  }
+  const uint32_t col_idx = index_entry.key_columns[0].col_idx;
+  if (col_idx >= table.columns.size()) {
+    return 0;
+  }
+  const LogicalType& col_type = table.columns[col_idx].type;
+  if (col_type.id != TypeId::VECTOR) {
+    return 0;
+  }
+  return col_type.vector_dim;
+}
+
+void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
+  std::error_code ec;
+  if (!std::filesystem::exists(dir, ec)) {
+    return;
+  }
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const std::string fname = entry.path().filename().string();
+    if (fname.find(".tmp.") != std::string::npos) {
+      std::filesystem::remove(entry.path(), ec);
+    }
+  }
+}
+
+}  // namespace
+
+VectorIndexManager::VectorIndexManager(StorageAccess* storage,
+                                       TxnManager* txn_mgr, Catalog* catalog,
+                                       RootMemoryPool* memory_pool,
+                                       CooperativeScheduler* scheduler,
+                                       VectorIndexManagerConfig config)
+    : storage_(storage),
+      txn_mgr_(txn_mgr),
+      catalog_(catalog),
+      memory_pool_(memory_pool),
+      scheduler_(scheduler),
+      config_(config) {}
+
+VectorIndexManager::~VectorIndexManager() noexcept {
+  Stop();
+}
+
+std::filesystem::path VectorIndexManager::VectorRootDir() const {
+  if (storage_ == nullptr) {
+    return {};
+  }
+  return std::filesystem::path(storage_->data_dir()) / "vector_index";
+}
+
+std::filesystem::path VectorIndexManager::ArtifactDirPath(
+    uint64_t artifact_id) const {
+  return VectorRootDir() / ("v_" + std::to_string(artifact_id));
+}
+
+bool VectorIndexManager::TryEnterBackgroundTask() noexcept {
+  std::lock_guard<std::mutex> lk(task_mu_);
+  if (stopped_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  ++in_flight_tasks_;
+  return true;
+}
+
+void VectorIndexManager::ExitBackgroundTask() noexcept {
+  std::lock_guard<std::mutex> lk(task_mu_);
+  if (in_flight_tasks_ > 0) {
+    --in_flight_tasks_;
+  }
+  if (in_flight_tasks_ == 0) {
+    task_cv_.notify_all();
+  }
+}
+
+void VectorIndexManager::Stop() noexcept {
+  stopped_.store(true, std::memory_order_release);
+
+  {
+    std::unique_lock<std::mutex> lk(task_mu_);
+    task_cv_.wait(lk, [this]() { return in_flight_tasks_ == 0; });
+  }
+
+  std::vector<std::shared_ptr<VectorIndex>> all;
+  {
+    std::unique_lock<std::shared_mutex> lk(registry_mu_);
+    all.reserve(indexes_.size());
+    for (auto& [iid, idx] : indexes_) {
+      (void)iid;
+      all.push_back(std::move(idx));
+    }
+    indexes_.clear();
+    active_index_count_.store(0u, std::memory_order_release);
+  }
+
+  for (auto& idx : all) {
+    if (idx != nullptr) {
+      idx->MarkDroppingAndClose();
+    }
+  }
+}
+
+std::shared_ptr<VectorIndex> VectorIndexManager::GetIndex(
+    uint32_t index_id) const {
+  std::shared_lock<std::shared_mutex> lk(registry_mu_);
+  const auto it = indexes_.find(index_id);
+  return (it != indexes_.end()) ? it->second : nullptr;
+}
+
+std::vector<std::shared_ptr<VectorIndex>>
+VectorIndexManager::SnapshotAllIndexes() const {
+  std::shared_lock<std::shared_mutex> lk(registry_mu_);
+  std::vector<std::shared_ptr<VectorIndex>> out;
+  out.reserve(indexes_.size());
+  for (const auto& [iid, idx] : indexes_) {
+    (void)iid;
+    if (idx != nullptr) {
+      out.push_back(idx);
+    }
+  }
+  return out;
+}
+
+void VectorIndexManager::RegisterIndex(std::shared_ptr<VectorIndex> idx) {
+  std::shared_ptr<VectorIndex> replaced;
+  {
+    std::unique_lock<std::shared_mutex> lk(registry_mu_);
+    auto it = indexes_.find(idx->index_id());
+    if (it != indexes_.end()) {
+      replaced = std::move(it->second);
+      it->second = std::move(idx);
+    } else {
+      indexes_.emplace(idx->index_id(), std::move(idx));
+    }
+    active_index_count_.store(indexes_.size(), std::memory_order_release);
+  }
+  if (replaced != nullptr) {
+    replaced->MarkDroppingAndClose();
+  }
+}
+
+bool VectorIndexManager::TryReserveWithLruEviction(uint64_t bytes,
+                                                   uint32_t exclude_index_id) {
+  if (memory_pool_ == nullptr || bytes == 0) {
+    return true;
+  }
+  if (memory_pool_->ReserveVectorIndex(bytes)) {
+    return true;
+  }
+
+  // LRU-evict clean cold resident vector indexes (oldest `last_access_ns()`
+  // first) and retry reservation before failing with `53200 OUT_OF_MEMORY`.
+  std::vector<std::shared_ptr<VectorIndex>> candidates = SnapshotAllIndexes();
+  std::sort(candidates.begin(), candidates.end(),
+            [](const std::shared_ptr<VectorIndex>& a,
+               const std::shared_ptr<VectorIndex>& b) noexcept {
+              return a->last_access_ns() < b->last_access_ns();
+            });
+
+  for (const auto& cand : candidates) {
+    if (cand == nullptr || cand->index_id() == exclude_index_id ||
+        cand->state() != VectorIndexState::READY ||
+        cand->tracked_bytes() == 0) {
+      continue;
+    }
+    // Checkpoint dirty deltas before evicting so disk stays fresh if possible.
+    if (cand->IsDirty()) {
+      std::lock_guard<std::mutex> slk(cand->sync_mutex());
+      const uint64_t gc_low =
+          (storage_ != nullptr) ? storage_->FullHistoryTsLow() : 0u;
+      (void)cand->CompactAndCheckpoint(gc_low, /*force=*/true);
+    }
+    cand->EvictFromMemory();
+    if (memory_pool_->ReserveVectorIndex(bytes)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Result<HnswGraph> VectorIndexManager::BuildGraphFromSnapshot(
+    const TableCatalogEntry& table, const IndexCatalogEntry& index_entry,
+    uint16_t dim, uint64_t snapshot_ts,
+    const std::function<Status()>& cancel_check) const {
+  if (storage_ == nullptr || !index_entry.IsHnsw() || dim == 0 ||
+      index_entry.key_columns.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "VectorIndexManager::BuildGraphFromSnapshot invalid "
+                         "arguments");
+  }
+
+  const HnswIndexSpec& spec = *index_entry.hnsw_spec;
+  const uint32_t col_idx = index_entry.key_columns[0].col_idx;
+  const uint32_t sid = table.effective_storage_id();
+  const std::string prefix = KeyCodec::EncodeTablePrefix(sid);
+  const std::string prefix_end = KeyCodec::PrefixUpperBound(prefix);
+
+  std::vector<LogicalType> full_schema;
+  full_schema.reserve(table.columns.size());
+  for (const ColumnDef& col : table.columns) {
+    full_schema.push_back(col.type);
+  }
+  const uint32_t proj[1] = {col_idx};
+
+  HnswGraph graph(dim, spec.metric, spec.m, spec.ef_construction);
+  auto iter = storage_->NewStorageIterator(prefix, snapshot_ts, prefix,
+                                           prefix_end, kOlapScanReadOptions);
+  if (iter == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "VectorIndexManager: null StorageIterator");
+  }
+
+  std::vector<float> float_buf(dim);
+  uint64_t scanned = 0;
+
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    if ((++scanned & 0xFFu) == 0) {
+      if (cancel_check) {
+        if (Status st = cancel_check(); !st.ok()) {
+          return st;
+        }
+      }
+      if (scheduler_ != nullptr &&
+          scheduler_->ShouldYieldFast(WorkloadTier::L2_OLAP)) {
+        scheduler_->YieldIfHigherPriorityWaiting(WorkloadTier::L2_OLAP);
+      }
+    }
+
+    const std::string_view logical_key = iter->Key();
+    if (logical_key.size() < 6) {
+      continue;
+    }
+
+    auto row_res = DecodeTableRow(table, iter->Value(), full_schema, proj);
+    if (!row_res.ok()) {
+      return row_res.status();
+    }
+
+    const Value& cell = row_res.value()[0];
+    if (cell.IsNull()) {
+      continue;
+    }
+    const std::string& bytes = cell.GetVectorBytes();
+    if (bytes.size() != static_cast<size_t>(dim) * sizeof(float)) {
+      return Status::Errorf(SqlState::DATA_EXCEPTION,
+                            "Vector index build: vector dimension mismatch "
+                            "(expected {} floats)",
+                            dim);
+    }
+    std::memcpy(float_buf.data(), bytes.data(), bytes.size());
+
+    const std::string_view logical_pk = logical_key.substr(6);
+    if (Status st = graph.Insert(logical_pk, float_buf, iter->Timestamp());
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  if (Status st = iter->status(); !st.ok()) {
+    return st;
+  }
+  return graph;
+}
+
+Status VectorIndexManager::ReplayDeltaTailIntoIndex(
+    const std::shared_ptr<VectorIndex>& idx,
+    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t min_ts,
+    uint64_t max_ts) const {
+  if (min_ts > max_ts || storage_ == nullptr) {
+    return Status::Ok();
+  }
+
+  const uint32_t sid = table->effective_storage_id();
+  const std::string prefix = KeyCodec::EncodeTablePrefix(sid);
+  const std::string prefix_end = KeyCodec::PrefixUpperBound(prefix);
+
+  return storage_->ForEachRawDataDeltaInRange(
+      prefix, prefix_end, min_ts, max_ts,
+      [&](std::string_view logical_key, uint64_t commit_ts, bool is_delete,
+          std::string_view value) -> Status {
+        if (logical_key.size() < 6) {
+          return Status::Ok();
+        }
+        ChangeEvent ev;
+        ev.table_id = table->table_id;
+        ev.commit_ts = commit_ts;
+        ev.op = is_delete ? ChangeOp::DELETE : ChangeOp::PUT;
+        ev.logical_pk.assign(logical_key.data() + 6, logical_key.size() - 6);
+        if (!is_delete) {
+          ev.row_payload.assign(value.data(), value.size());
+        }
+        return idx->ApplySingleEvent(ev);
+      });
+}
+
+Status VectorIndexManager::RecoverOnOpen() {
+  if (storage_ == nullptr || catalog_ == nullptr || txn_mgr_ == nullptr) {
+    return Status::Ok();
+  }
+
+  const auto root_dir = VectorRootDir();
+  std::error_code ec;
+  std::filesystem::create_directories(root_dir, ec);
+
+  // Collect all live committed HNSW indexes and their owned artifact IDs.
+  struct PendingRecover {
+    std::shared_ptr<const TableCatalogEntry> table;
+    IndexCatalogEntry index_entry;
+    uint16_t dim = 0;
+  };
+  std::vector<PendingRecover> to_recover;
+  std::unordered_set<uint64_t> owned_artifact_ids;
+
+  for (const auto& tbl : catalog_->ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (!idx.IsHnsw()) {
+        continue;
+      }
+      const uint16_t dim = ResolveIndexVectorDim(*tbl, idx);
+      if (dim == 0) {
+        continue;
+      }
+      owned_artifact_ids.insert(idx.hnsw_spec->artifact_id);
+      to_recover.push_back(PendingRecover{tbl, idx, dim});
+    }
+  }
+
+  // Sweep stray `.tmp.*` files and orphaned `v_<id>` directories from crashed
+  // online builds or previously reclaimed drops.
+  CleanupStrayTmpFiles(root_dir);
+  for (const auto& entry : std::filesystem::directory_iterator(root_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    if (!entry.is_directory(ec)) {
+      continue;
+    }
+    uint64_t dir_aid = 0;
+    if (ParseArtifactDirId(entry.path().filename().string(), &dir_aid)) {
+      if (!owned_artifact_ids.contains(dir_aid)) {
+        std::filesystem::remove_all(entry.path(), ec);
+      } else {
+        CleanupStrayTmpFiles(entry.path());
+      }
+    }
+  }
+
+  ChangeStream* cs = txn_mgr_->change_stream();
+  const uint64_t history_low = storage_->FullHistoryTsLow();
+
+  for (const PendingRecover& item : to_recover) {
+    const HnswIndexSpec& spec = *item.index_entry.hnsw_spec;
+    const auto dir = ArtifactDirPath(spec.artifact_id);
+
+    // Dekker fence: subscribe to `ChangeStream` strictly BEFORE sampling
+    // `recovered_ts` so no commit between recovery and live streaming is lost.
+    ChangeStream::Subscription sub = (cs != nullptr)
+                                         ? cs->Subscribe({item.table->table_id})
+                                         : ChangeStream::Subscription{};
+    const uint64_t recovered_ts = (cs != nullptr)
+                                      ? sub.attached_visible_ts()
+                                      : txn_mgr_->CurrentTimestamp();
+
+    bool loaded_from_disk = false;
+    std::shared_ptr<const HnswGraph> graph_ptr;
+    uint64_t applied_ts = 0;
+    uint64_t active_gen = 1;
+
+    auto man_res = hnsw_format::LoadManifest(dir);
+    if (man_res.ok()) {
+      const VectorIndexManifest& man = man_res.value();
+      const bool meta_ok =
+          (man.artifact_id == spec.artifact_id && man.dim == item.dim &&
+           man.metric == spec.metric && man.active_gen > 0);
+      const bool history_ok = (man.applied_ts >= recovered_ts) ||
+                              (man.applied_ts + 1u >= history_low);
+
+      if (meta_ok && history_ok) {
+        auto snap_res = hnsw_format::LoadGraphFromFile(
+            hnsw_format::GraphFilePath(dir, man.active_gen));
+        if (snap_res.ok()) {
+          graph_ptr = std::make_shared<const HnswGraph>(
+              std::move(snap_res.value().graph));
+          applied_ts = man.applied_ts;
+          active_gen = man.active_gen;
+          loaded_from_disk = true;
+        } else {
+          RSQL_LOG(OPS, WARN, "vector_index_recover_corrupt_snapshot_rebuild",
+                   KV("index_id", item.index_entry.index_id),
+                   KV("artifact_id", spec.artifact_id),
+                   KV("err", snap_res.status().message()));
+        }
+      }
+    }
+
+    if (!loaded_from_disk) {
+      auto built = BuildGraphFromSnapshot(*item.table, item.index_entry,
+                                          item.dim, recovered_ts, nullptr);
+      if (!built.ok()) {
+        return built.status();
+      }
+      const auto gpath = hnsw_format::GraphFilePath(dir, 1);
+      if (Status st = hnsw_format::SaveGraphToFile(
+              gpath, built.value(), spec.artifact_id, recovered_ts);
+          !st.ok()) {
+        return st;
+      }
+      VectorIndexManifest man;
+      man.artifact_id = spec.artifact_id;
+      man.active_gen = 1;
+      man.applied_ts = recovered_ts;
+      man.dim = item.dim;
+      man.m = spec.m;
+      man.ef_construction = spec.ef_construction;
+      man.metric = spec.metric;
+      if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
+        return st;
+      }
+      graph_ptr = std::make_shared<const HnswGraph>(std::move(built).value());
+      applied_ts = recovered_ts;
+      active_gen = 1;
+    }
+
+    const uint64_t graph_bytes = graph_ptr->EstimatedMemoryBytes();
+    const bool reserved =
+        TryReserveWithLruEviction(graph_bytes, item.index_entry.index_id);
+
+    auto vidx = std::make_shared<VectorIndex>(
+        item.table, item.index_entry, item.dim, dir, memory_pool_,
+        reserved ? graph_ptr : nullptr, applied_ts, active_gen,
+        reserved ? graph_bytes : 0u, std::move(sub));
+
+    if (!reserved) {
+      vidx->EvictFromMemory();
+    } else if (loaded_from_disk && applied_ts < recovered_ts) {
+      if (Status st = ReplayDeltaTailIntoIndex(vidx, item.table,
+                                               applied_ts + 1u, recovered_ts);
+          !st.ok()) {
+        return st;
+      }
+      vidx->AdvanceVisibleTs(recovered_ts);
+    }
+
+    RegisterIndex(std::move(vidx));
+  }
+
+  return Status::Ok();
+}
+
+Status VectorIndexManager::PrebuildIndexSnapshotToDir(
+    const std::shared_ptr<const TableCatalogEntry>& table,
+    const IndexCatalogEntry& index_entry, uint64_t snapshot_ts,
+    const std::function<Status()>& cancel_check) {
+  if (table == nullptr || !index_entry.IsHnsw()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PrebuildIndexSnapshotToDir: invalid HNSW index");
+  }
+
+  const uint16_t dim = ResolveIndexVectorDim(*table, index_entry);
+  if (dim == 0) {
+    return Status::Error(
+        SqlState::DATATYPE_MISMATCH,
+        "HNSW index requires a fixed-dimension VECTOR(dim) column");
+  }
+
+  const HnswIndexSpec& spec = *index_entry.hnsw_spec;
+  const auto dir = ArtifactDirPath(spec.artifact_id);
+
+  auto cleanup_dir = [&]() noexcept {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  };
+
+  auto built = BuildGraphFromSnapshot(*table, index_entry, dim, snapshot_ts,
+                                      cancel_check);
+  if (!built.ok()) {
+    cleanup_dir();
+    return built.status();
+  }
+
+  // Enforce `RootMemoryPool::VECTOR_INDEX` sub-cap BEFORE persisting/committing
+  // so `CREATE INDEX ... USING hnsw` fails cleanly with `53200 OUT_OF_MEMORY`
+  // when the new graph cannot fit even after evicting clean cold indexes.
+  const uint64_t graph_bytes = built.value().EstimatedMemoryBytes();
+  if (!TryReserveWithLruEviction(graph_bytes, index_entry.index_id)) {
+    cleanup_dir();
+    return Status::Error(
+        SqlState::OUT_OF_MEMORY,
+        "vector index exceeds vector_index_memory_budget_bytes");
+  }
+
+  // Release temporary prebuild reservation right after persisting to disk;
+  // `ActivatePrebuiltIndex` re-reserves once the DDL transaction commits.
+  struct ReleaseGuard {
+    RootMemoryPool* pool = nullptr;
+    uint64_t bytes = 0;
+    ~ReleaseGuard() noexcept {
+      if (pool != nullptr && bytes > 0) {
+        pool->ReleaseVectorIndex(bytes);
+      }
+    }
+  } guard{memory_pool_, graph_bytes};
+
+  if (Status st = hnsw_format::SaveGraphToFile(
+          hnsw_format::GraphFilePath(dir, 1), built.value(), spec.artifact_id,
+          snapshot_ts);
+      !st.ok()) {
+    cleanup_dir();
+    return st;
+  }
+
+  VectorIndexManifest man;
+  man.artifact_id = spec.artifact_id;
+  man.active_gen = 1;
+  man.applied_ts = snapshot_ts;
+  man.dim = dim;
+  man.m = spec.m;
+  man.ef_construction = spec.ef_construction;
+  man.metric = spec.metric;
+  if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
+    cleanup_dir();
+    return st;
+  }
+
+  return Status::Ok();
+}
+
+Status VectorIndexManager::ActivatePrebuiltIndex(
+    const std::shared_ptr<const TableCatalogEntry>& table,
+    const IndexCatalogEntry& index_entry,
+    ChangeStream::Subscription pre_backfill_sub, uint64_t backfill_read_ts,
+    uint64_t commit_ts) {
+  if (table == nullptr || !index_entry.IsHnsw()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ActivatePrebuiltIndex: invalid HNSW index");
+  }
+
+  const uint16_t dim = ResolveIndexVectorDim(*table, index_entry);
+  const HnswIndexSpec& spec = *index_entry.hnsw_spec;
+  const auto dir = ArtifactDirPath(spec.artifact_id);
+
+  auto man_res = hnsw_format::LoadManifest(dir);
+  if (!man_res.ok()) {
+    return man_res.status();
+  }
+  auto snap_res = hnsw_format::LoadGraphFromFile(
+      hnsw_format::GraphFilePath(dir, man_res.value().active_gen));
+  if (!snap_res.ok()) {
+    return snap_res.status();
+  }
+
+  auto graph_ptr =
+      std::make_shared<const HnswGraph>(std::move(snap_res.value().graph));
+  const uint64_t graph_bytes = graph_ptr->EstimatedMemoryBytes();
+  const bool reserved =
+      TryReserveWithLruEviction(graph_bytes, index_entry.index_id);
+
+  auto vidx = std::make_shared<VectorIndex>(
+      table, index_entry, dim, dir, memory_pool_,
+      reserved ? graph_ptr : nullptr, backfill_read_ts,
+      man_res.value().active_gen, reserved ? graph_bytes : 0u,
+      std::move(pre_backfill_sub));
+
+  if (!reserved) {
+    vidx->EvictFromMemory();
+    RegisterIndex(std::move(vidx));
+    return Status::Ok();
+  }
+
+  // Drain any concurrent commits in `(backfill_read_ts, commit_ts]` from
+  // `pre_backfill_sub` (falling back to RocksDB UDT delta replay on overflow).
+  ChangeStream* cs =
+      (txn_mgr_ != nullptr) ? txn_mgr_->change_stream() : nullptr;
+  bool need_tail_replay = false;
+  if (cs != nullptr && vidx->subscription().is_open()) {
+    std::lock_guard<std::mutex> slk(vidx->sync_mutex());
+    std::vector<ChangeBatch> batches;
+    uint64_t resync_ts = 0;
+    for (;;) {
+      batches.clear();
+      const ChangePollStatus poll_st = cs->Poll(
+          &vidx->subscription(), /*timeout_ms=*/0, &batches, &resync_ts);
+      if (poll_st == ChangePollStatus::TIMEOUT ||
+          poll_st == ChangePollStatus::CLOSED) {
+        break;
+      }
+      if (poll_st == ChangePollStatus::RESYNC_REQUIRED) {
+        need_tail_replay = true;
+        cs->ResetCursorToLatest(&vidx->subscription());
+        break;
+      }
+      for (const ChangeBatch& b : batches) {
+        for (const ChangeEvent& ev : b.events) {
+          if (ev.table_id == table->table_id &&
+              ev.commit_ts > backfill_read_ts) {
+            if (Status st = vidx->ApplySingleEvent(ev); !st.ok()) {
+              return st;
+            }
+          }
+        }
+        vidx->AdvanceVisibleTs(b.max_commit_ts);
+      }
+    }
+  } else {
+    need_tail_replay = (commit_ts > backfill_read_ts);
+  }
+
+  if (need_tail_replay && commit_ts > backfill_read_ts) {
+    if (Status st = ReplayDeltaTailIntoIndex(vidx, table, backfill_read_ts + 1u,
+                                             commit_ts);
+        !st.ok()) {
+      return st;
+    }
+  }
+  vidx->AdvanceVisibleTs(commit_ts);
+
+  // Fold any concurrent backfill deltas into a clean durable checkpoint if
+  // deltas arrived during online build.
+  if (vidx->IsDirty()) {
+    std::lock_guard<std::mutex> slk(vidx->sync_mutex());
+    const uint64_t gc_low =
+        (storage_ != nullptr) ? storage_->FullHistoryTsLow() : 0u;
+    (void)vidx->CompactAndCheckpoint(gc_low, /*force=*/true);
+  }
+
+  RegisterIndex(std::move(vidx));
+  return Status::Ok();
+}
+
+Status VectorIndexManager::OnTableCommitted(
+    const std::shared_ptr<const TableCatalogEntry>& table) {
+  if (table == nullptr) {
+    return Status::Ok();
+  }
+
+  std::unordered_set<uint32_t> surviving_hnsw_ids;
+  for (const IndexCatalogEntry& idx : table->indexes) {
+    if (!idx.IsHnsw()) {
+      continue;
+    }
+    surviving_hnsw_ids.insert(idx.index_id);
+    auto existing = GetIndex(idx.index_id);
+    if (existing != nullptr &&
+        existing->artifact_id() == idx.hnsw_spec->artifact_id) {
+      existing->RefreshTable(table);
+      continue;
+    }
+
+    // New `artifact_id` (e.g. `TRUNCATE TABLE` or full-table rewrite): build
+    // fresh graph at current snapshot with Dekker fence.
+    const uint16_t dim = ResolveIndexVectorDim(*table, idx);
+    if (dim == 0) {
+      continue;
+    }
+    ChangeStream* cs =
+        (txn_mgr_ != nullptr) ? txn_mgr_->change_stream() : nullptr;
+    ChangeStream::Subscription sub = (cs != nullptr)
+                                         ? cs->Subscribe({table->table_id})
+                                         : ChangeStream::Subscription{};
+    const uint64_t snap_ts = (cs != nullptr) ? sub.attached_visible_ts()
+                                             : txn_mgr_->CurrentTimestamp();
+
+    auto built = BuildGraphFromSnapshot(*table, idx, dim, snap_ts, nullptr);
+    if (!built.ok()) {
+      return built.status();
+    }
+
+    const auto dir = ArtifactDirPath(idx.hnsw_spec->artifact_id);
+    if (Status st = hnsw_format::SaveGraphToFile(
+            hnsw_format::GraphFilePath(dir, 1), built.value(),
+            idx.hnsw_spec->artifact_id, snap_ts);
+        !st.ok()) {
+      return st;
+    }
+    VectorIndexManifest man;
+    man.artifact_id = idx.hnsw_spec->artifact_id;
+    man.active_gen = 1;
+    man.applied_ts = snap_ts;
+    man.dim = dim;
+    man.m = idx.hnsw_spec->m;
+    man.ef_construction = idx.hnsw_spec->ef_construction;
+    man.metric = idx.hnsw_spec->metric;
+    if (Status st = hnsw_format::SaveManifest(dir, man); !st.ok()) {
+      return st;
+    }
+
+    auto graph_ptr =
+        std::make_shared<const HnswGraph>(std::move(built).value());
+    const uint64_t graph_bytes = graph_ptr->EstimatedMemoryBytes();
+    const bool reserved = TryReserveWithLruEviction(graph_bytes, idx.index_id);
+
+    auto vidx = std::make_shared<VectorIndex>(
+        table, idx, dim, dir, memory_pool_, reserved ? graph_ptr : nullptr,
+        snap_ts, 1u, reserved ? graph_bytes : 0u, std::move(sub));
+    if (!reserved) {
+      vidx->EvictFromMemory();
+    }
+    RegisterIndex(std::move(vidx));
+  }
+
+  // Detach any HNSW indexes on `table` that were removed (e.g., `ALTER TABLE
+  // DROP COLUMN` or `DROP INDEX`).
+  std::vector<uint32_t> removed_ids;
+  {
+    std::shared_lock<std::shared_mutex> lk(registry_mu_);
+    for (const auto& [iid, idx] : indexes_) {
+      if (idx != nullptr && idx->table_id() == table->table_id &&
+          !surviving_hnsw_ids.contains(iid)) {
+        removed_ids.push_back(iid);
+      }
+    }
+  }
+  for (uint32_t iid : removed_ids) {
+    OnIndexDropped(iid);
+  }
+  return Status::Ok();
+}
+
+void VectorIndexManager::OnIndexDropped(uint32_t index_id) {
+  std::shared_ptr<VectorIndex> victim;
+  {
+    std::unique_lock<std::shared_mutex> lk(registry_mu_);
+    auto it = indexes_.find(index_id);
+    if (it != indexes_.end()) {
+      victim = std::move(it->second);
+      indexes_.erase(it);
+      active_index_count_.store(indexes_.size(), std::memory_order_release);
+    }
+  }
+  if (victim != nullptr) {
+    victim->MarkDroppingAndClose();
+  }
+}
+
+void VectorIndexManager::OnTableDropped(uint32_t table_id) {
+  std::vector<std::shared_ptr<VectorIndex>> victims;
+  {
+    std::unique_lock<std::shared_mutex> lk(registry_mu_);
+    for (auto it = indexes_.begin(); it != indexes_.end();) {
+      if (it->second != nullptr && it->second->table_id() == table_id) {
+        victims.push_back(std::move(it->second));
+        it = indexes_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    active_index_count_.store(indexes_.size(), std::memory_order_release);
+  }
+  for (auto& v : victims) {
+    v->MarkDroppingAndClose();
+  }
+}
+
+void VectorIndexManager::ReclaimRetiredArtifactDir(
+    uint64_t artifact_id) noexcept {
+  if (artifact_id == 0 || storage_ == nullptr) {
+    return;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(ArtifactDirPath(artifact_id), ec);
+}
+
+// =============================================================================
+// Cooperative ChangeStream Sync & Catch-Up
+// =============================================================================
+
+void VectorIndexManager::WakeSync() noexcept {
+  if (stopped_.load(std::memory_order_acquire) ||
+      active_index_count_.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
+    return;
+  }
+  if (!sync_scheduled_.exchange(true, std::memory_order_seq_cst)) {
+    if (!TryEnterBackgroundTask()) {
+      sync_scheduled_.store(false, std::memory_order_seq_cst);
+      return;
+    }
+    const auto st = scheduler_->TrySubmit(
+        WorkloadTier::L1_INTERACTIVE, [this]() { RunCooperativeSyncPass(); },
+        sync_fair_key_, /*bypass_queue_cap=*/true);
+    if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+      sync_scheduled_.store(false, std::memory_order_seq_cst);
+      ExitBackgroundTask();
+    }
+  }
+}
+
+void VectorIndexManager::RunCooperativeSyncPass() {
+  struct Guard {
+    VectorIndexManager* self;
+    ~Guard() noexcept {
+      self->sync_scheduled_.store(false, std::memory_order_seq_cst);
+      self->ExitBackgroundTask();
+    }
+  } guard{this};
+
+  (void)SyncAllNow();
+}
+
+Status VectorIndexManager::RebuildIndexFromCurrentSnapshot(
+    const std::shared_ptr<VectorIndex>& idx) {
+  if (idx == nullptr || catalog_ == nullptr || txn_mgr_ == nullptr) {
+    return Status::Ok();
+  }
+
+  idx->MarkResyncing();
+  auto table_res = catalog_->GetTableById(idx->table_id());
+  if (!table_res.ok() || table_res.value() == nullptr) {
+    return Status::Ok();
+  }
+  const std::shared_ptr<const TableCatalogEntry> table =
+      std::move(table_res).value();
+
+  const IndexCatalogEntry* entry = nullptr;
+  for (const IndexCatalogEntry& c : table->indexes) {
+    if (c.index_id == idx->index_id() && c.IsHnsw()) {
+      entry = &c;
+      break;
+    }
+  }
+  if (entry == nullptr) {
+    return Status::Ok();
+  }
+
+  ChangeStream* cs = txn_mgr_->change_stream();
+  ChangeStream::Subscription new_sub = (cs != nullptr)
+                                           ? cs->Subscribe({table->table_id})
+                                           : ChangeStream::Subscription{};
+  const uint64_t snap_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
+                                           : txn_mgr_->CurrentTimestamp();
+
+  auto built =
+      BuildGraphFromSnapshot(*table, *entry, idx->dim(), snap_ts, nullptr);
+  if (!built.ok()) {
+    return built.status();
+  }
+
+  const uint64_t new_gen = 1u;
+  if (Status st = hnsw_format::SaveGraphToFile(
+          hnsw_format::GraphFilePath(idx->artifact_dir(), new_gen),
+          built.value(), idx->artifact_id(), snap_ts);
+      !st.ok()) {
+    return st;
+  }
+  VectorIndexManifest man;
+  man.artifact_id = idx->artifact_id();
+  man.active_gen = new_gen;
+  man.applied_ts = snap_ts;
+  man.dim = idx->dim();
+  man.m = idx->hnsw_spec().m;
+  man.ef_construction = idx->hnsw_spec().ef_construction;
+  man.metric = idx->hnsw_spec().metric;
+  if (Status st = hnsw_format::SaveManifest(idx->artifact_dir(), man);
+      !st.ok()) {
+    return st;
+  }
+
+  auto graph_ptr = std::make_shared<const HnswGraph>(std::move(built).value());
+  const uint64_t graph_bytes = graph_ptr->EstimatedMemoryBytes();
+  if (!TryReserveWithLruEviction(graph_bytes, idx->index_id())) {
+    idx->EvictFromMemory();
+    return Status::Ok();
+  }
+
+  idx->InstallResyncedGraph(std::move(graph_ptr), snap_ts, new_gen, graph_bytes,
+                            std::move(new_sub));
+  return Status::Ok();
+}
+
+Status VectorIndexManager::SyncOneIndex(
+    const std::shared_ptr<VectorIndex>& idx) {
+  if (idx == nullptr || txn_mgr_ == nullptr ||
+      idx->state() == VectorIndexState::DROPPING) {
+    return Status::Ok();
+  }
+
+  ChangeStream* cs = txn_mgr_->change_stream();
+  if (cs == nullptr) {
+    return Status::Ok();
+  }
+
+  // Sample `VisibleTs()` BEFORE draining `ChangeStream`: because `TxnManager`
+  // publishes into `ChangeStream` before advancing `watermark_->VisibleTs()`,
+  // draining to `TIMEOUT` guarantees every event with `commit_ts <= pre_poll_ts`
+  // has been applied.
+  const uint64_t pre_poll_ts = txn_mgr_->CurrentTimestamp();
+  bool needs_resync = false;
+  {
+    std::lock_guard<std::mutex> slk(idx->sync_mutex());
+    if (!idx->subscription().is_open()) {
+      return Status::Ok();
+    }
+
+    std::vector<ChangeBatch> batches;
+    uint64_t resync_ts = 0;
+    for (;;) {
+      batches.clear();
+      const ChangePollStatus poll_st = cs->Poll(
+          &idx->subscription(), /*timeout_ms=*/0, &batches, &resync_ts);
+      if (poll_st == ChangePollStatus::TIMEOUT ||
+          poll_st == ChangePollStatus::CLOSED) {
+        break;
+      }
+      if (poll_st == ChangePollStatus::RESYNC_REQUIRED) {
+        needs_resync = true;
+        break;
+      }
+
+      for (const ChangeBatch& batch : batches) {
+        for (const ChangeEvent& ev : batch.events) {
+          if (ev.table_id == idx->table_id()) {
+            if (Status st = idx->ApplySingleEvent(ev); !st.ok()) {
+              return st;
+            }
+          }
+        }
+        idx->AdvanceVisibleTs(batch.max_commit_ts);
+      }
+    }
+  }
+
+  if (needs_resync) {
+    return RebuildIndexFromCurrentSnapshot(idx);
+  }
+
+  if (pre_poll_ts > idx->visible_ts()) {
+    idx->AdvanceVisibleTs(pre_poll_ts);
+  }
+
+  if (idx->NeedsCompaction(config_.delta_merge_threshold,
+                           config_.compaction_delete_ratio_threshold)) {
+    const uint64_t safe_gc_ts =
+        (storage_ != nullptr) ? storage_->FullHistoryTsLow() : 0u;
+    (void)CompactEligibleIndexes(safe_gc_ts, /*schedule_async=*/true);
+  }
+  return Status::Ok();
+}
+
+Status VectorIndexManager::SyncAllNow() {
+  const std::vector<std::shared_ptr<VectorIndex>> all = SnapshotAllIndexes();
+  Status first_err = Status::Ok();
+  for (const auto& idx : all) {
+    if (stopped_.load(std::memory_order_acquire)) {
+      break;
+    }
+    if (Status st = SyncOneIndex(idx); !st.ok() && first_err.ok()) {
+      first_err = std::move(st);
+    }
+  }
+  return first_err;
+}
+
+Status VectorIndexManager::SyncIndexNow(uint32_t index_id) {
+  auto idx = GetIndex(index_id);
+  if (idx == nullptr) {
+    return Status::Ok();
+  }
+  return SyncOneIndex(idx);
+}
+
+Result<bool> VectorIndexManager::WaitForVisibleTs(
+    uint32_t index_id, uint64_t expected_artifact_id, uint64_t target_ts,
+    uint64_t timeout_ms, const SessionActivity* activity,
+    const std::atomic<bool>* cancel_flag) {
+  auto idx = GetIndex(index_id);
+  if (idx == nullptr || idx->artifact_id() != expected_artifact_id ||
+      idx->state() != VectorIndexState::READY) {
+    return false;
+  }
+  if (idx->visible_ts() >= target_ts) {
+    return true;
+  }
+
+  // Fast synchronous poll when no scheduler is attached (unit tests), or wake
+  // the cooperative `L1_INTERACTIVE` worker and wait up to `timeout_ms`.
+  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
+    if (Status st = SyncOneIndex(idx); !st.ok()) {
+      return st;
+    }
+    return idx->visible_ts() >= target_ts &&
+           idx->state() == VectorIndexState::READY;
+  }
+
+  WakeSync();
+  return idx->WaitForVisibleTs(target_ts, timeout_ms, activity, cancel_flag);
+}
+
+// =============================================================================
+// Background Compaction, Flush, Watermark & Telemetry
+// =============================================================================
+
+void VectorIndexManager::RunCooperativeCompactionPass(uint64_t safe_gc_ts) {
+  struct Guard {
+    VectorIndexManager* self;
+    ~Guard() noexcept {
+      self->compaction_scheduled_.store(false, std::memory_order_seq_cst);
+      self->ExitBackgroundTask();
+    }
+  } guard{this};
+
+  (void)CompactEligibleIndexes(safe_gc_ts, /*schedule_async=*/false);
+}
+
+Status VectorIndexManager::CompactEligibleIndexes(uint64_t safe_gc_ts,
+                                                  bool schedule_async) {
+  if (stopped_.load(std::memory_order_acquire)) {
+    return Status::Ok();
+  }
+
+  if (schedule_async && scheduler_ != nullptr && !scheduler_->IsStopping()) {
+    if (!compaction_scheduled_.exchange(true, std::memory_order_seq_cst)) {
+      if (!TryEnterBackgroundTask()) {
+        compaction_scheduled_.store(false, std::memory_order_seq_cst);
+        return Status::Ok();
+      }
+      const auto st = scheduler_->TrySubmit(
+          WorkloadTier::L2_OLAP,
+          [this, safe_gc_ts]() { RunCooperativeCompactionPass(safe_gc_ts); },
+          compact_fair_key_, /*bypass_queue_cap=*/false);
+      if (st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+        compaction_scheduled_.store(false, std::memory_order_seq_cst);
+        ExitBackgroundTask();
+      }
+    }
+    return Status::Ok();
+  }
+
+  const auto all = SnapshotAllIndexes();
+  Status first_err = Status::Ok();
+  for (const auto& idx : all) {
+    if (stopped_.load(std::memory_order_acquire)) {
+      break;
+    }
+    if (idx->NeedsCompaction(config_.delta_merge_threshold,
+                             config_.compaction_delete_ratio_threshold)) {
+      std::lock_guard<std::mutex> slk(idx->sync_mutex());
+      if (Status st = idx->CompactAndCheckpoint(safe_gc_ts, /*force=*/false);
+          !st.ok() && first_err.ok()) {
+        first_err = std::move(st);
+      }
+    }
+  }
+  return first_err;
+}
+
+Status VectorIndexManager::CompactIndex(uint32_t index_id, uint64_t safe_gc_ts,
+                                        bool force) {
+  auto idx = GetIndex(index_id);
+  if (idx == nullptr) {
+    return Status::Ok();
+  }
+  if (Status st = SyncOneIndex(idx); !st.ok()) {
+    return st;
+  }
+  std::lock_guard<std::mutex> slk(idx->sync_mutex());
+  return idx->CompactAndCheckpoint(safe_gc_ts, force);
+}
+
+Status VectorIndexManager::FlushAllIndexes() {
+  if (Status st = SyncAllNow(); !st.ok()) {
+    return st;
+  }
+  const uint64_t safe_gc_ts =
+      (storage_ != nullptr) ? storage_->FullHistoryTsLow() : 0u;
+  const auto all = SnapshotAllIndexes();
+  Status first_err = Status::Ok();
+  for (const auto& idx : all) {
+    std::lock_guard<std::mutex> slk(idx->sync_mutex());
+    if (Status st = idx->CompactAndCheckpoint(safe_gc_ts, /*force=*/true);
+        !st.ok() && first_err.ok()) {
+      first_err = std::move(st);
+    }
+  }
+  return first_err;
+}
+
+uint64_t VectorIndexManager::MinDurableAppliedTs() const noexcept {
+  std::shared_lock<std::shared_mutex> lk(registry_mu_);
+  uint64_t min_ts = std::numeric_limits<uint64_t>::max();
+  for (const auto& [iid, idx] : indexes_) {
+    (void)iid;
+    if (idx != nullptr && idx->state() == VectorIndexState::READY) {
+      min_ts = std::min(min_ts, idx->applied_ts());
+    }
+  }
+  return min_ts;
+}
+
+std::vector<VectorIndexTelemetryRow> VectorIndexManager::GetTelemetryRows()
+    const {
+  const uint64_t global_ts =
+      (txn_mgr_ != nullptr) ? txn_mgr_->CurrentTimestamp() : 0u;
+  const auto all = SnapshotAllIndexes();
+  std::vector<VectorIndexTelemetryRow> rows;
+  rows.reserve(all.size());
+  for (const auto& idx : all) {
+    rows.push_back(idx->GetTelemetryRow(global_ts));
+  }
+  std::sort(rows.begin(), rows.end(),
+            [](const VectorIndexTelemetryRow& a,
+               const VectorIndexTelemetryRow& b) noexcept {
+              return a.index_id < b.index_id;
+            });
+  return rows;
+}
+
+}  // namespace rocksql

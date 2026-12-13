@@ -298,6 +298,12 @@ add_library(rocksql_execution STATIC
   src/columnar/pax_segment_reader.cpp
   src/columnar/pax_segment_writer.cpp
   src/columnar/segment_delete_map.cpp
+  # vector_index
+  src/vector_index/hnsw_format.cpp
+  src/vector_index/hnsw_graph.cpp
+  src/vector_index/vector_delta_store.cpp
+  src/vector_index/vector_index.cpp
+  src/vector_index/vector_index_manager.cpp
   # execution
   src/execution/expression_executor.cpp
   src/execution/expr/expr_eval_nodes.cpp
@@ -570,6 +576,7 @@ if(BUILD_TESTING)
     tests/unit/compact_agg_join_test.cpp
     tests/unit/composite_type_codec_test.cpp
     tests/unit/vector_type_test.cpp
+    tests/unit/hnsw_graph_test.cpp
     tests/unit/extended_types_functions_test.cpp
     tests/unit/memory_sort_distinct_test.cpp
     tests/unit/session_activity_test.cpp

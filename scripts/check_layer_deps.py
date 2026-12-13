@@ -2143,6 +2143,44 @@ def main() -> int:
             "zero TableCatalogEntry::storage_format references in src/)"
         )
 
+    # 3d. Vector Index Engine Firewall (`src/vector_index/`):
+    #     - `src/vector_index/` must have ZERO transitive includes from
+    #       `{parser, binder, function, plan, optimizer, execution, columnar,
+    #       ddl, server}`, `storage/rocks_engine.hpp`, `<rocksdb/...>`, or
+    #       `<asio/...>`.
+    vec_forbidden_mods = columnar_forbidden_mods | {"columnar"}
+    vec_mod_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("vector_index/")
+        for inc in incs
+        if module_of(inc) in vec_forbidden_mods
+        or inc == "storage/rocks_engine.hpp"
+    )
+    vec_sys_leaks = sorted(
+        f"{rel} -> <{inc}>"
+        for rel, sys_incs in memo_sys.items()
+        if rel.startswith("vector_index/")
+        for inc in sys_incs
+        if inc.startswith("rocksdb/")
+        or inc == "asio.hpp"
+        or inc.startswith("asio/")
+    )
+    if vec_mod_leaks or vec_sys_leaks:
+        failures.append(
+            "Vector index firewall (Rule 3d) violations: "
+            f"mod_leaks={vec_mod_leaks}, sys_leaks={vec_sys_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 3d vector index firewall violations: "
+            f"mod_leaks={vec_mod_leaks}, sys_leaks={vec_sys_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   Vector index engine firewall (Rule 3d) enforced "
+            "(src/vector_index/ isolated from upper/columnar/rocksdb/asio layers)"
+        )
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
