@@ -1453,5 +1453,157 @@ def test_native_vector_hnsw_psql_and_psycopg(server: RockSqlServer) -> None:
         conn.execute("DROP TABLE vec_docs")
 
 
+def test_native_bm25_fulltext_and_hybrid_rrf_psql_and_psycopg(
+    server: RockSqlServer,
+) -> None:
+    """Verify live psql (\\d+, \\di+) and psycopg3 parameterized BM25F + Hybrid RRF search."""
+    with server.connect(autocommit=True) as conn:
+        conn.execute(
+            "CREATE TABLE hybrid_docs ("
+            "  id INT PRIMARY KEY,"
+            "  title TEXT NOT NULL,"
+            "  body TEXT NOT NULL,"
+            "  emb VECTOR(8) NOT NULL"
+            ")"
+        )
+
+        import math
+
+        rows_sql = []
+        for i in range(1, 201):
+            raw = [math.sin(i * (d + 1) * 1.19 + d * 0.41) for d in range(8)]
+            norm = math.sqrt(sum(x * x for x in raw)) or 1.0
+            vec = "[" + ",".join(f"{x / norm:.5f}" for x in raw) + "]"
+            rows_sql.append(
+                f"({i}, 'Archive {i}', 'ordinary baseline report {i}', '{vec}')"
+            )
+        conn.execute("INSERT INTO hybrid_docs VALUES " + ", ".join(rows_sql))
+
+        conn.execute(
+            "INSERT INTO hybrid_docs VALUES "
+            "(1001, 'Hybrid Vector BM25 Architecture', "
+            " 'RockSQL fuses SQ8 HNSW vector search with native BM25F ranking.', "
+            " '[0.98,0.19,0,0,0,0,0,0]'),"
+            "(1002, 'Dense Embedding Notes', "
+            " 'Pure neural similarity with zero lexical overlap.', "
+            " '[1,0,0,0,0,0,0,0]'),"
+            "(1003, 'Hybrid Vector BM25 BM25 Lexical Guide', "
+            " 'Hybrid vector bm25 fulltext inverted posting lists.', "
+            " '[0,0,0,0,0,0,0,1]')"
+        )
+
+        conn.execute(
+            "CREATE INDEX idx_hd_vec_sq8 ON hybrid_docs USING hnsw "
+            "(emb vector_cosine_ops) "
+            "WITH (m = 12, ef_construction = 48, quantization = 'sq8')"
+        )
+        conn.execute(
+            "CREATE INDEX idx_hd_bm25f ON hybrid_docs USING bm25 (title, body) "
+            "WITH (tokenizer = 'english', weights = '2.0,1.0')"
+        )
+        conn.execute("ANALYZE hybrid_docs")
+
+        # 1. Verify `psql` `\d+ hybrid_docs` and `\di+` display `bm25` index metadata.
+        rc_d, out_d = server.run_psql("\\d+ hybrid_docs", aligned=True)
+        assert rc_d == 0, out_d
+        assert "idx_hd_bm25f" in out_d, out_d
+        assert "bm25" in out_d, out_d
+        assert "tokenizer='english'" in out_d, out_d
+
+        rc_di, out_di = server.run_psql("\\di+", aligned=True)
+        assert rc_di == 0, out_di
+        assert "idx_hd_bm25f" in out_di, out_di
+
+        # 2. Verify `bm25.catchup_timeout_ms` GUC and `pg_catalog.rocksql_text_indexes`.
+        conn.execute("SET bm25.catchup_timeout_ms = 3000")
+        assert conn.execute("SHOW bm25.catchup_timeout_ms").fetchone() == ("3000",)
+
+        tel = conn.execute(
+            "SELECT index_name, tokenizer, state, lag_ts, reload_count "
+            "FROM pg_catalog.rocksql_text_indexes "
+            "WHERE index_name = 'idx_hd_bm25f'"
+        ).fetchall()
+        assert tel == [("idx_hd_bm25f", "english", "READY", 0, 0)]
+
+        # 3. Verify Extended Query parameterized BM25F search (`%t`) & `EXPLAIN (ANALYZE)`.
+        ea_bm25 = "\n".join(
+            row[0]
+            for row in conn.execute(
+                "EXPLAIN (ANALYZE, BUFFERS) "
+                "SELECT id, ROUND(bm25_score(title, body, 'hybrid vector bm25')::numeric, 4) AS s "
+                "FROM hybrid_docs "
+                "WHERE bm25_match(title, body, 'hybrid vector bm25') "
+                "ORDER BY bm25_score(title, body, 'hybrid vector bm25') DESC LIMIT 5"
+            ).fetchall()
+        )
+        assert "Bm25IndexScan on hybrid_docs using idx_hd_bm25f" in ea_bm25, ea_bm25
+        assert "(bm25:" in ea_bm25, ea_bm25
+        assert "fallback=exact" not in ea_bm25, ea_bm25
+
+        param_hits = conn.execute(
+            "SELECT id, title, bm25_snippet(body, %t, 80, '<b>', '</b>') "
+            "FROM hybrid_docs "
+            "WHERE bm25_match(title, body, %t) "
+            "ORDER BY bm25_score(title, body, %t) DESC LIMIT 5",
+            ("hybrid vector bm25", "hybrid vector bm25", "hybrid vector bm25"),
+        ).fetchall()
+        hit_ids = [r[0] for r in param_hits]
+        assert 1001 in hit_ids and 1003 in hit_ids, param_hits
+        assert "<b>" in param_hits[0][2] and "</b>" in param_hits[0][2], param_hits
+
+        # 4. Verify Hybrid Vector (`SQ8` HNSW) + Full-Text (`BM25F`) RRF 2-level CTE.
+        hybrid_sql = (
+            "WITH vec_hits AS ("
+            "  SELECT id, ROW_NUMBER() OVER () AS rk "
+            "  FROM ("
+            "    SELECT id FROM hybrid_docs "
+            "    ORDER BY emb <=> '[1,0,0,0,0,0,0,0]' LIMIT 20"
+            "  ) v"
+            "), "
+            "txt_hits AS ("
+            "  SELECT id, ROW_NUMBER() OVER () AS rk "
+            "  FROM ("
+            "    SELECT id FROM hybrid_docs "
+            "    WHERE bm25_match(title, body, 'hybrid vector bm25') "
+            "    ORDER BY bm25_score(title, body, 'hybrid vector bm25') DESC LIMIT 20"
+            "  ) t"
+            ") "
+            "SELECT d.id, d.title, rrf_score(v.rk, t.rk, 60) AS rrf "
+            "FROM hybrid_docs d "
+            "LEFT JOIN vec_hits v ON d.id = v.id "
+            "LEFT JOIN txt_hits t ON d.id = t.id "
+            "WHERE v.rk IS NOT NULL OR t.rk IS NOT NULL "
+            "ORDER BY rrf DESC LIMIT 5"
+        )
+        ex_hybrid = "\n".join(
+            row[0] for row in conn.execute("EXPLAIN " + hybrid_sql).fetchall()
+        )
+        assert "VectorIndexScan on hybrid_docs using idx_hd_vec_sq8" in ex_hybrid, ex_hybrid
+        assert "Bm25IndexScan on hybrid_docs using idx_hd_bm25f" in ex_hybrid, ex_hybrid
+
+        rrf_rows = conn.execute(hybrid_sql).fetchall()
+        assert len(rrf_rows) >= 3
+        assert rrf_rows[0][0] == 1001
+        assert rrf_rows[0][2] > rrf_rows[1][2]
+
+        # 5. Execute the full `examples/10_hybrid_search_rag.sql` demo via live
+        #    `psql` with `ON_ERROR_STOP` to guarantee zero regressions in the
+        #    user-facing showcase.
+        from pathlib import Path
+
+        ex_path = Path(__file__).resolve().parents[2] / "examples" / "10_hybrid_search_rag.sql"
+        ex_sql = "\\set ON_ERROR_STOP on\n" + ex_path.read_text(encoding="utf-8")
+        rc_ex, out_ex = server.run_psql(ex_sql, aligned=True, timeout=30.0)
+        assert rc_ex == 0, out_ex
+        assert "Bm25IndexScan on articles using idx_art_bm25f" in out_ex, out_ex
+        assert "VectorIndexScan on articles using idx_art_vec_sq8" in out_ex, out_ex
+
+        # 6. Cleanup.
+        conn.execute("RESET bm25.catchup_timeout_ms")
+        conn.execute("DROP INDEX idx_hd_bm25f")
+        conn.execute("DROP INDEX idx_hd_vec_sq8")
+        conn.execute("DROP TABLE hybrid_docs")
+
+
 
 

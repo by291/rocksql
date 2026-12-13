@@ -106,6 +106,7 @@ extern char** environ;
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "text_index/bm25_format.hpp"
 #include "txn/txn_manager.hpp"
 #include "vector_index/hnsw_format.hpp"
 #include "vector_index/vector_index_manager.hpp"
@@ -2412,4 +2413,312 @@ TEST(SigkillCrashRecoveryTest,
       "SELECT id FROM vec_crash ORDER BY emb <=> '[0,1,0,0,0,0,0,0]' LIMIT 1");
   ASSERT_EQ(post_top1.rows.size(), 1u);
   EXPECT_EQ(post_top1.rows[0][0].GetInt4(), 99999);
+}
+
+// =============================================================================
+// Scenario 9: Mid-flight SIGKILL during live BM25 full-text DML + checkpoint ->
+// Zero-WAL recovery (manifest.bin + seg_<gen>.bm25 + ChangeStream tail replay).
+// =============================================================================
+TEST(SigkillCrashRecoveryTest,
+     SigkillMidBm25WritesAndCheckpointZeroWalRecovery) {
+  struct CommittedTextOp {
+    int32_t kind = 0;       // 0 = READY, 1 = INSERT, 2 = UPDATE, 3 = DELETE
+    int32_t target_id = 0;  // Primary key id
+  };
+
+  constexpr int32_t kInitialRows = 220;
+  constexpr int32_t kExactTargetId = 6000;
+
+  // --- Child Process ---------------------------------------------------------
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.auto_analyze_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S9 Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+
+    auto init_sess = db->CreateSession();
+    ChildMustExec(init_sess.get(),
+                  "CREATE TABLE txt_crash ("
+                  "  id INT PRIMARY KEY,"
+                  "  title TEXT NOT NULL,"
+                  "  body TEXT NOT NULL"
+                  ")");
+
+    std::string batch = "INSERT INTO txt_crash VALUES ";
+    for (int32_t id = 1; id <= kInitialRows; ++id) {
+      if (id > 1) {
+        batch += ",";
+      }
+      const std::string extra =
+          (id % 10 == 0) ? " distributed consensus raft" : " telemetry log";
+      batch += "(" + std::to_string(id) + ", 'Doc " + std::to_string(id) +
+               "', 'rocksql baseline record " + std::to_string(id) + extra +
+               "')";
+    }
+    ChildMustExec(init_sess.get(), batch);
+
+    ChildMustExec(
+        init_sess.get(),
+        "CREATE INDEX idx_txt_crash ON txt_crash USING bm25 (title, body) "
+        "WITH (tokenizer = 'standard', weights = '2.0,1.0')");
+    ChildMustExec(init_sess.get(), "ANALYZE txt_crash");
+
+    // Stage a synthetic stray `.tmp` file under `text_index/` to verify
+    // `RecoverOnOpen()` cleans up interrupted staging files after `SIGKILL`.
+    {
+      std::filesystem::path stray =
+          child_ctx.data_dir / "text_index" / "t_1" / "seg_999.bm25.tmp";
+      std::ofstream out(stray, std::ios::binary | std::ios::trunc);
+      out << "partial_bm25_staging_bytes";
+      out.flush();
+    }
+
+    CommittedTextOp ready{0, kInitialRows};
+    if (!WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready))) {
+      ChildFail("S9 ready pipe write", "failed sending ready marker");
+    }
+
+    std::atomic<bool> pipe_broken{false};
+    std::mutex pipe_mu;
+    auto emit = [&](const CommittedTextOp& op) {
+      std::lock_guard<std::mutex> lk(pipe_mu);
+      if (!WriteAll(child_ctx.pipe_fd, &op, sizeof(op))) {
+        pipe_broken.store(true, std::memory_order_release);
+      }
+    };
+
+    // Commit exact-match anchor row `kExactTargetId` post-checkpoint!
+    {
+      ChildMustExec(init_sess.get(),
+                    "INSERT INTO txt_crash VALUES (" +
+                        std::to_string(kExactTargetId) +
+                        ", 'ZeroWal CrashBeacon Anchor', "
+                        "'crashbeacon bm25 zero wal recovery exact hit')");
+      emit(CommittedTextOp{1, kExactTargetId});
+    }
+
+    std::thread inserter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = kExactTargetId + 1;
+           !pipe_broken.load(std::memory_order_acquire) && id < 9000; ++id) {
+        auto r = sess->Execute(
+            "INSERT INTO txt_crash VALUES (" + std::to_string(id) +
+            ", 'Stream " + std::to_string(id) + "', 'livewave distributed " +
+            std::to_string(id) + "')");
+        if (r.ok()) {
+          emit(CommittedTextOp{1, id});
+        }
+      }
+    });
+
+    std::thread updater([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t iter = 0;
+           !pipe_broken.load(std::memory_order_acquire) && iter < 500; ++iter) {
+        const int32_t id = 1 + (iter % 50);
+        auto r = sess->Execute("UPDATE txt_crash SET body = 'updated term " +
+                               std::to_string(iter) +
+                               " consensus' WHERE id = " + std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedTextOp{2, id});
+        }
+      }
+    });
+
+    std::thread deleter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = 140;
+           !pipe_broken.load(std::memory_order_acquire) && id <= 200; ++id) {
+        auto r = sess->Execute("DELETE FROM txt_crash WHERE id = " +
+                               std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedTextOp{3, id});
+        }
+      }
+    });
+
+    std::thread vacuum_flusher([&]() {
+      while (!pipe_broken.load(std::memory_order_acquire)) {
+        (void)db->RunVacuum();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+    });
+
+    inserter.join();
+    updater.join();
+    deleter.join();
+    vacuum_flusher.join();
+    ::_exit(0);
+  }
+
+  // --- Parent Process --------------------------------------------------------
+  ScopedTempDir tmp("rocksql_sigkill_s9_bm25_zero_wal_recovery");
+
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillMidBm25WritesAndCheckpointZeroWalRecovery",
+                          tmp.path, "run"));
+
+  CommittedTextOp ready{};
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
+            PipeReadStatus::OK);
+  ASSERT_EQ(ready.kind, 0);
+  ASSERT_EQ(ready.target_id, kInitialRows);
+
+  std::set<int32_t> acked_inserts;
+  std::set<int32_t> acked_deletes;
+  size_t total_updates = 0;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (acked_inserts.size() < 12u || total_updates < 12u ||
+         acked_deletes.size() < 12u ||
+         !acked_inserts.contains(kExactTargetId)) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "Timed out waiting for concurrent BM25 DML ops: ins="
+        << acked_inserts.size() << " upd=" << total_updates
+        << " del=" << acked_deletes.size();
+
+    CommittedTextOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 5000);
+    ASSERT_EQ(st, PipeReadStatus::OK);
+    if (op.kind == 1) {
+      acked_inserts.insert(op.target_id);
+    } else if (op.kind == 2) {
+      ++total_updates;
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.target_id);
+    }
+  }
+
+  // Deliver real `SIGKILL` mid-flight!
+  child.SendSigkill();
+
+  for (;;) {
+    CommittedTextOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 2000);
+    if (st != PipeReadStatus::OK) {
+      break;
+    }
+    if (op.kind == 1) {
+      acked_inserts.insert(op.target_id);
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.target_id);
+    }
+  }
+  child.ExpectDiedFromSigkill();
+
+  // Verify `.tmp` file exists immediately post-crash and `manifest.bin`
+  // survived intact.
+  const std::filesystem::path text_dir = tmp.path / "text_index";
+  ASSERT_GE(CountTmpFilesRecursive(text_dir), 1u);
+
+  auto pre_manifest_res = bm25_format::LoadManifest(text_dir / "t_1");
+  ASSERT_TRUE(pre_manifest_res.ok()) << pre_manifest_res.status().message();
+  ASSERT_GT(pre_manifest_res.value().applied_ts, 0u);
+
+  // --- Restart Database on Same `data_dir` (Zero-WAL BM25 Recovery) ----------
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // 1. Zero `.tmp` leftovers after `RecoverOnOpen()`.
+  EXPECT_EQ(CountTmpFilesRecursive(text_dir), 0u);
+
+  auto sess = db->CreateSession();
+
+  // 2. Verify `pg_catalog.rocksql_text_indexes` reports `READY` with
+  //    `lag_ts == 0`.
+  QueryResult tel =
+      MustExecOne(sess.get(),
+                  "SELECT state, lag_ts FROM pg_catalog.rocksql_text_indexes "
+                  "WHERE index_name = 'idx_txt_crash'");
+  ASSERT_EQ(tel.rows.size(), 1u);
+  EXPECT_EQ(tel.rows[0][0].GetText(), "READY");
+  EXPECT_EQ(tel.rows[0][1].GetInt8(), 0);
+
+  // 3. Verify `EXPLAIN` uses `Bm25IndexScan` and post-checkpoint exact-match
+  //    row `kExactTargetId` is Top-1!
+  QueryResult ex_qr = MustExecOne(
+      sess.get(),
+      "EXPLAIN SELECT id FROM txt_crash "
+      "WHERE bm25_match(title, body, 'crashbeacon') "
+      "ORDER BY bm25_score(title, body, 'crashbeacon') DESC LIMIT 5");
+  std::string ex_text;
+  for (const auto& row : ex_qr.rows) {
+    ex_text += row[0].ToPgText() + "\n";
+  }
+  EXPECT_NE(ex_text.find("Bm25IndexScan on txt_crash using idx_txt_crash"),
+            std::string::npos)
+      << ex_text;
+
+  QueryResult top1 = MustExecOne(
+      sess.get(),
+      "SELECT id FROM txt_crash "
+      "WHERE bm25_match(title, body, 'crashbeacon') "
+      "ORDER BY bm25_score(title, body, 'crashbeacon') DESC LIMIT 5");
+  ASSERT_EQ(top1.rows.size(), 1u);
+  EXPECT_EQ(top1.rows[0][0].GetInt4(), kExactTargetId);
+
+  // 4. Verify zero lost INSERTs and zero resurrected DELETEs in BOTH base table
+  //    AND BM25 index (`Bm25IndexScan` vs `enable_indexscan = off` parity)!
+  QueryResult all_ids_qr = MustExecOne(sess.get(), "SELECT id FROM txt_crash");
+  std::set<int32_t> live_ids;
+  for (const auto& r : all_ids_qr.rows) {
+    live_ids.insert(r[0].GetInt4());
+  }
+  for (int32_t id : acked_inserts) {
+    EXPECT_TRUE(live_ids.contains(id)) << "Lost acknowledged INSERT id=" << id;
+  }
+  for (int32_t id : acked_deletes) {
+    EXPECT_FALSE(live_ids.contains(id))
+        << "Resurrected acknowledged DELETE id=" << id;
+  }
+
+  for (const std::string& q :
+       {"distributed", "consensus", "livewave", "baseline"}) {
+    const std::string sql =
+        "SELECT id FROM txt_crash WHERE bm25_match(title, body, '" + q +
+        "') ORDER BY id";
+    MustExecOne(sess.get(), "SET enable_indexscan = on");
+    QueryResult idx_qr = MustExecOne(sess.get(), sql);
+    MustExecOne(sess.get(), "SET enable_indexscan = off");
+    QueryResult seq_qr = MustExecOne(sess.get(), sql);
+    MustExecOne(sess.get(), "SET enable_indexscan = on");
+
+    ASSERT_EQ(idx_qr.rows.size(), seq_qr.rows.size()) << "query=" << q;
+    for (size_t i = 0; i < idx_qr.rows.size(); ++i) {
+      const int32_t id = idx_qr.rows[i][0].GetInt4();
+      EXPECT_EQ(id, seq_qr.rows[i][0].GetInt4()) << "query=" << q;
+      EXPECT_FALSE(acked_deletes.contains(id));
+    }
+  }
+
+  // 5. Verify live post-recovery DML continues syncing cleanly into BM25!
+  MustExecOne(sess.get(),
+              "INSERT INTO txt_crash VALUES "
+              "(99999, 'PostRecovery Title', 'postrecoveryfreshbm25hit')");
+  QueryResult post_hit = MustExecOne(
+      sess.get(),
+      "SELECT id FROM txt_crash "
+      "WHERE bm25_match(title, body, 'postrecoveryfreshbm25hit') "
+      "ORDER BY bm25_score(title, body, 'postrecoveryfreshbm25hit') DESC "
+      "LIMIT 1");
+  ASSERT_EQ(post_hit.rows.size(), 1u);
+  EXPECT_EQ(post_hit.rows[0][0].GetInt4(), 99999);
 }

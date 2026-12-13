@@ -824,7 +824,8 @@ if(BUILD_TESTING)
     tests/integration/htap_columnar_benchmark_test.cpp
     tests/integration/sigkill_crash_recovery_test.cpp
     tests/integration/vector_sql_test.cpp
-  tests/integration/vector_search_integration_test.cpp
+    tests/integration/vector_search_integration_test.cpp
+    tests/integration/bm25_hybrid_search_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE
@@ -934,6 +935,19 @@ if(ROCKSQL_BUILD_BENCHMARKS)
       benchmark::benchmark_main
   )
   target_compile_options(rocksql_bench_vector_hnsw PRIVATE -Wall -Wextra -Wpedantic)
+
+  # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Native BM25 Full-Text & Hybrid RRF Search
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_bm25_search
+    benchmarks/micro/bench_bm25_search.cpp
+  )
+  target_link_libraries(rocksql_bench_bm25_search
+    PRIVATE
+      rocksql_server
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_bm25_search PRIVATE -Wall -Wextra -Wpedantic)
 
   # ---------------------------------------------------------------------------
   # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner
